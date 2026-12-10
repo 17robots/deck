@@ -1,0 +1,777 @@
+// `deck worker`: dials out to a deck server, long-polls its pool for jobs and runs each one in
+// a fresh workspace: a checkout of the run's exact commit, then `dam plan`/`dam apply`/
+// `dam destroy` with the stack's environment and secrets passed as environment variables
+// (never written to disk by deck). Output streams back as heartbeats; a cancel, a timeout or
+// a stop signal kills the job's own process tree and nothing else.
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use base64 "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+use "std/process/signal"
+use "std/time"
+use unix "std/os/unix"
+
+pub struct WorkerConfig {
+  server: str,
+  token: str,
+  name: str,
+  work_dir: str,
+  dam: str,
+  git: str,
+  ca_file: str,
+  /// Comma-separated names of this process's environment variables jobs also get.
+  inherit_env: str,
+  once: bool,
+  poll_wait_secs: i64,
+  keep_workspaces: bool,
+}
+
+struct Worker {
+  cfg: *const WorkerConfig,
+  client: *Client,
+  signals: *signal.Watch,
+  stopping: bool,
+  ps: str,
+}
+
+fn stop_requested(w: *Worker) bool {
+  if w.stopping { return true }
+  for {
+    k := signal.poll(w.signals) catch { return w.stopping }
+    case k {
+      .Interrupt => { w.stopping = true }
+      .Terminate => { w.stopping = true }
+      .None => { return w.stopping }
+      _ => {}
+    }
+  }
+}
+
+/// Polls for and runs jobs until stopped (or after one job with `once`).
+pub fn run_worker(arena: *mem.Arena, cfg: *const WorkerConfig) i32 {
+  signals := signal.watch(signal.Set{ interrupt: true, terminate: true }) catch {
+    console.eprintln("deck worker: cannot watch signals")
+    return 1
+  }
+  defer signal.close(&signals)
+  client := new_client(arena, cfg.server, cfg.token, cfg.ca_file, cfg.poll_wait_secs + 30) catch {
+    console.eprintln("deck worker: bad --server URL or --ca file")
+    return 2
+  }
+  defer close_client(client)
+  fs.make_directory_all(cfg.work_dir) catch {
+    console.eprintln("deck worker: cannot create --work-dir '{}'", cfg.work_dir)
+    return 1
+  }
+  ps := process.find_executable(arena, "ps") catch no_body()
+  w := Worker{ cfg: cfg, client: client, signals: &signals, ps: ps }
+  console.println("deck worker {} polling {} as '{}' (dam: {}, git: {})", deck_version(), client.base, cfg.name, cfg.dam, cfg.git)
+  backoff: i64 = 1
+  for !stop_requested(&w) {
+    a := mem.arena_alloc(0)
+    body := strings.format(a, "{{\"name\":{},\"wait_secs\":{}}}", json_str(a, cfg.name), cfg.poll_wait_secs)
+    empty_r := Reply{}
+    rep := call(a, client, "POST", "/v1/worker/poll", body) catch empty_r
+    if rep.status == 0 || rep.status >= 500 {
+      mem.arena_release(a)
+      console.eprintln("deck worker: server unreachable or busy; retrying in {}s", backoff)
+      sleep_unless_stopped(&w, backoff)
+      if backoff < 30 { backoff *= 2 }
+      continue
+    }
+    backoff = 1
+    if rep.status == 401 || rep.status == 403 {
+      console.eprintln("deck worker: the server refused this worker token ({}): {}", rep.status, rep.body)
+      mem.arena_release(a)
+      return 2
+    }
+    if rep.status == 204 {
+      mem.arena_release(a)
+      continue
+    }
+    if rep.status != 200 {
+      console.eprintln("deck worker: poll answered {}: {}", rep.status, rep.body)
+      mem.arena_release(a)
+      sleep_unless_stopped(&w, 2)
+      continue
+    }
+    spec := json.unmarshal<JobSpec>(a, rep.body) catch {
+      console.eprintln("deck worker: cannot read the job the server sent")
+      mem.arena_release(a)
+      continue
+    }
+    console.println("deck worker: run {} ({} {}, stack {})", spec.run_id, spec.run_type, spec.phase, spec.stack)
+    result := run_job(a, &w, &spec)
+    console.println("deck worker: run {} {}", spec.run_id, result)
+    mem.arena_release(a)
+    if cfg.once { break }
+  }
+  console.println("deck worker stopping")
+  return 0
+}
+
+fn sleep_unless_stopped(w: *Worker, secs: i64) {
+  for i in 0..secs * 10 {
+    if stop_requested(w) { return }
+    time.sleep(100 * time.Millisecond)
+  }
+}
+
+// --- One job ---
+
+struct Job {
+  w: *Worker,
+  spec: *const JobSpec,
+  arena: *mem.Arena,
+  /// Output not yet sent to the server.
+  pending: strings.Builder,
+  last_beat: i64,
+  deadline: i64,
+  /// Set once the job must stop: canceled, timed out, lost its lease or the worker stops.
+  abort: str,
+  env: [][]const u8,
+  secrets: []str,
+  commit_sha: str,
+}
+
+fn log_line(job: *Job, text: str) {
+  strings.push(&job.pending, text)
+  strings.push(&job.pending, "\n")
+}
+
+fn no_body() []u8 {
+  empty: []u8
+  return empty
+}
+
+fn contains(hay: []const u8, needle: []const u8) bool {
+  _ = bytes.find(hay, needle) catch { return false }
+  return true
+}
+
+/// The pending output with every secret value replaced.
+fn redact(arena: *mem.Arena, secrets: []const str, text: str) str {
+  out := text
+  for s in secrets {
+    if s.len < 3 { continue }
+    if !contains(out, s) { continue }
+    b := strings.make_builder(arena, out.len)
+    i: usize = 0
+    for i < out.len {
+      if i + s.len <= out.len && bytes.equal(out[i..i + s.len], s) {
+        strings.push(&b, "[redacted]")
+        i += s.len
+      } else {
+        strings.push_byte(&b, out[i])
+        i += 1
+      }
+    }
+    out = strings.bytes(&b)
+  }
+  return out
+}
+
+/// Takes the pending output up to its last newline (all of it when `all` or when it is
+/// large), redacted.
+fn take_log(job: *Job, all: bool) str {
+  data := strings.bytes(&job.pending)
+  if data.len == 0 { return "" }
+  cut := data.len
+  if !all && data.len < 256 * 1024 {
+    cut = 0
+    i := data.len
+    for i > 0 {
+      if data[i - 1] == '\n' {
+        cut = i
+        break
+      }
+      i -= 1
+    }
+  }
+  if cut == 0 { return "" }
+  out := redact(job.arena, job.secrets, strings.clone(job.arena, data[..cut]))
+  rest := strings.clone(job.arena, data[cut..])
+  strings.clear(&job.pending)
+  strings.push(&job.pending, rest)
+  return out
+}
+
+/// Sends a heartbeat with the output so far. Sets `abort` when the run was canceled or the
+/// lease is gone.
+fn heartbeat(job: *Job, state: str, force: bool) {
+  now := time.monotonic_ns()
+  if !force && now - job.last_beat < job.spec.heartbeat_secs * time.Second && strings.len(&job.pending) < 64 * 1024 { return }
+  job.last_beat = now
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  body := json.marshal<ProgressIn>(a, ProgressIn{ lease: job.spec.lease, state: state, commit_sha: job.commit_sha, log: take_log(job, false) }) catch no_body()
+  rep := call(a, job.w.client, "POST", strings.format(a, "/v1/worker/runs/{}/progress", job.spec.run_id), body) catch {
+    // The server is unreachable: keep going; the lease runs out if it stays that way.
+    return
+  }
+  if rep.status == 200 {
+    if contains(rep.body, "\"cancel\":true") && job.abort.len == 0 { job.abort = "canceled" }
+    return
+  }
+  if rep.status == 403 || rep.status == 404 || rep.status == 409 {
+    if job.abort.len == 0 { job.abort = strings.format(job.arena, "lost the run: {}", clip(rep.body, 300)) }
+  }
+}
+
+struct StepResult {
+  started: bool,
+  exit: process.Exit,
+  /// Standard output, when the step captures it.
+  stdout: str,
+}
+
+/// Runs one command of the job: output into the log (standard output captured instead when
+/// `capture`), heartbeats while it runs, and the whole process tree killed when the job must
+/// stop.
+fn run_step(job: *Job, argv: [][]const u8, dir: str, capture: bool, state: str) StepResult {
+  a := job.arena
+  shown := strings.make_builder(a, 128)
+  for i in 0..argv.len {
+    if i > 0 { strings.push(&shown, " ") }
+    strings.push(&shown, argv[i])
+  }
+  log_line(job, strings.format(a, "$ {}", strings.bytes(&shown)))
+  outp := process.open_pipe(process.PipeOptions{ nonblocking_input: true }) catch {
+    log_line(job, "deck: cannot open a pipe")
+    return StepResult{}
+  }
+  defer process.close_pipe(outp.input)
+  errp := process.open_pipe(process.PipeOptions{ nonblocking_input: true }) catch {
+    process.close_pipe(outp.output)
+    log_line(job, "deck: cannot open a pipe")
+    return StepResult{}
+  }
+  defer process.close_pipe(errp.input)
+  devnull := fs.open("/dev/null") catch {
+    process.close_pipe(outp.output)
+    process.close_pipe(errp.output)
+    log_line(job, "deck: cannot open /dev/null")
+    return StepResult{}
+  }
+  defer fs.close(&devnull)
+  opts := process.Options{
+    input: process.redirect(devnull.descriptor),
+    output: process.redirect(outp.output),
+    error: process.redirect(errp.output),
+    environment: job.env,
+    directory: dir,
+    group: true,
+  }
+  child := process.spawn(a, argv[0], argv, opts) catch {
+    process.close_pipe(outp.output)
+    process.close_pipe(errp.output)
+    log_line(job, strings.format(a, "deck: cannot start {}", argv[0]))
+    return StepResult{}
+  }
+  process.close_pipe(outp.output)
+  process.close_pipe(errp.output)
+  defer process.close(child)
+  captured := strings.make_builder(a, 0)
+  buf: [32768]u8
+  res := StepResult{ started: true }
+  for {
+    got := false
+    for idx in 0..2 {
+      h := outp.input
+      if idx == 1 { h = errp.input }
+      n := process.read_pipe(h, buf[..]) catch 0
+      if n > 0 {
+        got = true
+        if idx == 0 && capture {
+          if strings.len(&captured) < 8 * mem.MiB { strings.push(&captured, buf[..n]) }
+        } else {
+          strings.push(&job.pending, buf[..n])
+        }
+      }
+    }
+    ex := process.wait(child, true) catch process.Exit{ finished: true, code: 255 }
+    if ex.finished {
+      // Drain what is left without waiting for end of stream: a grandchild that holds the
+      // pipe open must not hold the job.
+      for idx in 0..2 {
+        h := outp.input
+        if idx == 1 { h = errp.input }
+        for k in 0..64 {
+          n := process.read_pipe(h, buf[..]) catch 0
+          if n == 0 { break }
+          if idx == 0 && capture { strings.push(&captured, buf[..n]) } else { strings.push(&job.pending, buf[..n]) }
+        }
+      }
+      res.exit = ex
+      break
+    }
+    if job.abort.len == 0 {
+      if stop_requested(job.w) { job.abort = "the worker is stopping" }
+      if time.monotonic_ns() >= job.deadline { job.abort = strings.format(a, "timed out after {}s", job.spec.timeout_secs) }
+    }
+    if job.abort.len > 0 {
+      kill_job_tree(job, child.handle)
+      process.terminate_tree(child) catch {}
+      res.exit = process.wait(child, false) catch process.Exit{ finished: true, code: 255 }
+      log_line(job, strings.format(a, "deck: killed the step: {}", job.abort))
+      break
+    }
+    heartbeat(job, state, false)
+    if !got { time.sleep(50 * time.Millisecond) }
+  }
+  res.stdout = strings.bytes(&captured)
+  return res
+}
+
+/// Kills every descendant of `pid` and the process groups they lead. dam runs some commands
+/// (local.exec) in groups of their own, so killing dam's group alone would leave them.
+fn kill_job_tree(job: *Job, pid: isize) {
+  if job.w.ps.len == 0 { return }
+  for round in 0..2 {
+    a := mem.arena_alloc(0)
+    argv: [4][]const u8 = [job.w.ps, "-A", "-o", "pid=,ppid="]
+    cap := process.capture(a, job.w.ps, argv[..], process.Options{}, process.CaptureOptions{ timeout: 5 * time.Second }) catch process.Captured{}
+    pids := array.make_borrowing<isize>(a)
+    parents := array.make_borrowing<isize>(a)
+    line_start: usize = 0
+    out := cap.output
+    for i in 0..out.len + 1 {
+      if i < out.len && out[i] != '\n' { continue }
+      f := fields2(out[line_start..i])
+      line_start = i + 1
+      if f.ok {
+        array.push(&pids, f.a)
+        array.push(&parents, f.b)
+      }
+    }
+    tree := array.make_borrowing<isize>(a)
+    array.push(&tree, pid)
+    k: usize = 0
+    for k < tree.items.len {
+      parent := tree.items[k]
+      for j in 0..pids.items.len {
+        if parents.items[j] == parent { array.push(&tree, pids.items[j]) }
+      }
+      k += 1
+    }
+    for t in 1..tree.items.len {
+      d := tree.items[t]
+      unix.send_signal(0 - d, 9) catch {}
+      unix.send_signal(d, 9) catch {}
+    }
+    mem.arena_release(a)
+  }
+}
+
+struct Two {
+  ok: bool,
+  a: isize,
+  b: isize,
+}
+
+fn fields2(line: []const u8) Two {
+  r := Two{}
+  n: usize = 0
+  i: usize = 0
+  for n < 2 {
+    for i < line.len && is_space(line[i]) { i += 1 }
+    if i >= line.len { return r }
+    v: isize = 0
+    digits: usize = 0
+    for i < line.len && line[i] >= '0' && line[i] <= '9' {
+      v = v * 10 + #cast(isize, line[i] - '0')
+      i += 1
+      digits += 1
+    }
+    if digits == 0 { return r }
+    if n == 0 { r.a = v } else { r.b = v }
+    n += 1
+  }
+  r.ok = true
+  return r
+}
+
+fn exit_text(arena: *mem.Arena, ex: process.Exit) str {
+  if ex.signal != 0 { return strings.format(arena, "killed by signal {}", ex.signal) }
+  return strings.format(arena, "exit status {}", ex.code)
+}
+
+fn job_env(arena: *mem.Arena, w: *Worker, spec: *const JobSpec, ws: str) [][]const u8 {
+  env := array.make_borrowing<[]const u8>(arena)
+  path := process.environment_or(arena, "PATH", "/usr/local/bin:/usr/bin:/bin")
+  array.push(&env, strings.format(arena, "PATH={}", path))
+  array.push(&env, strings.format(arena, "HOME={}/home", ws))
+  array.push(&env, strings.format(arena, "TMPDIR={}/tmp", ws))
+  array.push(&env, "LANG=C.UTF-8")
+  array.push(&env, "GIT_TERMINAL_PROMPT=0")
+  array.push(&env, "GIT_CONFIG_NOSYSTEM=1")
+  array.push(&env, "GIT_ALLOW_PROTOCOL=https:http:ssh:git:file")
+  array.push(&env, strings.format(arena, "DECK_RUN_ID={}", spec.run_id))
+  array.push(&env, strings.format(arena, "DECK_STACK={}", spec.stack))
+  array.push(&env, strings.format(arena, "DECK_RUN_TYPE={}", spec.run_type))
+  // Inherited names come first so a stack's own variables win over them.
+  start: usize = 0
+  inh := w.cfg.inherit_env
+  for i in 0..inh.len + 1 {
+    if i < inh.len && inh[i] != ',' { continue }
+    name := trim_ascii(inh[start..i])
+    start = i + 1
+    if name.len == 0 || !valid_env_name(name) || reserved_env_name(name) { continue }
+    v := process.environment(arena, name) catch { continue }
+    array.push(&env, strings.format(arena, "{}={}", name, v))
+  }
+  for *v in spec.env { array.push(&env, strings.format(arena, "{}={}", v.name, v.value)) }
+  for *v in spec.secrets { array.push(&env, strings.format(arena, "{}={}", v.name, v.value)) }
+  return env.items
+}
+
+fn join_path(arena: *mem.Arena, a: str, b: str) str {
+  if b.len == 0 || bytes.equal(b, ".") { return a }
+  return strings.format(arena, "{}/{}", a, b)
+}
+
+pub struct BundleFile {
+  name: str,
+  data_b64: str,
+}
+
+pub struct Bundle {
+  format: str,
+  files: []BundleFile,
+}
+
+/// The plan files of `dam project plan --out DIR`, as one artifact.
+fn bundle_dir(arena: *mem.Arena, dir: str) str!io.IoErr {
+  entries := try fs.list(arena, dir)
+  files := array.make_borrowing<BundleFile>(arena)
+  for *e in entries {
+    if !bytes.ends_with(e.name, ".json") { continue }
+    data := try fs.read_all(arena, strings.format(arena, "{}/{}", dir, e.name), MaxArtifactBytes)
+    array.push(&files, BundleFile{ name: strings.clone(arena, e.name), data_b64: base64.encode(arena, data) })
+  }
+  return try json.marshal<Bundle>(arena, Bundle{ format: "deck-plan-bundle/v1", files: files.items })
+}
+
+fn safe_bundle_name(n: str) bool {
+  if n.len == 0 || n.len > 200 || n[0] == '.' { return false }
+  for c in n {
+    if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { return false }
+  }
+  return true
+}
+
+fn unbundle(arena: *mem.Arena, data: []const u8, dir: str) bool {
+  b := json.unmarshal<Bundle>(arena, data) catch { return false }
+  if !bytes.equal(b.format, "deck-plan-bundle/v1") || b.files.len == 0 { return false }
+  fs.make_directory_mode(dir, 448) catch { return false }
+  for *f in b.files {
+    if !safe_bundle_name(f.name) { return false }
+    content := base64.decode(arena, f.data_b64) catch { return false }
+    fs.write_all(strings.format(arena, "{}/{}", dir, f.name), content) catch { return false }
+  }
+  return true
+}
+
+pub struct PlanCounts {
+  creates: i64,
+  updates: i64,
+  moves: i64,
+  drifts: i64,
+  destroys: i64,
+  unchanged: i64,
+}
+
+struct PlanHead {
+  summary: PlanCounts,
+}
+
+fn add_counts(arena: *mem.Arena, data: []const u8, total: *PlanCounts) {
+  h := json.unmarshal<PlanHead>(arena, data) catch { return }
+  total.creates += h.summary.creates
+  total.updates += h.summary.updates
+  total.moves += h.summary.moves
+  total.drifts += h.summary.drifts
+  total.destroys += h.summary.destroys
+  total.unchanged += h.summary.unchanged
+}
+
+fn counts_text(arena: *mem.Arena, c: *const PlanCounts) str {
+  return strings.format(arena, "{} to create, {} to update, {} to move, {} drifted, {} to destroy, {} unchanged", c.creates, c.updates, c.moves, c.drifts, c.destroys, c.unchanged)
+}
+
+struct JobOutcome {
+  outcome: str,
+  error: str,
+  has_changes: bool,
+  summary: str,
+  plan: []const u8,
+  policy_json: str,
+  policy_denies: i64,
+}
+
+fn job_failed(job: *Job, msg: str) JobOutcome {
+  if job.abort.len > 0 {
+    if bytes.equal(job.abort, "canceled") { return JobOutcome{ outcome: "canceled", error: "canceled" } }
+    return JobOutcome{ outcome: "failed", error: job.abort }
+  }
+  return JobOutcome{ outcome: "failed", error: msg }
+}
+
+/// Runs one claimed job and reports its result. Returns a word for the console.
+fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
+  ws := strings.format(arena, "{}/{}-{}", w.cfg.work_dir, spec.run_id, random_hex(arena, 4))
+  job := Job{
+    w: w,
+    spec: spec,
+    arena: arena,
+    pending: strings.make_builder(arena, 4096),
+    last_beat: time.monotonic_ns(),
+    deadline: time.monotonic_ns() + spec.timeout_secs * time.Second,
+  }
+  secrets := array.make_borrowing<str>(arena)
+  for *s in spec.secrets { array.push(&secrets, s.value) }
+  job.secrets = secrets.items
+  job.env = job_env(arena, w, spec, ws)
+  log_line(&job, strings.format(arena, "deck worker {} ({}): {} run {}, {} phase", w.cfg.name, deck_version(), spec.run_type, spec.run_id, spec.phase))
+  out := JobOutcome{ outcome: "failed", error: "the job did not run" }
+  made := true
+  fs.make_directory_mode(ws, 448) catch { made = false }
+  if made {
+    fs.make_directory_mode(strings.format(arena, "{}/home", ws), 448) catch {}
+    fs.make_directory_mode(strings.format(arena, "{}/tmp", ws), 448) catch {}
+    out = job_steps(&job, ws)
+  } else {
+    out = JobOutcome{ outcome: "failed", error: strings.format(arena, "cannot create the workspace {}", ws) }
+  }
+  if !w.cfg.keep_workspaces { fs.remove_tree_in(arena, ws) catch {} }
+  if out.error.len > 0 { log_line(&job, strings.format(arena, "deck: {}", out.error)) }
+  if job.abort.len > 0 && !bytes.equal(job.abort, "canceled") && bytes.starts_with(job.abort, "lost the run") {
+    // Another worker or the reaper owns the run now: report nothing.
+    return job.abort
+  }
+  sha := ""
+  if out.plan.len > 0 { sha = sha256_hex(arena, out.plan) }
+  inp := CompleteIn{
+    lease: spec.lease,
+    outcome: out.outcome,
+    error: redact(arena, job.secrets, out.error),
+    log: take_log(&job, true),
+    commit_sha: job.commit_sha,
+    has_changes: out.has_changes,
+    plan_summary: out.summary,
+    plan_b64: base64.encode(arena, out.plan),
+    plan_sha256: sha,
+    policy_json: redact(arena, job.secrets, out.policy_json),
+    policy_denies: out.policy_denies,
+  }
+  body := json.marshal<CompleteIn>(arena, inp) catch no_body()
+  for attempt in 0..10 {
+    empty_r := Reply{}
+    rep := call(arena, w.client, "POST", strings.format(arena, "/v1/worker/runs/{}/complete", spec.run_id), body) catch empty_r
+    if rep.status == 200 { return out.outcome }
+    if rep.status != 0 && rep.status < 500 {
+      console.eprintln("deck worker: the server refused the result of {} ({}): {}", spec.run_id, rep.status, clip(rep.body, 300))
+      return "refused"
+    }
+    time.sleep(2 * time.Second)
+  }
+  return "unreported"
+}
+
+fn job_steps(job: *Job, ws: str) JobOutcome {
+  a := job.arena
+  spec := job.spec
+  cfg := job.w.cfg
+  src := strings.format(a, "{}/src", ws)
+  plan_phase := bytes.equal(spec.phase, "plan")
+  state: str = ""
+  // Checkout: fetch exactly the run's commit (or the branch head for a run that is not
+  // pinned yet), then verify what HEAD is.
+  init_argv: [4][]const u8 = [cfg.git, "init", "-q", src]
+  r := run_step(job, init_argv[..], ws, false, state)
+  if !r.started || r.exit.code != 0 || r.exit.signal != 0 { return job_failed(job, "git init failed") }
+  want := spec.commit_sha
+  rev := want
+  if rev.len == 0 { rev = strings.format(a, "refs/heads/{}", spec.branch) }
+  fetch_argv: [10][]const u8 = [cfg.git, "-C", src, "fetch", "-q", "--no-tags", "--depth=1", "--", spec.repo_url, rev]
+  r = run_step(job, fetch_argv[..], ws, false, state)
+  if job.abort.len > 0 { return job_failed(job, "") }
+  if r.exit.code != 0 || r.exit.signal != 0 {
+    if want.len == 0 { return job_failed(job, strings.format(a, "cannot fetch branch {} from {}", spec.branch, spec.repo_url)) }
+    // Some servers refuse fetching an unadvertised commit: fetch everything and pick it.
+    full_argv: [8][]const u8 = [cfg.git, "-C", src, "fetch", "-q", "--no-tags", "--", spec.repo_url]
+    r = run_step(job, full_argv[..], ws, false, state)
+    if r.exit.code != 0 || r.exit.signal != 0 { return job_failed(job, strings.format(a, "cannot fetch {}", spec.repo_url)) }
+  }
+  target_rev := want
+  if target_rev.len == 0 { target_rev = "FETCH_HEAD" }
+  co_argv: [7][]const u8 = [cfg.git, "-C", src, "checkout", "-q", "--detach", target_rev]
+  r = run_step(job, co_argv[..], ws, false, state)
+  if r.exit.code != 0 || r.exit.signal != 0 { return job_failed(job, strings.format(a, "cannot check out {}", target_rev)) }
+  head_argv: [5][]const u8 = [cfg.git, "-C", src, "rev-parse", "HEAD"]
+  r = run_step(job, head_argv[..], ws, true, state)
+  head := trim_ascii(r.stdout)
+  if !valid_commit_sha(head) { return job_failed(job, "cannot read the checked-out commit") }
+  if want.len > 0 && !bytes.equal(head, want) { return job_failed(job, strings.format(a, "checked out {} but the run is pinned to {}", head, want)) }
+  job.commit_sha = strings.clone(a, head)
+  log_line(job, strings.format(a, "deck: checked out {}", head))
+  if plan_phase {
+    state = StatePlanning
+  }
+  heartbeat(job, state, true)
+  if job.abort.len > 0 { return job_failed(job, "") }
+  dir := join_path(a, src, spec.path)
+  if !fs.exists(dir) { return job_failed(job, strings.format(a, "the stack path '{}' does not exist at {}", spec.path, head)) }
+  policy_abs := ""
+  if spec.policy_file.len > 0 { policy_abs = strings.format(a, "{}/{}", src, spec.policy_file) }
+  project := bytes.equal(spec.target_kind, TargetProject)
+  if plan_phase {
+    if bytes.equal(spec.run_type, TypeDestroy) { return destroy_check(job, dir, project) }
+    if project { return project_plan(job, ws, dir, policy_abs) }
+    return stack_plan(job, ws, dir, policy_abs)
+  }
+  return apply_phase(job, ws, dir, project)
+}
+
+fn exited_ok(r: *const StepResult) bool {
+  return r.started && r.exit.signal == 0 && r.exit.code == 0
+}
+
+/// The plan phase of a destroy run: validate the stack; the apply phase destroys it after the
+/// run is approved.
+fn destroy_check(job: *Job, dir: str, project: bool) JobOutcome {
+  a := job.arena
+  cfg := job.w.cfg
+  r: StepResult
+  if project {
+    argv: [5][]const u8 = [cfg.dam, "project", "validate", "--project", job.spec.target]
+    r = run_step(job, argv[..], dir, false, StatePlanning)
+  } else {
+    argv: [3][]const u8 = [cfg.dam, "validate", job.spec.target]
+    r = run_step(job, argv[..], dir, false, StatePlanning)
+  }
+  if !exited_ok(&r) { return job_failed(job, strings.format(a, "dam validate failed ({})", exit_text(a, r.exit))) }
+  return JobOutcome{ outcome: "ok", has_changes: true, summary: "destroy every resource of the stack" }
+}
+
+fn stack_plan(job: *Job, ws: str, dir: str, policy_abs: str) JobOutcome {
+  a := job.arena
+  cfg := job.w.cfg
+  plan_path := strings.format(a, "{}/plan.json", ws)
+  argv: [6][]const u8 = [cfg.dam, "plan", job.spec.target, "--out", plan_path, "--detailed-exitcode"]
+  r := run_step(job, argv[..], dir, false, StatePlanning)
+  if job.abort.len > 0 || !r.started || r.exit.signal != 0 || (r.exit.code != 0 && r.exit.code != 2) {
+    return job_failed(job, strings.format(a, "dam plan failed ({})", exit_text(a, r.exit)))
+  }
+  data := fs.read_all(a, plan_path, MaxArtifactBytes) catch { return job_failed(job, "dam plan wrote no readable plan file (or it is larger than 8 MiB)") }
+  counts := PlanCounts{}
+  add_counts(a, data, &counts)
+  out := JobOutcome{ outcome: "ok", has_changes: r.exit.code == 2, summary: counts_text(a, &counts), plan: data }
+  if policy_abs.len > 0 {
+    pargv: [8][]const u8 = [cfg.dam, "policy", "check", job.spec.target, "--policy", policy_abs, "--plan", plan_path]
+    pj: [9][]const u8 = [pargv[0], pargv[1], pargv[2], pargv[3], pargv[4], pargv[5], pargv[6], pargv[7], "--json"]
+    p := run_step(job, pj[..], dir, true, StatePlanning)
+    if job.abort.len > 0 || !p.started || p.exit.signal != 0 || (p.exit.code != 0 && p.exit.code != 3) {
+      return job_failed(job, strings.format(a, "dam policy check failed ({})", exit_text(a, p.exit)))
+    }
+    out.policy_json = trim_ascii(p.stdout)
+    log_line(job, strings.format(a, "deck: policy: {}", policy_lines(a, out.policy_json)))
+  }
+  return out
+}
+
+fn policy_lines(arena: *mem.Arena, raw: str) str {
+  v := json.parse(arena, raw) catch { return "unreadable report" }
+  d := json.get<i64>(v, "denies") catch 0
+  wn := json.get<i64>(v, "warns") catch 0
+  b := strings.make_builder(arena, 256)
+  strings.push(&b, strings.format(arena, "{} deny, {} warn", d, wn))
+  list := json.object_get(v, "violations")
+  if json.kind(list) == .Array {
+    for i in 0..json.count(list) {
+      e := json.at(list, i)
+      strings.push(&b, strings.format(arena, "\n  [{}] {} ({}): {}", json.get<str>(e, "severity") catch "", json.get<str>(e, "rule") catch "", json.get<str>(e, "address") catch "", json.get<str>(e, "message") catch ""))
+    }
+  }
+  return strings.bytes(&b)
+}
+
+fn project_plan(job: *Job, ws: str, dir: str, policy_abs: str) JobOutcome {
+  a := job.arena
+  cfg := job.w.cfg
+  out_dir := strings.format(a, "{}/plans", ws)
+  args := array.make_borrowing<[]const u8>(a)
+  array.push(&args, cfg.dam)
+  array.push(&args, "project")
+  array.push(&args, "plan")
+  array.push(&args, "--project")
+  array.push(&args, job.spec.target)
+  array.push(&args, "--out")
+  array.push(&args, out_dir)
+  array.push(&args, "--detailed-exitcode")
+  if policy_abs.len > 0 {
+    array.push(&args, "--policy")
+    array.push(&args, policy_abs)
+  }
+  r := run_step(job, args.items, dir, false, StatePlanning)
+  if job.abort.len > 0 || !r.started || r.exit.signal != 0 || (r.exit.code != 0 && r.exit.code != 2 && r.exit.code != 3) {
+    return job_failed(job, strings.format(a, "dam project plan failed ({})", exit_text(a, r.exit)))
+  }
+  if r.exit.code == 3 {
+    // A deny stops dam before every plan is saved; the policy report is in the log.
+    return JobOutcome{ outcome: "ok", has_changes: true, summary: "policy denied the project plan", plan: "{\"format\":\"deck-plan-bundle/v1\",\"files\":[]}", policy_denies: 1 }
+  }
+  bundle := bundle_dir(a, out_dir) catch { return job_failed(job, "cannot read the project's plan files") }
+  counts := PlanCounts{}
+  entries := fs.list(a, out_dir) catch []
+  for *e in entries {
+    if !bytes.ends_with(e.name, ".json") { continue }
+    data := fs.read_all(a, strings.format(a, "{}/{}", out_dir, e.name), MaxArtifactBytes) catch { continue }
+    add_counts(a, data, &counts)
+  }
+  if bundle.len > MaxArtifactBytes { return job_failed(job, "the project's plans are larger than 8 MiB") }
+  return JobOutcome{ outcome: "ok", has_changes: r.exit.code == 2, summary: counts_text(a, &counts), plan: bundle }
+}
+
+fn apply_phase(job: *Job, ws: str, dir: str, project: bool) JobOutcome {
+  a := job.arena
+  cfg := job.w.cfg
+  spec := job.spec
+  r: StepResult
+  if bytes.equal(spec.run_type, TypeDestroy) {
+    if project {
+      argv: [5][]const u8 = [cfg.dam, "project", "destroy", "--project", spec.target]
+      r = run_step(job, argv[..], dir, false, "")
+    } else {
+      argv: [3][]const u8 = [cfg.dam, "destroy", spec.target]
+      r = run_step(job, argv[..], dir, false, "")
+    }
+    if !exited_ok(&r) || job.abort.len > 0 { return job_failed(job, strings.format(a, "dam destroy failed ({})", exit_text(a, r.exit))) }
+    return JobOutcome{ outcome: "ok" }
+  }
+  data := base64.decode(a, spec.plan_b64) catch { return job_failed(job, "the reviewed plan is not base64") }
+  if data.len == 0 || !bytes.equal(sha256_hex(a, data), spec.plan_sha256) { return job_failed(job, "the reviewed plan does not match its SHA-256") }
+  log_line(job, strings.format(a, "deck: applying the reviewed plan sha256:{}", spec.plan_sha256))
+  if project {
+    plans := strings.format(a, "{}/plans", ws)
+    if !unbundle(a, data, plans) { return job_failed(job, "cannot unpack the reviewed project plans") }
+    argv: [7][]const u8 = [cfg.dam, "project", "apply", "--project", spec.target, "--plans", plans]
+    r = run_step(job, argv[..], dir, false, "")
+  } else {
+    plan_path := strings.format(a, "{}/plan.json", ws)
+    fs.write_all(plan_path, data) catch { return job_failed(job, "cannot write the reviewed plan") }
+    argv: [3][]const u8 = [cfg.dam, "apply", plan_path]
+    r = run_step(job, argv[..], dir, false, "")
+  }
+  if job.abort.len > 0 || !exited_ok(&r) {
+    return job_failed(job, strings.format(a, "dam apply failed ({}); if the plan went stale, trigger a new run to re-plan", exit_text(a, r.exit)))
+  }
+  return JobOutcome{ outcome: "ok" }
+}
