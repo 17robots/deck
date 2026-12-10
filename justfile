@@ -28,8 +28,13 @@ release:
 fmt:
     {{dyn}} fmt .
 
+# The recipe schema parses (dcf lsp completes deck.dcf against it)
+schema:
+    {{dcf}} schema schemas/deck.schema.dcf
+
 # Live end-to-end suite: a real server and worker running dam (needs dam, git, curl, python3)
 smoke: release
+    ./scripts/smoke_local.sh ./build/deck
     ./scripts/smoke.sh ./build/deck
     ./scripts/smoke_basic.sh ./build/deck
 
@@ -43,4 +48,4 @@ lint:
     # CI's lint job uses ubuntu-24.04's shellcheck 0.9.0, which reports notes 0.11.0 does not.
     mise x aqua:koalaman/shellcheck@0.9.0 -- shellcheck scripts/*.sh
 
-verify: check vet test smoke lint
+verify: check vet test schema smoke lint

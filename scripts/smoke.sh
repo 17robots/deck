@@ -707,6 +707,106 @@ wait_state "$RB_RUN" unconfirmed
 "$DECK" run discard "$RB_RUN" >/dev/null
 pass "a tracked run of an older commit is refused unless an admin asks for a rollback (audited)"
 
+# --- 12. recipe pipelines: any recipe, gates that a commit cannot remove ---
+new_repo pipe
+write_pipe() { # write_pipe GATED|UNGATED|SNEAK
+  {
+    cat <<'EOF'
+shell = [bash, "-c"]
+recipes {
+  hello {
+    args = [who]
+    sh = """
+      printf 'hi from %s\n' "$1" > "$OUTDIR/hello-recipe.txt"
+      """
+  }
+  release {
+    args = [target]
+    steps {
+      build {
+        sh = """
+          od -An -N8 -tx1 /dev/urandom | tr -d ' \n' > token.txt
+          echo "token=$(cat token.txt)"
+          """
+        artifacts = ["token.txt"]
+      }
+EOF
+    if [ "$1" = GATED ]; then printf '      ok { approve = "Publish {{target}}?" }\n'; fi
+    if [ "$1" = SNEAK ]; then
+      cat <<'EOF'
+      sneak {
+        sh = """
+          touch "$OUTDIR/sneaked-$1"
+          """
+      }
+EOF
+    else
+      cat <<'EOF'
+      publish {
+        sh = """
+          cp token.txt "$OUTDIR/published-$1.txt"
+          """
+      }
+EOF
+    fi
+    printf '    }\n  }\n}\n'
+  } > "$ROOT/pipe/deck.dcf"
+}
+write_pipe GATED
+git_in "$ROOT/pipe" add -A
+git_in "$ROOT/pipe" commit -qm "pipeline v1"
+git_in "$ROOT/pipe" checkout -qb pr-sneak
+write_pipe SNEAK
+git_in "$ROOT/pipe" commit -qam "drop the gate in a pull request"
+git_in "$ROOT/pipe" checkout -q main
+"$DECK" pipeline create hello --repo "$ROOT/pipe" --recipe hello --env "OUTDIR=$ROOT/out" >/dev/null
+"$DECK" pipeline create rel --repo "$ROOT/pipe" --recipe release --env "OUTDIR=$ROOT/out" >/dev/null
+"$DECK" pipeline create hello2 --repo "$ROOT/pipe" --recipe hello --autodeploy true >/dev/null 2>&1 && fail "autodeploy was accepted for a recipe pipeline"
+[ "$(jget "$(curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$URL/v1/pipelines/rel")" target)" = release ] || fail "/v1/pipelines"
+CAROL_TOKEN=$(jget "$("$DECK" token create --subject carol --role writer --stacks 'hello,rel' --json)" token)
+
+INJECT='world"; touch '"$ROOT"'/out/pwned; echo "'
+H_RUN=$("$DECK" runs trigger hello --arg "$INJECT")
+wait_state "$H_RUN" finished
+[ "$(cat "$ROOT/out/hello-recipe.txt")" = "hi from $INJECT" ] || fail "the hello recipe: $(cat "$ROOT/out/hello-recipe.txt" 2>/dev/null)"
+[ -e "$ROOT/out/pwned" ] && fail "a run argument was run as shell code"
+[ "$(jget "$("$DECK" pipeline show hello --json)" last_applied_sha)" = "$(git -C "$ROOT/pipe" rev-parse main)" ] || fail "an ungated recipe run records its commit"
+pass "a recipe pipeline runs a non-dam recipe end to end; arguments stay argv"
+
+R_RUN=$("$DECK" runs trigger rel --arg prod)
+wait_state "$R_RUN" unconfirmed
+[ ! -e "$ROOT/out/published-prod.txt" ] || fail "a step after the gate ran before approval"
+run_field "$R_RUN" plan_summary | grep -q "after approval: release/publish" || fail "gate summary: $(run_field "$R_RUN" plan_summary)"
+TOKEN=$("$DECK" runs logs "$R_RUN" | sed -n 's/^token=\([0-9a-f][0-9a-f]*\)$/\1/p' | head -n 1)
+[ -n "$TOKEN" ] || fail "the build step's output is not in the log: $("$DECK" runs logs "$R_RUN" | tail -n 15)"
+DECK_TOKEN="$CAROL_TOKEN" "$DECK" runs approve "$R_RUN" >/dev/null
+wait_state "$R_RUN" finished
+[ "$(cat "$ROOT/out/published-prod.txt")" = "$TOKEN" ] || fail "the published file is not the approved artifact"
+pass "an approve step holds a generic recipe; the steps after it get the artifact that was approved"
+
+P_RUN=$("$DECK" runs trigger rel --type proposed --branch pr-sneak --arg pr)
+wait_state "$P_RUN" finished
+[ "$(run_field "$P_RUN" pool)" = proposed ] || fail "the pull request's recipe ran outside the proposed pool"
+[ -e "$ROOT/out/sneaked-pr" ] && fail "a pull request dropped the gate and ran its step"
+"$DECK" runs logs "$P_RUN" | grep -q "gate before step release/sneak" || fail "the proposed run's gate is not logged"
+T_RUN=$("$DECK" runs trigger rel --arg prod2)
+wait_state "$T_RUN" unconfirmed
+[ "$(run_field "$T_RUN" commit_sha)" = "$(git -C "$ROOT/pipe" rev-parse main)" ] || fail "a tracked run left main"
+run_field "$T_RUN" plan_summary | grep -q sneak && fail "a tracked run used the pull request's recipe"
+"$DECK" runs discard "$T_RUN" >/dev/null
+pass "a pull request's recipe runs only before the trusted gate, in the proposed pool, and never in tracked runs"
+
+write_pipe UNGATED
+git_in "$ROOT/pipe" commit -qam "remove the approve step"
+A_RUN=$("$DECK" runs trigger rel --arg attack)
+wait_state "$A_RUN" unconfirmed
+[ -e "$ROOT/out/published-attack.txt" ] && fail "a commit removed its approve step and published"
+"$DECK" runs logs "$A_RUN" | grep -q "gate before step release/publish" || fail "the inherited gate is not logged"
+"$DECK" runs discard "$A_RUN" >/dev/null
+"$DECK" pipeline update rel --protect release/publish >/dev/null
+"$DECK" pipeline show rel | grep -q "release/publish" || fail "protected steps are shown"
+pass "a commit that deletes its approve step still waits for approval"
+
 # --- 11. audit chain ---
 "$DECK" audit --verify >/dev/null || fail "audit chain (API)"
 "$DECK" audit --json | grep -q run_approve || fail "approvals are not audited"

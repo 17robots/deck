@@ -51,6 +51,7 @@ jobs:
 
       - name: Run live smoke suites
         run: |
+          ./scripts/smoke_local.sh ./build/deck
           ./scripts/smoke.sh ./build/deck
           ./scripts/smoke_basic.sh ./build/deck
 
@@ -98,6 +99,7 @@ jobs:
 
       - name: Run live smoke suites
         run: |
+          ./scripts/smoke_local.sh ./build/deck
           ./scripts/smoke.sh ./build/deck
           ./scripts/smoke_basic.sh ./build/deck
 

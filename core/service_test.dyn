@@ -775,3 +775,130 @@ fn test_repository_urls_never_hold_credentials() {
   testing.expect(bytes.equal(display_url(arena, "https://h.example/a@b"), "https://h.example/a@b"), "an @ in the path is not userinfo")
   testing.expect(bytes.equal(url_userinfo("https://u:p@h/x"), "u:p") && url_userinfo("https://h/x@y").len == 0, "userinfo")
 }
+
+// --- Recipe pipelines ---
+
+fn make_recipe_stack(arena: *mem.Arena, d: *Deck, name: str, extra: str) {
+  p := admin_p()
+  b := strings.format(arena, "{{\"repo\":\"https://github.com/acme/app.git\",\"recipe\":\"deploy\"{}}}", extra)
+  o := save_stack(arena, d, &p, name, body(arena, b), true)
+  testing.expect(o.ok, o.error)
+}
+
+/// A deck-artifacts/v1 bundle of recipe `deploy`: steps build, approve, push; `gate` steps ran.
+fn bundle_doc(arena: *mem.Arena, args: str, gate: i64, approvals: i64, changes: bool) str {
+  keys: [3]str = ["deploy/build", "deploy/ok", "deploy/push"]
+  kinds: [3]str = ["cmd", "approve", "sh"]
+  steps := strings.make_builder(arena, 256)
+  for i in 0..3 {
+    if i > 0 { strings.push(&steps, ",") }
+    ran := "false"
+    if #cast(i64, i) < gate { ran = "true" }
+    strings.push(&steps, strings.format(arena, "{{\"key\":\"{}\",\"kind\":\"{}\",\"canon_sha256\":\"{}\",\"ran\":{},\"changes\":false}}", keys[i], kinds[i], sha256_hex(arena, keys[i]), ran))
+  }
+  ch := "false"
+  if changes { ch = "true" }
+  return strings.format(arena, "{{\"format\":\"deck-artifacts/v1\",\"manifest\":{{\"recipe\":\"deploy\",\"args\":{},\"gate\":{},\"total\":3,\"approvals\":{},\"reason\":\"test\",\"changes\":{},\"steps\":[{}]}},\"files\":[{{\"path\":\"out/app.tar\",\"data_b64\":\"{}\"}}]}}", args, gate, approvals, ch, strings.bytes(&steps), base64.encode(arena, "built"))
+}
+
+fn complete_bundle(arena: *mem.Arena, d: *Deck, id: str, lease: str, doc: str) Outcome {
+  inp := plan_in(arena, lease, doc, "")
+  return worker_complete(arena, d, id, pool_of(arena, d, id), &inp)
+}
+
+fn trigger_args(arena: *mem.Arena, d: *Deck, stack: str, run_type: str, args: []str) Outcome {
+  req := RunRequest{ stack: stack, run_type: run_type, trigger: "manual", actor: "root", commit_sha: ShaA, args: args }
+  return create_run(arena, d, &req)
+}
+
+fn test_recipe_pipelines_validate_and_take_arguments() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  p := admin_p()
+  bad := save_stack(arena, d, &p, "app", body(arena, "{\"repo\":\"/srv/r\",\"recipe\":\"no spaces\"}"), true)
+  testing.expect(!bad.ok && bad.status == 400, "a recipe name is checked")
+  both := save_stack(arena, d, &p, "app", body(arena, "{\"repo\":\"/srv/r\",\"recipe\":\"deploy\",\"stack_file\":\"stack.dcf\"}"), true)
+  testing.expect(!both.ok && bytes.contains(both.error, "exclude"), both.error)
+  auto := save_stack(arena, d, &p, "app", body(arena, "{\"repo\":\"/srv/r\",\"recipe\":\"deploy\",\"autodeploy\":true}"), true)
+  testing.expect(!auto.ok && bytes.contains(auto.error, "autodeploy"), auto.error)
+  prot := save_stack(arena, d, &p, "app", body(arena, "{\"repo\":\"/srv/r\",\"stack_file\":\"stack.dcf\",\"protected_steps\":[\"*\"]}"), true)
+  testing.expect(!prot.ok && bytes.contains(prot.error, "recipe pipelines"), prot.error)
+  badp := save_stack(arena, d, &p, "app", body(arena, "{\"repo\":\"/srv/r\",\"recipe\":\"deploy\",\"protected_steps\":[\"a/b/c\"]}"), true)
+  testing.expect(!badp.ok && bytes.contains(badp.error, "protected step"), badp.error)
+
+  make_recipe_stack(arena, d, "app", ",\"protected_steps\":[\"deploy/push\"]")
+  make_stack(arena, d, "infra", "")
+  args: [2]str = ["prod", "a b; rm -rf /"]
+  dam := trigger_args(arena, d, "infra", TypeTracked, args[..])
+  testing.expect(!dam.ok && bytes.contains(dam.error, "recipe pipelines"), dam.error)
+  destroy := trigger_args(arena, d, "app", TypeDestroy, [])
+  testing.expect(!destroy.ok && bytes.contains(destroy.error, "destroy"), destroy.error)
+  o := trigger_args(arena, d, "app", TypeTracked, args[..])
+  testing.expect(o.ok, o.error)
+  lease := claim_expect(arena, d, o.id)
+  spec := spec_of(arena, d, o.id, lease)
+  testing.expect(bytes.equal(spec.target_kind, TargetRecipe) && bytes.equal(spec.target, "deploy"), "the worker is told the recipe")
+  testing.expect(spec.args.len == 2 && bytes.equal(spec.args[1], "a b; rm -rf /"), "arguments reach the worker as they were given")
+  testing.expect(spec.protected_steps.len == 1 && bytes.equal(spec.protected_steps[0], "deploy/push"), "and the protected steps")
+}
+
+fn test_recipe_gate_waits_for_approval_and_binds_the_artifact() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_recipe_stack(arena, d, "app", ",\"protected_steps\":[\"deploy/push\"]")
+  args: [1]str = ["prod"]
+  o := trigger_args(arena, d, "app", TypeTracked, args[..])
+  lease := claim_expect(arena, d, o.id)
+  wrong := complete_bundle(arena, d, o.id, lease, bundle_doc(arena, "[\"staging\"]", 1, 2, false))
+  testing.expect(!wrong.ok && bytes.contains(wrong.error, "arguments"), wrong.error)
+  early := complete_bundle(arena, d, o.id, lease, bundle_doc(arena, "[\"prod\"]", 3, 0, false))
+  testing.expect(!early.ok && bytes.contains(early.error, "protected step deploy/push"), early.error)
+  doc := bundle_doc(arena, "[\"prod\"]", 1, 2, false)
+  ok := complete_bundle(arena, d, o.id, lease, doc)
+  testing.expect(ok.ok, ok.error)
+  testing.expect(bytes.equal(state_of(arena, d, o.id), StateUnconfirmed), "the run waits at the gate")
+  r := run_of(arena, d, o.id)
+  testing.expect(r.gate_approvals == 2 && bytes.contains(r.plan_summary, "after approval: deploy/push"), r.plan_summary)
+  alice := writer_p("alice", "app")
+  a1 := decide_run(arena, d, &alice, o.id, "approve", "")
+  testing.expect(a1.ok && bytes.equal(state_of(arena, d, o.id), StateUnconfirmed), "the gate asks for two approvals")
+  bob := writer_p("bob", "app")
+  a2 := decide_run(arena, d, &bob, o.id, "approve", "")
+  testing.expect(a2.ok && bytes.equal(state_of(arena, d, o.id), StateConfirmed), "two approvals confirm")
+  alease := claim_expect(arena, d, o.id)
+  spec := spec_of(arena, d, o.id, alease)
+  empty_b: []u8
+  got := base64.decode(arena, spec.plan_b64) catch empty_b
+  testing.expect(bytes.equal(spec.phase, "apply") && bytes.equal(got, doc) && bytes.equal(spec.plan_sha256, sha256_hex(arena, doc)), "the approved artifact goes back to the worker byte for byte")
+  fin := worker_complete(arena, d, o.id, pool_of(arena, d, o.id), &CompleteIn{ lease: alease, outcome: "ok", log: "pushed\n" })
+  testing.expect(fin.ok && bytes.equal(state_of(arena, d, o.id), StateFinished), "finished")
+  s := stack_of(arena, d, "app")
+  testing.expect(bytes.equal(s.last_applied_sha, ShaA), "the pipeline records the commit it ran")
+}
+
+fn test_recipe_without_a_gate_finishes_and_drift_reports_changes() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_recipe_stack(arena, d, "app", "")
+  o := trigger_args(arena, d, "app", TypeTracked, [])
+  lease := claim_expect(arena, d, o.id)
+  done := complete_bundle(arena, d, o.id, lease, bundle_doc(arena, "[]", 3, 0, false))
+  testing.expect(done.ok, done.error)
+  testing.expect(bytes.equal(state_of(arena, d, o.id), StateFinished), "no gate: the run is done after one phase")
+  s := stack_of(arena, d, "app")
+  testing.expect(bytes.equal(s.last_applied_sha, ShaA), "and counts as applied")
+
+  dr := trigger_args(arena, d, "app", TypeDrift, [])
+  testing.expect(dr.ok, dr.error)
+  dl := claim_expect(arena, d, dr.id)
+  dd := complete_bundle(arena, d, dr.id, dl, bundle_doc(arena, "[]", 1, 1, true))
+  testing.expect(dd.ok && bytes.equal(state_of(arena, d, dr.id), StateFinished), "a drift run never waits")
+  s2 := stack_of(arena, d, "app")
+  testing.expect(s2.drifted, "a step that reported changes marks the pipeline drifted")
+}
