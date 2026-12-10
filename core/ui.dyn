@@ -1,0 +1,540 @@
+// The web UI: server-rendered HTML pages under /ui with no JavaScript. Login takes an API token
+// (admin, writer or reader) and opens a session: the cookie is HttpOnly, SameSite=Strict,
+// scoped to /ui and Secure under TLS; every form POST carries the session's CSRF token, and
+// the login form a double-submit token of its own. Pages forbid framing and load nothing but
+// the stylesheet below.
+
+use "core/bytes"
+use "core/io"
+use html "core/html"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/net/http"
+use "std/sync"
+
+const SessionCookie: str = "deck_session"
+const LoginCsrfCookie: str = "deck_login_csrf"
+const SessionTtlSecs: i64 = 12 * 3600
+const PageBytes: usize = 4 * 1024 * 1024
+/// The tail of a run's log a page shows.
+const PageLogBytes: usize = 512 * 1024
+
+const PageHeaders: [5]http.Header = [
+  http.Header{ name: "Content-Security-Policy", value: "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" },
+  http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
+  http.Header{ name: "Cache-Control", value: "no-store" },
+  http.Header{ name: "Referrer-Policy", value: "no-referrer" },
+  http.Header{ name: "X-Frame-Options", value: "DENY" },
+]
+
+const Stylesheet: str = `
+:root { color-scheme: light dark; --fg: #1d1f24; --bg: #fbfbfa; --muted: #6a6f78; --line: #d9dbdf; --accent: #2f5fd0; --bad: #b3261e; --good: #1f7a3a; --warn: #a35b00; }
+@media (prefers-color-scheme: dark) { :root { --fg: #e6e7ea; --bg: #16181c; --muted: #9aa0aa; --line: #30343b; --accent: #7fa2ff; --bad: #ff8a80; --good: #7bd88f; --warn: #ffb74d; } }
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
+header { display: flex; gap: 16px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+header .brand { font-weight: 700; }
+header nav { display: flex; gap: 14px; flex: 1; }
+header form { margin: 0; }
+main { max-width: 1100px; margin: 0 auto; padding: 16px; }
+a { color: var(--accent); }
+h1 { font-size: 1.4em; margin: 0.4em 0; }
+h2 { font-size: 1.1em; margin: 1.4em 0 0.4em; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; }
+th, td { text-align: left; padding: 5px 10px 5px 0; border-bottom: 1px solid var(--line); vertical-align: top; white-space: nowrap; }
+td.wrap { white-space: normal; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 3px 16px; margin: 0; }
+dt { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; }
+pre { background: color-mix(in srgb, var(--fg) 6%, transparent); padding: 10px; overflow-x: auto; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+code { font-size: 13px; }
+.muted { color: var(--muted); }
+.st-finished { color: var(--good); }
+.st-failed, .st-canceled, .st-discarded { color: var(--bad); }
+.st-unconfirmed, .drifted { color: var(--warn); font-weight: 600; }
+.actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; margin: 10px 0; }
+.actions form { display: flex; gap: 6px; align-items: end; margin: 0; }
+input, select, button { font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--fg); }
+button { cursor: pointer; }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+button.danger { color: var(--bad); }
+.error { color: var(--bad); }
+label { display: flex; flex-direction: column; font-size: 0.9em; color: var(--muted); }
+.login { max-width: 420px; margin: 10vh auto; }
+.login form { display: flex; flex-direction: column; gap: 10px; }
+`
+
+struct Page {
+  w: html.Writer,
+}
+
+fn new_page(arena: *mem.Arena) *Page {
+  pg := mem.push<Page>(arena)
+  pg.w = html.writer(mem.push_bytes(arena, PageBytes))
+  return pg
+}
+
+fn send_page(res: *http.Response, code: u16, pg: *const Page) !io.IoErr {
+  out := html.finish(&pg.w) catch {
+    try http.respond(res, "page too large", http.ResponseOptions{ status: 500, content_type: "text/plain; charset=utf-8", headers: PageHeaders[..] })
+    return
+  }
+  try http.respond(res, out.bytes, http.ResponseOptions{ status: code, content_type: "text/html; charset=utf-8", headers: PageHeaders[..] })
+}
+
+fn page_head(pg: *Page, title: str, p: *const Principal, refresh_secs: i64) {
+  html.print(&pg.w, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+  if refresh_secs > 0 { html.print(&pg.w, "<meta http-equiv=\"refresh\" content=\"{}\">", refresh_secs) }
+  html.print(&pg.w, "<title>{} - deck</title><link rel=\"stylesheet\" href=\"/ui/style.css\"></head><body>", title)
+  if p.ok {
+    html.print(&pg.w, "<header><span class=\"brand\">deck</span><nav><a href=\"/ui\">Stacks</a>")
+    if is_admin(p) { html.print(&pg.w, "<a href=\"/ui/audit\">Audit</a>") }
+    html.print(&pg.w, "</nav><span class=\"muted\">{} ({})</span><form method=\"post\" action=\"/ui/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button>Log out</button></form></header>", p.subject, p.role, p.csrf)
+  }
+  html.print(&pg.w, "<main>")
+}
+
+fn page_end(pg: *Page) {
+  html.print(&pg.w, "</main></body></html>")
+}
+
+fn state_class(arena: *mem.Arena, state: str) str {
+  return strings.format(arena, "st-{}", state)
+}
+
+fn when(arena: *mem.Arena, ts: i64) str {
+  if ts == 0 { return "-" }
+  buf := mem.push_bytes(arena, 40)
+  return http.format_date(buf, ts)
+}
+
+fn short_sha(sha: str) str {
+  if sha.len > 12 { return sha[..12] }
+  if sha.len == 0 { return "-" }
+  return sha
+}
+
+// --- Sessions ---
+
+/// The principal behind the request's session cookie (with its CSRF token), not ok without one.
+fn session_principal(arena: *mem.Arena, req: *const http.Request, st: *ServerState) Principal {
+  raw := http.cookie(req, SessionCookie) catch ""
+  if raw.len == 0 { return Principal{} }
+  sync.lock(&st.deck.lock)
+  defer sync.unlock(&st.deck.lock)
+  empty_s := SessionRecord{}
+  s := get_session(arena, st.deck.store, raw) catch empty_s
+  if s.token_id.len == 0 { return Principal{} }
+  empty_t := TokenRecord{}
+  t := get_usable_token(arena, st.deck.store, s.token_id) catch empty_t
+  if t.id.len == 0 { return Principal{} }
+  p := principal_from_token(&t)
+  if !can_read(&p) { return Principal{} }
+  p.csrf = s.csrf
+  return p
+}
+
+/// The session's principal for a page; redirects to the login page without one.
+fn ui_principal(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr {
+  p := session_principal(arena, req, st)
+  if !p.ok { try http.redirect(res, "/ui/login", []) }
+  return p
+}
+
+fn form_value(arena: *mem.Arena, req: *const http.Request, name: str, max: usize) str {
+  buf := mem.push_bytes(arena, max)
+  return http.form_or(req, name, buf, "") catch ""
+}
+
+/// The session's principal for a form POST whose CSRF field matches; answers 403 otherwise.
+fn ui_post_principal(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr {
+  p := session_principal(arena, req, st)
+  if !p.ok {
+    try http.redirect(res, "/ui/login", [])
+    return Principal{}
+  }
+  csrf := form_value(arena, req, "csrf", 128)
+  if csrf.len == 0 || !ct_equal(csrf, p.csrf) {
+    try http.respond(res, "bad or missing CSRF token; reload the page and try again", http.ResponseOptions{ status: 403, content_type: "text/plain; charset=utf-8", headers: PageHeaders[..] })
+    return Principal{}
+  }
+  return p
+}
+
+fn ui_style(res: *http.Response, _req: *const http.Request, _st: *ServerState) !io.IoErr {
+  hdrs: [2]http.Header = [
+    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
+    http.Header{ name: "Cache-Control", value: "max-age=300" },
+  ]
+  try http.respond(res, Stylesheet, http.ResponseOptions{ status: 200, content_type: "text/css; charset=utf-8", headers: hdrs[..] })
+}
+
+fn login_form(arena: *mem.Arena, res: *http.Response, st: *ServerState, code: u16, message: str) !io.IoErr {
+  csrf := random_hex(arena, 16)
+  pg := new_page(arena)
+  page_head(pg, "Log in", &Principal{}, 0)
+  html.print(&pg.w, "<div class=\"login\"><h1>deck</h1><p class=\"muted\">Log in with an API token (admin, writer or reader). Single sign-on comes in a later release.</p>")
+  if message.len > 0 { html.print(&pg.w, "<p class=\"error\">{}</p>", message) }
+  html.print(&pg.w, "<form method=\"post\" action=\"/ui/login\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Token<input type=\"password\" name=\"token\" autocomplete=\"current-password\" required></label><button class=\"primary\">Log in</button></form></div>", csrf)
+  page_end(pg)
+  out := html.finish(&pg.w) catch html.trusted("")
+  cookies: [1]http.Cookie = [http.Cookie{ name: LoginCsrfCookie, value: csrf, path: "/ui", max_age: 3600, secure: st.secure_cookies, http_only: true, same_site: .Strict }]
+  try http.respond(res, out.bytes, http.ResponseOptions{ status: code, content_type: "text/html; charset=utf-8", headers: PageHeaders[..], cookies: cookies[..] })
+}
+
+fn ui_login_page(res: *http.Response, _req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  try login_form(arena, res, st, 200, "")
+}
+
+fn ui_login(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  want := http.cookie(req, LoginCsrfCookie) catch ""
+  got := form_value(arena, req, "csrf", 128)
+  if want.len == 0 || !ct_equal(want, got) {
+    try login_form(arena, res, st, 403, "The login form expired; try again.")
+    return
+  }
+  raw := trim_ascii(form_value(arena, req, "token", 512))
+  sync.lock(&st.deck.lock)
+  p := authenticate_token(arena, st.deck, raw)
+  ok := can_read(&p)
+  sid: str = ""
+  if ok {
+    sid = random_hex(arena, 32)
+    csrf := random_hex(arena, 24)
+    create_session(arena, st.deck.store, sid, p.token_id, csrf, now_unix_secs() + SessionTtlSecs) catch { ok = false }
+    record_audit(st.deck.store, actor_name(arena, &p), "ui_login", p.token_id, bool_text_outcome(ok), "") catch {}
+  } else {
+    record_audit(st.deck.store, "anonymous", "ui_login", "", "denied", "unknown, revoked, expired or worker token") catch {}
+  }
+  sync.unlock(&st.deck.lock)
+  if !ok {
+    try login_form(arena, res, st, 401, "That token is unknown, revoked, expired, or a worker token.")
+    return
+  }
+  cookies: [2]http.Cookie = [
+    http.Cookie{ name: SessionCookie, value: sid, path: "/ui", max_age: SessionTtlSecs, secure: st.secure_cookies, http_only: true, same_site: .Strict },
+    http.Cookie{ name: LoginCsrfCookie, value: "", path: "/ui", max_age: -1, secure: st.secure_cookies, http_only: true, same_site: .Strict },
+  ]
+  try http.redirect(res, "/ui", cookies[..])
+}
+
+fn bool_text_outcome(ok: bool) str {
+  if ok { return "ok" }
+  return "error"
+}
+
+fn ui_logout(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try ui_post_principal(arena, res, req, st)
+  if !p.ok { return }
+  raw := http.cookie(req, SessionCookie) catch ""
+  sync.lock(&st.deck.lock)
+  delete_session(arena, st.deck.store, raw) catch {}
+  sync.unlock(&st.deck.lock)
+  cookies: [1]http.Cookie = [http.Cookie{ name: SessionCookie, value: "", path: "/ui", max_age: -1, secure: st.secure_cookies, http_only: true, same_site: .Strict }]
+  try http.redirect(res, "/ui/login", cookies[..])
+}
+
+// --- Pages ---
+
+fn run_rows(arena: *mem.Arena, pg: *Page, runs: []const RunRecord, with_stack: bool) {
+  if runs.len == 0 {
+    html.print(&pg.w, "<p class=\"muted\">No runs yet.</p>")
+    return
+  }
+  html.print(&pg.w, "<table><tr><th>Run</th>")
+  if with_stack { html.print(&pg.w, "<th>Stack</th>") }
+  html.print(&pg.w, "<th>Type</th><th>State</th><th>Commit</th><th>Trigger</th><th>Created</th><th>Summary</th></tr>")
+  for *r in runs {
+    html.print(&pg.w, "<tr><td><a href=\"/ui/runs/{}\">{}</a></td>", r.id, r.id)
+    if with_stack { html.print(&pg.w, "<td><a href=\"/ui/stacks/{}\">{}</a></td>", r.stack, r.stack) }
+    html.print(&pg.w, "<td>{}</td><td class=\"{}\">{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td class=\"wrap\">{}</td></tr>",
+      r.run_type, state_class(arena, r.state), r.state, short_sha(r.commit_sha), r.trigger, when(arena, r.created_at), clip(r.plan_summary, 120))
+  }
+  html.print(&pg.w, "</table>")
+}
+
+fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try ui_principal(arena, res, req, st)
+  if !p.ok { return }
+  sync.lock(&st.deck.lock)
+  stacks := list_stacks(arena, st.deck.store) catch []
+  runs := list_runs(arena, st.deck.store, "", "", 30) catch []
+  sync.unlock(&st.deck.lock)
+  pg := new_page(arena)
+  page_head(pg, "Stacks", &p, 0)
+  html.print(&pg.w, "<h1>Stacks</h1>")
+  if stacks.len == 0 {
+    html.print(&pg.w, "<p class=\"muted\">No stacks yet. Create one with <code>deck stack create</code>.</p>")
+  } else {
+    html.print(&pg.w, "<table><tr><th>Name</th><th>Repository</th><th>Branch</th><th>Target</th><th>Autodeploy</th><th>Drift</th><th>Last applied</th></tr>")
+    for *s in stacks {
+      drift: str = "in sync"
+      cls: str = "muted"
+      if s.drifted {
+        drift = "drifted"
+        cls = "drifted"
+      }
+      html.print(&pg.w, "<tr><td><a href=\"/ui/stacks/{}\">{}</a></td><td>{}</td><td>{}</td><td>{}: {}/{}</td><td>{}</td><td class=\"{}\">{}</td><td><code>{}</code></td></tr>",
+        s.name, s.name, s.repo_url, s.branch, s.target_kind, s.path, s.target, s.autodeploy, cls, drift, short_sha(s.last_applied_sha))
+    }
+    html.print(&pg.w, "</table>")
+  }
+  html.print(&pg.w, "<h2>Recent runs</h2>")
+  run_rows(arena, pg, runs, true)
+  page_end(pg)
+  try send_page(res, 200, pg)
+}
+
+fn not_found_page(arena: *mem.Arena, res: *http.Response, p: *const Principal, what: str) !io.IoErr {
+  pg := new_page(arena)
+  page_head(pg, "Not found", p, 0)
+  html.print(&pg.w, "<h1>Not found</h1><p>{}</p><p><a href=\"/ui\">Back to stacks</a></p>", what)
+  page_end(pg)
+  try send_page(res, 404, pg)
+}
+
+fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try ui_principal(arena, res, req, st)
+  if !p.ok { return }
+  name := http.param(req, "name") catch ""
+  sync.lock(&st.deck.lock)
+  empty_s := StackRecord{}
+  s := get_stack(arena, st.deck.store, name) catch empty_s
+  vars := list_stack_vars(arena, st.deck.store, name) catch []
+  runs := list_runs(arena, st.deck.store, name, "", 50) catch []
+  sync.unlock(&st.deck.lock)
+  if s.name.len == 0 {
+    try not_found_page(arena, res, &p, "There is no such stack.")
+    return
+  }
+  pg := new_page(arena)
+  page_head(pg, s.name, &p, 0)
+  html.print(&pg.w, "<h1>Stack {}</h1><dl>", s.name)
+  html.print(&pg.w, "<dt>Repository</dt><dd>{}</dd><dt>Branch</dt><dd>{}</dd><dt>Path</dt><dd>{}</dd><dt>Target</dt><dd>{} {}</dd>", s.repo_url, s.branch, s.path, s.target_kind, s.target)
+  pol: str = "-"
+  if s.policy_file.len > 0 { pol = s.policy_file }
+  sched: str = "off"
+  if s.drift_schedule.len > 0 { sched = s.drift_schedule }
+  html.print(&pg.w, "<dt>Policy</dt><dd>{}</dd><dt>Autodeploy</dt><dd>{}</dd><dt>Approvals needed</dt><dd>{}</dd><dt>Drift schedule</dt><dd>{} (remediate: {})</dd>", pol, s.autodeploy, s.required_approvals, sched, s.drift_remediate)
+  drift_cls: str = "muted"
+  drift: str = "in sync"
+  if s.drifted {
+    drift_cls = "drifted"
+    drift = "drifted"
+  }
+  html.print(&pg.w, "<dt>Drift</dt><dd class=\"{}\">{}</dd><dt>Last applied</dt><dd><code>{}</code></dd><dt>Worker pool</dt><dd>{}</dd><dt>Timeout</dt><dd>{}s</dd><dt>Config version</dt><dd>{}</dd>", drift_cls, drift, short_sha(s.last_applied_sha), s.worker_pool, s.timeout_secs, s.config_version)
+  html.print(&pg.w, "<dt>Variables</dt><dd>")
+  if vars.len == 0 { html.print(&pg.w, "-") }
+  for *v in vars {
+    if v.secret { html.print(&pg.w, "<code>{}</code> (secret) ", v.name) } else { html.print(&pg.w, "<code>{}={}</code> ", v.name, clip(v.value, 200)) }
+  }
+  html.print(&pg.w, "</dd></dl>")
+  if can_operate(&p, s.name) {
+    html.print(&pg.w, "<h2>Trigger a run</h2><div class=\"actions\"><form method=\"post\" action=\"/ui/stacks/{}/trigger\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", s.name, p.csrf)
+    html.print(&pg.w, "<label>Type<select name=\"type\"><option value=\"tracked\">tracked (plan, then apply)</option><option value=\"proposed\">proposed (plan only)</option><option value=\"drift\">drift check</option><option value=\"destroy\">destroy</option></select></label>")
+    html.print(&pg.w, "<label>Branch<input name=\"branch\" value=\"{}\" size=\"14\"></label><label>Commit (empty: branch head)<input name=\"commit_sha\" size=\"20\" pattern=\"[0-9a-f]{{40}}|[0-9a-f]{{64}}\"></label><label>Message<input name=\"message\" size=\"24\" maxlength=\"200\"></label><button class=\"primary\">Queue run</button></form></div>", s.branch)
+  }
+  html.print(&pg.w, "<h2>Runs</h2>")
+  run_rows(arena, pg, runs, false)
+  page_end(pg)
+  try send_page(res, 200, pg)
+}
+
+fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try ui_post_principal(arena, res, req, st)
+  if !p.ok { return }
+  name := http.param(req, "name") catch ""
+  body := strings.format(arena, "{{\"type\":{},\"branch\":{},\"commit_sha\":{},\"message\":{}}}",
+    json_str(arena, form_value(arena, req, "type", 32)), json_str(arena, trim_ascii(form_value(arena, req, "branch", 300))),
+    json_str(arena, trim_ascii(form_value(arena, req, "commit_sha", 80))), json_str(arena, form_value(arena, req, "message", 1024)))
+  empty_obj: *const json.Value = nil
+  obj := json.parse(arena, body) catch empty_obj
+  o := outcome_err(400, "bad form")
+  if obj != nil {
+    sync.lock(&st.deck.lock)
+    o = trigger_run(arena, st.deck, &p, name, obj)
+    sync.unlock(&st.deck.lock)
+  }
+  if !o.ok {
+    try error_page(arena, res, &p, o.status, o.error, strings.format(arena, "/ui/stacks/{}", name))
+    return
+  }
+  try http.redirect(res, strings.format(arena, "/ui/runs/{}", o.id), [])
+}
+
+fn error_page(arena: *mem.Arena, res: *http.Response, p: *const Principal, status: u16, msg: str, back: str) !io.IoErr {
+  pg := new_page(arena)
+  page_head(pg, "Error", p, 0)
+  html.print(&pg.w, "<h1>That did not work</h1><p class=\"error\">{}</p><p><a href=\"{}\">Back</a></p>", msg, back)
+  page_end(pg)
+  try send_page(res, status, pg)
+}
+
+fn action_form(pg: *Page, p: *const Principal, run_id: str, action: str, label: str, cls: str, with_note: bool) {
+  html.print(&pg.w, "<form method=\"post\" action=\"/ui/runs/{}/{}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", run_id, action, p.csrf)
+  if with_note { html.print(&pg.w, "<label>Note<input name=\"note\" size=\"24\" maxlength=\"500\"></label>") }
+  html.print(&pg.w, "<button class=\"{}\">{}</button></form>", cls, label)
+}
+
+fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try ui_principal(arena, res, req, st)
+  if !p.ok { return }
+  id := http.param(req, "id") catch ""
+  sync.lock(&st.deck.lock)
+  dt := run_detail(arena, st.deck, id)
+  size := run_log_size(st.deck.store, id) catch 0
+  // The log's tail: skip whole entries until what is left fits the page.
+  logs := list_logs(arena, st.deck.store, id, 0, 100000) catch []
+  sync.unlock(&st.deck.lock)
+  r := &dt.run
+  if r.id.len == 0 {
+    try not_found_page(arena, res, &p, "There is no such run.")
+    return
+  }
+  refresh: i64 = 0
+  if !terminal_state(r.state) && !bytes.equal(r.state, StateUnconfirmed) { refresh = 3 }
+  pg := new_page(arena)
+  page_head(pg, r.id, &p, refresh)
+  html.print(&pg.w, "<h1>Run {}</h1><dl>", r.id)
+  html.print(&pg.w, "<dt>Stack</dt><dd><a href=\"/ui/stacks/{}\">{}</a></dd><dt>Type</dt><dd>{}</dd><dt>State</dt><dd class=\"{}\">{}</dd>", r.stack, r.stack, r.run_type, state_class(arena, r.state), r.state)
+  html.print(&pg.w, "<dt>Commit</dt><dd><code>{}</code> on {}</dd><dt>Trigger</dt><dd>{} by {}</dd>", r.commit_sha, r.branch, r.trigger, r.triggered_by)
+  if r.pr_number > 0 { html.print(&pg.w, "<dt>Pull request</dt><dd>#{}</dd>", r.pr_number) }
+  if r.message.len > 0 { html.print(&pg.w, "<dt>Message</dt><dd>{}</dd>", r.message) }
+  html.print(&pg.w, "<dt>Created</dt><dd>{}</dd><dt>Finished</dt><dd>{}</dd>", when(arena, r.created_at), when(arena, r.finished_at))
+  if r.worker.len > 0 { html.print(&pg.w, "<dt>Worker</dt><dd>{}</dd>", r.worker) }
+  if r.plan_summary.len > 0 { html.print(&pg.w, "<dt>Plan</dt><dd>{}</dd>", r.plan_summary) }
+  if dt.plan_sha256.len > 0 { html.print(&pg.w, "<dt>Plan artifact</dt><dd><code>sha256:{}</code></dd>", dt.plan_sha256) }
+  if r.policy_denies > 0 || r.policy_warns > 0 { html.print(&pg.w, "<dt>Policy</dt><dd>{} deny, {} warn</dd>", r.policy_denies, r.policy_warns) }
+  if r.error.len > 0 { html.print(&pg.w, "<dt>Error</dt><dd class=\"error\">{}</dd>", r.error) }
+  if r.cancel_requested && !terminal_state(r.state) { html.print(&pg.w, "<dt>Cancel</dt><dd>requested</dd>") }
+  html.print(&pg.w, "<dt>Approvals</dt><dd>{} of {}", count_approved(dt.approvals), dt.required_approvals)
+  for *a in dt.approvals {
+    html.print(&pg.w, "<br>{} {} at {}", a.decision, a.subject, when(arena, a.created_at))
+    if a.note.len > 0 { html.print(&pg.w, ": {}", a.note) }
+  }
+  html.print(&pg.w, "</dd></dl>")
+  if can_operate(&p, r.stack) && !terminal_state(r.state) {
+    html.print(&pg.w, "<div class=\"actions\">")
+    if bytes.equal(r.state, StateUnconfirmed) {
+      action_form(pg, &p, r.id, "approve", "Approve", "primary", true)
+      action_form(pg, &p, r.id, "reject", "Reject", "danger", true)
+    } else {
+      action_form(pg, &p, r.id, "cancel", "Cancel", "danger", false)
+    }
+    html.print(&pg.w, "</div>")
+  }
+  if r.policy_denies > 0 || r.policy_warns > 0 {
+    html.print(&pg.w, "<h2>Policy</h2><pre>{}</pre>", policy_text(arena, dt.policy))
+  }
+  html.print(&pg.w, "<h2>Log</h2>")
+  if size == 0 {
+    html.print(&pg.w, "<p class=\"muted\">No output yet.</p>")
+  } else {
+    total: usize = 0
+    first: usize = logs.len
+    for first > 0 && total + logs[first - 1].data.len <= PageLogBytes {
+      total += logs[first - 1].data.len
+      first -= 1
+    }
+    if first > 0 { html.print(&pg.w, "<p class=\"muted\">Showing the last {} bytes; <code>deck run logs {}</code> prints it all.</p>", total, r.id) }
+    html.print(&pg.w, "<pre>")
+    for i in first..logs.len { html.text(&pg.w, logs[i].data) }
+    html.print(&pg.w, "</pre>")
+  }
+  page_end(pg)
+  try send_page(res, 200, pg)
+}
+
+fn count_approved(apps: []const ApprovalRecord) i64 {
+  n: i64 = 0
+  for *a in apps {
+    if bytes.equal(a.decision, "approve") { n += 1 }
+  }
+  return n
+}
+
+/// One line per policy violation from `dam policy check --json` output.
+fn policy_text(arena: *mem.Arena, raw: str) str {
+  v := json.parse(arena, raw) catch { return raw }
+  list := json.object_get(v, "violations")
+  if json.kind(list) != .Array { return raw }
+  out := strings.make_builder(arena, 256)
+  n := json.count(list)
+  for i in 0..n {
+    e := json.at(list, i)
+    sev := json.get<str>(e, "severity") catch ""
+    rule := json.get<str>(e, "rule") catch ""
+    msg := json.get<str>(e, "message") catch ""
+    addr := json.get<str>(e, "address") catch ""
+    strings.push(&out, strings.format(arena, "[{}] {} ({}): {}\n", sev, rule, addr, msg))
+  }
+  return strings.bytes(&out)
+}
+
+fn ui_run_action(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try ui_post_principal(arena, res, req, st)
+  if !p.ok { return }
+  id := http.param(req, "id") catch ""
+  action := http.param(req, "action") catch ""
+  if !bytes.equal(action, "approve") && !bytes.equal(action, "reject") && !bytes.equal(action, "cancel") && !bytes.equal(action, "discard") {
+    try error_page(arena, res, &p, 404, "unknown action", "/ui")
+    return
+  }
+  note := form_value(arena, req, "note", 2048)
+  sync.lock(&st.deck.lock)
+  o := decide_run(arena, st.deck, &p, id, action, note)
+  sync.unlock(&st.deck.lock)
+  back := strings.format(arena, "/ui/runs/{}", id)
+  if !o.ok {
+    try error_page(arena, res, &p, o.status, o.error, back)
+    return
+  }
+  try http.redirect(res, back, [])
+}
+
+fn ui_audit(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try ui_principal(arena, res, req, st)
+  if !p.ok { return }
+  if !is_admin(&p) {
+    try error_page(arena, res, &p, 403, "The audit log needs an admin token.", "/ui")
+    return
+  }
+  sync.lock(&st.deck.lock)
+  rows := list_audit(arena, st.deck.store, 300) catch []
+  v := verify_audit_chain(arena, st.deck.store)
+  sync.unlock(&st.deck.lock)
+  pg := new_page(arena)
+  page_head(pg, "Audit", &p, 0)
+  html.print(&pg.w, "<h1>Audit log</h1>")
+  if v.ok {
+    html.print(&pg.w, "<p class=\"st-finished\">Chain verified: {} entries, head <code>{}</code>.</p>", v.checked, short_sha(v.head_hash))
+  } else {
+    html.print(&pg.w, "<p class=\"error\">Chain verification FAILED at entry {}: {}</p>", v.broken_id, v.error)
+  }
+  html.print(&pg.w, "<table><tr><th>#</th><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Outcome</th><th>Detail</th></tr>")
+  for *a in rows {
+    html.print(&pg.w, "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"wrap\">{}</td></tr>", a.id, when(arena, a.created_at), a.subject, a.action, a.target, a.outcome, clip(a.detail, 300))
+  }
+  html.print(&pg.w, "</table>")
+  page_end(pg)
+  try send_page(res, 200, pg)
+}

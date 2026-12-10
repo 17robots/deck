@@ -1,0 +1,932 @@
+// `deck server`: the JSON API, webhooks, the worker endpoints (with long-polling) and the web
+// UI, on one evented HTTP(S) listener, plus a ticker thread that reaps expired worker leases
+// and queues scheduled drift runs.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/net"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/process/signal"
+use "std/sync"
+use "std/thread"
+use tasks "std/thread/pool"
+use "std/thread/posix"
+use "std/time"
+
+pub struct ServerConfig {
+  addr: str,
+  data_dir: str,
+  tls_cert: str,
+  tls_key: str,
+  github_secret: str,
+  webhook_secret: str,
+  /// Longest a worker poll waits for a job.
+  poll_wait_secs: i64,
+  /// Marks the UI session cookie Secure (always on with TLS).
+  secure_cookies: bool,
+  /// Written with the port the server listens on (for `--addr 127.0.0.1:0`).
+  port_file: str,
+}
+
+pub struct ServerState {
+  deck: *Deck,
+  github_secret: str,
+  webhook_secret: str,
+  poll_wait_secs: i64,
+  secure_cookies: bool,
+  tls_on: bool,
+  /// Set at shutdown (under deck.lock) so long polls answer at once.
+  stopping: bool,
+}
+
+server_routes: [_]http.Route<ServerState> = [
+  http.get("/v1/health", h_health),
+  http.get("/v1/whoami", h_whoami),
+  http.get("/v1/stacks", h_stacks_list),
+  http.post("/v1/stacks", h_stack_create),
+  http.get("/v1/stacks/:name", h_stack_get),
+  http.post("/v1/stacks/:name", h_stack_update),
+  http.post("/v1/stacks/:name/delete", h_stack_delete),
+  http.post("/v1/stacks/:name/runs", h_run_trigger),
+  http.get("/v1/runs", h_runs_list),
+  http.get("/v1/runs/:id", h_run_get),
+  http.get("/v1/runs/:id/logs", h_run_logs),
+  http.get("/v1/runs/:id/plan", h_run_plan),
+  http.post("/v1/runs/:id/approve", h_run_approve),
+  http.post("/v1/runs/:id/reject", h_run_reject),
+  http.post("/v1/runs/:id/cancel", h_run_cancel),
+  http.post("/v1/runs/:id/discard", h_run_discard),
+  http.get("/v1/tokens", h_tokens_list),
+  http.post("/v1/tokens", h_token_create),
+  http.post("/v1/tokens/:id/revoke", h_token_revoke),
+  http.get("/v1/audit", h_audit_list),
+  http.get("/v1/audit/verify", h_audit_verify),
+  http.post("/v1/webhooks/github", h_github_webhook),
+  http.post("/v1/webhooks/generic/:stack", h_generic_webhook),
+  http.post("/v1/worker/poll", h_worker_poll),
+  http.post("/v1/worker/runs/:id/progress", h_worker_progress),
+  http.post("/v1/worker/runs/:id/complete", h_worker_complete),
+  http.get("/", h_root),
+  http.get("/ui", ui_stacks),
+  http.get("/ui/", ui_stacks),
+  http.get("/ui/style.css", ui_style),
+  http.get("/ui/login", ui_login_page),
+  http.post("/ui/login", ui_login),
+  http.post("/ui/logout", ui_logout),
+  http.get("/ui/stacks/:name", ui_stack),
+  http.post("/ui/stacks/:name/trigger", ui_trigger),
+  http.get("/ui/runs/:id", ui_run),
+  http.post("/ui/runs/:id/:action", ui_run_action),
+  http.get("/ui/audit", ui_audit),
+]
+
+const SecurityHeaders: [4]http.Header = [
+  http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
+  http.Header{ name: "Cache-Control", value: "no-store" },
+  http.Header{ name: "Referrer-Policy", value: "no-referrer" },
+  http.Header{ name: "X-Frame-Options", value: "DENY" },
+]
+
+fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
+  try http.respond(res, body, http.ResponseOptions{ status: status, content_type: "application/json", headers: SecurityHeaders[..] })
+}
+
+fn send_err(arena: *mem.Arena, res: *http.Response, status: u16, msg: str) !io.IoErr {
+  try send_json(res, status, json_err(arena, msg))
+}
+
+fn send_outcome(arena: *mem.Arena, res: *http.Response, o: *const Outcome, key: str) !io.IoErr {
+  if !o.ok {
+    try send_err(arena, res, o.status, o.error)
+    return
+  }
+  note: str = ""
+  if o.note.len > 0 { note = strings.format(arena, ",\"note\":{}", json_str(arena, o.note)) }
+  try send_json(res, 200, strings.format(arena, "{{\"{}\":{}{}}}", key, json_str(arena, o.id), note))
+}
+
+/// The principal behind the request's `Authorization: Bearer` token. The API never reads the
+/// UI's session cookie, so a page on another site cannot use it to call the API.
+fn bearer_principal(arena: *mem.Arena, req: *const http.Request, st: *ServerState) Principal {
+  auth := http.header(req.raw, "Authorization") catch ""
+  if !bytes.starts_with(auth, "Bearer ") && !bytes.starts_with(auth, "bearer ") { return Principal{} }
+  raw := trim_ascii(auth[7..])
+  if raw.len == 0 { return Principal{} }
+  sync.lock(&st.deck.lock)
+  p := authenticate_token(arena, st.deck, raw)
+  sync.unlock(&st.deck.lock)
+  return p
+}
+
+/// The caller if it may read; otherwise answers 401/403 and returns a principal that is not ok.
+fn require_reader(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr {
+  p := bearer_principal(arena, req, st)
+  if !p.ok {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
+    return Principal{}
+  }
+  if !can_read(&p) {
+    try send_err(arena, res, 403, "this token cannot read the API")
+    return Principal{}
+  }
+  return p
+}
+
+fn parse_object(arena: *mem.Arena, res: *http.Response, req: *const http.Request) *const json.Value!io.IoErr {
+  text := req.body
+  if text.len == 0 { text = "{}" }
+  v := json.parse(arena, text) catch {
+    try send_err(arena, res, 400, "the body is not JSON")
+    return nil
+  }
+  if json.kind(v) != .Object {
+    try send_err(arena, res, 400, "the body must be a JSON object")
+    return nil
+  }
+  return v
+}
+
+fn query_param(arena: *mem.Arena, req: *const http.Request, name: str) str {
+  buf := mem.push_bytes(arena, 256)
+  return http.query_or(req, name, buf, "") catch ""
+}
+
+// --- Views ---
+
+pub struct VarView {
+  name: str,
+  value: str,
+}
+
+pub struct StackView {
+  name: str,
+  repo: str,
+  branch: str,
+  path: str,
+  target_kind: str,
+  target: str,
+  policy_file: str,
+  autodeploy: bool,
+  required_approvals: i64,
+  drift_schedule: str,
+  drift_remediate: bool,
+  worker_pool: str,
+  timeout_secs: i64,
+  drifted: bool,
+  last_applied_sha: str,
+  config_version: i64,
+  created_at: i64,
+  updated_at: i64,
+  env: []VarView,
+  /// Secret names only: values never leave the server except to a worker running a job.
+  secrets: []str,
+}
+
+pub fn stack_view(arena: *mem.Arena, s: *const StackRecord, vars: []const StackVar) StackView {
+  env := array.make_borrowing<VarView>(arena)
+  secrets := array.make_borrowing<str>(arena)
+  for *v in vars {
+    if v.secret { array.push(&secrets, v.name) } else { array.push(&env, VarView{ name: v.name, value: v.value }) }
+  }
+  return StackView{
+    name: s.name, repo: s.repo_url, branch: s.branch, path: s.path, target_kind: s.target_kind, target: s.target,
+    policy_file: s.policy_file, autodeploy: s.autodeploy, required_approvals: s.required_approvals,
+    drift_schedule: s.drift_schedule, drift_remediate: s.drift_remediate, worker_pool: s.worker_pool,
+    timeout_secs: s.timeout_secs, drifted: s.drifted, last_applied_sha: s.last_applied_sha,
+    config_version: s.config_version, created_at: s.created_at, updated_at: s.updated_at,
+    env: env.items, secrets: secrets.items,
+  }
+}
+
+pub struct RunView {
+  id: str,
+  stack: str,
+  run_type: str,
+  state: str,
+  trigger: str,
+  triggered_by: str,
+  branch: str,
+  commit_sha: str,
+  pr_number: i64,
+  message: str,
+  has_changes: bool,
+  plan_summary: str,
+  policy_denies: i64,
+  policy_warns: i64,
+  error: str,
+  worker: str,
+  cancel_requested: bool,
+  created_at: i64,
+  updated_at: i64,
+  started_at: i64,
+  finished_at: i64,
+}
+
+pub fn run_view(r: *const RunRecord) RunView {
+  return RunView{
+    id: r.id, stack: r.stack, run_type: r.run_type, state: r.state, trigger: r.trigger, triggered_by: r.triggered_by,
+    branch: r.branch, commit_sha: r.commit_sha, pr_number: r.pr_number, message: r.message, has_changes: r.has_changes,
+    plan_summary: r.plan_summary, policy_denies: r.policy_denies, policy_warns: r.policy_warns, error: r.error,
+    worker: r.worker, cancel_requested: r.cancel_requested, created_at: r.created_at, updated_at: r.updated_at,
+    started_at: r.started_at, finished_at: r.finished_at,
+  }
+}
+
+pub struct RunDetail {
+  run: RunView,
+  approvals: []ApprovalRecord,
+  required_approvals: i64,
+  plan_sha256: str,
+  policy: str,
+}
+
+fn marshal_or<T>(arena: *mem.Arena, value: T) str {
+  return json.marshal<T>(arena, value) catch "{\"error\":\"cannot encode the response\"}"
+}
+
+// --- Handlers ---
+
+fn h_root(res: *http.Response, _req: *const http.Request, _st: *ServerState) !io.IoErr {
+  try http.redirect(res, "/ui", [])
+}
+
+fn h_health(res: *http.Response, _req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"version\":{},\"tls\":{}}}", json_str(arena, deck_version()), bool_text(st.tls_on)))
+}
+
+fn h_whoami(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  if !p.ok {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
+    return
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"subject\":{},\"role\":{},\"stacks\":{},\"pool\":{},\"token_id\":{}}}", json_str(arena, p.subject), json_str(arena, p.role), json_str(arena, p.stacks), json_str(arena, p.pool), json_str(arena, p.token_id)))
+}
+
+fn h_stacks_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try require_reader(arena, res, req, st)
+  if !p.ok { return }
+  views := array.make_borrowing<StackView>(arena)
+  sync.lock(&st.deck.lock)
+  stacks := list_stacks(arena, st.deck.store) catch []
+  for *s in stacks {
+    vars := list_stack_vars(arena, st.deck.store, s.name) catch []
+    array.push(&views, stack_view(arena, s, vars))
+  }
+  sync.unlock(&st.deck.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"stacks\":{}}}", marshal_or<[]StackView>(arena, views.items)))
+}
+
+fn h_stack_get(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try require_reader(arena, res, req, st)
+  if !p.ok { return }
+  name := http.param(req, "name") catch ""
+  sync.lock(&st.deck.lock)
+  empty_s := StackRecord{}
+  s := get_stack(arena, st.deck.store, name) catch empty_s
+  vars := list_stack_vars(arena, st.deck.store, name) catch []
+  sync.unlock(&st.deck.lock)
+  if s.name.len == 0 {
+    try send_err(arena, res, 404, "stack not found")
+    return
+  }
+  try send_json(res, 200, marshal_or<StackView>(arena, stack_view(arena, &s, vars)))
+}
+
+fn h_stack_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  v := try parse_object(arena, res, req)
+  if v == nil { return }
+  c := BodyCheck{ arena: arena }
+  name := bc_str(&c, v, "name", "")
+  if c.error.len > 0 {
+    try send_err(arena, res, 400, c.error)
+    return
+  }
+  sync.lock(&st.deck.lock)
+  o := save_stack(arena, st.deck, &p, name, v, true)
+  sync.unlock(&st.deck.lock)
+  try send_outcome(arena, res, &o, "name")
+}
+
+fn h_stack_update(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  v := try parse_object(arena, res, req)
+  if v == nil { return }
+  name := http.param(req, "name") catch ""
+  if bc_present(v, "name") {
+    try send_err(arena, res, 400, "a stack cannot be renamed")
+    return
+  }
+  sync.lock(&st.deck.lock)
+  o := save_stack(arena, st.deck, &p, name, v, false)
+  sync.unlock(&st.deck.lock)
+  try send_outcome(arena, res, &o, "name")
+}
+
+fn h_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  name := http.param(req, "name") catch ""
+  sync.lock(&st.deck.lock)
+  o := remove_stack(arena, st.deck, &p, name)
+  sync.unlock(&st.deck.lock)
+  try send_outcome(arena, res, &o, "deleted")
+}
+
+fn h_run_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  if !p.ok {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
+    return
+  }
+  v := try parse_object(arena, res, req)
+  if v == nil { return }
+  name := http.param(req, "name") catch ""
+  sync.lock(&st.deck.lock)
+  o := trigger_run(arena, st.deck, &p, name, v)
+  sync.unlock(&st.deck.lock)
+  try send_outcome(arena, res, &o, "id")
+}
+
+fn h_runs_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try require_reader(arena, res, req, st)
+  if !p.ok { return }
+  stack := query_param(arena, req, "stack")
+  state := query_param(arena, req, "state")
+  limit := parse.value<i64>(query_param(arena, req, "limit")) catch 50
+  if limit < 1 || limit > 500 { limit = 50 }
+  sync.lock(&st.deck.lock)
+  runs := list_runs(arena, st.deck.store, stack, state, limit) catch []
+  sync.unlock(&st.deck.lock)
+  views := array.make_borrowing<RunView>(arena)
+  for *r in runs { array.push(&views, run_view(r)) }
+  try send_json(res, 200, strings.format(arena, "{{\"runs\":{}}}", marshal_or<[]RunView>(arena, views.items)))
+}
+
+fn h_run_get(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try require_reader(arena, res, req, st)
+  if !p.ok { return }
+  id := http.param(req, "id") catch ""
+  sync.lock(&st.deck.lock)
+  dt := run_detail(arena, st.deck, id)
+  sync.unlock(&st.deck.lock)
+  if dt.run.id.len == 0 {
+    try send_err(arena, res, 404, "run not found")
+    return
+  }
+  try send_json(res, 200, marshal_or<RunDetail>(arena, dt))
+}
+
+/// A run with its approvals and plan hash (empty run id when there is no such run).
+pub fn run_detail(arena: *mem.Arena, d: *Deck, id: str) RunDetail {
+  r := get_run(arena, d.store, id) catch { return RunDetail{} }
+  fallback := StackRecord{ required_approvals: 1 }
+  s := get_stack(arena, d.store, r.stack) catch fallback
+  required := s.required_approvals
+  empty_a := ArtifactRecord{}
+  art := get_artifact(arena, d.store, r.id) catch empty_a
+  apps := list_approvals(arena, d.store, r.id) catch []
+  return RunDetail{ run: run_view(&r), approvals: apps, required_approvals: required, plan_sha256: art.sha256, policy: r.policy_json }
+}
+
+fn h_run_logs(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try require_reader(arena, res, req, st)
+  if !p.ok { return }
+  id := http.param(req, "id") catch ""
+  after := parse.value<i64>(query_param(arena, req, "after")) catch 0
+  sync.lock(&st.deck.lock)
+  empty_r := RunRecord{}
+  r := get_run(arena, st.deck.store, id) catch empty_r
+  logs := list_logs(arena, st.deck.store, id, after, 500) catch []
+  sync.unlock(&st.deck.lock)
+  if r.id.len == 0 {
+    try send_err(arena, res, 404, "run not found")
+    return
+  }
+  next := after
+  if logs.len > 0 { next = logs[logs.len - 1].id }
+  try send_json(res, 200, strings.format(arena, "{{\"entries\":{},\"next\":{},\"state\":{},\"done\":{}}}", marshal_or<[]LogEntry>(arena, logs), next, json_str(arena, r.state), bool_text(terminal_state(r.state) && logs.len == 0)))
+}
+
+fn h_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try require_reader(arena, res, req, st)
+  if !p.ok { return }
+  id := http.param(req, "id") catch ""
+  sync.lock(&st.deck.lock)
+  empty_a := ArtifactRecord{}
+  art := get_artifact(arena, st.deck.store, id) catch empty_a
+  sync.unlock(&st.deck.lock)
+  if art.sha256.len == 0 {
+    try send_err(arena, res, 404, "this run has no plan artifact")
+    return
+  }
+  hdrs: [2]http.Header = [
+    http.Header{ name: "X-Deck-Plan-Sha256", value: art.sha256 },
+    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
+  ]
+  try http.respond(res, art.data, http.ResponseOptions{ status: 200, content_type: "application/octet-stream", headers: hdrs[..] })
+}
+
+fn run_action(res: *http.Response, req: *const http.Request, st: *ServerState, action: str) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  if !p.ok {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
+    return
+  }
+  v := try parse_object(arena, res, req)
+  if v == nil { return }
+  c := BodyCheck{ arena: arena }
+  note := bc_str(&c, v, "note", "")
+  if c.error.len > 0 {
+    try send_err(arena, res, 400, c.error)
+    return
+  }
+  id := http.param(req, "id") catch ""
+  sync.lock(&st.deck.lock)
+  o := decide_run(arena, st.deck, &p, id, action, note)
+  empty_r := RunRecord{}
+  r := get_run(arena, st.deck.store, id) catch empty_r
+  sync.unlock(&st.deck.lock)
+  if !o.ok {
+    try send_err(arena, res, o.status, o.error)
+    return
+  }
+  note_part: str = ""
+  if o.note.len > 0 { note_part = strings.format(arena, ",\"note\":{}", json_str(arena, o.note)) }
+  try send_json(res, 200, strings.format(arena, "{{\"id\":{},\"state\":{}{}}}", json_str(arena, id), json_str(arena, r.state), note_part))
+}
+
+fn h_run_approve(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  try run_action(res, req, st, "approve")
+}
+
+fn h_run_reject(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  try run_action(res, req, st, "reject")
+}
+
+fn h_run_cancel(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  try run_action(res, req, st, "cancel")
+}
+
+fn h_run_discard(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  try run_action(res, req, st, "discard")
+}
+
+pub struct TokenView {
+  id: str,
+  subject: str,
+  role: str,
+  stacks: str,
+  pool: str,
+  expires_at: i64,
+  revoked: bool,
+  created_at: i64,
+}
+
+fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  if !is_admin(&p) {
+    try send_err(arena, res, 403, "admin role required")
+    return
+  }
+  sync.lock(&st.deck.lock)
+  toks := list_tokens(arena, st.deck.store) catch []
+  sync.unlock(&st.deck.lock)
+  views := array.make_borrowing<TokenView>(arena)
+  for *t in toks {
+    array.push(&views, TokenView{ id: t.id, subject: t.subject, role: t.role, stacks: t.stacks, pool: t.pool, expires_at: t.expires_at, revoked: t.revoked, created_at: t.created_at })
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"tokens\":{}}}", marshal_or<[]TokenView>(arena, views.items)))
+}
+
+fn h_token_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  if !is_admin(&p) {
+    try send_err(arena, res, 403, "admin role required")
+    return
+  }
+  v := try parse_object(arena, res, req)
+  if v == nil { return }
+  c := BodyCheck{ arena: arena }
+  subject := bc_str(&c, v, "subject", "")
+  role := bc_str(&c, v, "role", RoleReader)
+  stacks := bc_str(&c, v, "stacks", "*")
+  pool := bc_str(&c, v, "pool", "")
+  ttl := bc_i64(&c, v, "ttl_secs", 0)
+  if c.error.len > 0 {
+    try send_err(arena, res, 400, c.error)
+    return
+  }
+  sync.lock(&st.deck.lock)
+  nt := create_token(arena, st.deck, &p, subject, role, stacks, pool, ttl)
+  sync.unlock(&st.deck.lock)
+  if !nt.ok {
+    try send_err(arena, res, nt.status, nt.error)
+    return
+  }
+  t := &nt.record
+  view := TokenView{ id: t.id, subject: t.subject, role: t.role, stacks: t.stacks, pool: t.pool, expires_at: t.expires_at }
+  enc := marshal_or<TokenView>(arena, view)
+  try send_json(res, 200, strings.format(arena, "{},\"token\":{}}}", enc[..enc.len - 1], json_str(arena, nt.raw)))
+}
+
+fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  id := http.param(req, "id") catch ""
+  sync.lock(&st.deck.lock)
+  o := revoke_token_by(arena, st.deck, &p, id)
+  sync.unlock(&st.deck.lock)
+  try send_outcome(arena, res, &o, "revoked")
+}
+
+fn h_audit_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  if !is_admin(&p) {
+    try send_err(arena, res, 403, "admin role required")
+    return
+  }
+  limit := parse.value<i64>(query_param(arena, req, "limit")) catch 100
+  if limit < 1 || limit > 10000 { limit = 100 }
+  sync.lock(&st.deck.lock)
+  rows := list_audit(arena, st.deck.store, limit) catch []
+  sync.unlock(&st.deck.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"audit\":{}}}", marshal_or<[]AuditRecord>(arena, rows)))
+}
+
+fn h_audit_verify(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  if !is_admin(&p) {
+    try send_err(arena, res, 403, "admin role required")
+    return
+  }
+  sync.lock(&st.deck.lock)
+  r := verify_audit_chain(arena, st.deck.store)
+  sync.unlock(&st.deck.lock)
+  status: u16 = 200
+  if !r.ok { status = 409 }
+  try send_json(res, status, marshal_or<AuditVerifyResult>(arena, r))
+}
+
+fn h_github_webhook(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  event := http.header(req.raw, "X-GitHub-Event") catch ""
+  delivery := http.header(req.raw, "X-GitHub-Delivery") catch ""
+  sig := http.header(req.raw, "X-Hub-Signature-256") catch ""
+  sync.lock(&st.deck.lock)
+  r := github_webhook(arena, st.deck, st.github_secret, event, delivery, sig, req.body)
+  sync.unlock(&st.deck.lock)
+  try send_json(res, r.status, r.body)
+}
+
+fn h_generic_webhook(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  stack := http.param(req, "stack") catch ""
+  ts := http.header(req.raw, "X-Deck-Timestamp") catch ""
+  sig := http.header(req.raw, "X-Deck-Signature") catch ""
+  sync.lock(&st.deck.lock)
+  r := generic_webhook(arena, st.deck, st.webhook_secret, stack, ts, sig, req.body, now_unix_secs())
+  sync.unlock(&st.deck.lock)
+  try send_json(res, r.status, r.body)
+}
+
+// --- Worker endpoints ---
+
+fn require_worker(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr {
+  p := bearer_principal(arena, req, st)
+  if !is_worker(&p) {
+    try send_err(arena, res, 401, "a worker token is required")
+    return Principal{}
+  }
+  return p
+}
+
+/// Job storage for a long poll: copied in by the handler, filled by the pool thread.
+struct PollJob {
+  st: *ServerState,
+  pool: [64]u8,
+  pool_len: usize,
+  worker: [100]u8,
+  worker_len: usize,
+  wait_ms: i64,
+  run_id: [64]u8,
+  run_len: usize,
+  lease: [64]u8,
+  lease_len: usize,
+}
+
+fn copy_into(dst: []u8, src: str) usize {
+  n := src.len
+  if n > dst.len { n = dst.len }
+  for i in 0..n { dst[i] = src[i] }
+  return n
+}
+
+fn h_worker_poll(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try require_worker(arena, res, req, st)
+  if !p.ok { return }
+  v := try parse_object(arena, res, req)
+  if v == nil { return }
+  c := BodyCheck{ arena: arena }
+  name := bc_str(&c, v, "name", "worker")
+  wait := bc_i64(&c, v, "wait_secs", st.poll_wait_secs)
+  if c.error.len > 0 {
+    try send_err(arena, res, 400, c.error)
+    return
+  }
+  if wait < 0 { wait = 0 }
+  if wait > st.poll_wait_secs { wait = st.poll_wait_secs }
+  job := evented.job<PollJob>(res)
+  if job == nil {
+    try send_err(arena, res, 503, "busy")
+    return
+  }
+  job.st = st
+  job.pool_len = copy_into(job.pool[..], p.pool)
+  job.worker_len = copy_into(job.worker[..], strings.format(arena, "{}/{}", clip(p.subject, 40), clip(name, 50)))
+  job.wait_ms = wait * 1000
+  evented.run<PollJob>(res, job, poll_work, poll_finish) catch {
+    try send_err(arena, res, 503, "the server is busy; poll again")
+  }
+}
+
+/// On a pool thread: claims a job, waiting up to the poll's limit for one to appear.
+fn poll_work(job: *PollJob) {
+  deadline := time.monotonic_ns() + job.wait_ms * time.Millisecond
+  for {
+    a := mem.arena_alloc(0)
+    sync.lock(&job.st.deck.lock)
+    stopping := job.st.stopping
+    c := Claim{}
+    if !stopping { c = claim_next(a, job.st.deck, job.pool[..job.pool_len], job.worker[..job.worker_len], now_unix_secs()) }
+    sync.unlock(&job.st.deck.lock)
+    if c.ok {
+      job.run_len = copy_into(job.run_id[..], c.run_id)
+      job.lease_len = copy_into(job.lease[..], c.lease)
+    }
+    mem.arena_release(a)
+    if c.ok || stopping || time.monotonic_ns() >= deadline { return }
+    time.sleep(250 * time.Millisecond)
+  }
+}
+
+fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !io.IoErr {
+  if job.run_len == 0 {
+    try http.respond(res, "", http.ResponseOptions{ status: 204 })
+    return
+  }
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  st := job.st
+  run_id := job.run_id[..job.run_len]
+  sync.lock(&st.deck.lock)
+  empty_spec := JobSpec{}
+  failed := false
+  spec := job_spec(arena, st.deck, run_id, job.lease[..job.lease_len]) catch {
+    failed = true
+    break empty_spec
+  }
+  if failed {
+    empty_r := RunRecord{}
+    r := get_run(arena, st.deck.store, run_id) catch empty_r
+    if r.id.len > 0 { _ = transition_run(st.deck.store, &r, StateFailed, "cannot prepare the job (a secret could not be opened with this server's master key?)") catch false }
+  }
+  sync.unlock(&st.deck.lock)
+  if failed {
+    try http.respond(res, "", http.ResponseOptions{ status: 204 })
+    return
+  }
+  try send_json(res, 200, marshal_or<JobSpec>(arena, spec))
+}
+
+fn h_worker_progress(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try require_worker(arena, res, req, st)
+  if !p.ok { return }
+  inp := json.unmarshal<ProgressIn>(arena, req.body) catch {
+    try send_err(arena, res, 400, "bad progress body")
+    return
+  }
+  id := http.param(req, "id") catch ""
+  sync.lock(&st.deck.lock)
+  out := worker_progress(arena, st.deck, id, &inp, now_unix_secs())
+  sync.unlock(&st.deck.lock)
+  if !out.ok {
+    try send_err(arena, res, out.status, out.error)
+    return
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"cancel\":{}}}", bool_text(out.cancel)))
+}
+
+fn h_worker_complete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try require_worker(arena, res, req, st)
+  if !p.ok { return }
+  inp := json.unmarshal<CompleteIn>(arena, req.body) catch {
+    try send_err(arena, res, 400, "bad completion body")
+    return
+  }
+  id := http.param(req, "id") catch ""
+  sync.lock(&st.deck.lock)
+  o := worker_complete(arena, st.deck, id, &inp)
+  sync.unlock(&st.deck.lock)
+  try send_outcome(arena, res, &o, "id")
+}
+
+fn h_fallback(res: *http.Response, _req: *const http.Request, _st: *ServerState) !io.IoErr {
+  try send_json(res, 404, "{\"error\":\"not found\"}")
+}
+
+fn dispatch(res: *http.Response, req: *const http.Request, table: *http.Router<ServerState>) !io.IoErr {
+  try http.dispatch(table, res, req)
+}
+
+// --- Background ticker ---
+
+struct Ticker {
+  st: *ServerState,
+  stop: bool,
+  lock: sync.Mutex,
+}
+
+fn ticker_loop(t: *Ticker) {
+  last_drift: i64 = 0
+  for {
+    sync.lock(&t.lock)
+    stop := t.stop
+    sync.unlock(&t.lock)
+    if stop { return }
+    a := mem.arena_alloc(0)
+    now := now_unix_secs()
+    sync.lock(&t.st.deck.lock)
+    _ = reap_expired_leases(a, t.st.deck, now)
+    if now - last_drift >= 10 {
+      _ = drift_tick(a, t.st.deck, now)
+      last_drift = now
+    }
+    sync.unlock(&t.st.deck.lock)
+    mem.arena_release(a)
+    time.sleep(time.Second)
+  }
+}
+
+// --- Serving ---
+
+fn wait_for_stop(signals: *signal.Watch) {
+  _ = signal.wait(signals) catch { return }
+}
+
+pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  bind := parse_listen_addr(cfg.addr) catch {
+    console.eprintln("deck: --addr '{}' must be HOST:PORT with an IP address or localhost", cfg.addr)
+    fail .InvalidInput
+  }
+  st := ServerState{
+    deck: deck,
+    github_secret: cfg.github_secret,
+    webhook_secret: cfg.webhook_secret,
+    poll_wait_secs: cfg.poll_wait_secs,
+    secure_cookies: cfg.secure_cookies,
+  }
+  if cfg.tls_cert.len > 0 || cfg.tls_key.len > 0 {
+    if cfg.tls_cert.len == 0 || cfg.tls_key.len == 0 {
+      console.eprintln("deck: --tls-cert and --tls-key go together")
+      fail .InvalidInput
+    }
+    if !tls_server_supported() {
+      console.eprintln("deck: serving TLS needs a Linux build (OpenSSL); terminate TLS in front of deck on this platform")
+      fail .Unsupported
+    }
+    st.tls_on = true
+    st.secure_cookies = true
+  }
+  host := bind_url_host(arena, &bind)
+  if !st.tls_on && !bind_is_loopback(&bind) {
+    console.eprintln("WARNING: deck is serving its API WITHOUT TLS on {}: tokens, secrets sent to workers and", host)
+    console.eprintln("WARNING: session cookies cross the network in clear text. Pass --tls-cert and --tls-key.")
+  }
+
+  signals := try signal.watch(signal.Set{ interrupt: true, terminate: true })
+  defer signal.close(&signals)
+
+  spawner := posix.spawner()
+  pool := tasks.start_spawned(arena, 16, 256, 256 * mem.KiB, &spawner) catch {
+    console.eprintln("deck: cannot start the worker-poll thread pool")
+    fail .Unsupported
+  }
+  defer tasks.stop(pool) catch {}
+
+  router := http.router(server_routes[..], &st)
+  router.fallback = h_fallback
+  if router.failed { fail router.failure }
+
+  ecfg := evented.default_config()
+  ecfg.spawner = &spawner
+  ecfg.pool = pool
+  ecfg.job_size = 1024
+  ecfg.connections_per_worker = 256
+  ecfg.send_size = 16 * mem.KiB
+  ecfg.overflow_send_size = 4 * mem.MiB
+  ecfg.overflow_send_count = 8
+  ecfg.upload_size = 16 * mem.MiB
+  ecfg.upload_count = 4
+  api_tls := ApiTls{}
+  scheme: str = "http"
+  if st.tls_on {
+    api_tls_attach(arena, &ecfg, &api_tls, cfg.tls_cert, cfg.tls_key) catch {
+      console.eprintln("deck: cannot load --tls-cert '{}' / --tls-key '{}' (a PEM certificate chain and its private key)", cfg.tls_cert, cfg.tls_key)
+      fail .InvalidInput
+    }
+    scheme = "https"
+  }
+  defer api_tls_release(&api_tls)
+
+  listener := bind_listen(&bind, 1024) catch err {
+    console.eprintln("deck: cannot listen on {}:{}: {}", host, bind.port, err)
+    fail err
+  }
+  defer net.listener_close(&listener)
+  workers: [4]evented.Worker
+  srv_arena := mem.arena_alloc(evented.storage_size(ecfg, workers.len) + 4 * mem.MiB)
+  defer mem.arena_release(srv_arena)
+  try evented.start(srv_arena, workers[..], &listener, ecfg, dispatch, &router)
+  port := evented.local_port(workers[..])
+
+  ticker := mem.push<Ticker>(arena)
+  ticker.* = Ticker{ st: &st, lock: sync.mutex() }
+  tt := posix.spawn<Ticker>(arena, ticker_loop, ticker, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch {
+    evented.stop(workers[..])
+    evented.join(workers[..]) catch {}
+    console.eprintln("deck: cannot start the scheduler thread")
+    fail .Unsupported
+  }
+
+  console.println("deck server {} listening on {}://{}:{} (ui at /ui)", deck_version(), scheme, host, port)
+  if cfg.port_file.len > 0 {
+    fs.write_all(cfg.port_file, strings.format(arena, "{}\n", port)) catch {
+      console.eprintln("deck: cannot write --port-file '{}'", cfg.port_file)
+    }
+  }
+  wait_for_stop(&signals)
+  console.println("deck server stopping")
+  sync.lock(&deck.lock)
+  st.stopping = true
+  sync.unlock(&deck.lock)
+  evented.stop(workers[..])
+  evented.join(workers[..]) catch {}
+  sync.lock(&ticker.lock)
+  ticker.stop = true
+  sync.unlock(&ticker.lock)
+  posix.join(tt) catch {}
+}
