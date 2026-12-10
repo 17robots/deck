@@ -1,0 +1,37 @@
+// A deck worker for the proposed pool: it plans pull requests, so it runs code anyone who can
+// open a pull request wrote. Give it its own token (scoped to the pool), no access to
+// production networks, and only the stack secrets marked plan_safe reach it.
+//
+//   deck token create --subject desk-pr-workers --role worker --pool proposed
+//   desk secret set deck-proposed-worker-token "deck_..." --ns ci
+//   desk apply examples/deck-proposed-worker.desk.dcf
+//
+// Check it with: dcf check examples/deck-proposed-worker.desk.dcf --schema <desk>/schemas/workload.schema.dcf
+
+name = deck-proposed-worker
+// A namespace of its own, apart from the apply-pool workers in `infra`.
+namespace = ci
+runtime = process
+cmd = [
+  /usr/local/bin/deck, worker,
+  "--server", "https://deck.internal.example:9300",
+  "--name", deck-proposed-worker,
+  "--work-dir", /var/lib/deck-proposed-worker,
+  "--dam", /usr/local/bin/dam,
+  "--git", /usr/bin/git,
+]
+replicas = 1
+
+resources {
+  cpu_millicores = 1000
+  memory = 1GiB
+}
+
+env {
+  DECK_CA = /etc/deck/ca.pem
+}
+
+secrets {
+  // From the environment: never a file the jobs could read, never the command line.
+  DECK_WORKER_TOKEN = deck-proposed-worker-token
+}

@@ -33,9 +33,9 @@ smoke: release
     ./scripts/smoke.sh ./build/deck
     ./scripts/smoke_basic.sh ./build/deck
 
-# The example desk manifest against desk's workload schema (DESK_SCHEMAS: a desk checkout's schemas/)
+# The example desk manifests against desk's workload schema (DESK_SCHEMAS: a desk checkout's schemas/)
 example:
-    {{dcf}} check examples/deck-worker.desk.dcf --schema "${DESK_SCHEMAS:-../desk/schemas}/workload.schema.dcf"
+    for f in examples/*.desk.dcf; do {{dcf}} check "$f" --schema "${DESK_SCHEMAS:-../desk/schemas}/workload.schema.dcf"; done
 
 lint:
     mise x actionlint@1.7.12 aqua:koalaman/shellcheck@0.11.0 -- actionlint

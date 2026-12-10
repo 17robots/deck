@@ -19,11 +19,15 @@ Status: milestone 1. See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next.
 
 - **Stack**: a git repository, a branch, a path inside it, and what dam runs there: one stack
   file (`stack_file`, default `stack.dcf`) or a dam project (`project_file`). A stack can also
-  name a policy file, environment variables and secrets, how many approvals an apply needs,
-  autodeploy, a drift schedule (cron) and a worker pool.
+  carry a policy (set in deck, and/or a policy file in the repository), environment variables
+  and secrets, how many approvals an apply needs and whether a run's author may give one,
+  autodeploy, a drift schedule (cron) and two worker pools: `worker_pool` for tracked, drift
+  and destroy runs, and `proposed_pool` (default `proposed`) for proposed runs.
 - **Run**: one plan (and maybe apply) of a stack at one commit. Types:
-  - `tracked`: plan the branch, then apply the reviewed plan once approved;
-  - `proposed`: plan only (pull requests);
+  - `tracked`: plan the branch, then apply the reviewed plan once approved. Its commit must be
+    on the stack's branch and descend from the last applied commit; an admin can trigger a
+    `--rollback` run to apply an older one (audited);
+  - `proposed`: plan only (pull requests), on the proposed pool with only `plan_safe` secrets;
   - `drift`: plan the last applied commit to find changes made outside deck;
   - `destroy`: destroy everything the stack manages, after approval.
 - **States**: `queued → preparing → planning → unconfirmed → confirmed → applying → finished`,
@@ -42,13 +46,16 @@ deck server --addr 127.0.0.1:9300 --data-dir ./deck-data --admin-token-file admi
 
 export DECK_SERVER=http://127.0.0.1:9300 DECK_TOKEN=$(cat admin.tok)
 
-# A stack, and a token for a worker.
+# A stack, and tokens for the two pools' workers.
 deck stack create network --repo https://github.com/acme/infra.git --path network \
-  --policy-file policy/guardrails.dcf --approvals 2 --drift-schedule "0 * * * *" \
-  --secret-env DAM_SECRET_api_key=API_KEY
-deck token create --subject worker-1 --role worker --json     # prints the token once
+  --policy-local guardrails.dcf --policy-file policy/extra.dcf --approvals 2 \
+  --drift-schedule "0 * * * *" --secret-env DAM_SECRET_api_key=API_KEY \
+  --secret-file git_token=github-readonly.token
+deck token create --subject worker-1 --role worker --json                    # prints the token once
+deck token create --subject pr-worker-1 --role worker --pool proposed --json
 
-# Worker (anywhere that can reach the server; needs dam and git).
+# Workers (anywhere that can reach the server; need dam and git). Proposed-pool workers run
+# pull request code: give them their own machine or user (SECURITY.md).
 DECK_WORKER_TOKEN=deck_... deck worker --server http://127.0.0.1:9300 --work-dir /var/lib/deck-worker
 
 # Runs.
@@ -67,25 +74,46 @@ stacks, runs, plans, policy results and logs, and to trigger, approve, reject or
 
 | Trigger | How |
 | --- | --- |
-| GitHub push | `POST /v1/webhooks/github`, `push` event: a tracked run pinned to the pushed commit for every stack on that repository and branch. Tags and branch deletions are ignored. |
+| GitHub push | `POST /v1/webhooks/github`, `push` event: a tracked run pinned to the pushed commit for every stack on that repository and branch. Tags and branch deletions are ignored, and so is a push of a commit the stack already applied or planned. |
 | GitHub pull request | `pull_request` opened/synchronize/reopened against a stack's branch: a proposed run of the head commit. Pull requests from forks are ignored (their code would run with the stack's secrets). |
-| Generic webhook | `POST /v1/webhooks/generic/<stack>` with `X-Deck-Timestamp` (unix seconds, within 5 minutes) and `X-Deck-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<body>">`. Body: `{"type": "tracked"|"proposed"|"drift", "branch", "commit_sha", "message"}`. A replayed signature is refused. |
+| Generic webhook | `POST /v1/webhooks/generic/<stack>` with `X-Deck-Timestamp` (unix seconds, within 5 minutes) and `X-Deck-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<stack>.<body>">`. Body: `{"type": "tracked"|"proposed"|"drift", "branch", "commit_sha", "message"}`. A delivery is accepted once: replays, also with the hex in another case, are refused, and the stack name in the signed text stops a delivery for one stack being sent to another. |
 | Manual | `deck run trigger`, the UI, or `POST /v1/stacks/<stack>/runs`. |
 | Drift schedule | a stack's `drift_schedule` (5-field cron, UTC) queues drift runs of the last applied commit. A drift run that finds changes marks the stack drifted and, with `drift_remediate`, queues a tracked run. |
 
 GitHub webhooks need `--github-secret-file` (or `DECK_GITHUB_WEBHOOK_SECRET`) and the
 generic one `--webhook-secret-file` (or `DECK_WEBHOOK_SECRET`); each is off without its
-secret. Signatures are HMAC-SHA256, compared in constant time.
+secret. Signatures are HMAC-SHA256, compared in constant time. GitHub deliveries are
+deduplicated on the SHA-256 of the signed body (the `X-GitHub-Delivery` id is not signed),
+so a replayed delivery is refused with 409.
+
+Signing a generic webhook from a shell:
+
+```sh
+ts=$(date +%s); body='{"type":"tracked","message":"from CI"}'
+sig=$(printf '%s.%s.%s' "$ts" network "$body" | openssl dgst -sha256 -hmac "$DECK_WEBHOOK_SECRET" -r | cut -d' ' -f1)
+curl -X POST "$DECK_SERVER/v1/webhooks/generic/network" -H "X-Deck-Timestamp: $ts" \
+  -H "X-Deck-Signature: sha256=$sig" --data "$body"
+```
 
 ## Approvals and gates
 
 A tracked run stops at `unconfirmed` after planning. It needs `required_approvals` approvals
 from distinct people with the admin role or the writer role for that stack; one rejection
-discards it. With `autodeploy` on, a tracked run whose plan passed policy with no warnings
-goes straight to `confirmed`. Destroy runs always need approval.
+discards it. The run's author (the token that triggered it, or the GitHub pusher or pull
+request author, matched to a deck subject of the same login) never counts unless the stack
+sets `allow_self_approval`. With `autodeploy` on, a tracked run whose plan passed policy with
+no warnings goes straight to `confirmed`. Destroy runs always need approval.
 
-- **Policy**: with a `policy_file`, the worker runs `dam policy check --plan` on the saved plan.
-  A deny fails the run before anyone can approve it; warnings are shown and stop autodeploy.
+- **Policy**: two sources, used together. `policy` is DCF an admin sets in deck
+  (`--policy-local FILE`); people who can only push to the repository cannot change it.
+  `policy_file` is a path in the repository, read from the head of the stack's tracked branch,
+  never from the run's commit, so a pull request cannot weaken the policy it is checked
+  against. The worker runs `dam policy check --plan` on the saved plan (for a project,
+  `dam project plan --policy ... --policy-json`). A deny fails the run before anyone can
+  approve it; warnings are shown and stop autodeploy.
+- **Plan facts from the artifact**: whether a plan changes anything, its summary and the
+  actions shown to reviewers are read by the server from the stored `dam-plan/v2` file, and
+  policy counts from the report's violations, not taken from the worker's word.
 - **Exactly the reviewed plan**: the plan file is stored with the run (SHA-256 shown in the UI
   and `deck run show`). The apply checks out the same commit, verifies the plan's hash and runs
   `dam apply plan.json`; dam refuses a plan whose live state changed since it was made.
@@ -95,13 +123,24 @@ goes straight to `confirmed`. Destroy runs always need approval.
 ## Workers
 
 `deck worker` polls `POST /v1/worker/poll` for its token's pool and holds one job at a time
-under a lease it renews with heartbeats. For each job it creates a fresh workspace, fetches
-exactly the run's commit (`git fetch --depth=1 <repo> <sha>`), checks HEAD, and runs dam there
-with a minimal environment: `PATH`, `HOME` and `TMPDIR` inside the workspace, the stack's
+under a lease it renews with heartbeats; a worker token can claim and report on runs of its
+own pool only. For each job it creates a fresh workspace, fetches the run's branch (and the
+stack's branch) with full history, and checks the run's commit is on that branch (`git
+merge-base --is-ancestor`), so a commit that exists only in a fork network or under another
+ref is refused; a tracked run's commit must also descend from the last applied commit unless
+it is an admin's rollback run. It then checks the commit out and runs dam there with a
+minimal environment: `PATH`, `HOME` and `TMPDIR` inside the workspace, the stack's
 variables and secrets, `DECK_RUN_ID`, `DECK_STACK`, `DECK_RUN_TYPE`, and any names listed in
 `--inherit-env`. Secret values are passed only as environment variables (dam reads
 `DAM_SECRET_<name>` for `${secret.<name>}`; `DIAL_ADDR`/`DIAL_TOKEN` let dam read secrets from
-dial) and are replaced by `[redacted]` in the logs.
+dial) and are replaced by `[redacted]` in the logs, also when printed base64-, JSON- or
+URL-encoded, each output stream redacted on its own and across reads.
+
+For a private repository, give the stack a `git_token` secret (and optionally a
+`git_username` variable, default `x-access-token`). Only git sees it, through a
+`GIT_ASKPASS` helper in the workspace: it is never in a URL, a command line or dam's
+environment. Repository URLs with credentials in them are refused. Mark the token
+`plan_safe` only if proposed runs may read the repository with it.
 
 A cancel, the stack's timeout or SIGTERM kills the job's process tree (dam's process group and
 the groups it starts) and nothing else. A worker that dies stops heartbeating; the server fails
@@ -115,7 +154,7 @@ Stacks must keep dam state in a backend that outlives the workspace (an absolute
 | Role | May |
 | --- | --- |
 | admin | everything: stacks, tokens, audit log, every run |
-| writer | read everything; trigger, approve, reject, cancel and discard runs of the stacks matching its `--stacks` globs (`app-*,network`) |
+| writer | read everything; trigger, approve, reject, cancel and discard runs of the stacks matching its `--stacks` globs (`app-*,network`; required: `'*'` for every stack) |
 | reader | read stacks, runs, plans and logs |
 | worker | poll for jobs of its pool and report on them; nothing else |
 
@@ -126,9 +165,14 @@ bootstrap admin token (`--admin-token-file` or `DECK_ADMIN_TOKEN`) is installed 
 ## Audit log
 
 Stack changes, token changes, triggers, approvals, rejections, policy denies, apply start and
-result, drift findings, UI logins and rejected webhooks are recorded in a hash chain.
-`deck audit --verify` checks it through the API; `deck audit --verify --data-dir DIR` checks
-the database file directly.
+result, drift findings, rollbacks, UI logins and rejected webhooks are recorded in a hash
+chain whose links are HMAC-SHA256 under a key derived from the master key, so someone who can
+write the database but has not got the master key cannot rewrite it. `deck audit --verify`
+checks it through the API; `deck audit --verify --data-dir DIR` checks the database file
+directly. With `deck server --audit-anchor FILE` the chain's signed head is also written to a
+file outside the database (put it on other storage); the server refuses to start when the log
+no longer matches it, and `deck audit --verify --data-dir DIR --anchor FILE` checks it
+offline, which catches a database restored from an older copy.
 
 ## API
 
@@ -149,9 +193,12 @@ All API calls take `Authorization: Bearer <token>`.
 | `POST /v1/worker/poll`, `POST /v1/worker/runs/:id/progress`, `/complete` | worker |
 
 Stack bodies take `repo`, `branch`, `path`, `stack_file` or `project_file`, `policy_file`,
-`autodeploy`, `required_approvals`, `drift_schedule`, `drift_remediate`, `worker_pool`,
-`timeout_secs`, `env {}`, `secrets {}` and `unset []`. Secret values are sealed with the
-server's master key (ChaCha20-Poly1305) and never returned.
+`policy`, `autodeploy`, `required_approvals`, `allow_self_approval`, `drift_schedule`,
+`drift_remediate`, `worker_pool`, `proposed_pool`, `timeout_secs`, `env {}`, `secrets {}` and
+`unset []`. A secret is a string, or `{"value": "...", "plan_safe": true}` for one proposed
+runs get too. Secret values are sealed with the server's master key (ChaCha20-Poly1305) and
+never returned. Run triggers take `type`, `branch`, `commit_sha`, `message` and (admins only)
+`rollback`.
 
 ## Building
 

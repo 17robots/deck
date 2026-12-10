@@ -2,8 +2,9 @@
 
 Milestone 1 (this release) is the run service itself: stacks, runs and their state machine,
 GitHub and generic webhooks, manual and scheduled drift runs, approvals with policy gates,
-exact-plan applies, dial-out workers, roles, the web UI with token login, the audit chain and
-the CLI.
+exact-plan applies, dial-out workers in separate pools for proposed and applying runs, roles,
+the web UI with token login, the keyed audit chain and the CLI. SECURITY.md has the trust
+model.
 
 ## Milestone 2
 

@@ -1,5 +1,7 @@
-// A deck worker run by desk as a process workload. It dials out to the deck server, so it
-// needs no inbound port. Create its token first and store it in desk's secret store:
+// A deck worker run by desk as a process workload, for the apply pool (tracked, drift and
+// destroy runs, with the stacks' secrets). It dials out to the deck server, so it needs no
+// inbound port. Pull requests run on a separate proposed-pool worker
+// (deck-proposed-worker.desk.dcf). Create its token first and store it in desk's secret store:
 //
 //   deck token create --subject desk-workers --role worker --pool default
 //   desk secret set deck-worker-token "deck_..." --ns infra
