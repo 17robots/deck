@@ -56,6 +56,13 @@ server_routes: [_]http.Route<ServerState> = [
   http.post("/v1/stacks/:name", h_stack_update),
   http.post("/v1/stacks/:name/delete", h_stack_delete),
   http.post("/v1/stacks/:name/runs", h_run_trigger),
+  // A stack is a pipeline: the same resources under their 0.2.0 name.
+  http.get("/v1/pipelines", h_stacks_list),
+  http.post("/v1/pipelines", h_stack_create),
+  http.get("/v1/pipelines/:name", h_stack_get),
+  http.post("/v1/pipelines/:name", h_stack_update),
+  http.post("/v1/pipelines/:name/delete", h_stack_delete),
+  http.post("/v1/pipelines/:name/runs", h_run_trigger),
   http.get("/v1/runs", h_runs_list),
   http.get("/v1/runs/:id", h_run_get),
   http.get("/v1/runs/:id/logs", h_run_logs),
@@ -201,6 +208,8 @@ pub struct StackView {
   secrets: []str,
   /// The secrets proposed runs get too.
   plan_safe_secrets: []str,
+  /// Recipe pipelines: steps that always need approval.
+  protected_steps: []str,
 }
 
 pub fn stack_view(arena: *mem.Arena, s: *const StackRecord, vars: []const StackVar) StackView {
@@ -225,6 +234,7 @@ pub fn stack_view(arena: *mem.Arena, s: *const StackRecord, vars: []const StackV
     timeout_secs: s.timeout_secs, drifted: s.drifted, last_applied_sha: s.last_applied_sha,
     config_version: s.config_version, created_at: s.created_at, updated_at: s.updated_at,
     env: env.items, secrets: secrets.items, plan_safe_secrets: safe.items,
+    protected_steps: protected_list(arena, s.protected_steps),
   }
 }
 
@@ -257,6 +267,8 @@ pub struct RunView {
   updated_at: i64,
   started_at: i64,
   finished_at: i64,
+  /// Recipe pipelines: the recipe's arguments as a JSON array ("" for none).
+  args: str,
 }
 
 pub fn run_view(r: *const RunRecord) RunView {
@@ -265,7 +277,7 @@ pub fn run_view(r: *const RunRecord) RunView {
     author: r.author, rollback: r.rollback, pool: r.pool, branch: r.branch, commit_sha: r.commit_sha, pr_number: r.pr_number, message: r.message, has_changes: r.has_changes,
     plan_summary: r.plan_summary, policy_denies: r.policy_denies, policy_warns: r.policy_warns, error: r.error,
     worker: r.worker, cancel_requested: r.cancel_requested, created_at: r.created_at, updated_at: r.updated_at,
-    started_at: r.started_at, finished_at: r.finished_at,
+    started_at: r.started_at, finished_at: r.finished_at, args: r.args,
   }
 }
 
@@ -445,6 +457,7 @@ pub fn run_detail(arena: *mem.Arena, d: *Deck, id: str) RunDetail {
   fallback := StackRecord{ required_approvals: 1 }
   s := get_stack(arena, d.store, r.stack) catch fallback
   required := s.required_approvals
+  if r.gate_approvals > required { required = r.gate_approvals }
   empty_a := ArtifactRecord{}
   art := get_artifact(arena, d.store, r.id) catch empty_a
   apps := list_approvals(arena, d.store, r.id) catch []

@@ -322,6 +322,7 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   page_head(pg, s.name, &p, 0)
   html.print(&pg.w, "<h1>Stack {}</h1><dl>", s.name)
   html.print(&pg.w, "<dt>Repository</dt><dd>{}</dd><dt>Branch</dt><dd>{}</dd><dt>Path</dt><dd>{}</dd><dt>Target</dt><dd>{} {}</dd>", display_url(arena, s.repo_url), s.branch, s.path, s.target_kind, s.target)
+  if s.protected_steps.len > 0 { html.print(&pg.w, "<dt>Protected steps</dt><dd><code>{}</code> (always after approval)</dd>", s.protected_steps) }
   html.print(&pg.w, "<dt>Policy</dt><dd>")
   if s.policy.len == 0 && s.policy_file.len == 0 { html.print(&pg.w, "-") }
   if s.policy.len > 0 { html.print(&pg.w, "set in deck (<code>sha256:{}</code>)<br>", short_sha(sha256_hex(arena, s.policy))) }
@@ -431,6 +432,7 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
   html.print(&pg.w, "<h1>Run {}</h1><dl>", r.id)
   html.print(&pg.w, "<dt>Stack</dt><dd><a href=\"/ui/stacks/{}\">{}</a></dd><dt>Type</dt><dd>{}</dd><dt>State</dt><dd class=\"{}\">{}</dd>", r.stack, r.stack, r.run_type, state_class(arena, r.state), r.state)
   html.print(&pg.w, "<dt>Commit</dt><dd><code>{}</code> on {}</dd><dt>Trigger</dt><dd>{} by {}</dd>", r.commit_sha, r.branch, r.trigger, r.triggered_by)
+  if r.args.len > 0 { html.print(&pg.w, "<dt>Arguments</dt><dd><code>{}</code></dd>", r.args) }
   if r.author.len > 0 { html.print(&pg.w, "<dt>Author</dt><dd>{}</dd>", r.author) }
   if r.rollback { html.print(&pg.w, "<dt>Rollback</dt><dd class=\"drifted\">yes: an admin allowed this commit even though it does not descend from the last applied one</dd>") }
   if r.pool.len > 0 { html.print(&pg.w, "<dt>Worker pool</dt><dd>{}</dd>", r.pool) }

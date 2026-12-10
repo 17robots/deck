@@ -789,6 +789,7 @@ fn job_steps(job: *Job, ws: str) JobOutcome {
   if job.abort.len > 0 { return job_failed(job, "") }
   dir := join_path(a, src, spec.path)
   if !fs.exists(dir) { return job_failed(job, strings.format(a, "the stack path '{}' does not exist at {}", spec.path, job.commit_sha)) }
+  if bytes.equal(spec.target_kind, TargetRecipe) { return recipe_job(job, ws, src, dir, policies.items) }
   project := bytes.equal(spec.target_kind, TargetProject)
   if plan_phase {
     if bytes.equal(spec.run_type, TypeDestroy) { return destroy_check(job, dir, project) }

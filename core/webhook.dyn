@@ -216,6 +216,7 @@ pub fn generic_webhook(arena: *mem.Arena, d: *Deck, secret: str, stack: str, tim
     commit_sha: bc_str(&c, v, "commit_sha", ""),
     message: bc_str(&c, v, "message", ""),
   }
+  req.args = bc_args(&c, v)
   if c.error.len > 0 { return hook(arena, 400, c.error) }
   if bytes.equal(t, TypeDestroy) { return hook(arena, 400, "destroy runs are never triggered by webhook") }
   o := create_run(arena, d, &req)

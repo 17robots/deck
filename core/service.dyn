@@ -38,6 +38,11 @@ pub fn outcome_err(status: u16, msg: str) Outcome {
 
 pub const TargetStack: str = "stack"
 pub const TargetProject: str = "project"
+/// A recipe pipeline: `target` names a recipe of deck.dcf in the stack's path.
+pub const TargetRecipe: str = "recipe"
+/// The most arguments a run of a recipe takes, and the longest one.
+pub const MaxRunArgs: usize = 64
+pub const MaxRunArgBytes: usize = 4096
 
 pub const MaxVarValueBytes: usize = 32 * 1024
 pub const MaxVarsPerStack: usize = 200
@@ -67,8 +72,16 @@ pub fn validate_stack(arena: *mem.Arena, s: *const StackRecord) str {
   if !valid_repo_url(s.repo_url) { return "repo must be an https://, http://, ssh://, file://, git@host:path URL or an absolute path" }
   if !valid_branch(s.branch) { return strings.format(arena, "branch '{}' is not a valid branch name", clip(s.branch, 80)) }
   if !valid_rel_path(s.path) { return "path must be relative to the repository root, without '..'" }
-  if !bytes.equal(s.target_kind, TargetStack) && !bytes.equal(s.target_kind, TargetProject) { return "target kind must be stack or project" }
-  if s.target.len == 0 || !valid_rel_path(s.target) { return "stack_file / project_file must be a path relative to the stack path, without '..'" }
+  if bytes.equal(s.target_kind, TargetRecipe) {
+    if !valid_recipe_name(s.target) { return "recipe must be a recipe name: letters, digits, '_', '-' and '.'" }
+    if s.autodeploy { return "autodeploy is for dam stacks; a recipe pipeline's approve steps and protected steps decide what waits for approval" }
+  } else {
+    if !bytes.equal(s.target_kind, TargetStack) && !bytes.equal(s.target_kind, TargetProject) { return "target kind must be stack, project or recipe" }
+    if s.target.len == 0 || !valid_rel_path(s.target) { return "stack_file / project_file must be a path relative to the stack path, without '..'" }
+    if s.protected_steps.len > 0 { return "protected_steps is for recipe pipelines" }
+  }
+  why := protected_steps_error(arena, s.protected_steps)
+  if why.len > 0 { return why }
   if !valid_rel_path(s.policy_file) { return "policy_file must be a path relative to the repository root, without '..'" }
   if s.policy.len > MaxPolicyBytes { return strings.format(arena, "policy is longer than {} bytes", MaxPolicyBytes) }
   for b in s.policy {
@@ -81,6 +94,34 @@ pub fn validate_stack(arena: *mem.Arena, s: *const StackRecord) str {
   if !valid_name(s.proposed_pool) { return "proposed_pool must be a valid name" }
   if bytes.equal(s.proposed_pool, s.worker_pool) { return "proposed_pool must differ from worker_pool: pull request code must not run on the workers that apply" }
   if s.timeout_secs < 1 || s.timeout_secs > 86400 { return "timeout_secs must be between 1 and 86400" }
+  return ""
+}
+
+/// The protected step names in a stack's comma-separated list.
+pub fn protected_list(arena: *mem.Arena, csv: str) []str {
+  out := array.make_borrowing<str>(arena)
+  start: usize = 0
+  for i in 0..csv.len + 1 {
+    if i < csv.len && csv[i] != ',' { continue }
+    n := trim_ascii(csv[start..i])
+    start = i + 1
+    if n.len > 0 { array.push(&out, n) }
+  }
+  return out.items
+}
+
+fn protected_steps_error(arena: *mem.Arena, csv: str) str {
+  if csv.len > 4096 { return "protected_steps is too long" }
+  for n in protected_list(arena, csv) {
+    if bytes.equal(n, "*") { continue }
+    slash := find_byte(n, '/')
+    if slash < n.len {
+      if valid_recipe_name(n[..slash]) && valid_recipe_name(n[slash + 1..]) { continue }
+    } else if valid_recipe_name(n) {
+      continue
+    }
+    return strings.format(arena, "protected step '{}' must be '*', a recipe name or recipe/step", clip(n, 80))
+  }
   return ""
 }
 
@@ -149,8 +190,12 @@ pub fn apply_stack_json(c: *BodyCheck, s: *StackRecord, obj: *const json.Value) 
   s.path = bc_str(c, obj, "path", s.path)
   has_stack := bc_present(obj, "stack_file")
   has_project := bc_present(obj, "project_file")
-  if has_stack && has_project {
-    bc_fail(c, "project_file", "cannot be combined with stack_file")
+  has_recipe := bc_present(obj, "recipe")
+  if (has_stack && has_project) || (has_recipe && (has_stack || has_project)) {
+    bc_fail(c, "project_file", "stack_file, project_file and recipe exclude each other")
+  } else if has_recipe {
+    s.target_kind = TargetRecipe
+    s.target = bc_str(c, obj, "recipe", s.target)
   } else if has_stack {
     s.target_kind = TargetStack
     s.target = bc_str(c, obj, "stack_file", s.target)
@@ -169,6 +214,21 @@ pub fn apply_stack_json(c: *BodyCheck, s: *StackRecord, obj: *const json.Value) 
   s.allow_unmapped_authors = bc_bool(c, obj, "allow_unmapped_authors", s.allow_unmapped_authors)
   s.policy = bc_str(c, obj, "policy", s.policy)
   s.timeout_secs = bc_i64(c, obj, "timeout_secs", s.timeout_secs)
+  ps := json.object_get(obj, "protected_steps")
+  if json.kind(ps) == .Array {
+    names := array.make_borrowing<str>(c.arena)
+    for i in 0..json.count(ps) {
+      e := json.at(ps, i)
+      if json.kind(e) != .String {
+        bc_fail(c, "protected_steps", "must be a list of step names")
+        break
+      }
+      array.push(&names, e.text)
+    }
+    s.protected_steps = strings.join(c.arena, names.items, ",")
+  } else if json.kind(ps) != .Missing && json.kind(ps) != .Null {
+    bc_fail(c, "protected_steps", "must be a list of step names")
+  }
   vars := array.make_borrowing<StackVar>(c.arena)
   read_var_map(c, obj, "env", false, &vars)
   read_var_map(c, obj, "secrets", true, &vars)
@@ -320,6 +380,40 @@ pub struct RunRequest {
   commit_sha: str,
   pr_number: i64,
   message: str,
+  /// Recipe pipelines: the recipe's arguments, passed to it as argv (never pasted into shell
+  /// code unless the recipe opts in).
+  args: []str,
+}
+
+/// Reads an optional "args" list of strings from a run trigger body.
+pub fn bc_args(c: *BodyCheck, obj: *const json.Value) []str {
+  out := array.make_borrowing<str>(c.arena)
+  v := json.object_get(obj, "args")
+  k := json.kind(v)
+  if k == .Missing || k == .Null { return out.items }
+  if k != .Array {
+    bc_fail(c, "args", "must be a list of strings")
+    return out.items
+  }
+  if json.count(v) > MaxRunArgs {
+    bc_fail(c, "args", strings.format(c.arena, "takes at most {} arguments", MaxRunArgs))
+    return out.items
+  }
+  for i in 0..json.count(v) {
+    e := json.at(v, i)
+    if json.kind(e) != .String || e.text.len > MaxRunArgBytes {
+      bc_fail(c, "args", strings.format(c.arena, "must be strings of at most {} bytes", MaxRunArgBytes))
+      return out.items
+    }
+    for b in e.text {
+      if b == 0 {
+        bc_fail(c, "args", "must not hold NUL bytes")
+        return out.items
+      }
+    }
+    array.push(&out, e.text)
+  }
+  return out.items
 }
 
 /// Queues a run. The caller has checked the requester may trigger runs of the stack.
@@ -339,6 +433,11 @@ pub fn create_run(arena: *mem.Arena, d: *Deck, req: *const RunRequest) Outcome {
     if sha.len > 0 && !bytes.equal(sha, s.last_applied_sha) { return outcome_err(400, "a drift run checks the last applied commit; it takes no other commit_sha") }
     sha = s.last_applied_sha
   }
+  recipe := bytes.equal(s.target_kind, TargetRecipe)
+  if recipe && bytes.equal(req.run_type, TypeDestroy) { return outcome_err(400, "a recipe pipeline has no destroy runs; write a recipe that tears down, and run it") }
+  if !recipe && req.args.len > 0 { return outcome_err(400, "args are for recipe pipelines") }
+  args_json: str = ""
+  if req.args.len > 0 { args_json = json.marshal<[]str>(arena, req.args) catch "" }
   if req.rollback {
     if !bytes.equal(req.run_type, TypeTracked) { return outcome_err(400, "only tracked runs can be rollbacks") }
     if sha.len == 0 { return outcome_err(400, "a rollback names the commit_sha to go back to") }
@@ -358,9 +457,10 @@ pub fn create_run(arena: *mem.Arena, d: *Deck, req: *const RunRequest) Outcome {
     message: clip(req.message, 500),
     config_version: s.config_version,
     created_at: now_unix_secs(),
+    args: args_json,
   }
   insert_run(d.store, &r) catch { return outcome_err(500, "cannot queue the run") }
-  detail := strings.format(arena, "run={} type={} trigger={} branch={} sha={} pr={} rollback={}", r.id, r.run_type, r.trigger, r.branch, r.commit_sha, r.pr_number, r.rollback)
+  detail := strings.format(arena, "run={} type={} trigger={} branch={} sha={} pr={} rollback={} args={}", r.id, r.run_type, r.trigger, r.branch, r.commit_sha, r.pr_number, r.rollback, clip(r.args, 300))
   record_audit(d.store, r.triggered_by, "run_trigger", s.name, "ok", detail) catch {}
   if r.rollback {
     record_audit(d.store, r.triggered_by, "run_rollback", s.name, "ok", strings.format(arena, "run={} sha={} last_applied={}", r.id, r.commit_sha, s.last_applied_sha)) catch {}
@@ -382,6 +482,7 @@ pub fn trigger_run(arena: *mem.Arena, d: *Deck, p: *const Principal, stack: str,
     commit_sha: bc_str(&c, obj, "commit_sha", ""),
     message: bc_str(&c, obj, "message", ""),
   }
+  req.args = bc_args(&c, obj)
   if c.error.len > 0 { return outcome_err(400, c.error) }
   if req.rollback && !is_admin(p) { return outcome_err(403, "only an admin can ask for a rollback run") }
   return create_run(arena, d, &req)
@@ -487,6 +588,13 @@ pub struct JobSpec {
   /// The reviewed plan (apply phase), base64, and its SHA-256.
   plan_b64: str,
   plan_sha256: str,
+  /// Recipe pipelines: the recipe's arguments.
+  args: []str,
+  /// The last applied commit (every run type): the recipe there is one the run's gate follows.
+  applied_sha: str,
+  /// Recipe pipelines: steps that always need approval, and the stack's approval count.
+  protected_steps: []str,
+  required_approvals: i64,
 }
 
 pub fn job_spec(arena: *mem.Arena, d: *Deck, run_id: str, lease: str) JobSpec!io.IoErr {
@@ -542,6 +650,12 @@ pub fn job_spec(arena: *mem.Arena, d: *Deck, run_id: str, lease: str) JobSpec!io
     heartbeat_secs: hb,
     env: env.items,
     secrets: secrets.items,
+    applied_sha: s.last_applied_sha,
+    protected_steps: protected_list(arena, s.protected_steps),
+    required_approvals: s.required_approvals,
+  }
+  if r.args.len > 0 {
+    spec.args = json.unmarshal<[]str>(arena, r.args) catch { fail .InvalidInput }
   }
   if bytes.equal(r.state, StateApplying) {
     spec.phase = "apply"
@@ -700,6 +814,7 @@ fn plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, inp: *const
     if !head_seen { return outcome_err(400, "the range report does not include the planned commit") }
     set_run_range(d.store, r.id, clean.items, inp.commits_truncated) catch { return outcome_err(500, "cannot store the commit range") }
   }
+  if bytes.equal(s.target_kind, TargetRecipe) { return recipe_plan_complete(arena, d, &r, &s, inp) }
   needs_plan := bytes.equal(r.run_type, TypeTracked) || bytes.equal(r.run_type, TypeProposed) || bytes.equal(r.run_type, TypeDrift)
   has_changes := bytes.equal(r.run_type, TypeDestroy)
   summary: str = "destroy every resource of the stack"
@@ -763,6 +878,79 @@ fn plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, inp: *const
   return outcome_ok(r.id)
 }
 
+/// The first phase of a recipe run is done: the steps before its gate ran. The artifact is
+/// stored and bound (its SHA-256); a tracked run with steps after the gate waits for approval,
+/// one without finishes (everything ran), proposed and drift runs finish.
+/// Whether a manifest's arguments are the run's (stored as a JSON array, or empty for none).
+fn manifest_args_match(arena: *mem.Arena, stored: str, got: []const str) bool {
+  if stored.len == 0 { return got.len == 0 }
+  want := json.unmarshal<[]str>(arena, stored) catch { return false }
+  if want.len != got.len { return false }
+  for i in 0..want.len {
+    if !bytes.equal(want[i], got[i]) { return false }
+  }
+  return true
+}
+
+fn recipe_plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, s: *const StackRecord, inp: *const CompleteIn) Outcome {
+  r := run.*
+  data := base64.decode(arena, inp.plan_b64) catch { return outcome_err(400, "plan_b64 is not base64") }
+  if data.len == 0 { return outcome_err(400, "the run's artifact is missing") }
+  if data.len > MaxArtifactBytes { return outcome_err(413, "the run's artifact is too large") }
+  sha := sha256_hex(arena, data)
+  if !bytes.equal(sha, inp.plan_sha256) { return outcome_err(400, "plan_sha256 does not match the artifact") }
+  br := read_artifact_bundle(arena, data)
+  if !br.ok { return outcome_err(400, strings.format(arena, "the run's artifact: {}", br.error)) }
+  m := &br.bundle.manifest
+  if !bytes.equal(m.recipe, s.target) { return outcome_err(400, "the artifact is for another recipe") }
+  if !manifest_args_match(arena, r.args, m.args) { return outcome_err(400, "the artifact was made with other arguments than the run's") }
+  // The worker places the gate; the server still holds it to the admin's protected steps.
+  protected := protected_list(arena, s.protected_steps)
+  for i in 0..m.steps.len {
+    if #cast(i64, i) >= m.gate { break }
+    if m.steps[i].ran && protected_match(protected, m.steps[i].key) {
+      return outcome_err(400, strings.format(arena, "the artifact ran protected step {} before approval", clip(m.steps[i].key, 130)))
+    }
+  }
+  put_artifact(d.store, r.id, sha, data) catch { return outcome_err(500, "cannot store the artifact") }
+  waiting := m.gate < m.total
+  has_changes := m.changes
+  if bytes.equal(r.run_type, TypeTracked) { has_changes = waiting }
+  summary := manifest_summary(arena, &br.bundle)
+  f := PlanFields{ has_changes: has_changes, plan_summary: clip(summary, 2000) }
+  set_run_plan(d.store, r.id, &f) catch { return outcome_err(500, "cannot store the plan result") }
+  approvals := m.approvals
+  if approvals < s.required_approvals { approvals = s.required_approvals }
+  if waiting { set_run_gate(d.store, r.id, approvals) catch { return outcome_err(500, "cannot store the gate") } }
+  if bytes.equal(r.state, StatePreparing) {
+    if !(transition_run(d.store, &r, StatePlanning, "") catch false) { return outcome_err(409, "run changed state") }
+    r.state = StatePlanning
+  }
+  next := StateFinished
+  if bytes.equal(r.run_type, TypeTracked) && waiting { next = StateUnconfirmed }
+  if !(transition_run(d.store, &r, next, "") catch false) { return outcome_err(409, "run changed state") }
+  if bytes.equal(r.run_type, TypeTracked) {
+    record_audit(d.store, "deck", "run_gate", r.stack, "ok", strings.format(arena, "run={} gate={}/{} approvals={} reason={} artifact_sha256={}", r.id, m.gate, m.total, approvals, clip(m.reason, 200), sha)) catch {}
+    if !waiting {
+      set_stack_applied(d.store, r.stack, r.commit_sha) catch {}
+      record_audit(d.store, strings.format(arena, "worker:{}", r.worker), "run_apply", r.stack, "ok", strings.format(arena, "run={} sha={} (no gate)", r.id, r.commit_sha)) catch {}
+    }
+  }
+  if bytes.equal(r.run_type, TypeDrift) {
+    set_stack_drift(d.store, r.stack, has_changes) catch {}
+    if has_changes {
+      record_audit(d.store, "deck:drift", "stack_drifted", r.stack, "drifted", strings.format(arena, "run={} {}", r.id, clip(summary, 300))) catch {}
+      if s.drift_remediate {
+        pin := r.commit_sha
+        if valid_commit_sha(inp.branch_head) { pin = inp.branch_head }
+        req := RunRequest{ stack: s.name, run_type: TypeTracked, trigger: "drift_remediation", actor: "deck:drift", author: "deck:drift", branch: s.branch, commit_sha: pin, message: strings.format(arena, "remediate drift found by {}", r.id) }
+        _ = create_run(arena, d, &req)
+      }
+    }
+  }
+  return outcome_ok(r.id)
+}
+
 // --- Decisions ---
 
 /// approve, reject, discard or cancel a run as principal `p`.
@@ -792,13 +980,15 @@ pub fn decide_run(arena: *mem.Arena, d: *Deck, p: *const Principal, run_id: str,
       return outcome_ok(r.id)
     }
     count := count_approvals(d.store, r.id) catch 0
-    record_audit(d.store, actor, "run_approve", r.stack, "ok", strings.format(arena, "run={} approvals={}/{} note={}", r.id, count, s.required_approvals, n)) catch {}
-    if approvals_met(count, s.required_approvals) {
+    need := s.required_approvals
+    if r.gate_approvals > need { need = r.gate_approvals }
+    record_audit(d.store, actor, "run_approve", r.stack, "ok", strings.format(arena, "run={} approvals={}/{} note={}", r.id, count, need, n)) catch {}
+    if approvals_met(count, need) {
       _ = transition_run(d.store, &r, StateConfirmed, "") catch false
       return outcome_ok(r.id)
     }
     o := outcome_ok(r.id)
-    o.note = strings.format(arena, "{} of {} approvals", count, s.required_approvals)
+    o.note = strings.format(arena, "{} of {} approvals", count, need)
     return o
   }
   if bytes.equal(action, "discard") {

@@ -1,0 +1,351 @@
+// The worker's side of a recipe pipeline: the recipe read from deck.dcf at the run's commit,
+// its gate placed by `merge_gate` against the recipe at the last applied commit and at the
+// head of the tracked branch (never earlier than the run's own recipe asks, never later than
+// theirs), the steps before the gate run in the first phase and their artifacts bundled, and
+// after approval the steps after it, with exactly the artifacts that were reviewed.
+
+use "core/bytes"
+use "heap/container/array"
+use base64 "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/process"
+
+fn env_kvs(arena: *mem.Arena, env: []const []const u8) []KV {
+  out := array.make_borrowing<KV>(arena)
+  for e in env {
+    eq := find_byte(e, '=')
+    if eq == 0 || eq >= e.len { continue }
+    array.push(&out, KV{ name: e[..eq], value: e[eq + 1..] })
+  }
+  return out.items
+}
+
+fn worker_var_shell(arena: *mem.Arena, user: rawptr, argv: []const str, dir: str) ShellOut {
+  job := #cast(*Job, user)
+  args := array.make_borrowing<[]const u8>(arena)
+  array.push(&args, job_program(job, argv[0]))
+  for x in argv[1..] { array.push(&args, x) }
+  r := run_step(job, args.items, dir, job.env, .Capture, "")
+  if !exited_ok(&r) { return ShellOut{ error: exit_text(arena, r.exit) } }
+  return ShellOut{ ok: true, output: r.stdout }
+}
+
+/// A program resolved against the job's PATH.
+fn job_program(job: *Job, name: str) str {
+  if find_byte(name, '/') < name.len { return name }
+  p := env_lookup(env_kvs(job.arena, job.env), "PATH")
+  search := "/usr/local/bin:/usr/bin:/bin"
+  if p.ok { search = p.value }
+  found := process.find_executable_in(job.arena, name, search) catch { return name }
+  return found
+}
+
+fn no_overrides() []KV {
+  empty: []KV
+  return empty
+}
+
+/// A recipe as it is at `rev` (a commit or ref), as a gate source. No recipe file there: none
+/// (`found` false). One that cannot be read or does not resolve: a source that gates every
+/// step, so a broken trusted recipe fails closed.
+struct TrustedRecipe {
+  found: bool,
+  source: GateSource,
+}
+
+fn trusted_recipe(job: *Job, ws: str, src: str, rev: str, label: str, dir: str, env: []KV) TrustedRecipe {
+  a := job.arena
+  spec := job.spec
+  rel := RecipeFileName
+  if spec.path.len > 0 && !bytes.equal(spec.path, ".") { rel = strings.format(a, "{}/{}", spec.path, RecipeFileName) }
+  probe: [3][]const u8 = ["cat-file", "-e", strings.format(a, "{}:{}", rev, rel)]
+  pr := git_ok(job, src, ws, probe[..], .Capture)
+  if !exited_ok(&pr) { return TrustedRecipe{} }
+  closed := TrustedRecipe{ found: true, source: GateSource{ label: label, gate: 0, approvals: 1 } }
+  show: [2][]const u8 = ["show", strings.format(a, "{}:{}", rev, rel)]
+  r := git_ok(job, src, ws, show[..], .Capture)
+  if !exited_ok(&r) { return closed }
+  l := parse_recipe_file(a, r.stdout, dir)
+  if !l.ok {
+    log_line(job, strings.format(a, "deck: the recipe file at the {} does not parse; gating every step: {}", label, clip(l.error, 300)))
+    return closed
+  }
+  f := mem.push<RecipeFile>(a)
+  f.* = l.file
+  ctx := make_recipe_ctx(a, f, env, no_overrides(), dir, nil)
+  p := flatten(&ctx, spec.target, spec.args)
+  if !p.ok {
+    log_line(job, strings.format(a, "deck: recipe {} at the {} does not resolve; gating every step: {}", spec.target, label, clip(p.error, 300)))
+    return closed
+  }
+  return TrustedRecipe{ found: true, source: gate_source(a, label, &p) }
+}
+
+fn rev_of(job: *Job, ws: str, src: str, ref: str) str {
+  argv: [2][]const u8 = ["rev-parse", ref]
+  r := git_ok(job, src, ws, argv[..], .Capture)
+  if !exited_ok(&r) { return "" }
+  return strings.clone(job.arena, trim_ascii(r.stdout))
+}
+
+/// Saved dam plans of this run: by target.
+struct RunPlan {
+  target: str,
+  /// Relative to the recipe's directory.
+  rel: str,
+  changed: bool,
+}
+
+struct StepRun {
+  ok: bool,
+  changes: bool,
+  error: str,
+}
+
+fn find_run_plan(plans: *array.Array<RunPlan>, target: str) *RunPlan {
+  for *p in plans.items {
+    if bytes.equal(p.target, target) { return p }
+  }
+  return nil
+}
+
+/// Whether `dir` is `root` or a directory under it, with no '..' segment.
+fn inside(dir: str, root: str) bool {
+  if !bytes.starts_with(dir, root) { return false }
+  if dir.len > root.len && dir[root.len] != '/' { return false }
+  return !bytes.contains(dir, "/../") && !bytes.ends_with(dir, "/..")
+}
+
+fn run_recipe_step(job: *Job, ctx: *RecipeCtx, st: *const FlatStep, src: str, plans: *array.Array<RunPlan>, policies: []const []const u8, state: str) StepRun {
+  a := job.arena
+  rs := resolve_step(ctx, st)
+  if !rs.ok { return StepRun{ error: strings.format(a, "{}: {}", st.key, rs.error) } }
+  if !inside(rs.dir, src) { return StepRun{ error: strings.format(a, "{}: its directory is outside the checkout", st.key) } }
+  log_line(job, strings.format(a, "deck: step {}", st.key))
+  argv := array.make_borrowing<[]const u8>(a)
+  changes_code := rs.changes_exit_code
+  case rs.kind {
+    .Approve => {
+      log_line(job, strings.format(a, "deck: {}: \"{}\" approved on the server", st.key, rs.approve))
+      return StepRun{ ok: true }
+    }
+    .Cmd => {
+      array.push(&argv, job_program(job, rs.argv[0]))
+      for x in rs.argv[1..] { array.push(&argv, x) }
+    }
+    .Sh => {
+      array.push(&argv, job_program(job, rs.argv[0]))
+      for x in rs.argv[1..] { array.push(&argv, x) }
+    }
+    .Dam => {
+      d := &rs.dam
+      target := d.stack
+      if target.len == 0 { target = d.project }
+      rel := dam_plan_path(a, d)
+      abs := join_dir(a, ctx.file.dir, rel)
+      saved: str = ""
+      existing := find_run_plan(plans, target)
+      if bytes.equal(d.action, "apply") && existing != nil {
+        if !existing.changed {
+          log_line(job, strings.format(a, "deck: {}: the reviewed plan has no changes; nothing to apply", st.key))
+          return StepRun{ ok: true }
+        }
+        saved = join_dir(a, ctx.file.dir, existing.rel)
+        log_line(job, strings.format(a, "deck: {}: applying the reviewed plan {}", st.key, existing.rel))
+      }
+      if bytes.equal(d.action, "plan") {
+        fs.make_directory_all(join_dir(a, ctx.file.dir, ".deck/plans")) catch {}
+        if existing == nil {
+          array.push(plans, RunPlan{ target: target, rel: rel })
+        } else {
+          existing.changed = false
+        }
+      }
+      all_pol := array.make_borrowing<str>(a)
+      for p in d.policy { array.push(&all_pol, p) }
+      for p in policies { array.push(&all_pol, p) }
+      for x in dam_argv(a, job.w.cfg.dam, d, abs, saved, all_pol.items) { array.push(&argv, x) }
+      if bytes.equal(d.action, "plan") || bytes.equal(d.action, "drift") { changes_code = 2 }
+    }
+  }
+  env := array.make_borrowing<[]const u8>(a)
+  for e in job.env { array.push(&env, e) }
+  for *kv in rs.env {
+    if !valid_env_name(kv.name) || reserved_env_name(kv.name) { continue }
+    array.push(&env, strings.format(a, "{}={}", kv.name, kv.value))
+  }
+  array.push(&env, strings.format(a, "DECK_RECIPE={}", st.recipe.name))
+  array.push(&env, strings.format(a, "DECK_STEP={}", st.step.name))
+  r := run_step(job, argv.items, rs.dir, env.items, .Log, state)
+  if job.abort.len > 0 { return StepRun{ error: job.abort } }
+  if !r.started { return StepRun{ error: strings.format(a, "{}: cannot start {}", st.key, argv.items[0]) } }
+  if r.exit.signal == 0 && r.exit.code == 0 { return StepRun{ ok: true } }
+  if r.exit.signal == 0 && changes_code != 0 && r.exit.code == changes_code {
+    log_line(job, strings.format(a, "deck: {}: changes found", st.key))
+    if rs.kind == .Dam && bytes.equal(rs.dam.action, "plan") {
+      p := find_run_plan(plans, dam_target_of(&rs.dam))
+      if p != nil { p.changed = true }
+    }
+    return StepRun{ ok: true, changes: true }
+  }
+  return StepRun{ error: strings.format(a, "step {} failed ({})", st.key, exit_text(a, r.exit)) }
+}
+
+fn dam_target_of(d: *const DamDef) str {
+  if d.stack.len > 0 { return d.stack }
+  return d.project
+}
+
+/// Adds file `rel` (or every file under it, for a directory) to the bundle.
+fn add_artifact(arena: *mem.Arena, dir: str, rel: str, files: *array.Array<ArtifactFile>, total: *usize) str {
+  if !safe_artifact_path(rel) { return strings.format(arena, "artifact '{}' is not a relative path inside the recipe's directory", rel) }
+  abs := join_dir(arena, dir, rel)
+  if !fs.exists(abs) { return strings.format(arena, "artifact '{}' was not written", rel) }
+  entries := fs.list(arena, abs) catch {
+    data := fs.read_all(arena, abs, MaxArtifactBytes) catch { return strings.format(arena, "cannot read artifact '{}' (at most 8 MiB)", rel) }
+    total.* = total.* + data.len
+    if total.* > MaxArtifactBytes { return "the run's artifacts are larger than 8 MiB" }
+    array.push(files, ArtifactFile{ path: rel, data_b64: base64.encode(arena, data) })
+    return ""
+  }
+  for *e in entries {
+    if bytes.equal(e.name, ".") || bytes.equal(e.name, "..") { continue }
+    why := add_artifact(arena, dir, strings.format(arena, "{}/{}", rel, e.name), files, total)
+    if why.len > 0 { return why }
+  }
+  return ""
+}
+
+/// Runs a recipe pipeline's job. `dir` is the recipe's directory in the checkout `src`.
+fn recipe_job(job: *Job, ws: str, src: str, dir: str, policies: []const []const u8) JobOutcome {
+  a := job.arena
+  spec := job.spec
+  path := join_dir(a, dir, RecipeFileName)
+  data := fs.read_all(a, path, 4 * mem.MiB) catch { return job_failed(job, strings.format(a, "no {} in '{}' at {}", RecipeFileName, spec.path, job.commit_sha)) }
+  l := parse_recipe_file(a, data, dir)
+  if !l.ok { return job_failed(job, strings.format(a, "{}: {}", RecipeFileName, clip(l.error, 1000))) }
+  f := mem.push<RecipeFile>(a)
+  f.* = l.file
+  env := env_kvs(a, job.env)
+  shell := VarShell{ run: worker_var_shell, user: #cast(rawptr, job) }
+  ctx := make_recipe_ctx(a, f, env, no_overrides(), dir, &shell)
+  plan := flatten(&ctx, spec.target, spec.args)
+  if !plan.ok { return job_failed(job, plan.error) }
+  if !bytes.equal(spec.phase, "plan") { return recipe_apply(job, src, &ctx, &plan, policies) }
+  commit_src := gate_source(a, "run's commit", &plan)
+  trusted := array.make_borrowing<GateSource>(a)
+  if spec.applied_sha.len > 0 && !bytes.equal(spec.applied_sha, job.commit_sha) {
+    t := trusted_recipe(job, ws, src, spec.applied_sha, "last applied commit", dir, env)
+    if t.found { array.push(&trusted, t.source) }
+  }
+  head_ref := RunBranchRef
+  if !bytes.equal(spec.branch, spec.stack_branch) { head_ref = StackBranchRef }
+  head := rev_of(job, ws, src, head_ref)
+  if head.len > 0 && !bytes.equal(head, job.commit_sha) && !bytes.equal(head, spec.applied_sha) {
+    t := trusted_recipe(job, ws, src, head, strings.format(a, "head of {}", spec.stack_branch), dir, env)
+    if t.found { array.push(&trusted, t.source) }
+  }
+  dec := merge_gate(a, &commit_src, trusted.items, spec.protected_steps, spec.required_approvals)
+  total := plan.steps.len
+  if dec.gate < total {
+    log_line(job, strings.format(a, "deck: gate before step {} ({} approval(s)): {}", plan.steps[dec.gate].key, dec.approvals, dec.reason))
+  } else {
+    log_line(job, strings.format(a, "deck: no gate: all {} step(s) run now", total))
+  }
+  heartbeat(job, StatePlanning, true)
+  plans := array.make_borrowing<RunPlan>(a)
+  steps := array.make_borrowing<ManifestStep>(a)
+  for i in 0..total {
+    st := &plan.steps[i]
+    array.push(&steps, ManifestStep{ key: st.key, kind: step_kind_name(st.step.kind), canon_sha256: sha256_hex(a, st.canon) })
+  }
+  changed := false
+  files := array.make_borrowing<ArtifactFile>(a)
+  size: usize = 0
+  for i in 0..dec.gate {
+    st := &plan.steps[i]
+    sr := run_recipe_step(job, &ctx, st, src, &plans, policies, StatePlanning)
+    if !sr.ok { return job_failed(job, sr.error) }
+    steps.items[i].ran = true
+    steps.items[i].changes = sr.changes
+    if sr.changes { changed = true }
+    rs := resolve_step(&ctx, st)
+    for p in rs.artifacts {
+      why := add_artifact(a, dir, p, &files, &size)
+      if why.len > 0 { return job_failed(job, strings.format(a, "{}: {}", st.key, why)) }
+    }
+    if rs.kind == .Dam && bytes.equal(rs.dam.action, "plan") {
+      rel := dam_plan_path(a, &rs.dam)
+      if fs.exists(join_dir(a, dir, rel)) {
+        why := add_artifact(a, dir, rel, &files, &size)
+        if why.len > 0 { return job_failed(job, strings.format(a, "{}: {}", st.key, why)) }
+      }
+    }
+  }
+  b := ArtifactBundle{
+    format: ArtifactFormat,
+    manifest: RunManifest{ recipe: spec.target, args: spec.args, gate: #cast(i64, dec.gate), total: #cast(i64, total), approvals: dec.approvals, reason: dec.reason, changes: changed, steps: steps.items },
+    files: files.items,
+  }
+  out := json.marshal<ArtifactBundle>(a, b) catch { return job_failed(job, "cannot encode the run's artifact") }
+  if out.len > MaxArtifactBytes { return job_failed(job, "the run's artifacts are larger than 8 MiB") }
+  return JobOutcome{ outcome: "ok", plan: out }
+}
+
+fn same_args(a: []const str, b: []const str) bool {
+  if a.len != b.len { return false }
+  for i in 0..a.len {
+    if !bytes.equal(a[i], b[i]) { return false }
+  }
+  return true
+}
+
+/// The steps after the gate, once approved: only if the recipe at the run's commit still
+/// resolves to exactly the steps that were reviewed, with the reviewed artifacts in place.
+fn recipe_apply(job: *Job, src: str, ctx: *RecipeCtx, plan: *const FlatPlan, policies: []const []const u8) JobOutcome {
+  a := job.arena
+  spec := job.spec
+  data := base64.decode(a, spec.plan_b64) catch { return job_failed(job, "the reviewed artifact is not base64") }
+  if data.len == 0 || !bytes.equal(sha256_hex(a, data), spec.plan_sha256) { return job_failed(job, "the reviewed artifact does not match its SHA-256") }
+  br := read_artifact_bundle(a, data)
+  if !br.ok { return job_failed(job, br.error) }
+  m := &br.bundle.manifest
+  if !bytes.equal(m.recipe, spec.target) || !same_args(m.args, spec.args) || m.total != #cast(i64, plan.steps.len) {
+    return job_failed(job, "the reviewed artifact is for another recipe or other arguments")
+  }
+  for i in 0..plan.steps.len {
+    if !bytes.equal(m.steps[i].canon_sha256, sha256_hex(a, plan.steps[i].canon)) {
+      return job_failed(job, strings.format(a, "step {} no longer matches what was approved", plan.steps[i].key))
+    }
+  }
+  log_line(job, strings.format(a, "deck: running the steps after the gate with the reviewed artifact sha256:{}", spec.plan_sha256))
+  for *fl in br.bundle.files {
+    content := base64.decode(a, fl.data_b64) catch { return job_failed(job, "the reviewed artifact is damaged") }
+    target := join_dir(a, ctx.file.dir, fl.path)
+    slash := last_slash(target)
+    if slash < target.len { fs.make_directory_all(target[..slash]) catch {} }
+    fs.write_all(target, content) catch { return job_failed(job, strings.format(a, "cannot restore artifact {}", fl.path)) }
+  }
+  plans := array.make_borrowing<RunPlan>(a)
+  for i in 0..#cast(usize, m.gate) {
+    st := &plan.steps[i]
+    if st.step.kind != .Dam || !bytes.equal(st.step.dam.action, "plan") { continue }
+    rs := resolve_step(ctx, st)
+    if !rs.ok { return job_failed(job, rs.error) }
+    target := dam_target_of(&rs.dam)
+    p := find_run_plan(&plans, target)
+    if p == nil {
+      array.push(&plans, RunPlan{ target: target, rel: dam_plan_path(a, &rs.dam), changed: m.steps[i].changes })
+    } else {
+      p.changed = m.steps[i].changes
+    }
+  }
+  for i in #cast(usize, m.gate)..plan.steps.len {
+    sr := run_recipe_step(job, ctx, &plan.steps[i], src, &plans, policies, "")
+    if !sr.ok { return job_failed(job, sr.error) }
+  }
+  return JobOutcome{ outcome: "ok" }
+}
