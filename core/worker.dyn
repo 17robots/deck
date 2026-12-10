@@ -386,7 +386,7 @@ fn fields2(line: []const u8) Two {
     v: isize = 0
     digits: usize = 0
     for i < line.len && line[i] >= '0' && line[i] <= '9' {
-      v = v * 10 + #cast(isize, line[i] - '0')
+      v = v * 10 + (line[i] - '0')
       i += 1
       digits += 1
     }

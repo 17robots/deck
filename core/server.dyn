@@ -832,7 +832,8 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
     console.eprintln("deck: --addr '{}' must be HOST:PORT with an IP address or localhost", cfg.addr)
     fail .InvalidInput
   }
-  st := ServerState{
+  st := mem.push<ServerState>(arena)
+  st.* = ServerState{
     deck: deck,
     github_secret: cfg.github_secret,
     webhook_secret: cfg.webhook_secret,
@@ -867,7 +868,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
   }
   defer tasks.stop(pool) catch {}
 
-  router := http.router(server_routes[..], &st)
+  router := http.router(server_routes[..], st)
   router.fallback = h_fallback
   if router.failed { fail router.failure }
 
@@ -904,7 +905,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
   port := evented.local_port(workers[..])
 
   ticker := mem.push<Ticker>(arena)
-  ticker.* = Ticker{ st: &st, lock: sync.mutex() }
+  ticker.* = Ticker{ st: st, lock: sync.mutex() }
   tt := posix.spawn<Ticker>(arena, ticker_loop, ticker, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch {
     evented.stop(workers[..])
     evented.join(workers[..]) catch {}

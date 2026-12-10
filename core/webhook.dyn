@@ -67,7 +67,7 @@ fn first_line(s: str) str {
 }
 
 pub fn github_webhook(arena: *mem.Arena, d: *Deck, secret: str, event: str, delivery: str, signature: str, payload: []const u8) HookResult {
-  if secret.len == 0 { return hook(arena, 404, "GitHub webhooks are off: start the server with --github-webhook-secret") }
+  if secret.len == 0 { return hook(arena, 404, "GitHub webhooks are off: start the server with --github-secret-file (or DECK_GITHUB_WEBHOOK_SECRET)") }
   if !verify_hmac_signature(arena, secret, payload, signature) {
     record_audit(d.store, "github", "webhook_rejected", "", "denied", "bad or missing X-Hub-Signature-256") catch {}
     return hook(arena, 401, "bad or missing X-Hub-Signature-256")
@@ -142,7 +142,7 @@ fn github_pull_request(arena: *mem.Arena, d: *Deck, v: *const json.Value, repo: 
 }
 
 pub fn generic_webhook(arena: *mem.Arena, d: *Deck, secret: str, stack: str, timestamp: str, signature: str, payload: []const u8, now: i64) HookResult {
-  if secret.len == 0 { return hook(arena, 404, "generic webhooks are off: start the server with --webhook-secret") }
+  if secret.len == 0 { return hook(arena, 404, "generic webhooks are off: start the server with --webhook-secret-file (or DECK_WEBHOOK_SECRET)") }
   ts := parse.value<i64>(trim_ascii(timestamp)) catch { return hook(arena, 401, "missing or bad X-Deck-Timestamp") }
   if ts < now - GenericMaxSkewSecs || ts > now + GenericMaxSkewSecs { return hook(arena, 401, "X-Deck-Timestamp is more than five minutes off") }
   signed := strings.format(arena, "{}.{}", ts, payload)

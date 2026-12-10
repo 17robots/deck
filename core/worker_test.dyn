@@ -1,0 +1,93 @@
+// Worker helpers (log redaction, process listing, plan bundles) and the API's views.
+
+use "core/bytes"
+use base64 "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/testing"
+
+fn test_redact_replaces_every_secret_value() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  secrets: [3]str = ["hunter22", "ab", "tok-123"]
+  out := redact(arena, secrets[..], "user=hunter22 token=tok-123 again hunter22 short=ab\n")
+  testing.expect(bytes.equal(out, "user=[redacted] token=[redacted] again [redacted] short=ab\n"), out)
+  same := redact(arena, secrets[..], "nothing to hide")
+  testing.expect(bytes.equal(same, "nothing to hide"), same)
+}
+
+fn test_take_log_keeps_partial_lines_back() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  secrets: [1]str = ["s3cr3t"]
+  job := Job{ arena: arena, pending: strings.make_builder(arena, 64), secrets: secrets[..] }
+  strings.push(&job.pending, "line one s3cr3t\nhalf a li")
+  first := take_log(&job, false)
+  testing.expect(bytes.equal(first, "line one [redacted]\n"), first)
+  // A secret split across two reads is redacted once its line is complete.
+  strings.push(&job.pending, "ne s3c")
+  testing.expect(take_log(&job, false).len == 0, "a partial line was sent")
+  strings.push(&job.pending, "r3t end")
+  rest := take_log(&job, true)
+  testing.expect(bytes.equal(rest, "half a line [redacted] end"), rest)
+}
+
+fn test_ps_lines_parse() {
+  a := fields2("  123   45")
+  testing.expect(a.ok && a.a == 123 && a.b == 45, "pid and ppid")
+  testing.expect(!fields2("").ok, "empty line")
+  testing.expect(!fields2("  77").ok, "one field")
+  testing.expect(!fields2("PID PPID").ok, "header")
+}
+
+fn test_plan_bundles_round_trip() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tmp := testing.temporary_directory(arena, "deck-bundle") catch {
+    testing.expect(false, "temp dir")
+    return
+  }
+  defer testing.remove_temporary_in(arena, &tmp) catch {}
+  dir := tmp.path
+  src := strings.format(arena, "{}/src", dir)
+  fs.make_directory(src) catch { testing.expect(false, "mkdir") }
+  fs.write_all(strings.format(arena, "{}/net.plan.json", src), "{\"summary\":{\"creates\":2}}") catch {}
+  fs.write_all(strings.format(arena, "{}/app.plan.json", src), "{\"summary\":{\"updates\":1}}") catch {}
+  fs.write_all(strings.format(arena, "{}/notes.txt", src), "ignored") catch {}
+  bundle := bundle_dir(arena, src) catch {
+    testing.expect(false, "bundle")
+    return
+  }
+  out := strings.format(arena, "{}/out", dir)
+  testing.expect(unbundle(arena, bundle, out), "unbundle")
+  empty_b: []u8
+  got := fs.read_all(arena, strings.format(arena, "{}/net.plan.json", out), 1024) catch empty_b
+  testing.expect(bytes.equal(got, "{\"summary\":{\"creates\":2}}"), got)
+  testing.expect(!fs.exists(strings.format(arena, "{}/notes.txt", out)), "a non-plan file was bundled")
+  // Names that leave the directory are refused.
+  evil := strings.format(arena, "{{\"format\":\"deck-plan-bundle/v1\",\"files\":[{{\"name\":\"../x.plan.json\",\"data_b64\":\"{}\"}}]}}", base64.encode(arena, "x"))
+  testing.expect(!unbundle(arena, evil, strings.format(arena, "{}/evil", dir)), "a path escaped the bundle")
+  testing.expect(!safe_bundle_name(".hidden") && !safe_bundle_name("a/b") && safe_bundle_name("net.plan.json"), "bundle names")
+  c := PlanCounts{}
+  add_counts(arena, "{\"summary\":{\"creates\":2,\"drifts\":1}}", &c)
+  add_counts(arena, "not json", &c)
+  testing.expect(c.creates == 2 && c.drifts == 1, "plan counts")
+}
+
+fn test_stack_view_never_carries_secret_values() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  s := StackRecord{ name: "app", repo_url: "https://example.invalid/app.git" }
+  vars: [2]StackVar = [StackVar{ name: "REGION", value: "eu" }, StackVar{ name: "DB_PASSWORD", value: "v1:sealed:value", secret: true }]
+  v := stack_view(arena, &s, vars[..])
+  enc := json.marshal<StackView>(arena, v) catch {
+    testing.expect(false, "marshal")
+    return
+  }
+  testing.expect(v.secrets.len == 1 && bytes.equal(v.secrets[0], "DB_PASSWORD"), "secret names are listed")
+  testing.expect(v.env.len == 1 && bytes.equal(v.env[0].value, "eu"), "env values are listed")
+  _ = bytes.find(enc, "sealed") catch { return }
+  testing.expect(false, "a sealed secret value is in the view")
+}
