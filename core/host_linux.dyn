@@ -8,6 +8,9 @@ use "heap/strings"
 use unix "std/os/unix"
 use "std/fs"
 
+/// Whether a signal watch leaves the watched signals ignored, which children inherit.
+pub const WatchIgnoresSignals: bool = false
+
 pub fn host_os() str {
   return "linux"
 }

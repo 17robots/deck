@@ -25,6 +25,9 @@ fn ns_get_environ() *const *const cstr.string {
   return get()
 }
 
+/// Whether a signal watch leaves the watched signals ignored, which children inherit.
+pub const WatchIgnoresSignals: bool = true
+
 pub fn host_os() str {
   return "macos"
 }

@@ -197,7 +197,8 @@ struct LocalRun {
   base_env: []KV,
   patterns: []str,
   signals: *signal.Watch,
-  interrupted: bool,
+  /// 128 + the signal deck was sent (SIGINT or SIGTERM), or 0.
+  stopped_by: i32,
   dam: str,
   /// Plans saved by dam plan steps of this invocation: target -> (path, changed).
   plans: array.Array<LocalPlan>,
@@ -373,7 +374,7 @@ pub fn run_local(arena: *mem.Arena, opts: *const LocalOptions) i32 {
     st := &plan.steps[i]
     code := run_one(&lr, st)
     if code != 0 { return code }
-    if lr.interrupted { return 130 }
+    if lr.stopped_by != 0 { return lr.stopped_by }
   }
   return 0
 }
@@ -579,7 +580,12 @@ fn spawn_local(lr: *LocalRun, argv: []const str, dir: str, env: []const KV) Loca
   entries := env_entries(a, env, empty_kvs())
   redacting := lr.patterns.len > 0
   if !redacting {
-    child := process.spawn(a, path, args.items, process.Options{ environment: entries, directory: dir }) catch { return LocalExit{} }
+    lift_watch(lr)
+    child := process.spawn(a, path, args.items, process.Options{ environment: entries, directory: dir }) catch {
+      restore_watch(lr)
+      return LocalExit{}
+    }
+    restore_watch(lr)
     defer process.close(child)
     for {
       ex := process.wait(child, true) catch process.Exit{ finished: true, code: 255 }
@@ -595,11 +601,14 @@ fn spawn_local(lr: *LocalRun, argv: []const str, dir: str, env: []const KV) Loca
     return LocalExit{}
   }
   defer process.close_pipe(errp.input)
+  lift_watch(lr)
   child := process.spawn(a, path, args.items, process.Options{ output: process.redirect(outp.output), error: process.redirect(errp.output), environment: entries, directory: dir }) catch {
+    restore_watch(lr)
     process.close_pipe(outp.output)
     process.close_pipe(errp.output)
     return LocalExit{}
   }
+  restore_watch(lr)
   process.close_pipe(outp.output)
   process.close_pipe(errp.output)
   defer process.close(child)
@@ -651,17 +660,40 @@ fn emit(arena: *mem.Arena, r: *Redactor, idx: usize, data: []const u8, flush: bo
   }
 }
 
+/// On macOS a signal watch leaves SIGINT and SIGTERM ignored, and a child inherits ignored
+/// signals through exec: the step could not be interrupted or terminated. There the watch
+/// is closed (default actions back) for the moment of the fork, after taking what it holds.
+fn lift_watch(lr: *LocalRun) {
+  if !WatchIgnoresSignals { return }
+  for {
+    k := signal.poll(lr.signals) catch { break }
+    case k {
+      .Interrupt => { lr.stopped_by = 130 }
+      .Terminate => { lr.stopped_by = 143 }
+      .None => { break }
+      _ => {}
+    }
+  }
+  signal.close(lr.signals)
+}
+
+fn restore_watch(lr: *LocalRun) {
+  if !WatchIgnoresSignals { return }
+  w := signal.watch(signal.Set{ interrupt: true, terminate: true }) catch { return }
+  lr.signals.* = w
+}
+
 /// Passes SIGINT and SIGTERM deck received on to the running step.
 fn forward_signals(lr: *LocalRun, pid: isize) {
   for {
     k := signal.poll(lr.signals) catch { return }
     case k {
       .Interrupt => {
-        lr.interrupted = true
+        lr.stopped_by = 130
         send_signal_to(pid, 2)
       }
       .Terminate => {
-        lr.interrupted = true
+        lr.stopped_by = 143
         send_signal_to(pid, 15)
       }
       .None => { return }
