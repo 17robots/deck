@@ -1,0 +1,379 @@
+// Unit tests of deck's operations: stacks and secrets, the run lifecycle with workers,
+// approvals, the per-stack apply slot, policy gates, leases, cancel and drift scheduling.
+
+use "core/bytes"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/sync"
+use "std/testing"
+use "std/time"
+
+const ShaA: str = "1111111111111111111111111111111111111111"
+const ShaB: str = "2222222222222222222222222222222222222222"
+
+fn admin_p() Principal {
+  return Principal{ ok: true, subject: "root", role: RoleAdmin, stacks: "*", token_id: "admin" }
+}
+
+fn writer_p(subject: str, stacks: str) Principal {
+  return Principal{ ok: true, subject: subject, role: RoleWriter, stacks: stacks, token_id: "t" }
+}
+
+fn new_deck(arena: *mem.Arena) *Deck {
+  st := open_test_store(arena)
+  d := mem.push<Deck>(arena)
+  d.* = Deck{ store: st, lock: sync.mutex(), lease_secs: 30 }
+  return d
+}
+
+fn body(arena: *mem.Arena, text: str) *const json.Value {
+  v := json.parse(arena, text) catch {
+    testing.expect(false, text)
+    return json.push_object(arena)
+  }
+  return v
+}
+
+fn make_stack(arena: *mem.Arena, d: *Deck, name: str, extra: str) {
+  p := admin_p()
+  b := strings.format(arena, "{{\"repo\":\"https://github.com/acme/infra.git\",\"stack_file\":\"stack.dcf\"{}}}", extra)
+  o := save_stack(arena, d, &p, name, body(arena, b), true)
+  testing.expect(o.ok, o.error)
+}
+
+fn trigger(arena: *mem.Arena, d: *Deck, stack: str, run_type: str, sha: str) str {
+  req := RunRequest{ stack: stack, run_type: run_type, trigger: "manual", actor: "root", commit_sha: sha }
+  o := create_run(arena, d, &req)
+  testing.expect(o.ok, o.error)
+  return o.id
+}
+
+fn state_of(arena: *mem.Arena, d: *Deck, id: str) str {
+  r := get_run(arena, d.store, id) catch { return "missing" }
+  return r.state
+}
+
+fn plan_ok(arena: *mem.Arena, lease: str, changes: bool, policy: str) CompleteIn {
+  plan := "{\"format\":\"dam-plan/v2\"}"
+  return CompleteIn{
+    lease: lease,
+    outcome: "ok",
+    commit_sha: ShaA,
+    has_changes: changes,
+    plan_summary: "Plan: 1 create, 0 update, 0 drift, 0 destroy, 0 unchanged",
+    plan_b64: base64.encode(arena, plan),
+    plan_sha256: sha256_hex(arena, plan),
+    policy_json: policy,
+  }
+}
+
+fn complete_plan(arena: *mem.Arena, d: *Deck, id: str, lease: str, changes: bool, policy: str) Outcome {
+  inp := plan_ok(arena, lease, changes, policy)
+  return worker_complete(arena, d, id, &inp)
+}
+
+fn run_of(arena: *mem.Arena, d: *Deck, id: str) RunRecord {
+  empty := RunRecord{}
+  return get_run(arena, d.store, id) catch empty
+}
+
+fn stack_of(arena: *mem.Arena, d: *Deck, name: str) StackRecord {
+  empty := StackRecord{}
+  return get_stack(arena, d.store, name) catch empty
+}
+
+fn spec_of(arena: *mem.Arena, d: *Deck, id: str, lease: str) JobSpec {
+  empty := JobSpec{}
+  return job_spec(arena, d, id, lease) catch empty
+}
+
+/// Claims the run of `pool` and checks it is `want`; returns the lease.
+fn claim_expect(arena: *mem.Arena, d: *Deck, want: str) str {
+  c := claim_next(arena, d, "default", "w1", now_unix_secs())
+  testing.expect(c.ok && bytes.equal(c.run_id, want), strings.format(arena, "claimed '{}', wanted '{}'", c.run_id, want))
+  return c.lease
+}
+
+fn test_stack_create_validates_and_seals_secrets() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  p := admin_p()
+  bad := save_stack(arena, d, &p, "app", body(arena, "{\"repo\":\"ext::sh -c id\"}"), true)
+  testing.expect(!bad.ok && bad.status == 400, "ext:: transport refused")
+  bad2 := save_stack(arena, d, &p, "app", body(arena, "{\"repo\":\"/srv/r\",\"path\":\"../x\"}"), true)
+  testing.expect(!bad2.ok && bad2.status == 400, "escaping path refused")
+  bad3 := save_stack(arena, d, &p, "app", body(arena, "{\"repo\":\"/srv/r\",\"drift_schedule\":\"every day\"}"), true)
+  testing.expect(!bad3.ok && bytes.contains(bad3.error, "cron"), bad3.error)
+  bad4 := save_stack(arena, d, &p, "app", body(arena, "{\"repo\":\"/srv/r\",\"env\":{\"PATH\":\"/x\"}}"), true)
+  testing.expect(!bad4.ok && bytes.contains(bad4.error, "reserved"), bad4.error)
+  bad5 := save_stack(arena, d, &p, "app", body(arena, "{\"repo\":\"/srv/r\",\"autodeploy\":\"yes\"}"), true)
+  testing.expect(!bad5.ok && bytes.contains(bad5.error, "true or false"), bad5.error)
+  w := writer_p("w", "*")
+  denied := save_stack(arena, d, &w, "app", body(arena, "{\"repo\":\"/srv/r\"}"), true)
+  testing.expect(!denied.ok && denied.status == 403, "writers cannot create stacks")
+
+  make_stack(arena, d, "app", ",\"env\":{\"REGION\":\"eu\"},\"secrets\":{\"DAM_SECRET_token\":\"hunter2\"}")
+  dup := save_stack(arena, d, &p, "app", body(arena, "{\"repo\":\"/srv/r\"}"), true)
+  testing.expect(!dup.ok && dup.status == 409, "duplicate name")
+  vars := list_stack_vars(arena, d.store, "app") catch []
+  testing.expect(vars.len == 2, "two variables")
+  for *v in vars {
+    if v.secret { testing.expect(!bytes.contains(v.value, "hunter2") && bytes.starts_with(v.value, "v1:"), "the secret is sealed at rest") }
+  }
+  id := trigger(arena, d, "app", TypeTracked, ShaA)
+  c := claim_next(arena, d, "default", "w1", now_unix_secs())
+  testing.expect(c.ok && bytes.equal(c.run_id, id), "claimed")
+  spec := spec_of(arena, d, c.run_id, c.lease)
+  testing.expect(bytes.equal(spec.phase, "plan") && spec.secrets.len == 1 && bytes.equal(spec.secrets[0].value, "hunter2"), "the worker gets the opened secret")
+  testing.expect(spec.env.len == 1 && bytes.equal(spec.env[0].name, "REGION"), "and the env")
+  audit := list_audit(arena, d.store, 10) catch []
+  for *a in audit {
+    testing.expect(!bytes.contains(a.detail, "hunter2"), "the audit log never holds a secret value")
+  }
+}
+
+fn test_tracked_run_lifecycle_with_two_approvers() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", ",\"required_approvals\":2")
+  id := trigger(arena, d, "app", TypeTracked, "")
+  testing.expect(bytes.equal(state_of(arena, d, id), StateQueued), "queued")
+  lease := claim_expect(arena, d, id)
+  testing.expect(bytes.equal(state_of(arena, d, id), StatePreparing), "preparing")
+  wrong := worker_progress(arena, d, id, &ProgressIn{ lease: "nope" }, now_unix_secs())
+  testing.expect(!wrong.ok && wrong.status == 403, "a wrong lease is refused")
+  early := worker_progress(arena, d, id, &ProgressIn{ lease: lease, state: StatePlanning }, now_unix_secs())
+  testing.expect(!early.ok, "planning needs the checked-out commit first")
+  pr := worker_progress(arena, d, id, &ProgressIn{ lease: lease, state: StatePlanning, commit_sha: ShaA, log: "checked out\n" }, now_unix_secs())
+  testing.expect(pr.ok && !pr.cancel, pr.error)
+  testing.expect(bytes.equal(state_of(arena, d, id), StatePlanning), "planning")
+  done := complete_plan(arena, d, id, lease, true, "")
+  testing.expect(done.ok, done.error)
+  testing.expect(bytes.equal(state_of(arena, d, id), StateUnconfirmed), "waits for approval")
+  stale := worker_progress(arena, d, id, &ProgressIn{ lease: lease, log: "late" }, now_unix_secs())
+  testing.expect(!stale.ok && stale.status == 409, "the lease ends with the phase")
+
+  outsider := writer_p("eve", "other-*")
+  no := decide_run(arena, d, &outsider, id, "approve", "")
+  testing.expect(!no.ok && no.status == 403, "a writer of other stacks cannot approve")
+  reader := Principal{ ok: true, subject: "r", role: RoleReader, stacks: "*" }
+  no2 := decide_run(arena, d, &reader, id, "approve", "")
+  testing.expect(!no2.ok && no2.status == 403, "a reader cannot approve")
+  alice := writer_p("alice", "app")
+  a1 := decide_run(arena, d, &alice, id, "approve", "lgtm")
+  testing.expect(a1.ok && bytes.equal(state_of(arena, d, id), StateUnconfirmed), "one of two approvals")
+  alice2 := Principal{ ok: true, subject: "alice", role: RoleAdmin, stacks: "*", token_id: "another" }
+  a2 := decide_run(arena, d, &alice2, id, "approve", "")
+  testing.expect(!a2.ok && a2.status == 409, "the same person cannot approve twice, even with another token")
+  bob := writer_p("bob", "*")
+  a3 := decide_run(arena, d, &bob, id, "approve", "")
+  testing.expect(a3.ok && bytes.equal(state_of(arena, d, id), StateConfirmed), "two distinct approvals confirm")
+
+  alease := claim_expect(arena, d, id)
+  testing.expect(bytes.equal(state_of(arena, d, id), StateApplying), "applying")
+  spec := spec_of(arena, d, id, alease)
+  testing.expect(bytes.equal(spec.phase, "apply") && bytes.equal(spec.commit_sha, ShaA), "apply at the planned commit")
+  empty_b: []u8
+  plan := base64.decode(arena, spec.plan_b64) catch empty_b
+  testing.expect(bytes.equal(sha256_hex(arena, plan), spec.plan_sha256) && bytes.contains(plan, "dam-plan"), "the reviewed plan goes to the worker")
+  fin := worker_complete(arena, d, id, &CompleteIn{ lease: alease, outcome: "ok", log: "applied\n" })
+  testing.expect(fin.ok && bytes.equal(state_of(arena, d, id), StateFinished), "finished")
+  s := stack_of(arena, d, "app")
+  testing.expect(bytes.equal(s.last_applied_sha, ShaA), "the stack records the applied commit")
+  logs := list_logs(arena, d.store, id, 0, 100) catch []
+  testing.expect(logs.len == 2 && bytes.equal(logs[0].phase, "plan") && bytes.equal(logs[1].phase, "apply"), "logs by phase")
+  audit := list_audit(arena, d.store, 50) catch []
+  approves: usize = 0
+  applies: usize = 0
+  for *a in audit {
+    if bytes.equal(a.action, "run_approve") { approves += 1 }
+    if bytes.equal(a.action, "run_apply") && bytes.equal(a.outcome, "ok") { applies += 1 }
+  }
+  testing.expect(approves == 2 && applies == 1, "approvals and the apply are audited")
+  v := verify_audit_chain(arena, d.store)
+  testing.expect(v.ok, v.error)
+}
+
+fn test_one_applying_run_per_stack() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", "")
+  make_stack(arena, d, "db", "")
+  t1 := trigger(arena, d, "app", TypeTracked, ShaA)
+  t2 := trigger(arena, d, "app", TypeTracked, ShaB)
+  p1 := trigger(arena, d, "app", TypeProposed, ShaB)
+  other := trigger(arena, d, "db", TypeTracked, ShaA)
+  l1 := claim_expect(arena, d, t1)
+  _ = claim_expect(arena, d, p1)
+  _ = claim_expect(arena, d, other)
+  none := claim_next(arena, d, "default", "w1", now_unix_secs())
+  testing.expect(!none.ok, "the second tracked run of a stack waits")
+  _ = complete_plan(arena, d, t1, l1, true, "")
+  testing.expect(bytes.equal(state_of(arena, d, t1), StateUnconfirmed), "t1 unconfirmed")
+  still := claim_next(arena, d, "default", "w1", now_unix_secs())
+  testing.expect(!still.ok, "an unconfirmed run still holds its stack")
+  p := admin_p()
+  _ = decide_run(arena, d, &p, t1, "discard", "")
+  _ = claim_expect(arena, d, t2)
+  other_pool := claim_next(arena, d, "gpu", "w2", now_unix_secs())
+  testing.expect(!other_pool.ok, "workers only get jobs of their pool")
+}
+
+fn test_reject_discard_and_policy_deny() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", ",\"autodeploy\":true,\"policy_file\":\"policy.dcf\"")
+  w := writer_p("carol", "app")
+
+  deny := trigger(arena, d, "app", TypeProposed, ShaA)
+  l := claim_expect(arena, d, deny)
+  pol := "{\"ok\":false,\"denies\":1,\"warns\":0,\"violations\":[{\"rule\":\"no-secret\",\"severity\":\"deny\"}]}"
+  o := complete_plan(arena, d, deny, l, true, pol)
+  testing.expect(o.ok, o.error)
+  r := run_of(arena, d, deny)
+  testing.expect(bytes.equal(r.state, StateFailed) && bytes.contains(r.error, "policy denied") && r.policy_denies == 1, r.error)
+
+  warn := trigger(arena, d, "app", TypeTracked, ShaA)
+  l2 := claim_expect(arena, d, warn)
+  _ = complete_plan(arena, d, warn, l2, true, "{\"ok\":true,\"denies\":0,\"warns\":1}")
+  testing.expect(bytes.equal(state_of(arena, d, warn), StateUnconfirmed), "a warning holds an autodeploy run for review")
+  rej := decide_run(arena, d, &w, warn, "reject", "not now")
+  testing.expect(rej.ok && bytes.equal(state_of(arena, d, warn), StateDiscarded), "rejected runs are discarded")
+  again := decide_run(arena, d, &w, warn, "approve", "")
+  testing.expect(!again.ok && again.status == 409, "a discarded run cannot be approved")
+
+  auto := trigger(arena, d, "app", TypeTracked, ShaA)
+  l3 := claim_expect(arena, d, auto)
+  _ = complete_plan(arena, d, auto, l3, true, "{\"ok\":true,\"denies\":0,\"warns\":0}")
+  testing.expect(bytes.equal(state_of(arena, d, auto), StateConfirmed), "autodeploy with a clean policy confirms")
+  la := claim_expect(arena, d, auto)
+  _ = worker_complete(arena, d, auto, &CompleteIn{ lease: la, outcome: "failed", error: "apply aborted: stale plan file" })
+  r2 := run_of(arena, d, auto)
+  testing.expect(bytes.equal(r2.state, StateFailed) && bytes.contains(r2.error, "stale plan"), "a refused apply fails the run")
+
+  nochange := trigger(arena, d, "app", TypeTracked, ShaB)
+  l4 := claim_expect(arena, d, nochange)
+  _ = complete_plan(arena, d, nochange, l4, false, "{\"ok\":true,\"denies\":0,\"warns\":0}")
+  testing.expect(bytes.equal(state_of(arena, d, nochange), StateFinished), "nothing to change finishes")
+}
+
+fn test_stack_change_after_plan_refuses_apply() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", "")
+  id := trigger(arena, d, "app", TypeTracked, ShaA)
+  l := claim_expect(arena, d, id)
+  _ = complete_plan(arena, d, id, l, true, "")
+  p := admin_p()
+  up := save_stack(arena, d, &p, "app", body(arena, "{\"secrets\":{\"DAM_SECRET_x\":\"new\"}}"), false)
+  testing.expect(up.ok, up.error)
+  a := decide_run(arena, d, &p, id, "approve", "")
+  testing.expect(!a.ok && a.status == 409 && bytes.equal(state_of(arena, d, id), StateFailed), "a changed stack needs a new plan")
+
+  id2 := trigger(arena, d, "app", TypeTracked, ShaA)
+  l2 := claim_expect(arena, d, id2)
+  _ = complete_plan(arena, d, id2, l2, true, "")
+  _ = decide_run(arena, d, &p, id2, "approve", "")
+  testing.expect(bytes.equal(state_of(arena, d, id2), StateConfirmed), "confirmed")
+  _ = save_stack(arena, d, &p, "app", body(arena, "{\"branch\":\"release\"}"), false)
+  c := claim_next(arena, d, "default", "w1", now_unix_secs())
+  testing.expect(!c.ok && bytes.equal(state_of(arena, d, id2), StateFailed), "a confirmed run of a changed stack fails instead of applying")
+}
+
+fn test_cancel_and_lease_expiry() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", "")
+  p := admin_p()
+  q := trigger(arena, d, "app", TypeProposed, ShaA)
+  cq := decide_run(arena, d, &p, q, "cancel", "")
+  testing.expect(cq.ok && bytes.equal(state_of(arena, d, q), StateCanceled), "a queued run cancels at once")
+
+  running := trigger(arena, d, "app", TypeProposed, ShaA)
+  l := claim_expect(arena, d, running)
+  cr := decide_run(arena, d, &p, running, "cancel", "")
+  testing.expect(cr.ok && bytes.equal(state_of(arena, d, running), StatePreparing), "a running job is asked to stop")
+  hb := worker_progress(arena, d, running, &ProgressIn{ lease: l }, now_unix_secs())
+  testing.expect(hb.ok && hb.cancel, "the heartbeat carries the cancel")
+  _ = worker_complete(arena, d, running, &CompleteIn{ lease: l, outcome: "canceled" })
+  testing.expect(bytes.equal(state_of(arena, d, running), StateCanceled), "canceled")
+
+  lost := trigger(arena, d, "app", TypeTracked, ShaA)
+  c := claim_next(arena, d, "default", "w1", 1000)
+  testing.expect(c.ok && bytes.equal(c.run_id, lost), "claimed at t=1000")
+  testing.expect(reap_expired_leases(arena, d, 1000 + d.lease_secs - 1) == 0, "the lease is still alive")
+  testing.expect(reap_expired_leases(arena, d, 1000 + d.lease_secs + 1) == 1, "an expired lease is reaped")
+  r := run_of(arena, d, lost)
+  testing.expect(bytes.equal(r.state, StateFailed) && bytes.contains(r.error, "worker lost"), r.error)
+  late := complete_plan(arena, d, lost, c.lease, true, "")
+  testing.expect(!late.ok && late.status == 409, "a worker that comes back late is refused")
+  un := trigger(arena, d, "app", TypeTracked, ShaA)
+  lu := claim_expect(arena, d, un)
+  _ = complete_plan(arena, d, un, lu, true, "")
+  nc := decide_run(arena, d, &p, un, "cancel", "")
+  testing.expect(!nc.ok && nc.status == 409, "unconfirmed runs are discarded, not canceled")
+}
+
+fn test_drift_schedule_and_remediation() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", ",\"drift_schedule\":\"*/10 * * * *\",\"drift_remediate\":true")
+  make_stack(arena, d, "quiet", "")
+  exec_sql(d.store, "UPDATE stacks SET created_at = 0, last_applied_sha = '1111111111111111111111111111111111111111'") catch {}
+  t0 := time.days_from_civil(2026, 3, 2) * 86400 + 9 * 3600 + 5 * 60
+  testing.expect(drift_tick(arena, d, t0) == 1, "the 09:00 run is due")
+  testing.expect(drift_tick(arena, d, t0 + 30) == 0, "and fires once")
+  runs := list_runs(arena, d.store, "app", "", 10) catch []
+  testing.expect(runs.len == 1 && bytes.equal(runs[0].run_type, TypeDrift) && bytes.equal(runs[0].commit_sha, ShaA), "a drift run plans the last applied commit")
+  testing.expect(drift_tick(arena, d, t0 + 6 * 60) == 0, "a pending drift run blocks the next one")
+  l := claim_expect(arena, d, runs[0].id)
+  _ = complete_plan(arena, d, runs[0].id, l, true, "")
+  s := stack_of(arena, d, "app")
+  testing.expect(s.drifted, "the stack is marked drifted")
+  after := list_runs(arena, d.store, "app", "", 10) catch []
+  testing.expect(after.len == 2 && bytes.equal(after[0].run_type, TypeTracked) && bytes.equal(after[0].trigger, "drift_remediation"), "remediation queues a tracked run")
+  testing.expect(drift_tick(arena, d, t0 + 16 * 60) == 0, "the remediation run blocks drift checks")
+  quiet := list_runs(arena, d.store, "quiet", "", 10) catch []
+  testing.expect(quiet.len == 0, "stacks without a schedule never drift-check")
+}
+
+fn test_tokens_and_admin_bootstrap() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  ok := install_admin_token(arena, d, "deck_bootstrap") catch false
+  testing.expect(ok, "installed")
+  p := authenticate_token(arena, d, "deck_bootstrap")
+  testing.expect(is_admin(&p), "the bootstrap token is admin")
+  w := create_token(arena, d, &p, "ci", RoleWorker, "", "", 0)
+  testing.expect(w.ok && bytes.equal(w.record.pool, "default"), "worker tokens default to the default pool")
+  wp := authenticate_token(arena, d, w.raw)
+  testing.expect(is_worker(&wp) && !can_read(&wp), "a worker token")
+  bad := create_token(arena, d, &p, "deck", RoleAdmin, "", "", 0)
+  testing.expect(!bad.ok, "reserved subjects")
+  rv := revoke_token_by(arena, d, &p, "admin")
+  testing.expect(rv.ok, rv.error)
+  again := install_admin_token(arena, d, "deck_bootstrap") catch true
+  testing.expect(!again, "a revoked bootstrap token stays revoked across restarts")
+  gone := authenticate_token(arena, d, "deck_bootstrap")
+  testing.expect(!gone.ok, "revoked")
+  rotated := install_admin_token(arena, d, "deck_new_value") catch false
+  testing.expect(rotated && authenticate_token(arena, d, "deck_new_value").ok, "a new value rotates it")
+}

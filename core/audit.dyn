@@ -1,0 +1,209 @@
+// Tamper-evident audit chain, after door's (core/store.dyn there).
+//
+// Every row stores the hash of the row before it (`prev_hash`, "genesis" for the first) and its
+// own `entry_hash`: SHA-256 of "deck-audit-v1;" and each of id, prev_hash, ts, subject, action,
+// target, outcome and detail written as "<byte length>:<bytes>;". Editing, reordering or
+// deleting a row breaks the chain. The head (last id, row count, head hash) is checkpointed in
+// the `meta` table, so dropping the newest rows is detected as well.
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use sq "vendor/sqlite"
+
+pub struct AuditRecord {
+  id: i64,
+  subject: str,
+  action: str,
+  target: str,
+  outcome: str,
+  detail: str,
+  created_at: i64,
+  prev_hash: str,
+  entry_hash: str,
+}
+
+pub struct AuditCheckpoint {
+  present: bool,
+  last_id: i64,
+  count: i64,
+  head_hash: str,
+}
+
+pub struct AuditVerifyResult {
+  ok: bool,
+  checked: i64,
+  broken_id: i64,
+  last_id: i64,
+  head_hash: str,
+  error: str,
+}
+
+fn lp_field(arena: *mem.Arena, b: *strings.Builder, field: []const u8) {
+  strings.push(b, strings.format(arena, "{}:", field.len))
+  strings.push(b, field)
+  strings.push(b, ";")
+}
+
+pub fn audit_preimage(arena: *mem.Arena, id: i64, prev_hash: str, ts: i64, subject: str, action: str, target: str, outcome: str, detail: str) str {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "deck-audit-v1;")
+  lp_field(arena, &b, strings.format(arena, "{}", id))
+  lp_field(arena, &b, prev_hash)
+  lp_field(arena, &b, strings.format(arena, "{}", ts))
+  lp_field(arena, &b, subject)
+  lp_field(arena, &b, action)
+  lp_field(arena, &b, target)
+  lp_field(arena, &b, outcome)
+  lp_field(arena, &b, detail)
+  return strings.bytes(&b)
+}
+
+fn format_checkpoint(arena: *mem.Arena, ck: *const AuditCheckpoint) str {
+  return strings.format(arena, "{} {} {}", ck.last_id, ck.count, ck.head_hash)
+}
+
+fn parse_checkpoint(arena: *mem.Arena, raw: []const u8) AuditCheckpoint {
+  parts := strings.split(arena, trim_ascii(raw), " ")
+  if parts.len != 3 { return AuditCheckpoint{} }
+  lid := parse.value<i64>(parts[0]) catch -1
+  cnt := parse.value<i64>(parts[1]) catch -1
+  if lid <= 0 || cnt <= 0 || parts[2].len == 0 { return AuditCheckpoint{} }
+  return AuditCheckpoint{ present: true, last_id: lid, count: cnt, head_hash: parts[2] }
+}
+
+fn read_checkpoint(arena: *mem.Arena, store: *const Store) AuditCheckpoint!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT value FROM meta WHERE key = 'audit_checkpoint'")
+  defer sq.finalize(&q.statement)
+  if !(try sq.next(&q.statement)) { return AuditCheckpoint{} }
+  return parse_checkpoint(arena, sq.text(arena, &q.statement, 0))
+}
+
+fn write_checkpoint(arena: *mem.Arena, store: *const Store, ck: *const AuditCheckpoint) !io.IoErr {
+  p := try sq.prepare(store.db, "INSERT INTO meta (key, value) VALUES ('audit_checkpoint', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, format_checkpoint(arena, ck))
+}
+
+fn read_head(arena: *mem.Arena, store: *const Store) AuditCheckpoint!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT id, entry_hash, (SELECT COUNT(*) FROM audit_log) FROM audit_log ORDER BY id DESC LIMIT 1")
+  defer sq.finalize(&q.statement)
+  if !(try sq.next(&q.statement)) { return AuditCheckpoint{} }
+  return AuditCheckpoint{ present: true, last_id: sq.integer(&q.statement, 0), head_hash: sq.text(arena, &q.statement, 1), count: sq.integer(&q.statement, 2) }
+}
+
+fn checkpoint_is_head(ck: *const AuditCheckpoint, head: *const AuditCheckpoint) bool {
+  return ck.present && head.present && ck.last_id == head.last_id && ck.count == head.count && bytes.equal(ck.head_hash, head.head_hash)
+}
+
+/// Appends one row to the chain and advances the checkpoint, in one transaction.
+pub fn record_audit(store: *const Store, subject: str, action: str, target: str, outcome: str, detail: str) !io.IoErr {
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  try sq.begin(store.db, sq.TransactionMode.Immediate)
+  errdefer sq.rollback(store.db) catch {}
+  prev := try read_head(a, store)
+  prev_hash: str = "genesis"
+  if prev.present { prev_hash = prev.head_hash }
+  ts := now_unix_secs()
+  ins := try sq.prepare(store.db, "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash) VALUES (?, ?, ?, ?, ?, ?, ?)")
+  defer sq.finalize(&ins.statement)
+  try sq.run(&ins.statement, subject, action, target, outcome, detail, ts, prev_hash)
+  id := sq.last_insert_rowid(store.db)
+  eh := sha256_hex(a, audit_preimage(a, id, prev_hash, ts, subject, action, target, outcome, detail))
+  upd := try sq.prepare(store.db, "UPDATE audit_log SET entry_hash = ? WHERE id = ?")
+  defer sq.finalize(&upd.statement)
+  try sq.run(&upd.statement, eh, id)
+  // Advance the checkpoint only while it still describes the head this row chains onto: a
+  // checkpoint that no longer matches (rows dropped or rewritten) stays, so verify keeps failing.
+  old := try read_checkpoint(a, store)
+  if !old.present || checkpoint_is_head(&old, &prev) {
+    ck := AuditCheckpoint{ present: true, last_id: id, count: prev.count + 1, head_hash: eh }
+    try write_checkpoint(a, store, &ck)
+  }
+  try sq.commit(store.db)
+}
+
+/// The newest audit rows, newest first.
+pub fn list_audit(arena: *mem.Arena, store: *const Store, limit: i64) []AuditRecord!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?")
+  defer sq.finalize(&q.statement)
+  try sq.query(&q.statement, limit)
+  rows := array.make_borrowing<AuditRecord>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, read_audit_row(arena, &q.statement))
+  }
+  return rows.items
+}
+
+fn read_audit_row(arena: *mem.Arena, st: *const sq.Statement) AuditRecord {
+  return AuditRecord{
+    id: sq.integer(st, 0),
+    subject: sq.text(arena, st, 1),
+    action: sq.text(arena, st, 2),
+    target: sq.text(arena, st, 3),
+    outcome: sq.text(arena, st, 4),
+    detail: sq.text(arena, st, 5),
+    created_at: sq.integer(st, 6),
+    prev_hash: sq.text(arena, st, 7),
+    entry_hash: sq.text(arena, st, 8),
+  }
+}
+
+/// Walks the whole chain and compares its head with the checkpoint.
+pub fn verify_audit_chain(arena: *mem.Arena, store: *const Store) AuditVerifyResult {
+  ck := read_checkpoint(arena, store) catch {
+    return AuditVerifyResult{ ok: false, error: "cannot read the audit checkpoint" }
+  }
+  q := sq.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id ASC") catch {
+    return AuditVerifyResult{ ok: false, error: "cannot read the audit log" }
+  }
+  defer sq.finalize(&q.statement)
+  expected_prev: str = "genesis"
+  checked: i64 = 0
+  last_id: i64 = 0
+  ck_seen := false
+  ck_matched := false
+  for {
+    has := sq.next(&q.statement) catch {
+      return AuditVerifyResult{ ok: false, checked: checked, last_id: last_id, error: strings.format(arena, "cannot read the audit log after id {}", last_id) }
+    }
+    if !has { break }
+    r := read_audit_row(arena, &q.statement)
+    if !bytes.equal(r.prev_hash, expected_prev) {
+      return AuditVerifyResult{ ok: false, checked: checked, broken_id: r.id, last_id: last_id, error: strings.format(arena, "chain broken at id {}: a row before it was removed or changed", r.id) }
+    }
+    want := sha256_hex(arena, audit_preimage(arena, r.id, r.prev_hash, r.created_at, r.subject, r.action, r.target, r.outcome, r.detail))
+    if !bytes.equal(want, r.entry_hash) {
+      return AuditVerifyResult{ ok: false, checked: checked, broken_id: r.id, last_id: last_id, error: strings.format(arena, "entry tampered at id {}", r.id) }
+    }
+    expected_prev = r.entry_hash
+    checked += 1
+    last_id = r.id
+    if ck.present && r.id == ck.last_id {
+      ck_seen = true
+      ck_matched = bytes.equal(r.entry_hash, ck.head_hash) && checked == ck.count
+    }
+  }
+  head: str = ""
+  if checked > 0 { head = expected_prev }
+  if ck.present {
+    msg: str = ""
+    if ck.last_id > last_id {
+      msg = strings.format(arena, "audit log truncated: the checkpoint is at id {} but the log ends at id {}", ck.last_id, last_id)
+    } else if !ck_seen || !ck_matched {
+      msg = strings.format(arena, "audit log rewritten: the checkpoint at id {} does not match", ck.last_id)
+    } else if ck.last_id != last_id {
+      msg = strings.format(arena, "audit checkpoint is stale: at id {}, log head at id {} (rows were added without it)", ck.last_id, last_id)
+    }
+    if msg.len > 0 {
+      return AuditVerifyResult{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: head, error: msg }
+    }
+  } else if checked > 0 {
+    return AuditVerifyResult{ ok: false, checked: checked, last_id: last_id, head_hash: head, error: "audit checkpoint missing: the log has rows but no checkpoint" }
+  }
+  return AuditVerifyResult{ ok: true, checked: checked, last_id: last_id, head_hash: head }
+}

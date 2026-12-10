@@ -1,0 +1,662 @@
+// SQLite state for `deck server`: stacks and their variables, runs with their logs, plan
+// artifacts and approvals, API tokens, UI sessions, webhook deliveries and the audit chain.
+//
+// The schema is a list of numbered migrations. Each one runs once, in its own transaction,
+// and is recorded in `schema_migrations`; a database newer than this binary is refused.
+//
+// Every function expects the caller to serialize access (the server holds one mutex around
+// the store).
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use sq "vendor/sqlite"
+
+const Migrations: [_]str = [
+  // 1: the initial schema.
+  `
+  CREATE TABLE stacks (name TEXT PRIMARY KEY, repo_url TEXT NOT NULL, branch TEXT NOT NULL, path TEXT NOT NULL DEFAULT '', target_kind TEXT NOT NULL, target TEXT NOT NULL, policy_file TEXT NOT NULL DEFAULT '', autodeploy INTEGER NOT NULL DEFAULT 0, required_approvals INTEGER NOT NULL DEFAULT 1, drift_schedule TEXT NOT NULL DEFAULT '', drift_remediate INTEGER NOT NULL DEFAULT 0, worker_pool TEXT NOT NULL DEFAULT 'default', timeout_secs INTEGER NOT NULL DEFAULT 3600, drifted INTEGER NOT NULL DEFAULT 0, drift_checked_at INTEGER NOT NULL DEFAULT 0, last_applied_sha TEXT NOT NULL DEFAULT '', config_version INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+  CREATE TABLE stack_vars (stack TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, secret INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY (stack, name));
+  CREATE TABLE runs (id TEXT PRIMARY KEY, stack TEXT NOT NULL, run_type TEXT NOT NULL, state TEXT NOT NULL, trigger TEXT NOT NULL, triggered_by TEXT NOT NULL, branch TEXT NOT NULL, commit_sha TEXT NOT NULL DEFAULT '', pr_number INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', config_version INTEGER NOT NULL, has_changes INTEGER NOT NULL DEFAULT 0, plan_summary TEXT NOT NULL DEFAULT '', policy_json TEXT NOT NULL DEFAULT '', policy_denies INTEGER NOT NULL DEFAULT 0, policy_warns INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', worker TEXT NOT NULL DEFAULT '', lease_hash TEXT NOT NULL DEFAULT '', lease_expires INTEGER NOT NULL DEFAULT 0, cancel_requested INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER NOT NULL DEFAULT 0, finished_at INTEGER NOT NULL DEFAULT 0);
+  CREATE INDEX runs_stack ON runs (stack, created_at);
+  CREATE INDEX runs_state ON runs (state, created_at);
+  CREATE TABLE run_artifacts (run_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL);
+  CREATE TABLE run_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, phase TEXT NOT NULL, data TEXT NOT NULL, created_at INTEGER NOT NULL);
+  CREATE INDEX run_logs_run ON run_logs (run_id, id);
+  CREATE TABLE approvals (run_id TEXT NOT NULL, subject TEXT NOT NULL, decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (run_id, subject));
+  CREATE TABLE tokens (id TEXT PRIMARY KEY, subject TEXT NOT NULL, role TEXT NOT NULL, stacks TEXT NOT NULL DEFAULT '*', pool TEXT NOT NULL DEFAULT '', token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+  CREATE TABLE sessions (id_hash TEXT PRIMARY KEY, token_id TEXT NOT NULL, csrf TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+  CREATE TABLE deliveries (id TEXT PRIMARY KEY, source TEXT NOT NULL, received_at INTEGER NOT NULL);
+  CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, outcome TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL DEFAULT '');
+  CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  `,
+]
+
+/// Largest plan artifact a run may store.
+pub const MaxArtifactBytes: usize = 8 * 1024 * 1024
+/// Largest log a run may keep; later output is dropped with a note.
+pub const MaxRunLogBytes: i64 = 16 * 1024 * 1024
+pub const MaxTokenTtlSecs: i64 = 31536000
+
+pub struct Store {
+  db: sq.Database,
+  open: bool,
+  master_key: [32]u8,
+}
+
+pub struct StackRecord {
+  name: str,
+  repo_url: str,
+  branch: str,
+  path: str,
+  target_kind: str,
+  target: str,
+  policy_file: str,
+  autodeploy: bool,
+  required_approvals: i64,
+  drift_schedule: str,
+  drift_remediate: bool,
+  worker_pool: str,
+  timeout_secs: i64,
+  drifted: bool,
+  drift_checked_at: i64,
+  last_applied_sha: str,
+  config_version: i64,
+  created_at: i64,
+  updated_at: i64,
+}
+
+/// A stack variable. For a secret, `value` is the sealed text (see seal_secret).
+pub struct StackVar {
+  name: str,
+  value: str,
+  secret: bool,
+}
+
+pub struct RunRecord {
+  id: str,
+  stack: str,
+  run_type: str,
+  state: str,
+  trigger: str,
+  triggered_by: str,
+  branch: str,
+  commit_sha: str,
+  pr_number: i64,
+  message: str,
+  config_version: i64,
+  has_changes: bool,
+  plan_summary: str,
+  policy_json: str,
+  policy_denies: i64,
+  policy_warns: i64,
+  error: str,
+  worker: str,
+  lease_hash: str,
+  lease_expires: i64,
+  cancel_requested: bool,
+  created_at: i64,
+  updated_at: i64,
+  started_at: i64,
+  finished_at: i64,
+}
+
+pub struct LogEntry {
+  id: i64,
+  phase: str,
+  data: str,
+  created_at: i64,
+}
+
+pub struct ApprovalRecord {
+  subject: str,
+  decision: str,
+  note: str,
+  created_at: i64,
+}
+
+pub struct TokenRecord {
+  id: str,
+  subject: str,
+  role: str,
+  stacks: str,
+  pool: str,
+  token_hash: str,
+  expires_at: i64,
+  revoked: bool,
+  created_at: i64,
+}
+
+pub struct ArtifactRecord {
+  sha256: str,
+  data: []const u8,
+}
+
+fn parent_dir_of(path: str) str {
+  i := path.len
+  for i > 0 {
+    i -= 1
+    if path[i] == '/' {
+      if i == 0 { return "/" }
+      return path[..i]
+    }
+  }
+  return "."
+}
+
+/// Opens (creating) the database at `db_path` (":memory:" for tests) and brings its schema
+/// up to date.
+pub fn open_store(arena: *mem.Arena, db_path: str, master_key: [32]u8) Store!io.IoErr {
+  if !bytes.equal(db_path, ":memory:") {
+    dir := parent_dir_of(db_path)
+    if !bytes.equal(dir, ".") { try fs.make_directory_all(dir) }
+  }
+  pbuf := mem.push_bytes(arena, db_path.len + 1)
+  db := try sq.open(db_path, pbuf)
+  store := Store{ db: db, open: true, master_key: master_key }
+  errdefer close_store(&store)
+  _ = sq.busy_timeout(db, 5000) catch {}
+  try exec_sql(&store, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")
+  try migrate(&store)
+  return store
+}
+
+pub fn close_store(store: *Store) {
+  if !store.open { return }
+  sq.close(store.db)
+  store.open = false
+}
+
+pub fn exec_sql(store: *const Store, sql: str) !io.IoErr {
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  buf := mem.push_bytes(a, sql.len + 1)
+  try sq.execute(store.db, sql, buf)
+}
+
+/// The newest migration this database has applied (0 for a new one).
+pub fn schema_version(store: *const Store) i64!io.IoErr {
+  try exec_sql(store, "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)")
+  q := try sq.prepare(store.db, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
+  defer sq.finalize(&q.statement)
+  if !(try sq.next(&q.statement)) { return 0 }
+  return sq.integer(&q.statement, 0)
+}
+
+pub fn migrate(store: *const Store) !io.IoErr {
+  current := try schema_version(store)
+  if current > #cast(i64, Migrations.len) { fail .Unsupported }
+  v := current
+  for v < #cast(i64, Migrations.len) {
+    try sq.begin(store.db, sq.TransactionMode.Immediate)
+    errdefer sq.rollback(store.db) catch {}
+    try exec_sql(store, Migrations[#cast(usize, v)])
+    ins := try sq.prepare(store.db, "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+    defer sq.finalize(&ins.statement)
+    try sq.run(&ins.statement, v + 1, now_unix_secs())
+    try sq.commit(store.db)
+    v += 1
+  }
+}
+
+// --- Stacks ---
+
+const StackCols: str = "name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, drifted, drift_checked_at, last_applied_sha, config_version, created_at, updated_at"
+
+fn read_stack_row(arena: *mem.Arena, st: *const sq.Statement) StackRecord {
+  return StackRecord{
+    name: sq.text(arena, st, 0),
+    repo_url: sq.text(arena, st, 1),
+    branch: sq.text(arena, st, 2),
+    path: sq.text(arena, st, 3),
+    target_kind: sq.text(arena, st, 4),
+    target: sq.text(arena, st, 5),
+    policy_file: sq.text(arena, st, 6),
+    autodeploy: sq.integer(st, 7) != 0,
+    required_approvals: sq.integer(st, 8),
+    drift_schedule: sq.text(arena, st, 9),
+    drift_remediate: sq.integer(st, 10) != 0,
+    worker_pool: sq.text(arena, st, 11),
+    timeout_secs: sq.integer(st, 12),
+    drifted: sq.integer(st, 13) != 0,
+    drift_checked_at: sq.integer(st, 14),
+    last_applied_sha: sq.text(arena, st, 15),
+    config_version: sq.integer(st, 16),
+    created_at: sq.integer(st, 17),
+    updated_at: sq.integer(st, 18),
+  }
+}
+
+pub fn insert_stack(store: *const Store, s: *const StackRecord) !io.IoErr {
+  now := now_unix_secs()
+  p := try sq.prepare(store.db, "INSERT INTO stacks (name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, config_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, s.name, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.timeout_secs, now, now)
+}
+
+/// Saves a stack's settings and bumps its config_version, so runs planned before the change
+/// are refused at apply.
+pub fn update_stack(store: *const Store, s: *const StackRecord) !io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE stacks SET repo_url = ?, branch = ?, path = ?, target_kind = ?, target = ?, policy_file = ?, autodeploy = ?, required_approvals = ?, drift_schedule = ?, drift_remediate = ?, worker_pool = ?, timeout_secs = ?, config_version = config_version + 1, updated_at = ? WHERE name = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.timeout_secs, now_unix_secs(), s.name)
+  if sq.changes(store.db) == 0 { fail .NotFound }
+}
+
+pub fn bump_stack_config(store: *const Store, name: str) !io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE stacks SET config_version = config_version + 1, updated_at = ? WHERE name = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, now_unix_secs(), name)
+}
+
+pub fn get_stack(arena: *mem.Arena, store: *const Store, name: str) StackRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM stacks WHERE name = ?", StackCols))
+  defer sq.finalize(&q.statement)
+  if !(try sq.first(&q.statement, name)) { fail .NotFound }
+  return read_stack_row(arena, &q.statement)
+}
+
+pub fn list_stacks(arena: *mem.Arena, store: *const Store) []StackRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM stacks ORDER BY name", StackCols))
+  defer sq.finalize(&q.statement)
+  rows := array.make_borrowing<StackRecord>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, read_stack_row(arena, &q.statement))
+  }
+  return rows.items
+}
+
+/// Deletes a stack with its variables, runs, logs, artifacts and approvals.
+pub fn delete_stack(store: *const Store, name: str) bool!io.IoErr {
+  try sq.begin(store.db, sq.TransactionMode.Immediate)
+  errdefer sq.rollback(store.db) catch {}
+  sqls: [5]str = [
+    "DELETE FROM run_logs WHERE run_id IN (SELECT id FROM runs WHERE stack = ?)",
+    "DELETE FROM run_artifacts WHERE run_id IN (SELECT id FROM runs WHERE stack = ?)",
+    "DELETE FROM approvals WHERE run_id IN (SELECT id FROM runs WHERE stack = ?)",
+    "DELETE FROM runs WHERE stack = ?",
+    "DELETE FROM stack_vars WHERE stack = ?",
+  ]
+  for sql in sqls {
+    p := try sq.prepare(store.db, sql)
+    defer sq.finalize(&p.statement)
+    try sq.run(&p.statement, name)
+  }
+  d := try sq.prepare(store.db, "DELETE FROM stacks WHERE name = ?")
+  defer sq.finalize(&d.statement)
+  try sq.run(&d.statement, name)
+  found := sq.changes(store.db) > 0
+  try sq.commit(store.db)
+  return found
+}
+
+pub fn set_stack_drift(store: *const Store, name: str, drifted: bool) !io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE stacks SET drifted = ? WHERE name = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, drifted, name)
+}
+
+pub fn set_stack_drift_checked(store: *const Store, name: str, at: i64) !io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE stacks SET drift_checked_at = ? WHERE name = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, at, name)
+}
+
+pub fn set_stack_applied(store: *const Store, name: str, sha: str) !io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE stacks SET last_applied_sha = ?, drifted = 0 WHERE name = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, sha, name)
+}
+
+// --- Stack variables ---
+
+pub fn set_stack_var(store: *const Store, stack: str, v: *const StackVar) !io.IoErr {
+  p := try sq.prepare(store.db, "INSERT INTO stack_vars (stack, name, value, secret, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(stack, name) DO UPDATE SET value = excluded.value, secret = excluded.secret, updated_at = excluded.updated_at")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, stack, v.name, v.value, v.secret, now_unix_secs())
+}
+
+pub fn unset_stack_var(store: *const Store, stack: str, name: str) bool!io.IoErr {
+  p := try sq.prepare(store.db, "DELETE FROM stack_vars WHERE stack = ? AND name = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, stack, name)
+  return sq.changes(store.db) > 0
+}
+
+pub fn list_stack_vars(arena: *mem.Arena, store: *const Store, stack: str) []StackVar!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT name, value, secret FROM stack_vars WHERE stack = ? ORDER BY name")
+  defer sq.finalize(&q.statement)
+  try sq.query(&q.statement, stack)
+  rows := array.make_borrowing<StackVar>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, StackVar{ name: sq.text(arena, &q.statement, 0), value: sq.text(arena, &q.statement, 1), secret: sq.integer(&q.statement, 2) != 0 })
+  }
+  return rows.items
+}
+
+// --- Runs ---
+
+const RunCols: str = "id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at"
+
+fn read_run_row(arena: *mem.Arena, st: *const sq.Statement) RunRecord {
+  return RunRecord{
+    id: sq.text(arena, st, 0),
+    stack: sq.text(arena, st, 1),
+    run_type: sq.text(arena, st, 2),
+    state: sq.text(arena, st, 3),
+    trigger: sq.text(arena, st, 4),
+    triggered_by: sq.text(arena, st, 5),
+    branch: sq.text(arena, st, 6),
+    commit_sha: sq.text(arena, st, 7),
+    pr_number: sq.integer(st, 8),
+    message: sq.text(arena, st, 9),
+    config_version: sq.integer(st, 10),
+    has_changes: sq.integer(st, 11) != 0,
+    plan_summary: sq.text(arena, st, 12),
+    policy_json: sq.text(arena, st, 13),
+    policy_denies: sq.integer(st, 14),
+    policy_warns: sq.integer(st, 15),
+    error: sq.text(arena, st, 16),
+    worker: sq.text(arena, st, 17),
+    lease_hash: sq.text(arena, st, 18),
+    lease_expires: sq.integer(st, 19),
+    cancel_requested: sq.integer(st, 20) != 0,
+    created_at: sq.integer(st, 21),
+    updated_at: sq.integer(st, 22),
+    started_at: sq.integer(st, 23),
+    finished_at: sq.integer(st, 24),
+  }
+}
+
+pub fn insert_run(store: *const Store, r: *const RunRecord) !io.IoErr {
+  p := try sq.prepare(store.db, "INSERT INTO runs (id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, r.id, r.stack, r.run_type, r.state, r.trigger, r.triggered_by, r.branch, r.commit_sha, r.pr_number, r.message, r.config_version, r.created_at, r.created_at)
+}
+
+pub fn get_run(arena: *mem.Arena, store: *const Store, id: str) RunRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM runs WHERE id = ?", RunCols))
+  defer sq.finalize(&q.statement)
+  if !(try sq.first(&q.statement, id)) { fail .NotFound }
+  return read_run_row(arena, &q.statement)
+}
+
+/// Runs, newest first, optionally of one stack and/or in one state.
+pub fn list_runs(arena: *mem.Arena, store: *const Store, stack: str, state: str, limit: i64) []RunRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM runs WHERE (? = '' OR stack = ?) AND (? = '' OR state = ?) ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+  defer sq.finalize(&q.statement)
+  try sq.query(&q.statement, stack, stack, state, state, limit)
+  rows := array.make_borrowing<RunRecord>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, read_run_row(arena, &q.statement))
+  }
+  return rows.items
+}
+
+/// Runs in `states` (a SQL list such as "'queued','confirmed'"), oldest first.
+pub fn list_runs_in_states(arena: *mem.Arena, store: *const Store, states: str) []RunRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM runs WHERE state IN ({}) ORDER BY created_at ASC, rowid ASC", RunCols, states))
+  defer sq.finalize(&q.statement)
+  rows := array.make_borrowing<RunRecord>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, read_run_row(arena, &q.statement))
+  }
+  return rows.items
+}
+
+/// Moves run `id` from state `from` to state `to`; false (changing nothing) when the run is no
+/// longer in `from` or the state machine forbids the move.
+pub fn transition_run(store: *const Store, r: *const RunRecord, to: str, err_text: str) bool!io.IoErr {
+  if !transition_allowed(r.run_type, r.state, to) { return false }
+  now := now_unix_secs()
+  fin: i64 = 0
+  if terminal_state(to) { fin = now }
+  p := try sq.prepare(store.db, "UPDATE runs SET state = ?, updated_at = ?, finished_at = CASE WHEN ? > 0 THEN ? ELSE finished_at END, error = CASE WHEN ? != '' THEN ? ELSE error END, lease_hash = CASE WHEN ? > 0 THEN '' ELSE lease_hash END WHERE id = ? AND state = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, to, now, fin, fin, err_text, err_text, fin, r.id, r.state)
+  return sq.changes(store.db) > 0
+}
+
+/// Hands run `id` (in state `from`) to a worker: moves it to `to` with a fresh lease.
+pub fn claim_run(store: *const Store, r: *const RunRecord, to: str, worker: str, lease_hash: str, lease_expires: i64) bool!io.IoErr {
+  if !transition_allowed(r.run_type, r.state, to) { return false }
+  now := now_unix_secs()
+  p := try sq.prepare(store.db, "UPDATE runs SET state = ?, worker = ?, lease_hash = ?, lease_expires = ?, updated_at = ?, started_at = CASE WHEN started_at = 0 THEN ? ELSE started_at END WHERE id = ? AND state = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, to, worker, lease_hash, lease_expires, now, now, r.id, r.state)
+  return sq.changes(store.db) > 0
+}
+
+pub fn extend_lease(store: *const Store, id: str, lease_expires: i64) !io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE runs SET lease_expires = ?, updated_at = ? WHERE id = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, lease_expires, now_unix_secs(), id)
+}
+
+pub fn set_run_commit(store: *const Store, id: str, sha: str) !io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE runs SET commit_sha = ? WHERE id = ? AND commit_sha = ''")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, sha, id)
+}
+
+pub fn set_run_cancel(store: *const Store, id: str) !io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE runs SET cancel_requested = 1, updated_at = ? WHERE id = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, now_unix_secs(), id)
+}
+
+pub struct PlanFields {
+  has_changes: bool,
+  plan_summary: str,
+  policy_json: str,
+  policy_denies: i64,
+  policy_warns: i64,
+}
+
+pub fn set_run_plan(store: *const Store, id: str, f: *const PlanFields) !io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE runs SET has_changes = ?, plan_summary = ?, policy_json = ?, policy_denies = ?, policy_warns = ? WHERE id = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, f.has_changes, f.plan_summary, f.policy_json, f.policy_denies, f.policy_warns, id)
+}
+
+// --- Artifacts ---
+
+pub fn put_artifact(store: *const Store, run_id: str, sha: str, data: []const u8) !io.IoErr {
+  if data.len > MaxArtifactBytes { fail .InvalidInput }
+  p := try sq.prepare(store.db, "INSERT INTO run_artifacts (run_id, sha256, data, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET sha256 = excluded.sha256, data = excluded.data, created_at = excluded.created_at")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, run_id, sha, sq.Blob{ bytes: data }, now_unix_secs())
+}
+
+pub fn get_artifact(arena: *mem.Arena, store: *const Store, run_id: str) ArtifactRecord!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT sha256, data FROM run_artifacts WHERE run_id = ?")
+  defer sq.finalize(&q.statement)
+  if !(try sq.first(&q.statement, run_id)) { fail .NotFound }
+  raw := sq.bytes(&q.statement, 1)
+  copy := mem.push_bytes(arena, raw.len)
+  for b, i in raw { copy[i] = b }
+  return ArtifactRecord{ sha256: sq.text(arena, &q.statement, 0), data: copy }
+}
+
+// --- Logs ---
+
+pub fn run_log_size(store: *const Store, run_id: str) i64!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM run_logs WHERE run_id = ?")
+  defer sq.finalize(&q.statement)
+  if !(try sq.first(&q.statement, run_id)) { return 0 }
+  return sq.integer(&q.statement, 0)
+}
+
+pub fn append_log(store: *const Store, run_id: str, phase: str, data: str) !io.IoErr {
+  if data.len == 0 { return }
+  p := try sq.prepare(store.db, "INSERT INTO run_logs (run_id, phase, data, created_at) VALUES (?, ?, ?, ?)")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, run_id, phase, data, now_unix_secs())
+}
+
+/// Log entries of a run after entry id `after`, at most `limit`.
+pub fn list_logs(arena: *mem.Arena, store: *const Store, run_id: str, after: i64, limit: i64) []LogEntry!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT id, phase, data, created_at FROM run_logs WHERE run_id = ? AND id > ? ORDER BY id LIMIT ?")
+  defer sq.finalize(&q.statement)
+  try sq.query(&q.statement, run_id, after, limit)
+  rows := array.make_borrowing<LogEntry>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, LogEntry{ id: sq.integer(&q.statement, 0), phase: sq.text(arena, &q.statement, 1), data: sq.text(arena, &q.statement, 2), created_at: sq.integer(&q.statement, 3) })
+  }
+  return rows.items
+}
+
+// --- Approvals ---
+
+/// Records `subject`'s decision on a run. False when that subject already decided.
+pub fn add_approval(store: *const Store, run_id: str, subject: str, decision: str, note: str) bool!io.IoErr {
+  p := try sq.prepare(store.db, "INSERT INTO approvals (run_id, subject, decision, note, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id, subject) DO NOTHING")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, run_id, subject, decision, note, now_unix_secs())
+  return sq.changes(store.db) > 0
+}
+
+pub fn list_approvals(arena: *mem.Arena, store: *const Store, run_id: str) []ApprovalRecord!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT subject, decision, note, created_at FROM approvals WHERE run_id = ? ORDER BY created_at, subject")
+  defer sq.finalize(&q.statement)
+  try sq.query(&q.statement, run_id)
+  rows := array.make_borrowing<ApprovalRecord>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, ApprovalRecord{ subject: sq.text(arena, &q.statement, 0), decision: sq.text(arena, &q.statement, 1), note: sq.text(arena, &q.statement, 2), created_at: sq.integer(&q.statement, 3) })
+  }
+  return rows.items
+}
+
+pub fn count_approvals(store: *const Store, run_id: str) i64!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT COUNT(*) FROM approvals WHERE run_id = ? AND decision = 'approve'")
+  defer sq.finalize(&q.statement)
+  if !(try sq.first(&q.statement, run_id)) { return 0 }
+  return sq.integer(&q.statement, 0)
+}
+
+// --- Tokens ---
+
+const TokenCols: str = "id, subject, role, stacks, pool, token_hash, expires_at, revoked, created_at"
+
+fn read_token_row(arena: *mem.Arena, st: *const sq.Statement) TokenRecord {
+  return TokenRecord{
+    id: sq.text(arena, st, 0),
+    subject: sq.text(arena, st, 1),
+    role: sq.text(arena, st, 2),
+    stacks: sq.text(arena, st, 3),
+    pool: sq.text(arena, st, 4),
+    token_hash: sq.text(arena, st, 5),
+    expires_at: sq.integer(st, 6),
+    revoked: sq.integer(st, 7) != 0,
+    created_at: sq.integer(st, 8),
+  }
+}
+
+/// Stores a token by the SHA-256 of `raw`. Re-storing the same value under an id keeps a
+/// revocation; a different value (a rotation) replaces the row and is usable.
+pub fn upsert_token(arena: *mem.Arena, store: *const Store, t: *const TokenRecord, raw: str) !io.IoErr {
+  p := try sq.prepare(store.db, "INSERT INTO tokens (id, subject, role, stacks, pool, token_hash, expires_at, revoked, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET subject = excluded.subject, role = excluded.role, stacks = excluded.stacks, pool = excluded.pool, token_hash = excluded.token_hash, expires_at = excluded.expires_at, revoked = CASE WHEN tokens.token_hash = excluded.token_hash THEN tokens.revoked ELSE 0 END")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, t.id, t.subject, t.role, t.stacks, t.pool, sha256_hex(arena, raw), t.expires_at, now_unix_secs())
+}
+
+fn token_usable(t: *const TokenRecord, now: i64) bool {
+  if t.revoked { return false }
+  return t.expires_at == 0 || now < t.expires_at
+}
+
+/// The usable token whose value is `raw`; PermissionDenied for an unknown, revoked or expired
+/// one.
+pub fn lookup_token(arena: *mem.Arena, store: *const Store, raw: str) TokenRecord!io.IoErr {
+  if raw.len == 0 { fail .PermissionDenied }
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM tokens WHERE token_hash = ?", TokenCols))
+  defer sq.finalize(&q.statement)
+  if !(try sq.first(&q.statement, sha256_hex(arena, raw))) { fail .PermissionDenied }
+  t := read_token_row(arena, &q.statement)
+  if !token_usable(&t, now_unix_secs()) { fail .PermissionDenied }
+  return t
+}
+
+pub fn get_usable_token(arena: *mem.Arena, store: *const Store, id: str) TokenRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM tokens WHERE id = ?", TokenCols))
+  defer sq.finalize(&q.statement)
+  if !(try sq.first(&q.statement, id)) { fail .NotFound }
+  t := read_token_row(arena, &q.statement)
+  if !token_usable(&t, now_unix_secs()) { fail .PermissionDenied }
+  return t
+}
+
+pub fn token_value_revoked(arena: *mem.Arena, store: *const Store, id: str, raw: str) bool!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT token_hash, revoked FROM tokens WHERE id = ?")
+  defer sq.finalize(&q.statement)
+  if !(try sq.first(&q.statement, id)) { return false }
+  return sq.integer(&q.statement, 1) != 0 && bytes.equal(sq.text(arena, &q.statement, 0), sha256_hex(arena, raw))
+}
+
+pub fn list_tokens(arena: *mem.Arena, store: *const Store) []TokenRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM tokens ORDER BY created_at DESC, id", TokenCols))
+  defer sq.finalize(&q.statement)
+  rows := array.make_borrowing<TokenRecord>(arena)
+  for try sq.next(&q.statement) {
+    array.push(&rows, read_token_row(arena, &q.statement))
+  }
+  return rows.items
+}
+
+/// Revokes a token and ends its UI sessions; false when there is no such token.
+pub fn revoke_token(store: *const Store, id: str) bool!io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE tokens SET revoked = 1 WHERE id = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, id)
+  found := sq.changes(store.db) > 0
+  d := try sq.prepare(store.db, "DELETE FROM sessions WHERE token_id = ?")
+  defer sq.finalize(&d.statement)
+  try sq.run(&d.statement, id)
+  return found
+}
+
+// --- UI sessions ---
+
+pub fn create_session(arena: *mem.Arena, store: *const Store, raw_id: str, token_id: str, csrf: str, expires_at: i64) !io.IoErr {
+  p := try sq.prepare(store.db, "INSERT INTO sessions (id_hash, token_id, csrf, expires_at, created_at) VALUES (?, ?, ?, ?, ?)")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, sha256_hex(arena, raw_id), token_id, csrf, expires_at, now_unix_secs())
+}
+
+pub struct SessionRecord {
+  token_id: str,
+  csrf: str,
+  expires_at: i64,
+}
+
+pub fn get_session(arena: *mem.Arena, store: *const Store, raw_id: str) SessionRecord!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT token_id, csrf, expires_at FROM sessions WHERE id_hash = ?")
+  defer sq.finalize(&q.statement)
+  if !(try sq.first(&q.statement, sha256_hex(arena, raw_id))) { fail .NotFound }
+  s := SessionRecord{ token_id: sq.text(arena, &q.statement, 0), csrf: sq.text(arena, &q.statement, 1), expires_at: sq.integer(&q.statement, 2) }
+  if now_unix_secs() >= s.expires_at { fail .NotFound }
+  return s
+}
+
+pub fn delete_session(arena: *mem.Arena, store: *const Store, raw_id: str) !io.IoErr {
+  p := try sq.prepare(store.db, "DELETE FROM sessions WHERE id_hash = ? OR expires_at < ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, sha256_hex(arena, raw_id), now_unix_secs())
+}
+
+// --- Webhook deliveries ---
+
+/// Records a delivery id; false when it was seen before (a replay).
+pub fn record_delivery(store: *const Store, id: str, source: str) bool!io.IoErr {
+  now := now_unix_secs()
+  old := try sq.prepare(store.db, "DELETE FROM deliveries WHERE received_at < ?")
+  defer sq.finalize(&old.statement)
+  try sq.run(&old.statement, now - 7 * 86400)
+  p := try sq.prepare(store.db, "INSERT INTO deliveries (id, source, received_at) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, id, source, now)
+  return sq.changes(store.db) > 0
+}

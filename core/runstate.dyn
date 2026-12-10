@@ -1,0 +1,106 @@
+// The run state machine. A run is one dam plan (and, for tracked and destroy runs, one apply)
+// of one stack at one commit:
+//
+//   queued -> preparing -> planning -> unconfirmed -> confirmed -> applying -> finished
+//                                   \-> finished (nothing to change, or a plan-only run)
+//                                   \-> confirmed (autodeploy, policy clean)
+//   any active state -> failed | canceled;  unconfirmed -> discarded (rejected or discarded)
+//
+// Every state change in the store goes through transition_allowed, with the run's current
+// state as a compare-and-set guard, so two requests racing on one run cannot both win.
+
+use "core/bytes"
+
+pub const StateQueued: str = "queued"
+pub const StatePreparing: str = "preparing"
+pub const StatePlanning: str = "planning"
+pub const StateUnconfirmed: str = "unconfirmed"
+pub const StateConfirmed: str = "confirmed"
+pub const StateApplying: str = "applying"
+pub const StateFinished: str = "finished"
+pub const StateFailed: str = "failed"
+pub const StateDiscarded: str = "discarded"
+pub const StateCanceled: str = "canceled"
+
+/// Plan only, for a pull request: never applied.
+pub const TypeProposed: str = "proposed"
+/// Plan, approval, then apply of exactly the reviewed plan.
+pub const TypeTracked: str = "tracked"
+/// Plan only, on a schedule: marks the stack drifted when the plan has changes.
+pub const TypeDrift: str = "drift"
+/// Approval, then `dam destroy` of the stack.
+pub const TypeDestroy: str = "destroy"
+
+pub fn valid_run_type(t: str) bool {
+  return bytes.equal(t, TypeProposed) || bytes.equal(t, TypeTracked) || bytes.equal(t, TypeDrift) || bytes.equal(t, TypeDestroy)
+}
+
+pub fn valid_run_state(s: str) bool {
+  return bytes.equal(s, StateQueued) || bytes.equal(s, StatePreparing) || bytes.equal(s, StatePlanning) ||
+    bytes.equal(s, StateUnconfirmed) || bytes.equal(s, StateConfirmed) || bytes.equal(s, StateApplying) ||
+    terminal_state(s)
+}
+
+/// Whether the run type ever applies (and so takes the stack's one apply slot).
+pub fn type_applies(t: str) bool {
+  return bytes.equal(t, TypeTracked) || bytes.equal(t, TypeDestroy)
+}
+
+pub fn terminal_state(s: str) bool {
+  return bytes.equal(s, StateFinished) || bytes.equal(s, StateFailed) || bytes.equal(s, StateDiscarded) || bytes.equal(s, StateCanceled)
+}
+
+/// States in which a worker holds the run (and must keep its lease alive).
+pub fn worker_state(s: str) bool {
+  return bytes.equal(s, StatePreparing) || bytes.equal(s, StatePlanning) || bytes.equal(s, StateApplying)
+}
+
+/// States in which an applying run type holds its stack: at most one such run per stack.
+pub fn holds_stack(s: str) bool {
+  return !terminal_state(s) && !bytes.equal(s, StateQueued)
+}
+
+/// Whether a run of type `t` may move from state `from` to state `to`.
+pub fn transition_allowed(t: str, from: str, to: str) bool {
+  if terminal_state(from) { return false }
+  if bytes.equal(to, StateFailed) { return true }
+  if bytes.equal(to, StateCanceled) { return !bytes.equal(from, StateUnconfirmed) }
+  applies := type_applies(t)
+  if bytes.equal(from, StateQueued) { return bytes.equal(to, StatePreparing) }
+  if bytes.equal(from, StatePreparing) { return bytes.equal(to, StatePlanning) }
+  if bytes.equal(from, StatePlanning) {
+    if bytes.equal(to, StateFinished) { return true }
+    return applies && (bytes.equal(to, StateUnconfirmed) || bytes.equal(to, StateConfirmed))
+  }
+  if bytes.equal(from, StateUnconfirmed) {
+    return bytes.equal(to, StateConfirmed) || bytes.equal(to, StateDiscarded)
+  }
+  if bytes.equal(from, StateConfirmed) { return bytes.equal(to, StateApplying) }
+  if bytes.equal(from, StateApplying) { return bytes.equal(to, StateFinished) }
+  return false
+}
+
+/// What a plan's outcome means for the run.
+pub struct PlanOutcome {
+  has_changes: bool,
+  policy_denies: i64,
+  policy_warns: i64,
+}
+
+/// The state a run moves to when its plan phase succeeded. `autodeploy` confirms a tracked
+/// run with changes only when the policy check found nothing at all to look at: a warning
+/// still needs a person.
+pub fn state_after_plan(t: str, o: PlanOutcome, autodeploy: bool) str {
+  if o.policy_denies > 0 { return StateFailed }
+  if !type_applies(t) { return StateFinished }
+  if !o.has_changes { return StateFinished }
+  if autodeploy && o.policy_warns == 0 && bytes.equal(t, TypeTracked) { return StateConfirmed }
+  return StateUnconfirmed
+}
+
+/// Whether enough distinct people approved: `approvals` approvals of `required` (at least 1).
+pub fn approvals_met(approvals: i64, required: i64) bool {
+  need := required
+  if need < 1 { need = 1 }
+  return approvals >= need
+}

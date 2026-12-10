@@ -1,0 +1,141 @@
+// 5-field cron expressions (`min hour dom month dow`, UTC) for drift detection schedules.
+// cron_matches and latest_cron_minute follow desk's core/cron.dyn and
+// core/reconciler_periodic.dyn; cron_valid is deck's, so a bad schedule is refused when a stack
+// is saved instead of silently never firing.
+
+use "core/bytes"
+use "core/parse"
+use "std/time"
+
+/// Whether `expr` matches the UTC minute `dt`. Fields take `*`, `*/step`, `N`, `a-b`,
+/// `a-b/step`, `N/step` and comma lists; day of week 0 and 7 are both Sunday.
+pub fn cron_matches(expr: str, dt: *const time.DateTime) bool {
+  fields: [5][]const u8
+  if !cron_split(expr, &fields) { return false }
+  dow := #cast(u32, time.weekday(dt))
+  if !cron_field_matches(fields[0], dt.minute, 0, 59) { return false }
+  if !cron_field_matches(fields[1], dt.hour, 0, 23) { return false }
+  if !cron_field_matches(fields[2], dt.day, 1, 31) { return false }
+  if !cron_field_matches(fields[3], dt.month, 1, 12) { return false }
+  if !cron_field_matches(fields[4], dow, 0, 7) { return false }
+  return true
+}
+
+/// Whether `expr` is a well-formed 5-field expression whose every part parses and lies in
+/// range.
+pub fn cron_valid(expr: str) bool {
+  fields: [5][]const u8
+  if !cron_split(expr, &fields) { return false }
+  lo: [5]u32 = [0, 0, 1, 1, 0]
+  hi: [5]u32 = [59, 23, 31, 12, 7]
+  for f, i in fields {
+    start: usize = 0
+    for j in 0..f.len + 1 {
+      if j < f.len && f[j] != ',' { continue }
+      if !cron_part_valid(f[start..j], lo[i], hi[i]) { return false }
+      start = j + 1
+    }
+  }
+  return true
+}
+
+/// The start of the latest minute in [since_unix, now_unix] that `expr` matches, or -1.
+/// Looks back at most 7 days, so a schedule that missed a long outage fires once.
+pub fn latest_cron_minute(expr: str, since_unix: i64, now_unix: i64) i64 {
+  lo := since_unix - (since_unix % 60)
+  floor := now_unix - 7 * 86400
+  if lo < floor { lo = floor }
+  m := now_unix - (now_unix % 60)
+  for m >= lo {
+    dt := time.date_time(time.Instant{ seconds: m }, 0)
+    if cron_matches(expr, &dt) { return m }
+    m -= 60
+  }
+  return -1
+}
+
+fn cron_split(expr: str, fields: *[5][]const u8) bool {
+  count: usize = 0
+  i: usize = 0
+  for i < expr.len {
+    for i < expr.len && (expr[i] == ' ' || expr[i] == '\t') { i += 1 }
+    if i >= expr.len { break }
+    if count == 5 { return false }
+    start := i
+    for i < expr.len && expr[i] != ' ' && expr[i] != '\t' { i += 1 }
+    fields.*[count] = expr[start..i]
+    count += 1
+  }
+  return count == 5
+}
+
+fn cron_field_matches(field: []const u8, value: u32, min_v: u32, max_v: u32) bool {
+  if field.len == 0 { return false }
+  start: usize = 0
+  for i in 0..field.len + 1 {
+    if i == field.len || field[i] == ',' {
+      if cron_part_matches(field[start..i], value, min_v, max_v) { return true }
+      start = i + 1
+    }
+  }
+  return false
+}
+
+struct CronRange {
+  ok: bool,
+  lo: u32,
+  hi: u32,
+  step: u32,
+}
+
+fn cron_part_range(part: []const u8, min_v: u32, max_v: u32) CronRange {
+  bad := CronRange{}
+  if part.len == 0 { return bad }
+  slash := part.len
+  for i in 0..part.len {
+    if part[i] == '/' {
+      slash = i
+      break
+    }
+  }
+  range_str := part[..slash]
+  step: u32 = 1
+  if slash < part.len {
+    step = parse.value<u32>(part[slash + 1..]) catch { return bad }
+    if step == 0 { return bad }
+  }
+  lo := min_v
+  hi := max_v
+  if !bytes.equal(range_str, "*") {
+    dash := range_str.len
+    for i in 0..range_str.len {
+      if range_str[i] == '-' {
+        dash = i
+        break
+      }
+    }
+    if dash < range_str.len {
+      lo = parse.value<u32>(range_str[..dash]) catch { return bad }
+      hi = parse.value<u32>(range_str[dash + 1..]) catch { return bad }
+    } else {
+      lo = parse.value<u32>(range_str) catch { return bad }
+      if slash == part.len { hi = lo }
+    }
+  }
+  if lo < min_v || hi > max_v || lo > hi { return bad }
+  return CronRange{ ok: true, lo: lo, hi: hi, step: step }
+}
+
+fn cron_part_valid(part: []const u8, min_v: u32, max_v: u32) bool {
+  return cron_part_range(part, min_v, max_v).ok
+}
+
+fn cron_part_matches(part: []const u8, value: u32, min_v: u32, max_v: u32) bool {
+  r := cron_part_range(part, min_v, max_v)
+  if !r.ok { return false }
+  v := value
+  // Day of week 7 is Sunday too.
+  if max_v == 7 && v == 0 && r.lo <= 7 && r.hi >= 7 && !(r.lo <= 0) { v = 7 }
+  if v < r.lo || v > r.hi { return false }
+  return ((v - r.lo) % r.step) == 0
+}

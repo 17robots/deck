@@ -1,0 +1,11 @@
+// Raw contents of core/VERSION, embedded at build time. VERSION is the single
+// source of truth for the release version: release CI fails when the pushed
+// tag, or the version the built binary reports, does not match it.
+const VersionFile: []const u8 = #load("VERSION")
+
+/// deck release version (core/VERSION, trimmed, leading "v" dropped).
+pub fn deck_version() str {
+  v := trim_ascii(VersionFile)
+  if v.len > 0 && v[0] == 'v' { return v[1..] }
+  return v
+}

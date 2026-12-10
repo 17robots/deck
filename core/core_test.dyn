@@ -1,0 +1,310 @@
+// Unit tests: helpers, crypto, signatures, cron, the run state machine, the store and its
+// migrations, and the audit chain.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+use "std/time"
+use sq "vendor/sqlite"
+
+fn fixed_key() [32]u8 {
+  k: [32]u8
+  for i in 0..32 { k[i] = #cast(u8, i + 1) }
+  return k
+}
+
+fn opens(arena: *mem.Arena, k: *const [32]u8, stack: str, name: str, sealed: str) bool {
+  _ = open_secret(arena, k, stack, name, sealed) catch { return false }
+  return true
+}
+
+fn parses_key(arena: *mem.Arena, text: str) bool {
+  _ = parse_master_key(arena, text) catch { return false }
+  return true
+}
+
+fn token_found(arena: *mem.Arena, st: *const Store, raw: str) bool {
+  _ = lookup_token(arena, st, raw) catch { return false }
+  return true
+}
+
+fn open_test_store(arena: *mem.Arena) *Store {
+  s := mem.push<Store>(arena)
+  s.* = open_store(arena, ":memory:", fixed_key()) catch {
+    testing.expect(false, "open an in-memory store")
+    return nil
+  }
+  return s
+}
+
+fn test_names_and_paths() {
+  testing.expect(valid_name("infra-prod_1.a"), "plain name")
+  testing.expect(!valid_name("-x") && !valid_name("") && !valid_name("A") && !valid_name("a/b"), "bad names")
+  testing.expect(valid_env_name("TF_VAR_x") && !valid_env_name("1X") && !valid_env_name("A-B"), "env names")
+  testing.expect(reserved_env_name("PATH") && reserved_env_name("DECK_RUN") && !reserved_env_name("DAM_SECRET_x"), "reserved env")
+  testing.expect(valid_rel_path("") && valid_rel_path("stacks/app") && valid_rel_path("a/..b"), "relative paths")
+  testing.expect(!valid_rel_path("/etc") && !valid_rel_path("..") && !valid_rel_path("a/../b") && !valid_rel_path("a/.."), "escaping paths")
+  testing.expect(valid_branch("main") && valid_branch("feature/x-1"), "branches")
+  testing.expect(!valid_branch("-x") && !valid_branch("a..b") && !valid_branch("a b") && !valid_branch("a:b"), "bad branches")
+  testing.expect(valid_commit_sha("def8dc8df9c90ba450c98709e0c3898352a27244"), "sha1")
+  testing.expect(!valid_commit_sha("DEF8DC8DF9C90BA450C98709E0C3898352A27244") && !valid_commit_sha("abc"), "bad sha")
+  testing.expect(valid_repo_url("https://github.com/o/r.git") && valid_repo_url("git@github.com:o/r.git") && valid_repo_url("/srv/git/r"), "repo urls")
+  testing.expect(!valid_repo_url("ext::sh -c x") && !valid_repo_url("--upload-pack=x") && !valid_repo_url("https://a b") && !valid_repo_url("relative/path"), "bad repo urls")
+}
+
+fn test_normalize_repo_url() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  want := "github.com/acme/infra"
+  testing.expect(bytes.equal(normalize_repo_url(arena, "https://github.com/acme/infra.git"), want), "clone url")
+  testing.expect(bytes.equal(normalize_repo_url(arena, "git@GitHub.com:acme/infra.git"), want), "ssh url")
+  testing.expect(bytes.equal(normalize_repo_url(arena, "https://x-token@github.com/acme/infra/"), want), "user and slash")
+  testing.expect(bytes.equal(normalize_repo_url(arena, "ssh://git@github.com/acme/infra"), want), "ssh scheme")
+  testing.expect(bytes.equal(normalize_repo_url(arena, "file:///srv/Git/r.git"), "/srv/Git/r"), "local path keeps case")
+  testing.expect(!bytes.equal(normalize_repo_url(arena, "https://github.com/acme/Infra"), want), "path case matters")
+}
+
+fn test_csv_globs() {
+  testing.expect(csv_glob_match("*", "x") && csv_glob_match("a, prod-*", "prod-db"), "globs")
+  testing.expect(!csv_glob_match("", "x") && !csv_glob_match("a,b", "c"), "no match")
+}
+
+fn test_secret_sealing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  k := fixed_key()
+  sealed := seal_secret(arena, &k, "app", "TOKEN", "s3cr3t") catch ""
+  testing.expect(bytes.starts_with(sealed, "v1:") && !bytes.contains(sealed, "s3cr3t"), "sealed form")
+  back := open_secret(arena, &k, "app", "TOKEN", sealed) catch ""
+  testing.expect(bytes.equal(back, "s3cr3t"), "round trip")
+  again := seal_secret(arena, &k, "app", "TOKEN", "s3cr3t") catch ""
+  testing.expect(!bytes.equal(sealed, again), "fresh nonce per seal")
+  moved_ok := opens(arena, &k, "other", "TOKEN", sealed)
+  testing.expect(!moved_ok, "a secret cannot move to another stack")
+  renamed_ok := opens(arena, &k, "app", "OTHER", sealed)
+  testing.expect(!renamed_ok, "a secret cannot move to another name")
+  k2 := k
+  k2[0] ^= 1
+  wrong_ok := opens(arena, &k2, "app", "TOKEN", sealed)
+  testing.expect(!wrong_ok, "the wrong master key fails")
+  flipped := strings.clone(arena, sealed)
+  last := flipped.len - 1
+  if flipped[last] == '0' { flipped[last] = '1' } else { flipped[last] = '0' }
+  tamper_ok := opens(arena, &k, "app", "TOKEN", flipped)
+  testing.expect(!tamper_ok, "tampered ciphertext fails")
+}
+
+fn test_master_key_parsing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  good := "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  k := parse_master_key(arena, good) catch fixed_key()
+  testing.expect(k[1] == 1 && k[31] == 31, "hex key")
+  short_ok := parses_key(arena, "abcd")
+  testing.expect(!short_ok, "a short key is refused")
+  pass_ok := parses_key(arena, "correct horse battery staple")
+  testing.expect(!pass_ok, "a passphrase is refused")
+}
+
+fn test_hmac_signatures() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // RFC 4231 test case 2.
+  testing.expect(bytes.equal(hmac_sha256_hex(arena, "Jefe", "what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"), "RFC 4231 vector")
+  body := "{\"ref\":\"refs/heads/main\"}"
+  sig := strings.format(arena, "sha256={}", hmac_sha256_hex(arena, "hook-secret", body))
+  testing.expect(verify_hmac_signature(arena, "hook-secret", body, sig), "valid signature")
+  upper := mem.push_bytes(arena, sig.len)
+  for c, i in sig { upper[i] = c }
+  for i in 7..upper.len { upper[i] = bytes.ascii_upper(upper[i]) }
+  testing.expect(verify_hmac_signature(arena, "hook-secret", body, upper), "hex case does not matter")
+  testing.expect(!verify_hmac_signature(arena, "other", body, sig), "wrong secret")
+  testing.expect(!verify_hmac_signature(arena, "hook-secret", "{\"ref\":\"refs/heads/evil\"}", sig), "changed body")
+  testing.expect(!verify_hmac_signature(arena, "", body, sig), "no secret never verifies")
+  testing.expect(!verify_hmac_signature(arena, "hook-secret", body, sig[7..]), "missing prefix")
+  testing.expect(!verify_hmac_signature(arena, "hook-secret", body, "sha256=abcd"), "short signature")
+  testing.expect(!verify_hmac_signature(arena, "hook-secret", body, ""), "no header")
+}
+
+fn test_tokens_are_random() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  a := new_token(arena)
+  b := new_token(arena)
+  testing.expect(bytes.starts_with(a, "deck_") && a.len == 45, "token shape")
+  testing.expect(!bytes.equal(a, b), "tokens differ")
+  testing.expect(ct_equal("abc", "abc") && !ct_equal("abc", "abd") && !ct_equal("abc", "ab"), "ct_equal")
+}
+
+fn unix_at(year: i32, month: u8, day: u8, hour: i64, minute: i64) i64 {
+  return time.days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60
+}
+
+fn test_cron() {
+  testing.expect(cron_valid("*/15 * * * *") && cron_valid("0 3 * * 1-5") && cron_valid("5,35 0-23/2 1 1,6 7"), "valid expressions")
+  testing.expect(!cron_valid("* * * *") && !cron_valid("* * * * * *") && !cron_valid("60 * * * *") && !cron_valid("*/0 * * * *") && !cron_valid("5-1 * * * *") && !cron_valid("a * * * *") && !cron_valid(""), "invalid expressions")
+  // 2026-01-05 is a Monday.
+  mon := time.date_time(time.Instant{ seconds: unix_at(2026, 1, 5, 3, 0) }, 0)
+  testing.expect(cron_matches("0 3 * * 1", &mon), "Monday 03:00")
+  testing.expect(!cron_matches("0 3 * * 0", &mon), "not Sunday")
+  sun := time.date_time(time.Instant{ seconds: unix_at(2026, 1, 4, 3, 0) }, 0)
+  testing.expect(cron_matches("0 3 * * 7", &sun) && cron_matches("0 3 * * 0", &sun) && cron_matches("0 3 * * 5-7", &sun), "Sunday is 0 and 7")
+  at := unix_at(2026, 1, 5, 3, 20) + 30
+  testing.expect(latest_cron_minute("0 3 * * *", at - 3600, at) == unix_at(2026, 1, 5, 3, 0), "latest daily minute")
+  testing.expect(latest_cron_minute("0 3 * * *", unix_at(2026, 1, 5, 3, 10), at) == -1, "nothing due")
+  testing.expect(latest_cron_minute("*/5 * * * *", at - 3600, at) == unix_at(2026, 1, 5, 3, 20), "every five minutes")
+  testing.expect(latest_cron_minute("0 3 * * *", 0, at) == unix_at(2026, 1, 5, 3, 0), "a long outage looks back a week at most and still fires")
+}
+
+fn test_state_machine() {
+  testing.expect(transition_allowed(TypeTracked, StateQueued, StatePreparing), "queued -> preparing")
+  testing.expect(transition_allowed(TypeTracked, StatePreparing, StatePlanning), "preparing -> planning")
+  testing.expect(transition_allowed(TypeTracked, StatePlanning, StateUnconfirmed), "planning -> unconfirmed")
+  testing.expect(transition_allowed(TypeTracked, StateUnconfirmed, StateConfirmed), "approve")
+  testing.expect(transition_allowed(TypeTracked, StateUnconfirmed, StateDiscarded), "reject")
+  testing.expect(transition_allowed(TypeTracked, StateConfirmed, StateApplying), "confirmed -> applying")
+  testing.expect(transition_allowed(TypeTracked, StateApplying, StateFinished), "apply done")
+  testing.expect(!transition_allowed(TypeProposed, StatePlanning, StateUnconfirmed), "proposed never waits for approval")
+  testing.expect(!transition_allowed(TypeDrift, StatePlanning, StateConfirmed), "drift never applies")
+  testing.expect(!transition_allowed(TypeTracked, StateQueued, StateApplying), "no skipping the plan")
+  testing.expect(!transition_allowed(TypeTracked, StatePlanning, StateApplying), "no apply without approval")
+  testing.expect(!transition_allowed(TypeTracked, StateUnconfirmed, StateCanceled), "unconfirmed is discarded, not canceled")
+  testing.expect(!transition_allowed(TypeTracked, StateFinished, StateFailed) && !transition_allowed(TypeTracked, StateCanceled, StateQueued), "terminal states are final")
+  testing.expect(transition_allowed(TypeTracked, StateApplying, StateCanceled) && transition_allowed(TypeTracked, StateQueued, StateCanceled), "cancel")
+  testing.expect(transition_allowed(TypeTracked, StateApplying, StateFailed), "fail")
+  clean := PlanOutcome{ has_changes: true }
+  testing.expect(bytes.equal(state_after_plan(TypeTracked, clean, false), StateUnconfirmed), "changes need approval")
+  testing.expect(bytes.equal(state_after_plan(TypeTracked, clean, true), StateConfirmed), "autodeploy")
+  testing.expect(bytes.equal(state_after_plan(TypeTracked, PlanOutcome{ has_changes: true, policy_warns: 1 }, true), StateUnconfirmed), "a warning stops autodeploy")
+  testing.expect(bytes.equal(state_after_plan(TypeTracked, PlanOutcome{ has_changes: true, policy_denies: 1 }, true), StateFailed), "deny fails")
+  testing.expect(bytes.equal(state_after_plan(TypeProposed, PlanOutcome{ has_changes: true, policy_denies: 2 }, false), StateFailed), "deny fails a proposed run")
+  testing.expect(bytes.equal(state_after_plan(TypeTracked, PlanOutcome{}, false), StateFinished), "no changes finish")
+  testing.expect(bytes.equal(state_after_plan(TypeProposed, clean, true), StateFinished), "proposed finishes")
+  testing.expect(bytes.equal(state_after_plan(TypeDestroy, clean, true), StateUnconfirmed), "destroy always needs approval")
+  testing.expect(approvals_met(2, 2) && !approvals_met(1, 2) && approvals_met(1, 0), "approval counts")
+}
+
+fn test_migrations_are_idempotent() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  dir := testing.temporary_directory(arena, "deck-mig") catch {
+    testing.expect(false, "temp dir")
+    return
+  }
+  defer testing.remove_temporary_in(arena, &dir) catch {}
+  path := strings.format(arena, "{}/state/deck.db", dir.path)
+  s1 := open_store(arena, path, fixed_key()) catch {
+    testing.expect(false, "first open")
+    return
+  }
+  v1 := schema_version(&s1) catch -1
+  close_store(&s1)
+  s2 := open_store(arena, path, fixed_key()) catch {
+    testing.expect(false, "second open")
+    return
+  }
+  defer close_store(&s2)
+  testing.expect(v1 >= 1 && (schema_version(&s2) catch -2) == v1, "reopening applies nothing twice")
+  // A database from a newer deck is refused.
+  exec_sql(&s2, "INSERT INTO schema_migrations (version, applied_at) VALUES (9999, 0)") catch {}
+  newer_ok := true
+  _ = migrate(&s2) catch { newer_ok = false }
+  testing.expect(!newer_ok, "a newer schema is refused")
+}
+
+fn test_audit_chain_detects_tampering() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  st := open_test_store(arena)
+  defer close_store(st)
+  empty := verify_audit_chain(arena, st)
+  testing.expect(empty.ok && empty.checked == 0, "an empty chain verifies")
+  for i in 0..5 {
+    record_audit(st, "alice", "run_approve", "app", "ok", strings.format(arena, "run=r{}", i)) catch {}
+  }
+  good := verify_audit_chain(arena, st)
+  testing.expect(good.ok && good.checked == 5, good.error)
+  exec_sql(st, "UPDATE audit_log SET detail = 'run=forged' WHERE id = 3") catch {}
+  bad := verify_audit_chain(arena, st)
+  testing.expect(!bad.ok && bad.broken_id == 3 && bytes.contains(bad.error, "tampered"), bad.error)
+}
+
+fn test_audit_chain_detects_truncation_and_deletion() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  st := open_test_store(arena)
+  defer close_store(st)
+  for i in 0..4 {
+    record_audit(st, "bob", "stack_update", "app", "ok", strings.format(arena, "n={}", i)) catch {}
+  }
+  exec_sql(st, "DELETE FROM audit_log WHERE id = 4") catch {}
+  tr := verify_audit_chain(arena, st)
+  testing.expect(!tr.ok && bytes.contains(tr.error, "truncated"), tr.error)
+  // Later rows do not silently re-anchor over the truncation.
+  record_audit(st, "bob", "stack_update", "app", "ok", "after") catch {}
+  still := verify_audit_chain(arena, st)
+  testing.expect(!still.ok, "verify keeps failing after more rows")
+
+  st2 := open_test_store(arena)
+  defer close_store(st2)
+  for i in 0..4 {
+    record_audit(st2, "bob", "x", "y", "ok", strings.format(arena, "n={}", i)) catch {}
+  }
+  exec_sql(st2, "DELETE FROM audit_log WHERE id = 2") catch {}
+  mid := verify_audit_chain(arena, st2)
+  testing.expect(!mid.ok && mid.broken_id == 3, mid.error)
+}
+
+fn test_tokens_in_store() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  st := open_test_store(arena)
+  defer close_store(st)
+  rec := TokenRecord{ id: "t1", subject: "alice", role: RoleWriter, stacks: "app-*" }
+  upsert_token(arena, st, &rec, "deck_raw1") catch {}
+  empty_t := TokenRecord{}
+  got := lookup_token(arena, st, "deck_raw1") catch empty_t
+  testing.expect(bytes.equal(got.subject, "alice") && bytes.equal(got.role, RoleWriter), "lookup by value")
+  rows := list_tokens(arena, st) catch []
+  testing.expect(rows.len == 1 && !bytes.contains(rows[0].token_hash, "deck_raw1"), "only the hash is stored")
+  _ = revoke_token(st, "t1") catch false
+  gone := token_found(arena, st, "deck_raw1")
+  testing.expect(!gone, "revoked token is refused")
+  upsert_token(arena, st, &rec, "deck_raw1") catch {}
+  still_ok := token_found(arena, st, "deck_raw1")
+  testing.expect(!still_ok, "re-storing the same value keeps the revocation")
+  upsert_token(arena, st, &rec, "deck_raw2") catch {}
+  rotated := lookup_token(arena, st, "deck_raw2") catch empty_t
+  testing.expect(bytes.equal(rotated.id, "t1"), "a rotation is usable")
+  exp := TokenRecord{ id: "t2", subject: "old", role: RoleReader, stacks: "*", expires_at: 1 }
+  upsert_token(arena, st, &exp, "deck_old") catch {}
+  expired_ok := token_found(arena, st, "deck_old")
+  testing.expect(!expired_ok, "an expired token is refused")
+}
+
+fn test_auth_roles() {
+  admin := Principal{ ok: true, subject: "root", role: RoleAdmin, stacks: "*" }
+  writer := Principal{ ok: true, subject: "w", role: RoleWriter, stacks: "app-*,ops" }
+  reader := Principal{ ok: true, subject: "r", role: RoleReader, stacks: "*" }
+  worker := Principal{ ok: true, subject: "wk", role: RoleWorker, pool: "default" }
+  none := Principal{}
+  testing.expect(can_operate(&admin, "anything") && can_read(&admin), "admin")
+  testing.expect(can_operate(&writer, "app-web") && can_operate(&writer, "ops") && !can_operate(&writer, "db"), "writer stack scope")
+  testing.expect(can_read(&reader) && !can_operate(&reader, "app-web"), "reader")
+  testing.expect(!can_read(&worker) && !can_operate(&worker, "app-web") && is_worker(&worker), "worker")
+  testing.expect(!can_read(&none) && !can_operate(&none, "x") && !is_admin(&none), "anonymous")
+}
+
+fn test_sqlite_constraint_helper() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  st := open_test_store(arena)
+  defer close_store(st)
+  s := default_stack("app")
+  s.repo_url = "/srv/git/app"
+  insert_stack(st, &s) catch {}
+  dup := false
+  insert_stack(st, &s) catch err { dup = sq.constraint(err) }
+  testing.expect(dup, "a duplicate stack is a constraint failure")
+}

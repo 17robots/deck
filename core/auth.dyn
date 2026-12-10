@@ -1,0 +1,65 @@
+// Who may do what.
+//
+// Roles (one per token):
+//   admin  - everything: stacks, variables and secrets, tokens, audit, and every run action.
+//   writer - read everything; trigger, approve, reject, cancel and discard runs of the stacks
+//            its token's `stacks` list matches (names and `*` globs).
+//   reader - read stacks (never secret values), runs, logs and plans.
+//   worker - only the worker endpoints, and only for jobs of its own pool.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+
+pub const RoleAdmin: str = "admin"
+pub const RoleWriter: str = "writer"
+pub const RoleReader: str = "reader"
+pub const RoleWorker: str = "worker"
+
+pub fn valid_role(r: str) bool {
+  return bytes.equal(r, RoleAdmin) || bytes.equal(r, RoleWriter) || bytes.equal(r, RoleReader) || bytes.equal(r, RoleWorker)
+}
+
+/// An authenticated caller.
+pub struct Principal {
+  ok: bool,
+  subject: str,
+  role: str,
+  /// Stack names and globs a writer may act on.
+  stacks: str,
+  /// The worker pool of a worker token.
+  pool: str,
+  token_id: str,
+  /// Set for a UI session: its CSRF token.
+  csrf: str,
+}
+
+pub fn principal_from_token(t: *const TokenRecord) Principal {
+  return Principal{ ok: true, subject: t.subject, role: t.role, stacks: t.stacks, pool: t.pool, token_id: t.id }
+}
+
+pub fn is_admin(p: *const Principal) bool {
+  return p.ok && bytes.equal(p.role, RoleAdmin)
+}
+
+pub fn is_worker(p: *const Principal) bool {
+  return p.ok && bytes.equal(p.role, RoleWorker)
+}
+
+/// Reads stacks, runs, logs and plans: every role but worker.
+pub fn can_read(p: *const Principal) bool {
+  return p.ok && !bytes.equal(p.role, RoleWorker)
+}
+
+/// Triggers and decides runs of `stack`.
+pub fn can_operate(p: *const Principal, stack: str) bool {
+  if !p.ok { return false }
+  if bytes.equal(p.role, RoleAdmin) { return true }
+  return bytes.equal(p.role, RoleWriter) && csv_glob_match(p.stacks, stack)
+}
+
+/// The identity recorded for a principal in runs, approvals and the audit log.
+pub fn actor_name(arena: *mem.Arena, p: *const Principal) str {
+  if p.token_id.len == 0 { return p.subject }
+  return strings.format(arena, "{} ({})", p.subject, p.token_id)
+}

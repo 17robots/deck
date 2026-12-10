@@ -1,0 +1,37 @@
+#target(kernel: linux)
+// HTTPS for `deck server` on Linux: OpenSSL through std/net/tls, TLS 1.2 minimum.
+// Adapted from door's core/tls_linux.dyn.
+
+use "core/io"
+use "heap/mem"
+use "std/net/http/evented"
+use evented_tls "std/net/http/evented/tls"
+use "std/net/tls"
+
+extern fn c_ssl_ctx_ctrl "SSL_CTX_ctrl"(ctx: rawptr, cmd: i32, larg: i64, parg: rawptr) i64
+
+const SslCtrlSetMinProtoVersion: i32 = 123
+const Tls12Version: i64 = 0x0303
+
+pub fn tls_server_supported() bool {
+  return true
+}
+
+pub struct ApiTls {
+  ctx: rawptr,
+  transport: evented.Transport,
+}
+
+/// Serves the evented API over TLS from a PEM certificate chain and key. `holder` must
+/// outlive the server.
+pub fn api_tls_attach(arena: *mem.Arena, cfg: *evented.Config, holder: *ApiTls, cert: str, key: str) !io.IoErr {
+  ctx := try tls.server_config_alloc(arena, cert, key)
+  _ = c_ssl_ctx_ctrl(ctx, SslCtrlSetMinProtoVersion, Tls12Version, nil)
+  holder.ctx = ctx
+  holder.transport = evented_tls.transport(holder.ctx)
+  cfg.transport = &holder.transport
+}
+
+pub fn api_tls_release(holder: *ApiTls) {
+  if holder.ctx != nil { tls.config_release(&holder.ctx) }
+}
