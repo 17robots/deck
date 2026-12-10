@@ -1,10 +1,15 @@
 # Roadmap
 
-Milestone 1 (this release) is the run service itself: stacks, runs and their state machine,
+Milestone 1 (0.1.0) is the run service itself: stacks, runs and their state machine,
 GitHub and generic webhooks, manual and scheduled drift runs, approvals with policy gates,
 exact-plan applies, dial-out workers in separate pools for proposed and applying runs, roles,
 the web UI with token login, the keyed audit chain and the CLI. SECURITY.md has the trust
 model.
+
+0.2.0 makes deck a general runner: `deck run` runs recipes from `deck.dcf` on a laptop like
+`just`, and a pipeline runs a recipe on the server with approve steps a commit cannot remove,
+artifacts bound to the approval, and dam stacks as the built-in kind. The 17robots
+repositories keep using just until a pilot conversion.
 
 ## Milestone 2
 
@@ -16,13 +21,19 @@ model.
   on the pull request and report proposed runs as checks, via a GitHub App.
 - **Notifications.** Slack and outgoing webhooks for runs waiting on approval, failures,
   policy denies and drift.
-
-## Later
-
 - **Postgres and high availability.** Several servers sharing one Postgres database, with the
   same leases and audit chain, as desk does.
-- **Stack dependencies.** Trigger downstream stacks after an upstream apply, using dam
-  project outputs.
+- **Dependencies between pipelines.** Trigger downstream pipelines after an upstream run, with
+  dam project outputs or recipe artifacts as their inputs.
+
+## Recipes, next
+
+- **A pilot conversion** of one 17robots repository from just to deck.dcf.
+- **Several gates per server run**, each with its own approvals and artifacts.
+- **Per-OS recipes and conditions** (`[linux]`/`[macos]`-like selectors), parallel deps.
+- **Recipe arguments in the UI** trigger form, with each recipe's parameters.
+
+## Later
 - **Approval policy by path.** Who may approve which stacks, paths or resource kinds (for
   example: changes under `network/` need the network team), beyond the per-stack writer role.
 - **Plan artifacts outside the database.** Large plans in object storage.

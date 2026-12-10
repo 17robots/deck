@@ -1,8 +1,8 @@
 # Security model
 
-deck runs infrastructure changes with real credentials, so the questions are who can make a
-change happen, what exactly gets applied, which code runs with which secrets, and where
-secrets can leak. Please report a vulnerability privately to the maintainers rather than in a
+deck runs recipes and infrastructure changes with real credentials, so the questions are who
+can make a change happen, what exactly runs after approval, which code runs with which
+secrets, and where secrets can leak. Please report a vulnerability privately to the maintainers rather than in a
 public issue.
 
 ## Trust model
@@ -10,9 +10,9 @@ public issue.
 | Party | Trusted with | Not trusted with |
 | --- | --- | --- |
 | deck server | everything: the master key, every secret, the database | |
-| Apply-pool workers (`worker_pool`: tracked, drift, destroy runs) | the stack's secrets, applying reviewed plans | deciding what gets applied: the server picks the commit, the plan and its approvals |
+| Apply-pool workers (`worker_pool`: tracked, drift, destroy runs) | the stack's secrets, applying reviewed plans, placing a recipe run's gate by the rule below | deciding what gets applied: the server picks the commit, the plan or artifact and its approvals |
 | Proposed-pool workers (`proposed_pool`, default `proposed`) | nothing beyond `plan_safe` secrets | any other secret, any other pool's runs, the facts reviewers see |
-| People with push access to the repository | proposing changes | approving them; the policy kept in deck; the policy file on the tracked branch, unless they can push to it |
+| People with push access to the repository | proposing changes; adding approve steps | approving them; removing, moving or weakening an approve step or a protected step; the policy kept in deck; the policy file on the tracked branch, unless they can push to it |
 | Webhook senders | nothing: every delivery is signed, checked and accepted once | |
 
 Proposed runs plan pull request code, and planning runs a repository's code (dam stacks,
@@ -26,6 +26,71 @@ the tracked branch. The server still does not take their word for what a plan do
 it changes anything, its summary, the actions reviewers see and the policy counts are read
 from the stored `dam-plan/v2` artifact and the policy report itself. What an apply-pool
 worker applies is pinned to the reviewed plan by its SHA-256.
+
+## Recipe pipelines: the gate
+
+A recipe pipeline's run executes the steps before its **gate** at once, and the steps from
+the gate on only after approval. The gate cannot be weakened by the commit it guards: a
+commit can add gates, never remove or move them. The worker places it, before any step runs:
+
+1. Start at the commit's own first `approve` step (or after the last step when it has none).
+2. For each trusted source that has an approve step: the recipe at the pipeline's last
+   applied commit, and the recipe at the head of the tracked branch when that is not the
+   run's commit. The run may go on without approval only while its steps are, one for one,
+   the steps that source runs before its own gate, compared by canonical text. The first
+   difference, or the source's gate, whichever comes first, becomes the gate when it is
+   earlier. Deleting the approve step, moving it later, renaming or changing a step before
+   it, or inserting a step before it all leave the gate where the trusted recipe had it.
+3. The pipeline's `protected_steps` (set by an admin: `"*"`, `"recipe"` or `"recipe/step"`)
+   move the gate before the first matching step.
+4. The approvals needed are the most any source's approve steps ask for, and at least the
+   pipeline's `required_approvals`.
+
+A step's canonical text holds the step's fields, its recipe's settings, the bound arguments
+and the file-level settings (shell, dotenv, vars, env, secrets), so a commit that edits any
+of those moves the gate to the first step. A trusted recipe that no longer parses or
+flattens fails closed: the gate moves to the first step. A trusted source without an approve
+step imposes nothing, so a pipeline's first run follows the commit's own recipe: set
+`protected_steps` when creating a pipeline whose first run must already wait.
+
+The server does not take the worker's word for everything: it refuses an artifact whose
+arguments are not the run's or that ran a protected step before the gate, asks for the larger
+of the manifest's and the pipeline's approvals, and applies the same self-approval and
+identity-map rules as for dam runs (the commit range is reported the same way).
+
+What the gate does not cover:
+
+- **Steps before the gate run the commit's code with the pipeline's secrets**, as a dam
+  plan does. Canonical text covers the step, not the scripts or programs in the repository it
+  calls: a commit can change `./build.sh` that a pre-gate step runs. If any of a commit's
+  code must not run with the pipeline's secrets before review, put the approve step first or
+  protect every step (`protected_steps = ["*"]`): then nothing runs before approval.
+- A run has one gate. Later approve steps in the same recipe are satisfied by the same
+  approval (their `approvals` count toward the number needed). Use separate pipelines for
+  separately approved stages.
+
+**Artifacts.** The steps before the gate produce a `deck-artifacts/v1` bundle: a manifest
+(the recipe, its arguments, the gate, each step's canonical-text SHA-256) and the files the
+steps listed as `artifacts` plus saved dam plans (8 MiB in all, relative paths only). It is
+stored with the run under its SHA-256, shown to reviewers. After approval the worker checks
+out the same commit, checks the bundle's hash, checks that the recipe still flattens to the
+same steps with the same canonical hashes, restores the files and only then runs the steps
+after the gate, so what runs is what was approved, with the artifacts that were reviewed.
+
+**Arguments.** Run arguments (API, UI, `--arg`, generic webhook `args`) are at most 64
+strings of 4 KiB without NUL bytes, recorded in the audit log, and reach steps as argv
+elements, `"$1"`... and environment variables. They are never pasted into `sh` code: a recipe
+that uses `{{arg}}` inside `sh` is refused when loaded, unless it sets `interpolate_args`,
+which lets anyone who can trigger a run with arguments run commands. dam stacks take no
+arguments.
+
+**Pull requests.** Proposed runs run only the steps before the gate (placed by the same
+rule, against the tracked branch's head and the last applied commit), in the proposed pool
+with `plan_safe` secrets only. A tracked run always checks out a commit on the tracked
+branch, so a pull request's recipe is never what a tracked run executes.
+
+**Locally**, `deck run` trusts deck.dcf as `just` trusts a justfile: it is code. Recipe
+`secrets` are read from the environment only and redacted from the output.
 
 ## Who can make a change happen
 
@@ -72,7 +137,7 @@ worker applies is pinned to the reviewed plan by its SHA-256.
   network, or under another ref, never runs as a tracked run.
 - A tracked run's commit must descend from the stack's last applied commit, so a webhook or a
   writer cannot roll the stack back to an older commit. An admin can ask for a rollback run
-  (`deck run trigger --rollback --commit SHA`); it is marked in the UI and audited.
+  (`deck runs trigger --rollback --commit SHA`); it is marked in the UI and audited.
 - A drift run always plans the last applied commit.
 - Policy comes from deck (`policy`, set by an admin) and from `policy_file` read at the head
   of the stack's tracked branch, never from the run's commit.
@@ -177,10 +242,13 @@ worker applies is pinned to the reviewed plan by its SHA-256.
   'self'; form-action 'self'; frame-ancestors 'none'`, `X-Frame-Options: DENY`,
   `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. All page text is HTML-escaped.
 
-## Known limits (milestone 1)
+## Known limits (0.2.0)
 
 - No OIDC login yet; UI users log in with API tokens.
 - SQLite on one server; no high availability.
 - Approval rules are per stack, not per path or resource.
+- A recipe run has one gate; separately approved stages need separate pipelines.
+- The apply-pool worker, not the server, reads the repository and places a recipe run's gate;
+  the server checks the result against `protected_steps` and the run's arguments.
 - Destroy runs have no saved plan to review: they validate in the plan phase and run
   `dam destroy` after approval.

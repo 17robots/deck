@@ -1,0 +1,148 @@
+# Recipes
+
+A `deck.dcf` file holds recipes. `deck run` finds it in the current directory or the
+nearest parent (or takes `--file F`) and runs recipes there, from the file's directory. The
+same file drives recipe pipelines on a deck server (README, "Recipe pipelines").
+
+The schema is `schemas/deck.schema.dcf`, also built into the binary: `deck schemas` installs
+it under `~/.deck/schemas` and registers the `$deck` prefix with dcf, so a file starting with
+`//@schema $deck/deck.schema.dcf` gets completion and checks from `dcf lsp`.
+
+## The file
+
+```dcf
+//@schema $deck/deck.schema.dcf
+shell = [bash, "-euo", pipefail, "-c"]   // for sh steps; default [sh, -eu, -c]
+dotenv = ".env"                           // KEY=value lines, loaded when the file exists
+dotenv_required = false                   // true: fail when it is missing
+default = build                           // `deck run` with no name (default: the first public recipe)
+secrets = [API_TOKEN]                     // required for every recipe, never printed
+
+vars {
+  profile = "release"                                   // a plain value
+  registry { env = REGISTRY, default = "ghcr.io/acme" }  // from the environment, or a default
+  version { sh = "git describe --tags --always" }       // a command's trimmed output
+  outdir { default = "build", path = true }             // made absolute (relative to deck.dcf)
+}
+env {                                     // every step's environment; values may hold {{...}}
+  CARGO_PROFILE = "{{profile}}"
+}
+
+recipes {
+  build { doc = "Build", cmd = [cargo, build, "--profile", "{{profile}}"] }
+}
+```
+
+Unquoted words that start with `-` read as numbers in DCF, so quote flags: `"-euo"`.
+
+## Recipes
+
+| Field | Meaning |
+| --- | --- |
+| `doc` | one line for `deck list` and `deck show` |
+| `args` | parameters in order: `"name"`, `"name=default"`, `"+name"` (one or more) or `"*name"` (zero or more); a variadic one is last, and parameters with defaults come after those without |
+| `deps` | recipes to run first: `"name"` or `"name arg ..."` (may hold `{{...}}`); each distinct dep with its arguments runs once per invocation; cycles are an error naming the loop |
+| `env` | environment over the file's `env` |
+| `dir` | working directory, relative to the file's directory |
+| `private` | hidden from `deck list` (as is any name starting with `_`); still runnable and usable as a dep |
+| `aliases` | other names `deck run` accepts |
+| `group` | a heading `deck list` groups the recipe under |
+| `shell` | the shell for this recipe's `sh` steps |
+| `secrets` | environment variables this recipe needs (see Secrets) |
+| `interpolate_args` | DANGEROUS: allow `{{arg}}` in `sh` (see Arguments) |
+| `cmd`, `sh`, `dam` | a one-step recipe |
+| `steps` | named steps, run in order |
+
+A recipe has either one of the shorthands or `steps`.
+
+### Steps
+
+Each step has exactly one action:
+
+- `cmd = [program, arg, ...]`: run without a shell. `program` is looked up on `PATH`. An
+  element that is exactly `"{{name}}"` of a variadic argument becomes one element per value.
+- `sh = "..."`: run with the shell (`shell` of the step, recipe or file). The script gets
+  the recipe's name as `$0` and its arguments as `"$1"`... (and `"$@"`), and each argument
+  as an environment variable of its name.
+- `dam { action = plan|apply|destroy|drift, stack = "stack.dcf" | project = "project.dcf", policy = [...] }`:
+  run [dam](https://github.com/17robots/dam). `plan` saves `.deck/plans/<target>.plan`
+  (`dam plan --out ... --detailed-exitcode`); a later `apply` of the same target applies
+  that saved plan and is skipped when the plan found no changes; `drift` runs a detailed
+  plan and reports changes. `deck run --dam PATH` (or `$DAM`) picks the binary.
+- `approve = "question"`: a gate. Locally, deck asks `[y/N]` on the terminal; `--yes`
+  answers yes; without a terminal and without `--yes` the run fails with exit status 1
+  before any later step. On a server the run waits for `approvals` people.
+
+Other step fields: `doc`, `env`, `dir` (relative to the recipe's directory), `shell`,
+`approvals` (1 to 10, server), `artifacts` (files or directories the step writes, relative
+to the recipe's directory; on a server, those of steps before the gate are bound to the
+approval) and `changes_exit_code` (an exit status that means "changes found": the step
+succeeds, and a drift run reports the pipeline drifted).
+
+Add `.deck/` to `.gitignore`.
+
+## Arguments
+
+`deck run greet ada "!"` binds `ada` and `!` to the recipe's parameters in order. Too few or
+too many arguments is an error that prints the recipe's parameters.
+
+Arguments are data. In `cmd`, `"{{name}}"` puts an argument in one argv element; it is never
+split or parsed by a shell. In `sh`, use `"$1"` or `"$name"`. `{{name}}` of an argument inside
+`sh` is refused when the file is loaded, because it would paste the argument's text into
+shell code, and arguments of server runs come from webhooks and the UI. A recipe can opt in
+with `interpolate_args = true`; any argument can then run commands as the recipe's user.
+Don't, unless every caller is trusted.
+
+## Interpolation
+
+Strings in `cmd`, `sh`, `env`, `dir`, `deps`, artifacts, dam paths and var defaults may hold
+`{{name}}`:
+
+| Name | Value |
+| --- | --- |
+| an argument | its value (in `sh` only with `interpolate_args`) |
+| a var | the var's value (`--set name=value` overrides it) |
+| `env.NAME` | the environment variable, empty when unset |
+| `deck.dir` | the directory of deck.dcf |
+| `deck.invocation_dir` | the directory `deck run` was started in |
+| `deck.os`, `deck.arch` | `linux` or `macos`; `x86_64`, `aarch64` or `riscv64` |
+| `deck.recipe` | the recipe being run |
+
+A var's value comes from `--set`, then its `env` variable, then `default`, then `sh`. A
+`sh` var runs at most once per invocation and only when something uses it.
+
+## Environment
+
+A step's environment is deck's own environment (plus the dotenv file's entries for names not
+already set: the real environment wins), then the file's `env`, the recipe's `env`, the
+arguments by name, the step's `env`, and `DECK_RECIPE`, `DECK_STEP` and `DECK_DIR`.
+
+## Secrets
+
+`secrets` (file or recipe) lists environment variables that hold secrets. `deck run` fails
+before running anything when one is unset: export it, or run under dial
+(`dial run -- deck run deploy`). While such a recipe runs, its output goes through a
+redactor that replaces each secret value (of 3 bytes or more), also base64-, JSON- or
+URL-encoded; deck's own `$ command` lines are redacted the same way.
+
+On a server, a step's secrets are the pipeline's secrets (proposed runs get only the
+`plan_safe` ones); the dotenv file is not read there.
+
+## Running
+
+```
+deck run [--file F] [--dry-run|-n] [--yes|-y] [--quiet|-q] [--set VAR=VALUE]... [--dam PATH] [RECIPE [ARG...]]
+deck list | deck --list | deck -l
+deck show RECIPE
+deck init [FILE]
+deck schemas [DIR]
+```
+
+- Dependencies run first, in order, each once. The first failure stops the run, and deck
+  exits with that step's exit status (128 + the signal number when a signal killed it).
+- Ctrl-C and SIGTERM go to the running step; output streams as it is written.
+- `--dry-run` prints each step's resolved command and runs no step. It still evaluates the
+  `sh` vars the printed commands use. Approve steps print their question.
+- `--quiet` drops deck's own `deck: recipe/step` and `$ command` lines.
+- `deck run list|show|logs|plan|trigger|approve|reject|cancel|discard` are server commands
+  (`deck runs ...`) unless deck.dcf has a recipe of that name.

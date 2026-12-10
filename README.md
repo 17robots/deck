@@ -1,29 +1,80 @@
 # deck
 
-deck queues, gates, approves and runs [dam](https://github.com/17robots/dam) plans and applies
-for stacks kept in git. It is the run service of the 17robots stack: a single native binary
-with a JSON API, a server-rendered web UI, signed webhooks, an approval flow, policy gates,
-drift detection and a tamper-evident audit log. Workers dial out to the server, so they can
-run anywhere, including as [desk](https://github.com/17robots/desk) workloads.
+deck runs recipes, on your machine and on a server.
+
+- **Locally**, `deck run` is a task runner like `just`: recipes in a `deck.dcf` file, with
+  arguments, dependencies, variables, environment, `cmd` steps that run without a shell and
+  `sh` steps that do. No server and no network.
+- **On a server**, the same recipes become pipelines: deck queues, gates, approves and runs
+  them for repositories in git, with signed webhooks, worker pools, secrets, an approval
+  flow, policy gates, drift detection and a tamper-evident audit log. A recipe's `approve`
+  step is where a run waits for people, and a commit cannot remove or move that gate.
+  [dam](https://github.com/17robots/dam) stacks are the built-in pipeline kind.
+
+Workers dial out to the server, so they can run anywhere, including as
+[desk](https://github.com/17robots/desk) workloads.
 
 ```
 git push ──webhook──▶ deck server ◀──long-poll── deck worker ──▶ git fetch <sha>
-                       │  SQLite                                 dam plan --out plan.json
-   reviewer ──approve──┘  runs, plans, logs, audit               dam policy check
-                                                                 dam apply plan.json
+                       │  SQLite                                 steps before the gate (or dam plan)
+   reviewer ──approve──┘  runs, artifacts, logs, audit           steps after it, with the approved artifacts
 ```
 
-Status: milestone 1. See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next.
+Status: 0.2.0. See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next.
 
-## Concepts
+## Recipes
 
-- **Stack**: a git repository, a branch, a path inside it, and what dam runs there: one stack
-  file (`stack_file`, default `stack.dcf`) or a dam project (`project_file`). A stack can also
+```dcf
+//@schema $deck/deck.schema.dcf
+shell = [bash, "-euo", pipefail, "-c"]
+vars { version { sh = "git describe --tags --always" } }
+
+recipes {
+  build {
+    doc = "Build the binary"
+    cmd = [go, build, "-ldflags", "-X main.version={{version}}", "-o", "build/app", "."]
+  }
+  test {
+    deps = [build]
+    args = ["*pkgs"]
+    cmd = [go, test, "{{pkgs}}"]
+  }
+  release {
+    args = [target]
+    steps {
+      package { cmd = [tar, czf, "app.tgz", "build/app"], artifacts = ["app.tgz"] }
+      ok      { approve = "Ship app.tgz to {{target}}?" }
+      ship    { sh = "scp app.tgz \"$1\":/srv/app/" }
+    }
+  }
+}
+```
+
+```sh
+deck list                 # recipes, their arguments and docs (also --list)
+deck run test ./api ./db  # deps first, each once; arguments are argv
+deck run release prod     # asks before `ship`; --yes answers, --dry-run prints the steps
+deck show release
+deck init                 # a starter deck.dcf
+deck schemas              # installs deck.schema.dcf for `dcf lsp` completion
+```
+
+Exit codes propagate, Ctrl-C and SIGTERM reach the running step, output streams live.
+Recipe `secrets` come from the environment (or `dial run -- deck run ...`), are required,
+and are redacted from the output. [docs/recipes.md](docs/recipes.md) is the reference;
+[docs/migrating-from-just.md](docs/migrating-from-just.md) maps justfile features to deck.
+
+## Server concepts
+
+- **Pipeline** (or stack; the two names are one resource): a git repository, a branch, a path inside it, and what dam runs there: one stack
+  file (`stack_file`, default `stack.dcf`), a dam project (`project_file`), or a recipe of
+  the `deck.dcf` there (`recipe`). A pipeline can also
   carry a policy (set in deck, and/or a policy file in the repository), environment variables
   and secrets, how many approvals an apply needs and whether a run's author may give one,
   autodeploy, a drift schedule (cron) and two worker pools: `worker_pool` for tracked, drift
   and destroy runs, and `proposed_pool` (default `proposed`) for proposed runs.
-- **Run**: one plan (and maybe apply) of a stack at one commit. Types:
+- **Run**: one plan (and maybe apply) of a stack at one commit. For a recipe pipeline the
+  "plan" is the steps before the gate and the "apply" is the steps after it. Types:
   - `tracked`: plan the branch, then apply the reviewed plan once approved. Its commit must be
     on the stack's branch and descend from the last applied commit; an admin can trigger a
     `--rollback` run to apply an older one (audited);
@@ -63,11 +114,16 @@ deck identity map email:alice@acme.example alice
 # pull request code: give them their own machine or user (SECURITY.md).
 DECK_WORKER_TOKEN=deck_... deck worker --server http://127.0.0.1:9300 --work-dir /var/lib/deck-worker
 
-# Runs.
-deck run trigger network                 # a tracked run of the branch head
-deck run list --stack network
-deck run logs run-0123abcd --follow
-deck run approve run-0123abcd --note "reviewed"
+# A recipe pipeline: `release` of deck.dcf in the repository's root, steps that always
+# need approval even if a commit drops its approve step.
+deck pipeline create app --repo https://github.com/acme/app.git --recipe release --protect release/ship
+
+# Runs (`deck run list|show|logs|trigger|approve|...` still work when no local recipe has that name).
+deck runs trigger network                # a tracked run of the branch head
+deck runs trigger app --arg prod         # recipe arguments, passed as argv
+deck runs list --stack network
+deck runs logs run-0123abcd --follow
+deck runs approve run-0123abcd --note "reviewed"
 ```
 
 Open `http://127.0.0.1:9300/ui` and log in with an admin, writer or reader token to see
@@ -81,8 +137,8 @@ stacks, runs, plans, policy results and logs, and to trigger, approve, reject or
 | --- | --- |
 | GitHub push | `POST /v1/webhooks/github`, `push` event: a tracked run pinned to the pushed commit for every stack on that repository and branch. Tags and branch deletions are ignored, and so is a push of a commit the stack already applied or planned. |
 | GitHub pull request | `pull_request` opened/synchronize/reopened against a stack's branch: a proposed run of the head commit. Pull requests from forks are ignored (their code would run with the stack's secrets). |
-| Generic webhook | `POST /v1/webhooks/generic/<stack>` with `X-Deck-Timestamp` (unix seconds, within 5 minutes) and `X-Deck-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<stack>.<body>">`. Body: `{"type": "tracked"|"proposed"|"drift", "branch", "commit_sha", "message"}`. A delivery is accepted once: replays, also with the hex in another case, are refused, and the stack name in the signed text stops a delivery for one stack being sent to another. |
-| Manual | `deck run trigger`, the UI, or `POST /v1/stacks/<stack>/runs`. |
+| Generic webhook | `POST /v1/webhooks/generic/<stack>` with `X-Deck-Timestamp` (unix seconds, within 5 minutes) and `X-Deck-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<stack>.<body>">`. Body: `{"type": "tracked"|"proposed"|"drift", "branch", "commit_sha", "message", "args"}`. A delivery is accepted once: replays, also with the hex in another case, are refused, and the stack name in the signed text stops a delivery for one stack being sent to another. |
+| Manual | `deck runs trigger`, the UI, or `POST /v1/stacks/<stack>/runs`. |
 | Drift schedule | a stack's `drift_schedule` (5-field cron, UTC) queues drift runs of the last applied commit. A drift run that finds changes marks the stack drifted and, with `drift_remediate`, queues a tracked run pinned to the branch head the drift run saw. |
 
 GitHub webhooks need `--github-secret-file` (or `DECK_GITHUB_WEBHOOK_SECRET`) and the
@@ -99,6 +155,30 @@ sig=$(printf '%s.%s.%s' "$ts" network "$body" | openssl dgst -sha256 -hmac "$DEC
 curl -X POST "$DECK_SERVER/v1/webhooks/generic/network" -H "X-Deck-Timestamp: $ts" \
   -H "X-Deck-Signature: sha256=$sig" --data "$body"
 ```
+
+## Recipe pipelines
+
+A pipeline with `recipe` runs that recipe of the `deck.dcf` in its path, at the run's commit,
+with the run's arguments (`--arg`, the API's or generic webhook's `args` list: argv, never
+pasted into `sh` code unless the recipe sets `interpolate_args`). The worker flattens the
+recipe and its deps into steps and places the **gate**: the commit's first `approve` step,
+moved earlier, never later, by the recipe at the last applied commit, the recipe at the head
+of the tracked branch, and the pipeline's `protected_steps` (SECURITY.md has the rule).
+
+- Steps before the gate run in the first phase. Their `artifacts`, and the plan files of
+  `dam` steps, are bundled with a manifest (the canonical text of every step, hashed) and
+  stored with the run under its SHA-256.
+- The run waits at `unconfirmed` for the larger of the gate's `approvals` and the pipeline's
+  `required_approvals`, under the same self-approval and identity-map rules as dam runs.
+- After approval, the worker checks out the same commit, checks the bundle's hash, checks the
+  recipe still flattens to the approved steps, restores the artifacts and runs the steps
+  after the gate. A recipe without a gate finishes in one phase.
+- Proposed runs (pull requests) run only the steps before the gate, on the proposed pool
+  with `plan_safe` secrets. Drift runs run the steps before the gate; a step that exits with
+  its `changes_exit_code` marks the pipeline drifted (and, with `drift_remediate`, queues a
+  tracked run).
+- `dam` steps run dam with the pipeline's policies, as dam stacks do: `plan` saves a plan
+  that a later `apply` step of the same stack applies.
 
 ## Approvals and gates
 
@@ -208,6 +288,7 @@ All API calls take `Authorization: Bearer <token>`.
 | `GET /v1/stacks`, `GET /v1/stacks/:name` | reader |
 | `POST /v1/stacks`, `POST /v1/stacks/:name`, `POST /v1/stacks/:name/delete` | admin |
 | `POST /v1/stacks/:name/runs` | writer |
+| `/v1/pipelines...`: the same routes under the 0.2.0 name | as above |
 | `GET /v1/runs?stack=&state=&limit=`, `GET /v1/runs/:id`, `GET /v1/runs/:id/logs?after=`, `GET /v1/runs/:id/plan` | reader |
 | `POST /v1/runs/:id/approve`, `/reject`, `/cancel`, `/discard` | writer |
 | `GET /v1/tokens`, `POST /v1/tokens`, `POST /v1/tokens/:id/revoke` | admin |
@@ -217,14 +298,15 @@ All API calls take `Authorization: Bearer <token>`.
 | `POST /v1/webhooks/github`, `POST /v1/webhooks/generic/:stack` | signature |
 | `POST /v1/worker/poll`, `POST /v1/worker/runs/:id/progress`, `/complete` | worker |
 
-Stack bodies take `repo`, `branch`, `path`, `stack_file` or `project_file`, `policy_file`,
+Stack bodies take `repo`, `branch`, `path`, `stack_file`, `project_file` or `recipe`,
+`protected_steps []` (recipe pipelines: `"*"`, `"recipe"` or `"recipe/step"`), `policy_file`,
 `policy`, `autodeploy`, `required_approvals`, `allow_self_approval`,
 `allow_unmapped_authors`, `drift_schedule`,
 `drift_remediate`, `worker_pool`, `proposed_pool`, `timeout_secs`, `env {}`, `secrets {}` and
 `unset []`. A secret is a string, or `{"value": "...", "plan_safe": true}` for one proposed
 runs get too. Secret values are sealed with the server's master key (ChaCha20-Poly1305) and
-never returned. Run triggers take `type`, `branch`, `commit_sha`, `message` and (admins only)
-`rollback`.
+never returned. Run triggers take `type`, `branch`, `commit_sha`, `message`, `args []` (recipe pipelines;
+at most 64 strings of 4 KiB) and (admins only) `rollback`.
 
 ## Building
 
@@ -232,7 +314,8 @@ never returned. Run triggers take `type`, `branch`, `commit_sha`, `message` and 
 mise install          # the pinned Dyn SDK, dcf and dam
 just deps build       # dyn get; dyn build . --output build/deck
 just test             # unit tests, plain, --race and --check-memory --check-overflow
-just smoke            # live suites: scripts/smoke.sh (needs dam, git, curl, python3) and smoke_basic.sh
+just smoke            # live suites: smoke_local.sh (the recipe runner), smoke.sh (needs dam, git,
+                      # curl, python3) and smoke_basic.sh
 ```
 
 ### Supported dam versions
