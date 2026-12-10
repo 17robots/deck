@@ -29,6 +29,12 @@ worker applies is pinned to the reviewed plan by its SHA-256.
 
 ## Recipe pipelines: the gate
 
+> **A new pipeline's first run has no trusted baseline.** Until a run of the pipeline has
+> been applied (and unless the branch head differs from the run's commit), the gate comes
+> from the commit's own recipe alone: a first push without an approve step runs every step
+> unapproved. Set `protected_steps` when you create a pipeline (`deck pipeline create ...
+> --protect '*'`, or the steps that deploy) so its first run already waits.
+
 A recipe pipeline's run executes the steps before its **gate** at once, and the steps from
 the gate on only after approval. The gate cannot be weakened by the commit it guards: a
 commit can add gates, never remove or move them, in one commit or over several. The worker
@@ -85,9 +91,19 @@ What the gate does not cover:
   approval (their `approvals` count toward the number needed). Use separate pipelines for
   separately approved stages.
 
-**Artifacts.** The steps before the gate produce a `deck-artifacts/v1` bundle: a manifest
-(the recipe, its arguments, the gate, each step's canonical-text SHA-256) and the files the
-steps listed as `artifacts` plus saved dam plans (8 MiB in all, relative paths only). It is
+**Artifacts.** The steps before the gate produce a `deck-artifacts/v2` bundle: a manifest
+(the recipe, its arguments, the gate, whether the run waits, each step's canonical-text
+SHA-256) and the files the steps listed as `artifacts` plus saved dam plans (8 MiB in all,
+relative paths only). The server refuses a bundle in another format, or one whose manifest
+does not say whether the run waits. **Artifacts never follow symbolic links**: a link as an
+artifact, inside an artifact directory or on the way to one (the recipe's directory
+included), or anything but a regular file or directory, fails the run, so a link committed
+to the repository cannot make the worker read its environment, its token file or anything
+else it can read into a bundle readers can download. Files are opened with `O_NOFOLLOW`
+and checked to be the file that was inspected. On restore, no directory on the way may be
+a link, and a file already there (a link included) is unlinked and created anew with
+`O_EXCL`, never written through. deck.dcf itself and the plan files dam writes are read the
+same way. It is
 stored with the run under its SHA-256, shown to reviewers. After approval the worker checks
 out the same commit, checks the bundle's hash, checks that the recipe still flattens to the
 same steps with the same canonical hashes, restores the files and only then runs the steps
@@ -192,8 +208,13 @@ branch, so a pull request's recipe is never what a tracked run executes.
   `DECK_GIT_*` even if listed.
 - `--token` on the command line is refused (the process list is readable by everyone). Give
   the token in `DECK_WORKER_TOKEN` or `--token-file`.
+- The worker reads `DECK_WORKER_TOKEN` (and `DECK_TOKEN`) once at start, then overwrites
+  those entries in its own environment block, the memory `/proc/self/environ` (on macOS
+  `KERN_PROCARGS2`) shows, and checks they are gone before it does anything else; it
+  refuses to start if it cannot. Nothing the worker later reads, even through a path a job
+  chose, holds the token.
 - On Linux the worker makes itself non-dumpable (`PR_SET_DUMPABLE`), so a job running as the
-  same user cannot read the token from `/proc/<worker>/environ` or its memory.
+  same user cannot read `/proc/<worker>/environ`, its memory or its descriptors.
 - A job running as the worker's user can still read any file that user can, the token file
   included. On proposed-pool workers prefer `DECK_WORKER_TOKEN` (as desk's `secrets {}` block
   delivers it) and keep no token file, or run jobs as a separate user: the worker under one

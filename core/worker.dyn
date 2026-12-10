@@ -66,6 +66,12 @@ fn stop_requested(w: *Worker) bool {
 
 /// Polls for and runs jobs until stopped (or after one job with `once`).
 pub fn run_worker(arena: *mem.Arena, cfg: *const WorkerConfig) i32 {
+  // The token was read at start; no copy stays in the environment the kernel shows.
+  if !scrub_own_environment(arena, CredentialEnvNames[..]) {
+    console.eprintln("deck worker: cannot remove the token from this process's environment")
+    return 1
+  }
+  console.println("deck worker: credentials removed from its environment")
   if !harden_process() {
     console.eprintln("deck worker: note: jobs running as this user could read this process's memory and environment; run jobs as a separate user (SECURITY.md)")
   }
@@ -470,7 +476,10 @@ fn bundle_dir(arena: *mem.Arena, dir: str) str!io.IoErr {
     entries := try fs.list(arena, dir)
     for *e in entries {
       if !bytes.ends_with(e.name, ".json") { continue }
-      data := try fs.read_all(arena, strings.format(arena, "{}/{}", dir, e.name), MaxArtifactBytes)
+      // Never through a link: one a job made could point at the worker's own environment.
+      rd := read_no_follow(arena, strings.format(arena, "{}/{}", dir, e.name), MaxArtifactBytes)
+      if !rd.ok { fail .InvalidInput }
+      data := rd.data
       array.push(&files, BundleFile{ name: strings.clone(arena, e.name), data_b64: base64.encode(arena, data) })
     }
   }
@@ -832,7 +841,9 @@ fn stack_plan(job: *Job, ws: str, dir: str, policies: []const []const u8) JobOut
   if job.abort.len > 0 || !r.started || r.exit.signal != 0 || (r.exit.code != 0 && r.exit.code != 2) {
     return job_failed(job, strings.format(a, "dam plan failed ({})", exit_text(a, r.exit)))
   }
-  data := fs.read_all(a, plan_path, MaxArtifactBytes) catch { return job_failed(job, "dam plan wrote no readable plan file (or it is larger than 8 MiB)") }
+  rd := read_no_follow(a, plan_path, MaxArtifactBytes)
+  if !rd.ok { return job_failed(job, strings.format(a, "dam plan wrote no readable plan file (it is {}; at most 8 MiB)", rd.error)) }
+  data := rd.data
   out := JobOutcome{ outcome: "ok", plan: data }
   if policies.len > 0 {
     pargs := array.make_borrowing<[]const u8>(a)

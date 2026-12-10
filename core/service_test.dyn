@@ -785,7 +785,7 @@ fn make_recipe_stack(arena: *mem.Arena, d: *Deck, name: str, extra: str) {
   testing.expect(o.ok, o.error)
 }
 
-/// A deck-artifacts/v1 bundle of recipe `deploy`: steps build, approve, push; `gate` steps ran.
+/// A deck-artifacts/v2 bundle of recipe `deploy`: steps build, approve, push; `gate` steps ran.
 fn bundle_doc(arena: *mem.Arena, args: str, gate: i64, approvals: i64, changes: bool) str {
   keys: [3]str = ["deploy/build", "deploy/ok", "deploy/push"]
   kinds: [3]str = ["cmd", "approve", "sh"]
@@ -798,7 +798,7 @@ fn bundle_doc(arena: *mem.Arena, args: str, gate: i64, approvals: i64, changes: 
   }
   ch := "false"
   if changes { ch = "true" }
-  return strings.format(arena, "{{\"format\":\"deck-artifacts/v1\",\"manifest\":{{\"recipe\":\"deploy\",\"args\":{},\"gate\":{},\"total\":3,\"approvals\":{},\"reason\":\"test\",\"changes\":{},\"steps\":[{}]}},\"files\":[{{\"path\":\"out/app.tar\",\"data_b64\":\"{}\"}}]}}", args, gate, approvals, ch, strings.bytes(&steps), base64.encode(arena, "built"))
+  return strings.format(arena, "{{\"format\":\"deck-artifacts/v2\",\"manifest\":{{\"recipe\":\"deploy\",\"args\":{},\"gate\":{},\"total\":3,\"wait\":false,\"approvals\":{},\"reason\":\"test\",\"changes\":{},\"steps\":[{}]}},\"files\":[{{\"path\":\"out/app.tar\",\"data_b64\":\"{}\"}}]}}", args, gate, approvals, ch, strings.bytes(&steps), base64.encode(arena, "built"))
 }
 
 fn complete_bundle(arena: *mem.Arena, d: *Deck, id: str, lease: str, doc: str) Outcome {
@@ -912,7 +912,7 @@ fn test_recipe_that_stops_before_a_trusted_gate_still_waits() {
   o := trigger_args(arena, d, "app", TypeTracked, [])
   lease := claim_expect(arena, d, o.id)
   // Every step ran, but the worker found a trusted gate the recipe never reaches.
-  doc := strings.replace(arena, bundle_doc(arena, "[]", 3, 1, false), "\"total\":3,", "\"total\":3,\"wait\":true,")
+  doc := strings.replace(arena, bundle_doc(arena, "[]", 3, 1, false), "\"wait\":false", "\"wait\":true")
   done := complete_bundle(arena, d, o.id, lease, doc)
   testing.expect(done.ok, done.error)
   testing.expect(bytes.equal(state_of(arena, d, o.id), StateUnconfirmed), "the run waits although no step is left")
@@ -926,7 +926,18 @@ fn test_recipe_that_stops_before_a_trusted_gate_still_waits() {
   testing.expect(fin.ok && bytes.equal(state_of(arena, d, o.id), StateFinished), "finished")
   s2 := stack_of(arena, d, "app")
   testing.expect(bytes.equal(s2.last_applied_sha, ShaA), "applied once approved")
-  bad := strings.replace(arena, bundle_doc(arena, "[]", 3, 0, false), "\"total\":3,", "\"total\":3,\"wait\":true,")
+  bad := strings.replace(arena, bundle_doc(arena, "[]", 3, 0, false), "\"wait\":false", "\"wait\":true")
   br := read_artifact_bundle(arena, bad)
   testing.expect(!br.ok && bytes.contains(br.error, "without approvals"), br.error)
+  // Fail closed: a manifest that does not say whether the run waits, or the old format.
+  nowait := strings.replace(arena, bundle_doc(arena, "[]", 3, 1, false), "\"wait\":false,", "")
+  nw := read_artifact_bundle(arena, nowait)
+  testing.expect(!nw.ok && bytes.contains(nw.error, "(wait)"), nw.error)
+  old := strings.replace(arena, bundle_doc(arena, "[]", 3, 1, false), "deck-artifacts/v2", "deck-artifacts/v1")
+  ov := read_artifact_bundle(arena, old)
+  testing.expect(!ov.ok && bytes.contains(ov.error, "is not deck-artifacts/v2"), ov.error)
+  o2 := trigger_args(arena, d, "app", TypeTracked, [])
+  l2 := claim_expect(arena, d, o2.id)
+  refused := complete_bundle(arena, d, o2.id, l2, nowait)
+  testing.expect(!refused.ok && refused.status == 400, refused.error)
 }

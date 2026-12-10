@@ -1,0 +1,45 @@
+// Worker credentials out of the worker's own environment. The worker reads its token once at
+// start; then the entries that held credentials are overwritten in place, in the memory the
+// kernel shows as /proc/self/environ (and macOS's KERN_PROCARGS2), so neither the worker
+// itself (reading a path a job chose) nor anything later can find them there. Jobs never got
+// them: their environment is built from scratch.
+
+use "core/bytes"
+
+/// The environment variables that carry a worker's or a client's credentials.
+pub const CredentialEnvNames: [2]str = ["DECK_WORKER_TOKEN", "DECK_TOKEN"]
+
+/// Overwrites, with NUL bytes, each "NAME=value" entry of a NUL-separated environment block
+/// whose NAME is in `names`. Returns how many it cleared.
+pub fn scrub_env_block(block: []u8, names: []const str) usize {
+  cleared: usize = 0
+  start: usize = 0
+  for i in 0..block.len + 1 {
+    if i < block.len && block[i] != 0 { continue }
+    entry := block[start..i]
+    for n in names {
+      if entry.len > n.len && bytes.starts_with(entry, n) && entry[n.len] == '=' {
+        for j in start..i { block[j] = 0 }
+        cleared += 1
+        break
+      }
+    }
+    start = i + 1
+  }
+  return cleared
+}
+
+/// Whether a NUL-separated environment block still holds a non-empty value for one of
+/// `names`.
+pub fn env_block_holds(block: []const u8, names: []const str) bool {
+  start: usize = 0
+  for i in 0..block.len + 1 {
+    if i < block.len && block[i] != 0 { continue }
+    entry := block[start..i]
+    for n in names {
+      if entry.len > n.len + 1 && bytes.starts_with(entry, n) && entry[n.len] == '=' { return true }
+    }
+    start = i + 1
+  }
+  return false
+}

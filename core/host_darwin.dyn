@@ -58,3 +58,29 @@ pub fn process_env(arena: *mem.Arena) []KV {
 pub fn send_signal_to(pid: isize, sig: usize) {
   unix.send_signal(pid, sig) catch {}
 }
+
+/// Clears the entries named `names` from this process's environment, in place: the strings
+/// environ points at are the ones the kernel copied at exec, which other processes of the
+/// same user read through KERN_PROCARGS2. Returns false when it could not, or when a value
+/// is still there.
+pub fn scrub_own_environment(arena: *mem.Arena, names: []const str) bool {
+  holder := ns_get_environ()
+  if holder == nil { return false }
+  envp := holder.*
+  if envp == nil { return false }
+  count: usize = 0
+  for count < 100000 {
+    view := cstr.array(envp, count + 1)
+    if view[count] == nil { break }
+    count += 1
+  }
+  entries := cstr.array(envp, count)
+  left := false
+  for p in entries {
+    entry := cstr.bytes_from_string(p, 1024 * 1024) catch { continue }
+    block := cstr.array_mut(#cast(*u8, p), entry.len)
+    _ = scrub_env_block(block, names)
+    if env_block_holds(block, names) { left = true }
+  }
+  return !left
+}

@@ -199,32 +199,25 @@ fn dam_target_of(d: *const DamDef) str {
   return d.project
 }
 
-/// Adds file `rel` (or every file under it, for a directory) to the bundle.
-fn add_artifact(arena: *mem.Arena, dir: str, rel: str, files: *array.Array<ArtifactFile>, total: *usize) str {
-  if !safe_artifact_path(rel) { return strings.format(arena, "artifact '{}' is not a relative path inside the recipe's directory", rel) }
-  abs := join_dir(arena, dir, rel)
-  if !fs.exists(abs) { return strings.format(arena, "artifact '{}' was not written", rel) }
-  entries := fs.list(arena, abs) catch {
-    data := fs.read_all(arena, abs, MaxArtifactBytes) catch { return strings.format(arena, "cannot read artifact '{}' (at most 8 MiB)", rel) }
-    total.* = total.* + data.len
-    if total.* > MaxArtifactBytes { return "the run's artifacts are larger than 8 MiB" }
-    array.push(files, ArtifactFile{ path: rel, data_b64: base64.encode(arena, data) })
-    return ""
-  }
-  for *e in entries {
-    if bytes.equal(e.name, ".") || bytes.equal(e.name, "..") { continue }
-    why := add_artifact(arena, dir, strings.format(arena, "{}/{}", rel, e.name), files, total)
-    if why.len > 0 { return why }
-  }
-  return ""
+/// The recipe's directory `dir` relative to the checkout `src` ("" for the checkout itself).
+fn is_link(path: str) bool {
+  info := fs.link_metadata(path) catch { return false }
+  return fs.is_symbolic_link(info)
+}
+
+fn rel_dir_of(dir: str, src: str) str {
+  if dir.len <= src.len + 1 { return "" }
+  return dir[src.len + 1..]
 }
 
 /// Runs a recipe pipeline's job. `dir` is the recipe's directory in the checkout `src`.
 fn recipe_job(job: *Job, ws: str, src: str, dir: str, policies: []const []const u8) JobOutcome {
   a := job.arena
   spec := job.spec
-  path := join_dir(a, dir, RecipeFileName)
-  data := fs.read_all(a, path, 4 * mem.MiB) catch { return job_failed(job, strings.format(a, "no {} in '{}' at {}", RecipeFileName, spec.path, job.commit_sha)) }
+  if !inside(dir, src) { return job_failed(job, "the recipe's directory is outside the checkout") }
+  rd := read_in_checkout(a, src, name_of(a, rel_dir_of(dir, src), RecipeFileName), 4 * mem.MiB)
+  if !rd.ok { return job_failed(job, strings.format(a, "no readable {} in '{}' at {}: {}", RecipeFileName, spec.path, job.commit_sha, rd.error)) }
+  data := rd.data
   l := parse_recipe_file(a, data, dir)
   if !l.ok { return job_failed(job, strings.format(a, "{}: {}", RecipeFileName, clip(l.error, 1000))) }
   f := mem.push<RecipeFile>(a)
@@ -283,13 +276,14 @@ fn recipe_job(job: *Job, ws: str, src: str, dir: str, policies: []const []const 
     if sr.changes { changed = true }
     rs := resolve_step(&ctx, st)
     for p in rs.artifacts {
-      why := add_artifact(a, dir, p, &files, &size)
+      why := collect_artifact(a, src, rel_dir_of(dir, src), p, &files, &size, MaxArtifactBytes)
       if why.len > 0 { return job_failed(job, strings.format(a, "{}: {}", st.key, why)) }
     }
     if rs.kind == .Dam && bytes.equal(rs.dam.action, "plan") {
       rel := dam_plan_path(a, &rs.dam)
-      if fs.exists(join_dir(a, dir, rel)) {
-        why := add_artifact(a, dir, rel, &files, &size)
+      // Anything at the plan's path, a link included, goes through the checks.
+      if fs.exists(join_dir(a, dir, rel)) || is_link(join_dir(a, dir, rel)) {
+        why := collect_artifact(a, src, rel_dir_of(dir, src), rel, &files, &size, MaxArtifactBytes)
         if why.len > 0 { return job_failed(job, strings.format(a, "{}: {}", st.key, why)) }
       }
     }
@@ -331,12 +325,11 @@ fn recipe_apply(job: *Job, src: str, ctx: *RecipeCtx, plan: *const FlatPlan, pol
     }
   }
   log_line(job, strings.format(a, "deck: running the steps after the gate with the reviewed artifact sha256:{}", spec.plan_sha256))
+  if !inside(ctx.file.dir, src) { return job_failed(job, "the recipe's directory is outside the checkout") }
   for *fl in br.bundle.files {
     content := base64.decode(a, fl.data_b64) catch { return job_failed(job, "the reviewed artifact is damaged") }
-    target := join_dir(a, ctx.file.dir, fl.path)
-    slash := last_slash(target)
-    if slash < target.len { fs.make_directory_all(target[..slash]) catch {} }
-    fs.write_all(target, content) catch { return job_failed(job, strings.format(a, "cannot restore artifact {}", fl.path)) }
+    why := restore_artifact(a, src, rel_dir_of(ctx.file.dir, src), fl.path, content)
+    if why.len > 0 { return job_failed(job, why) }
   }
   plans := array.make_borrowing<RunPlan>(a)
   for i in 0..#cast(usize, m.gate) {

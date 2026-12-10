@@ -1,0 +1,134 @@
+// The files of a recipe run's artifacts, read from and written back into a checkout without
+// ever following a symbolic link: a link in the repository (or one a step made) could
+// otherwise point the worker at /proc/self/environ, its token file or anything else it can
+// read, and that would land in a bundle any reader of the run can download; on restore it
+// could point a write outside the checkout.
+
+use "core/bytes"
+use "heap/container/array"
+use base64 "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+
+/// `name` (a path relative to `root`, the checkout) joined to `root`.
+fn under(arena: *mem.Arena, root: str, name: str) str {
+  return strings.format(arena, "{}/{}", root, name)
+}
+
+/// Checks each directory between `root` and the last part of `name`: it must exist, be a
+/// directory and not be a symbolic link. Returns an error text, or "".
+fn check_parents(arena: *mem.Arena, root: str, name: str, what: str) str {
+  for i in 0..name.len {
+    if name[i] != '/' { continue }
+    info := fs.link_metadata(under(arena, root, name[..i])) catch { return strings.format(arena, "{}: '{}' is missing", what, name[..i]) }
+    if fs.is_symbolic_link(info) { return strings.format(arena, "{} passes through the symbolic link '{}'; deck never follows links in artifacts", what, name[..i]) }
+    if !fs.is_directory(info) { return strings.format(arena, "{}: '{}' is not a directory", what, name[..i]) }
+  }
+  return ""
+}
+
+/// `rel` (relative to the recipe's directory `rel_dir`, itself relative to `root`) as a name
+/// relative to `root`.
+fn name_of(arena: *mem.Arena, rel_dir: str, rel: str) str {
+  if rel_dir.len == 0 { return rel }
+  return strings.format(arena, "{}/{}", rel_dir, rel)
+}
+
+/// Adds artifact `rel` (a file, or every file under a directory) to `files`, reading it from
+/// the checkout `root`, where the recipe's directory is `rel_dir`. A symbolic link anywhere
+/// on the way, or inside a directory, is refused, and so is anything but regular files and
+/// directories. `limit` bounds the bytes in all. Returns an error text, or "".
+pub fn collect_artifact(arena: *mem.Arena, root: str, rel_dir: str, rel: str, files: *array.Array<ArtifactFile>, total: *usize, limit: usize) str {
+  if !safe_artifact_path(rel) { return strings.format(arena, "artifact '{}' is not a relative path inside the recipe's directory", rel) }
+  what := strings.format(arena, "artifact '{}'", rel)
+  name := name_of(arena, rel_dir, rel)
+  why := check_parents(arena, root, name, what)
+  if why.len > 0 { return why }
+  path := under(arena, root, name)
+  info := fs.link_metadata(path) catch { return strings.format(arena, "{} was not written", what) }
+  if fs.is_symbolic_link(info) { return strings.format(arena, "{} is a symbolic link; deck never follows links in artifacts", what) }
+  if fs.is_directory(info) {
+    entries := fs.list(arena, path) catch { return strings.format(arena, "cannot list {}", what) }
+    for *e in entries {
+      if bytes.equal(e.name, ".") || bytes.equal(e.name, "..") { continue }
+      w := collect_artifact(arena, root, rel_dir, strings.format(arena, "{}/{}", rel, e.name), files, total, limit)
+      if w.len > 0 { return w }
+    }
+    return ""
+  }
+  if !fs.is_file(info) { return strings.format(arena, "{} is not a regular file or a directory", what) }
+  file := fs.open_no_follow(path) catch { return strings.format(arena, "cannot open {} (a symbolic link?)", what) }
+  defer fs.close(&file)
+  opened := fs.file_metadata(&file) catch { return strings.format(arena, "cannot read {}", what) }
+  if !fs.is_file(opened) || !fs.same_file(opened, info) { return strings.format(arena, "{} changed while it was read", what) }
+  data := fs.read_contents(arena, &file, limit) catch { return strings.format(arena, "cannot read {} (at most {} bytes)", what, limit) }
+  total.* = total.* + data.len
+  if total.* > limit { return strings.format(arena, "the run's artifacts are larger than {} bytes", limit) }
+  array.push(files, ArtifactFile{ path: rel, data_b64: base64.encode(arena, data) })
+  return ""
+}
+
+/// Writes artifact file `rel` back into the checkout `root` (recipe directory `rel_dir`):
+/// missing directories are created, and neither a directory on the way nor the file itself
+/// may be a symbolic link. A file already there is replaced by a new one, never written
+/// through. Returns an error text, or "".
+pub fn restore_artifact(arena: *mem.Arena, root: str, rel_dir: str, rel: str, content: []const u8) str {
+  if !safe_artifact_path(rel) { return strings.format(arena, "artifact '{}' is not a relative path inside the recipe's directory", rel) }
+  what := strings.format(arena, "artifact '{}'", rel)
+  name := name_of(arena, rel_dir, rel)
+  for i in 0..name.len {
+    if name[i] != '/' { continue }
+    dir := under(arena, root, name[..i])
+    info := fs.link_metadata(dir) catch {
+      fs.make_directory(dir) catch { return strings.format(arena, "cannot create the directory of {}", what) }
+      made := fs.link_metadata(dir) catch { return strings.format(arena, "cannot create the directory of {}", what) }
+      if fs.is_symbolic_link(made) || !fs.is_directory(made) { return strings.format(arena, "{}: '{}' is not a directory", what, name[..i]) }
+      continue
+    }
+    if fs.is_symbolic_link(info) { return strings.format(arena, "{} would be written through the symbolic link '{}'; deck never follows links in artifacts", what, name[..i]) }
+    if !fs.is_directory(info) { return strings.format(arena, "{}: '{}' is not a directory", what, name[..i]) }
+  }
+  path := under(arena, root, name)
+  existing := fs.link_metadata(path) catch fs.Metadata{}
+  if existing.mode != 0 {
+    if fs.is_directory(existing) { return strings.format(arena, "{}: a directory is in the way", what) }
+    // Unlinking removes a symbolic link itself, never what it points at.
+    fs.remove(path) catch { return strings.format(arena, "cannot replace {}", what) }
+  }
+  // O_CREAT|O_EXCL: fails rather than follow a link that appeared in between.
+  file := fs.create_exclusive(path) catch { return strings.format(arena, "cannot restore {}", what) }
+  defer fs.close(&file)
+  fs.write(&file, content) catch { return strings.format(arena, "cannot restore {}", what) }
+  return ""
+}
+
+pub struct NoFollowRead {
+  ok: bool,
+  error: str,
+  data: []u8,
+}
+
+/// Reads regular file `path` whose last part must not be a symbolic link (and that must
+/// be a regular file), at most `limit` bytes.
+pub fn read_no_follow(arena: *mem.Arena, path: str, limit: usize) NoFollowRead {
+  info := fs.link_metadata(path) catch { return NoFollowRead{ error: "missing" } }
+  if fs.is_symbolic_link(info) { return NoFollowRead{ error: "a symbolic link, which deck does not follow" } }
+  if !fs.is_file(info) { return NoFollowRead{ error: "not a regular file" } }
+  file := fs.open_no_follow(path) catch { return NoFollowRead{ error: "cannot be opened" } }
+  defer fs.close(&file)
+  opened := fs.file_metadata(&file) catch { return NoFollowRead{ error: "cannot be read" } }
+  if !fs.is_file(opened) || !fs.same_file(opened, info) { return NoFollowRead{ error: "changed while it was read" } }
+  data := fs.read_contents(arena, &file, limit) catch { return NoFollowRead{ error: "cannot be read, or is too large" } }
+  return NoFollowRead{ ok: true, data: data }
+}
+
+/// Reads `name` (relative to the checkout `root`), refusing a symbolic link anywhere on the
+/// way.
+pub fn read_in_checkout(arena: *mem.Arena, root: str, name: str, limit: usize) NoFollowRead {
+  why := check_parents(arena, root, name, strings.format(arena, "'{}'", name))
+  if why.len > 0 { return NoFollowRead{ error: why } }
+  r := read_no_follow(arena, under(arena, root, name), limit)
+  if !r.ok { r.error = strings.format(arena, "'{}' is {}", name, r.error) }
+  return r
+}

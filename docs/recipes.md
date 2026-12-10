@@ -76,7 +76,7 @@ Each step has exactly one action:
 Other step fields: `doc`, `env`, `dir` (relative to the recipe's directory), `shell`,
 `approvals` (1 to 10, server), `artifacts` (files or directories the step writes, relative
 to the recipe's directory; on a server, those of steps before the gate are bound to the
-approval) and `changes_exit_code` (an exit status that means "changes found": the step
+approval; a symbolic link in or on the way to an artifact fails the run) and `changes_exit_code` (an exit status that means "changes found": the step
 succeeds, and a drift run reports the pipeline drifted).
 
 Add `.deck/` to `.gitignore`.

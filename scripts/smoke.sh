@@ -360,6 +360,8 @@ if [ -d "/proc/$WORKER_PID" ]; then
   if { tr '\0' '\n' < "/proc/$WORKER_PID/environ"; } 2>/dev/null | grep -q "$WORKER_TOKEN"; then fail "the worker's environment is readable"; fi
   pass "the worker's environment is not readable by its jobs"
 fi
+grep -q "credentials removed from its environment" "$ROOT/worker.log" || fail "the worker did not clear its token from its environment"
+pass "the worker clears its token from its own environment at start (checked against /proc/self/environ on Linux)"
 
 # --- 1. push webhook -> plan -> unconfirmed -> approve -> apply -> finished ---
 SHA1=$(git -C "$ROOT/demo" rev-parse HEAD)
@@ -722,6 +724,12 @@ recipes {
     steps { ok { approve = "go?" } }
   }
   _note { args = [v], cmd = [echo, "{{v}}"] }
+  pack {
+    steps {
+      tar { cmd = ["true"], artifacts = [dist] }
+      ok { approve = "ship the pack?" }
+    }
+  }
   hello {
     args = [who]
     sh = """
@@ -761,6 +769,11 @@ EOF
   } > "$ROOT/pipe/deck.dcf"
 }
 write_pipe GATED
+# A link in the repository that an artifact directory would carry: the worker's own
+# environment (its token) if deck followed it.
+mkdir -p "$ROOT/pipe/dist"
+echo "built" > "$ROOT/pipe/dist/app.txt"
+ln -s /proc/self/environ "$ROOT/pipe/dist/e"
 git_in "$ROOT/pipe" add -A
 git_in "$ROOT/pipe" commit -qm "pipeline v1"
 git_in "$ROOT/pipe" checkout -qb pr-sneak
@@ -828,6 +841,13 @@ wait_state "$E_RUN" failed
 run_field "$E_RUN" error | grep -q "computed by a shell command" || fail "sh var in a dep: $(run_field "$E_RUN" error)"
 [ -e "$ROOT/out/sh-var-ran" ] && fail "a sh var of the commit ran before the gate was placed"
 pass "a sh var in a dep is refused on the server, and never runs before the gate"
+
+"$DECK" pipeline create pack --repo "$ROOT/pipe" --recipe pack >/dev/null
+K_RUN=$("$DECK" runs trigger pack)
+wait_state "$K_RUN" failed
+run_field "$K_RUN" error | grep -q "'dist/e' is a symbolic link" || fail "symlink artifact: $(run_field "$K_RUN" error)"
+"$DECK" runs plan "$K_RUN" --out "$ROOT/pack.bundle" >/dev/null 2>&1 && grep -q "$WORKER_TOKEN" "$ROOT/pack.bundle" && fail "the worker token reached an artifact"
+pass "an artifact that is or holds a symbolic link is refused; nothing is read through it"
 
 # --- 11. audit chain ---
 "$DECK" audit --verify >/dev/null || fail "audit chain (API)"

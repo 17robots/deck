@@ -94,3 +94,14 @@ fn test_a_dead_workers_job_cgroups_are_swept() {
   job_cgroup_close(arena, &mine)
   testing.expect(!fs.exists(mine.path), "closed")
 }
+
+fn test_own_environment_block_is_found() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // The block /proc/self/stat points at is this process's environment: scanning it for a
+  // name nobody sets changes nothing and reports success.
+  names: [1]str = ["DECK_TEST_NEVER_SET_0d1e"]
+  testing.expect(scrub_own_environment(arena, names[..]), "env_start..env_end of /proc/self/stat")
+  data := fs.read_all(arena, "/proc/self/environ", 64 * mem.MiB) catch { return }
+  testing.expect(data.len > 0, "the environment is intact")
+}

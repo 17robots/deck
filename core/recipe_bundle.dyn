@@ -11,7 +11,9 @@ use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 
-pub const ArtifactFormat: str = "deck-artifacts/v1"
+/// v2: the manifest's `wait` is required, so a bundle that does not say whether the run
+/// waits for approval is refused rather than read as "no".
+pub const ArtifactFormat: str = "deck-artifacts/v2"
 
 pub struct ManifestStep {
   key: str,
@@ -80,6 +82,8 @@ pub struct BundleRead {
 pub fn read_artifact_bundle(arena: *mem.Arena, data: []const u8) BundleRead {
   b := json.unmarshal<ArtifactBundle>(arena, data) catch { return BundleRead{ error: "not a deck artifact bundle" } }
   if !bytes.equal(b.format, ArtifactFormat) { return BundleRead{ error: strings.format(arena, "artifact format '{}' is not {}", clip(b.format, 40), ArtifactFormat) } }
+  doc := json.parse(arena, data) catch { return BundleRead{ error: "not a deck artifact bundle" } }
+  if json.kind(json.object_get(json.object_get(doc, "manifest"), "wait")) != .Bool { return BundleRead{ error: "the manifest does not say whether the run waits for approval (wait)" } }
   m := &b.manifest
   if m.total < 0 || m.gate < 0 || m.gate > m.total || m.total > 10000 { return BundleRead{ error: "the manifest's gate is out of range" } }
   if #cast(i64, m.steps.len) != m.total { return BundleRead{ error: "the manifest lists the wrong number of steps" } }

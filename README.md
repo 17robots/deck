@@ -158,6 +158,11 @@ curl -X POST "$DECK_SERVER/v1/webhooks/generic/network" -H "X-Deck-Timestamp: $t
 
 ## Recipe pipelines
 
+> **Set `protected_steps` when you create a pipeline.** A new pipeline's first run has no
+> trusted baseline: its gate comes from the commit's own recipe alone, so a first push
+> without an approve step would run every step unapproved. `--protect '*'` (or the steps
+> that deploy) makes the first run wait too.
+
 A pipeline with `recipe` runs that recipe of the `deck.dcf` in its path, at the run's commit,
 with the run's arguments (`--arg`, the API's or generic webhook's `args` list: argv, never
 pasted into `sh` code unless the recipe sets `interpolate_args`). The worker flattens the

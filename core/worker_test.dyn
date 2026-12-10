@@ -1,6 +1,7 @@
 // Worker helpers (log redaction, plan bundles, project policy reports) and the API's views.
 
 use "core/bytes"
+use "heap/container/array"
 use base64 "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -229,4 +230,74 @@ fn test_commit_log_parses() {
   out := "1111111111111111111111111111111111111111\tA@x.example\tc@x.example\nnot a line\n2222222222222222222222222222222222222222\t\tweb@github.example\n"
   list := parse_commit_log(arena, out)
   testing.expect(list.len == 2 && bytes.equal(list[0].author, "A@x.example") && bytes.equal(list[1].committer, "web@github.example") && list[1].author.len == 0, "parsed")
+}
+
+// --- Artifacts never follow symbolic links ---
+
+fn test_artifacts_never_follow_symbolic_links() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tmp := testing.temporary_directory(arena, "deck-artifacts") catch {
+    testing.expect(false, "temp dir")
+    return
+  }
+  defer testing.remove_temporary_in(arena, &tmp) catch {}
+  root := strings.format(arena, "{}/src", tmp.path)
+  secret := strings.format(arena, "{}/secret.txt", tmp.path)
+  fs.write_all(secret, "DECK_WORKER_TOKEN=deck_0123") catch {}
+  fs.make_directory_all(strings.format(arena, "{}/app/dist/sub", root)) catch {}
+  fs.write_all(strings.format(arena, "{}/app/dist/a.txt", root), "built") catch {}
+  fs.write_all(strings.format(arena, "{}/app/dist/sub/b.txt", root), "more") catch {}
+  files := array.make_borrowing<ArtifactFile>(arena)
+  total: usize = 0
+  ok := collect_artifact(arena, root, "app", "dist", &files, &total, 1024)
+  testing.expect(ok.len == 0 && files.items.len == 2 && total == 9, ok)
+
+  // A link as the artifact itself, inside a directory, and on the way to it.
+  fs.symbolic_link(secret, strings.format(arena, "{}/app/env.txt", root)) catch {}
+  files2 := array.make_borrowing<ArtifactFile>(arena)
+  why := collect_artifact(arena, root, "app", "env.txt", &files2, &total, 1024)
+  testing.expect(bytes.contains(why, "is a symbolic link") && files2.items.len == 0, why)
+  fs.symbolic_link("/proc/self/environ", strings.format(arena, "{}/app/dist/sub/e", root)) catch {}
+  files3 := array.make_borrowing<ArtifactFile>(arena)
+  why2 := collect_artifact(arena, root, "app", "dist", &files3, &total, 1024)
+  testing.expect(bytes.contains(why2, "'dist/sub/e' is a symbolic link"), why2)
+  for *f in files3.items {
+    testing.expect(!bytes.equal(f.path, "dist/sub/e"), "a link inside a directory was read")
+  }
+  fs.symbolic_link(tmp.path, strings.format(arena, "{}/app/out", root)) catch {}
+  why3 := collect_artifact(arena, root, "app", "out/secret.txt", &files3, &total, 1024)
+  testing.expect(bytes.contains(why3, "passes through the symbolic link 'app/out'"), why3)
+  // The recipe's directory itself is a link in the checkout.
+  fs.symbolic_link(strings.format(arena, "{}/app", root), strings.format(arena, "{}/linked", root)) catch {}
+  why4 := collect_artifact(arena, root, "linked", "dist/a.txt", &files3, &total, 1024)
+  testing.expect(bytes.contains(why4, "passes through the symbolic link 'linked'"), why4)
+  rd := read_in_checkout(arena, root, "app/env.txt", 1024)
+  testing.expect(!rd.ok && bytes.contains(rd.error, "symbolic link"), rd.error)
+
+  // Restore: never written through a link; a file in the way is replaced, not written into.
+  why5 := restore_artifact(arena, root, "app", "out/secret.txt", "overwritten")
+  testing.expect(bytes.contains(why5, "through the symbolic link"), why5)
+  why6 := restore_artifact(arena, root, "app", "env.txt", "replaced")
+  testing.expect(why6.len == 0, why6)
+  empty_b: []u8
+  kept := fs.read_all(arena, secret, 1024) catch empty_b
+  testing.expect(bytes.equal(kept, "DECK_WORKER_TOKEN=deck_0123"), "a restore wrote through a link")
+  got := fs.read_all(arena, strings.format(arena, "{}/app/env.txt", root), 1024) catch empty_b
+  testing.expect(bytes.equal(got, "replaced"), "the link was replaced by the artifact")
+  why7 := restore_artifact(arena, root, "app", "new/dir/c.txt", "c")
+  testing.expect(why7.len == 0 && fs.exists(strings.format(arena, "{}/app/new/dir/c.txt", root)), why7)
+}
+
+fn test_credentials_are_cleared_from_an_environment_block() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  text := "PATH=/bin\u{0}DECK_WORKER_TOKEN=deck_secret\u{0}DECK_WORKER_TOKENX=keep\u{0}DECK_TOKEN=deck_other\u{0}HOME=/h"
+  block := mem.push_bytes(arena, text.len)
+  for i in 0..text.len { block[i] = text[i] }
+  testing.expect(env_block_holds(block, CredentialEnvNames[..]), "the block holds credentials")
+  testing.expect(scrub_env_block(block, CredentialEnvNames[..]) == 2, "two entries cleared")
+  testing.expect(!env_block_holds(block, CredentialEnvNames[..]), "no credential left")
+  testing.expect(!bytes.contains(block, "deck_secret") && !bytes.contains(block, "deck_other"), "values gone")
+  testing.expect(bytes.contains(block, "PATH=/bin") && bytes.contains(block, "DECK_WORKER_TOKENX=keep") && bytes.contains(block, "HOME=/h"), "the rest is kept")
 }

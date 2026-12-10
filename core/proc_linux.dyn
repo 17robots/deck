@@ -325,3 +325,38 @@ fn no_bytes() []u8 {
   empty: []u8
   return empty
 }
+
+/// Clears the entries named `names` from this process's initial environment block, the
+/// memory /proc/self/environ shows (env_start..env_end in /proc/self/stat), and checks it
+/// took. Returns false when it could not, or when a value is still there.
+pub fn scrub_own_environment(arena: *mem.Arena, names: []const str) bool {
+  stat := fs.read_all(arena, "/proc/self/stat", 8192) catch { return false }
+  close := stat.len
+  for i in 0..stat.len {
+    if stat[i] == ')' { close = i }
+  }
+  if close + 2 >= stat.len { return false }
+  rest := stat[close + 2..]
+  // Fields after the command name start at field 3; env_start and env_end are fields 50
+  // and 51.
+  field: usize = 0
+  start: u64 = 0
+  end: u64 = 0
+  at: usize = 0
+  for at < rest.len {
+    n := leading_number(rest, at)
+    if field == 47 { start = n.value }
+    if field == 48 { end = n.value }
+    for at < rest.len && rest[at] != ' ' { at += 1 }
+    at += 1
+    field += 1
+  }
+  if start == 0 || end <= start || end - start > 64 * 1024 * 1024 { return false }
+  block := #slice(#cast(*u8, #cast(usize, start)), #cast(usize, end - start))
+  _ = scrub_env_block(block, names)
+  if env_block_holds(block, names) { return false }
+  // What the kernel shows: read before the process is made non-dumpable, which makes
+  // /proc/self/environ root's.
+  after := fs.read_all(arena, "/proc/self/environ", 64 * mem.MiB) catch { return false }
+  return !env_block_holds(after, names)
+}
