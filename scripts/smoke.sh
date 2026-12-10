@@ -191,6 +191,24 @@ EOF
 new_repo slow
 write_slow nap1
 
+# A stack whose apply leaves a daemon in a session of its own behind.
+write_leaky() { # write_leaky NAME
+  cat > "$ROOT/leaky/stack.dcf" <<EOF
+name = leaky
+state { path = "$ROOT/state/leaky.db" }
+resources {
+  $1 {
+    kind = local.exec
+    create_cmd = ["sh", "-c", "rm -f $ROOT/out/daemon.pid; setsid sh -c 'echo \$\$ > $ROOT/out/daemon.pid; exec sleep 300' </dev/null >/dev/null 2>&1 & while [ ! -s $ROOT/out/daemon.pid ]; do sleep 0.05; done"]
+  }
+}
+EOF
+  git_in "$ROOT/leaky" add -A
+  git_in "$ROOT/leaky" commit -qm "leaky $1"
+}
+new_repo leaky
+write_leaky daemon1
+
 # --- server and worker ---
 "$DECK" server --addr 127.0.0.1:0 --data-dir "$ROOT/data" --admin-token-file "$ROOT/admin.tok" \
   --github-secret-file "$ROOT/gh.secret" --webhook-secret-file "$ROOT/hook.secret" --audit-anchor "$ROOT/audit.anchor" \
@@ -208,13 +226,13 @@ printf '%s\n' "$WORKER_TOKEN" > "$ROOT/worker.tok"
 PWORKER_TOKEN=$(jget "$("$DECK" token create --subject smoke-proposed --role worker --pool proposed --json)" token)
 printf '%s\n' "$PWORKER_TOKEN" > "$ROOT/pworker.tok"
 "$DECK" token create --subject nobody --role writer >/dev/null 2>&1 && fail "a writer token without --stacks was created"
-WRITER_TOKEN=$(jget "$("$DECK" token create --subject alice --role writer --stacks 'demo,slow' --json)" token)
+WRITER_TOKEN=$(jget "$("$DECK" token create --subject alice --role writer --stacks 'demo,slow,leaky' --json)" token)
 READER_TOKEN=$(jget "$("$DECK" token create --subject bob --role reader --json)" token)
 chmod 600 "$ROOT"/*.tok
 
-start_worker() {
+start_worker() { # start_worker [EXTRA FLAG]
   DECK_WORKER_TOKEN="$WORKER_TOKEN" "$DECK" worker --server "$URL" --name smoke --work-dir "$ROOT/work" \
-    --poll-wait-secs 2 >> "$ROOT/worker.log" 2>&1 &
+    --poll-wait-secs 2 "$@" >> "$ROOT/worker.log" 2>&1 &
   WORKER_PID=$!
 }
 start_pworker() {
@@ -228,6 +246,7 @@ start_pworker() {
   --secret DAM_SECRET_deploy_key=d3ploy-k3y-n0t-for-prs >/dev/null
 "$DECK" stack create guarded --repo "$ROOT/guarded" --path infra --policy-file policy/guard.dcf >/dev/null
 "$DECK" stack create slow --repo "$ROOT/slow" --timeout 600 >/dev/null
+"$DECK" stack create leaky --repo "$ROOT/leaky" >/dev/null
 "$DECK" stack create proj --repo "$ROOT/proj" --project-file project.dcf --autodeploy true --policy-local "$ROOT/warn-policy.dcf" >/dev/null
 SHOW=$("$DECK" stack show demo --json)
 [ "$(jget "$SHOW" secrets.0)" = DAM_SECRET_deploy_key ] && [ "$(jget "$SHOW" plan_safe_secrets.0)" = DAM_SECRET_greeting ] || fail "stack secrets are listed by name: $SHOW"
@@ -345,6 +364,15 @@ wait_state "$RUN" unconfirmed
 "$DECK" run plan "$RUN" --out "$ROOT/plan1.json" >/dev/null
 grep -q dam-plan "$ROOT/plan1.json" || fail "the saved plan is not a dam plan"
 DECK_TOKEN="$READER_TOKEN" "$DECK" run approve "$RUN" >/dev/null 2>&1 && fail "a reader approved a run"
+# The pusher (github:smoke) and the commit's author (email:smoke@example.invalid) have no deck
+# identity yet: approval fails closed until an admin maps them.
+if DECK_TOKEN="$WRITER_TOKEN" "$DECK" run approve "$RUN" > "$ROOT/approve.out" 2>&1; then fail "an approval went ahead with unmapped authors"; fi
+grep -q "no deck identity" "$ROOT/approve.out" || fail "unmapped error: $(cat "$ROOT/approve.out")"
+DECK_TOKEN="$WRITER_TOKEN" "$DECK" identity map github:smoke smoke-dev >/dev/null 2>&1 && fail "a writer mapped an identity"
+"$DECK" identity map github:smoke smoke-dev >/dev/null
+"$DECK" identity map email:smoke@example.invalid smoke-dev >/dev/null
+"$DECK" identity list | grep -q "email:smoke@example.invalid" || fail "identity list"
+pass "an approval with unmapped pushers or authors fails closed; admins map identities"
 DECK_TOKEN="$WRITER_TOKEN" "$DECK" run approve "$RUN" --note "looks good" >/dev/null
 wait_state "$RUN" finished
 grep -q "v1 sm0ke-s3cret-v4lue" "$ROOT/out/hello.txt" || fail "apply did not write the file with the secret"
@@ -449,6 +477,98 @@ DECK_TOKEN="$WRITER_TOKEN" "$DECK" run reject "$REJ_RUN" --note "no thanks" >/de
 wait_state "$REJ_RUN" discarded
 pass "rejected run is discarded"
 
+# --- 5b. who wrote a change cannot approve it, however the run was triggered ---
+MALLORY_TOKEN=$(jget "$("$DECK" token create --subject mallory@corp --role writer --stacks demo --json)" token)
+"$DECK" identity map github:mallory mallory@corp >/dev/null
+"$DECK" identity map email:mallory@corp.example mallory@corp >/dev/null
+write_demo "by mallory"
+git -C "$ROOT/demo" -c user.name=mallory -c user.email=mallory@corp.example -c commit.gpgsign=false commit -qam "mallory's change"
+SHA_M=$(git -C "$ROOT/demo" rev-parse HEAD)
+cat > "$ROOT/push-m.json" <<EOF
+{"ref":"refs/heads/main","after":"$SHA_M","deleted":false,
+ "repository":{"full_name":"smoke/demo","clone_url":"$ROOT/demo"},
+ "pusher":{"name":"mallory"},"sender":{"login":"mallory"},"head_commit":{"id":"$SHA_M","message":"mallory's change"},
+ "commits":[{"id":"$SHA_M"}]}
+EOF
+code=$(github_hook push "$ROOT/push-m.json")
+[ "$code" = 202 ] || fail "mallory's push answered $code"
+M_RUN=$(jget "$(cat "$ROOT/hook.out")" runs.0)
+wait_state "$M_RUN" unconfirmed
+self_refused() { # self_refused RUN WHAT: mallory's approval of RUN is refused
+  if DECK_TOKEN="$MALLORY_TOKEN" "$DECK" run approve "$1" > "$ROOT/self.out" 2>&1; then fail "mallory approved $2"; fi
+  grep -q "you are" "$ROOT/self.out" || fail "$2: $(cat "$ROOT/self.out")"
+}
+self_refused "$M_RUN" "her own push (github:mallory mapped to mallory@corp)"
+DECK_TOKEN="$MALLORY_TOKEN" "$DECK" run discard "$M_RUN" >/dev/null
+# Discarding and re-triggering through a CI system's generic webhook does not launder it.
+printf '{"type":"tracked","message":"from CI"}' > "$ROOT/generic-ci.json"
+TS_CI=$(date +%s)
+printf '%s.demo.' "$TS_CI" > "$ROOT/generic-ci.signed"
+cat "$ROOT/generic-ci.json" >> "$ROOT/generic-ci.signed"
+code=$(curl -sS -o "$ROOT/hook.out" -w '%{http_code}' -X POST "$URL/v1/webhooks/generic/demo" -H "X-Deck-Timestamp: $TS_CI" \
+  -H "X-Deck-Signature: sha256=$(hmac_hex "$HOOK_SECRET" "$ROOT/generic-ci.signed")" --data-binary "@$ROOT/generic-ci.json")
+[ "$code" = 202 ] || fail "the CI webhook answered $code"
+CI_RUN=$(jget "$(cat "$ROOT/hook.out")" runs.0)
+wait_state "$CI_RUN" unconfirmed
+self_refused "$CI_RUN" "a generic-webhook run of her commit"
+DECK_TOKEN="$MALLORY_TOKEN" "$DECK" run discard "$CI_RUN" >/dev/null
+# Nor does drift remediation, which is pinned to the branch head the drift check saw.
+"$DECK" stack update demo --drift-schedule "0 0 1 1 *" --drift-remediate true >/dev/null
+echo "changed by hand again" > "$ROOT/out/hello.txt"
+D_RUN=$("$DECK" run trigger demo --type drift)
+wait_state "$D_RUN" finished
+REM_RUN=$(python3 -c '
+import json, sys
+runs = json.loads(sys.argv[1])["runs"]
+print(next(r["id"] for r in runs if r["trigger"] == "drift_remediation"))
+' "$("$DECK" run list --stack demo --json)")
+wait_state "$REM_RUN" unconfirmed
+[ "$(run_field "$REM_RUN" commit_sha)" = "$SHA_M" ] || fail "drift remediation is not pinned to the branch head"
+self_refused "$REM_RUN" "a drift remediation of her commit"
+DECK_TOKEN="$WRITER_TOKEN" "$DECK" run approve "$REM_RUN" >/dev/null
+wait_state "$REM_RUN" finished
+grep -q "by mallory" "$ROOT/out/hello.txt" || fail "the remediation did not apply"
+"$DECK" stack update demo --drift-remediate false --drift-schedule "" >/dev/null
+pass "a commit's pusher or author cannot approve it: push, discard and re-trigger by webhook, drift remediation"
+
+# An author nobody mapped blocks approval until an admin maps them.
+write_demo "by a stranger"
+git -C "$ROOT/demo" -c user.name=stranger -c user.email=stranger@elsewhere.invalid -c commit.gpgsign=false commit -qam "stranger's change"
+U_RUN=$("$DECK" run trigger demo)
+wait_state "$U_RUN" unconfirmed
+if DECK_TOKEN="$WRITER_TOKEN" "$DECK" run approve "$U_RUN" > "$ROOT/unmapped.out" 2>&1; then fail "an unmapped author's run was approved"; fi
+grep -q "email:stranger@elsewhere.invalid has no deck identity" "$ROOT/unmapped.out" || fail "unmapped: $(cat "$ROOT/unmapped.out")"
+"$DECK" identity map email:stranger@elsewhere.invalid stranger >/dev/null
+DECK_TOKEN="$WRITER_TOKEN" "$DECK" run approve "$U_RUN" >/dev/null
+wait_state "$U_RUN" finished
+pass "an unmapped commit author fails approval closed until mapped"
+
+# --- 5c. a daemon a job leaves behind is gone before the next job ---
+leaky_run() { # leaky_run LABEL
+  L_RUN=$("$DECK" run trigger leaky)
+  wait_state "$L_RUN" unconfirmed
+  DECK_TOKEN="$WRITER_TOKEN" "$DECK" run approve "$L_RUN" >/dev/null
+  wait_state "$L_RUN" finished
+  [ -s "$ROOT/out/daemon.pid" ] || fail "$1: the daemon never started"
+  DAEMON=$(cat "$ROOT/out/daemon.pid")
+  # The run is reported finished only after the sweep: the daemon is already gone.
+  kill -0 "$DAEMON" 2>/dev/null && fail "$1: the setsid daemon $DAEMON outlived its job"
+  "$DECK" run logs "$L_RUN" | grep -q "left running" || fail "$1: the sweep is not logged"
+  rm -f "$ROOT/out/daemon.pid"
+}
+leaky_run "default containment"
+if grep -q "runs in a cgroup" "$ROOT/worker.log"; then
+  kill -TERM "$WORKER_PID"; wait "$WORKER_PID" 2>/dev/null || true
+  start_worker --no-cgroup
+  write_leaky daemon2
+  leaky_run "subreaper only"
+  kill -TERM "$WORKER_PID"; wait "$WORKER_PID" 2>/dev/null || true
+  start_worker
+  pass "a setsid daemon left by a job is killed before the next job (cgroup, and subreaper alone)"
+else
+  pass "a setsid daemon left by a job is killed before the next job (subreaper)"
+fi
+
 # --- 6. cancel during apply kills the job's processes ---
 CANCEL_RUN=$("$DECK" run trigger slow)
 wait_state "$CANCEL_RUN" unconfirmed
@@ -487,13 +607,20 @@ wait_file "$ROOT/out/nap.pid" 30
 kill -KILL "$WORKER_PID"
 wait "$WORKER_PID" 2>/dev/null || true
 WORKER_PID=""
-# The crashed worker's orphaned step is ours to clean up.
-kill -KILL "$(cat "$ROOT/out/nap.pid")" 2>/dev/null || true
+NAP=$(cat "$ROOT/out/nap.pid")
 rm -f "$ROOT/out/nap.pid"
 wait_state "$CRASH_RUN" failed 30
 run_field "$CRASH_RUN" error | grep -q "worker" || fail "crash error: $(run_field "$CRASH_RUN" error)"
 start_worker
-pass "a crashed worker's run fails when its lease expires"
+if grep -q "runs in a cgroup" "$ROOT/worker.log"; then
+  # The restarted worker kills what the crashed one left in its job cgroup.
+  pid_gone "$NAP" 10 || fail "the restarted worker left the crashed job's process $NAP running"
+  grep -q "a stopped worker left behind" "$ROOT/worker.log" || fail "the stale job cgroup sweep is not logged"
+  pass "a crashed worker's run fails when its lease expires; its next start kills the orphaned job"
+else
+  kill -KILL "$NAP" 2>/dev/null || true # without a cgroup the orphan is ours to clean up
+  pass "a crashed worker's run fails when its lease expires"
+fi
 
 # --- 9. generic webhook ---
 write_demo "v3"
@@ -569,6 +696,10 @@ kill -TERM "$WORKER_PID"; wait "$WORKER_PID" 2>/dev/null || true; WORKER_PID=""
 kill -TERM "$PWORKER_PID"; wait "$PWORKER_PID" 2>/dev/null || true; PWORKER_PID=""
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null || true; SERVER_PID=""
 [ -s "$ROOT/audit.anchor" ] || fail "no audit anchor was written"
+CG=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null || true)
+if [ -n "$CG" ]; then
+  for d in "/sys/fs/cgroup$CG"/deck-job-*; do [ -e "$d" ] && fail "job cgroup $d was left behind"; done
+fi
 "$DECK" audit --verify --data-dir "$ROOT/data" --anchor "$ROOT/audit.anchor" >/dev/null || fail "audit chain (offline, with the anchor)"
 cp "$ROOT/audit.anchor" "$ROOT/anchor.saved"
 python3 - "$ROOT/data/deck.db" <<'PYEOF2'
