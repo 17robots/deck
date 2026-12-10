@@ -9,17 +9,30 @@
 // local.exec commands that way) also gets a kill of the group, sent while its verified leader
 // still holds the group's id. On kernels without pidfd_open (before 5.3) the start time is
 // still checked just before kill(2), which leaves only a window of a few microseconds.
+//
+// Containing a job: a process can leave the job's tree (double fork, setsid) and outlive it,
+// to read the next job's environment. The worker is a child subreaper, so such orphans are
+// reparented to it instead of init and stay its descendants; after every step all of its
+// descendants are killed and reaped. Where cgroup v2 is delegated to the worker (its own
+// cgroup is writable), each job also gets a cgroup of its own, killed whole (cgroup.kill)
+// after every step. What neither catches is code started for the job's user by something
+// outside the worker (systemd --user, cron, at, ssh to localhost): a separate job user without
+// those is the boundary (SECURITY.md).
 
 use "core/bytes"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
+use "std/process"
+use "std/time"
 use unix "std/os/unix"
 use sys "std/os/linux/sys"
 
 pub struct ProcStat {
   ok: bool,
+  /// The state letter (R, S, Z...).
+  state: u8,
   pid: isize,
   ppid: isize,
   pgrp: isize,
@@ -50,6 +63,7 @@ pub fn parse_proc_stat(line: []const u8) ProcStat {
   for i < line.len {
     for i < line.len && line[i] == ' ' { i += 1 }
     if i >= line.len { break }
+    if field == 3 { r.state = line[i] }
     if field == 4 || field == 5 || field == 22 {
       n := leading_number(line, i)
       if !n.ok { return ProcStat{} }
@@ -157,4 +171,157 @@ const PrSetDumpable: usize = 4
 /// it took effect.
 pub fn harden_process() bool {
   return sys.syscall2(sys.Prctl, PrSetDumpable, 0) == 0
+}
+
+const PrSetChildSubreaper: usize = 36
+
+/// Makes the worker a child subreaper: orphans of its jobs are reparented to it, not to init.
+pub fn become_subreaper() bool {
+  return sys.syscall2(sys.Prctl, PrSetChildSubreaper, 1) == 0
+}
+
+const Wnohang: usize = 1
+
+fn reap_zombies() {
+  for i in 0..10000 {
+    status: i32 = 0
+    got := sys.syscall4(sys.Wait4, #cast(usize, 0 - 1), &status, Wnohang, 0)
+    if got <= 0 { return }
+  }
+}
+
+/// Kills and reaps every descendant of the worker: what a job left behind, orphans the
+/// subreaper collected included. Returns how many processes it killed.
+pub fn sweep_descendants(ps: str) usize {
+  me := process.process_id()
+  killed: usize = 0
+  for round in 0..100 {
+    a := mem.arena_alloc(0)
+    tree := descendants(a, snapshot(a), me)
+    live: usize = 0
+    for *d in tree {
+      if d.state == 'Z' || d.state == 'X' { continue }
+      kill_verified(a, d)
+      live += 1
+    }
+    mem.arena_release(a)
+    reap_zombies()
+    if live == 0 { break }
+    killed += live
+    time.sleep(20 * time.Millisecond)
+  }
+  reap_zombies()
+  return killed
+}
+
+/// A cgroup v2 directory a job's processes are put in, or not `ok` when cgroups are not
+/// delegated to the worker.
+pub struct JobCgroup {
+  ok: bool,
+  path: str,
+}
+
+/// The worker's own cgroup directory, when it can create cgroups under it ("" otherwise).
+pub fn cgroup_base(arena: *mem.Arena) str {
+  data := fs.read_all(arena, "/proc/self/cgroup", 4096) catch { return "" }
+  start: usize = 0
+  for i in 0..data.len + 1 {
+    if i < data.len && data[i] != '\n' { continue }
+    line := data[start..i]
+    start = i + 1
+    if !bytes.starts_with(line, "0::/") { continue }
+    rel := line[3..]
+    base := strings.format(arena, "/sys/fs/cgroup{}", rel)
+    if bytes.equal(rel, "/") { return "" }
+    if !fs.exists(strings.format(arena, "{}/cgroup.procs", base)) { return "" }
+    probe := strings.format(arena, "{}/deck-probe-{}", base, process.process_id())
+    fs.make_directory(probe) catch { return "" }
+    fs.remove_directory(probe) catch {}
+    return base
+  }
+  return ""
+}
+
+/// Opens the cgroup of one job. Its name starts with the worker's pid, so a worker that starts
+/// later can tell which job cgroups a dead worker left behind (see `sweep_stale_cgroups`).
+pub fn job_cgroup_open(arena: *mem.Arena, base: str, name: str) JobCgroup {
+  if base.len == 0 { return JobCgroup{} }
+  path := strings.format(arena, "{}/deck-job-{}-{}", base, process.process_id(), name)
+  fs.make_directory(path) catch { return JobCgroup{} }
+  return JobCgroup{ ok: true, path: path }
+}
+
+/// Moves `pid` (a step just started) into the job's cgroup; what it starts from then on is in
+/// it too. Returns false when the move failed (the subreaper still covers the step).
+pub fn job_cgroup_add(arena: *mem.Arena, cg: *const JobCgroup, pid: isize) bool {
+  if !cg.ok { return false }
+  fs.write_all(strings.format(arena, "{}/cgroup.procs", cg.path), strings.format(arena, "{}\n", pid)) catch { return false }
+  return true
+}
+
+/// Kills every process in the job's cgroup and waits (up to 2s) until it is empty.
+pub fn job_cgroup_kill(arena: *mem.Arena, cg: *const JobCgroup) usize {
+  if !cg.ok { return 0 }
+  found := count_lines(fs.read_all(arena, strings.format(arena, "{}/cgroup.procs", cg.path), 1024 * 1024) catch no_bytes())
+  if found == 0 { return 0 }
+  killed := true
+  fs.write_all(strings.format(arena, "{}/cgroup.kill", cg.path), "1\n") catch { killed = false }
+  for i in 0..100 {
+    if !killed {
+      // Before Linux 5.14: kill what cgroup.procs lists.
+      procs := fs.read_all(arena, strings.format(arena, "{}/cgroup.procs", cg.path), 1024 * 1024) catch no_bytes()
+      start: usize = 0
+      for j in 0..procs.len + 1 {
+        if j < procs.len && procs[j] != '\n' { continue }
+        n := leading_number(procs, start)
+        start = j + 1
+        if n.ok { unix.send_signal(#cast(isize, n.value), SigKill) catch {} }
+      }
+    }
+    ev := fs.read_all(arena, strings.format(arena, "{}/cgroup.events", cg.path), 4096) catch no_bytes()
+    if bytes.contains(ev, "populated 0") { return found }
+    reap_zombies()
+    time.sleep(20 * time.Millisecond)
+  }
+  return found
+}
+
+/// Kills and removes the job cgroups under `base` whose worker is gone (a worker that was killed
+/// cannot clean up after itself). Returns how many it removed.
+pub fn sweep_stale_cgroups(arena: *mem.Arena, base: str) usize {
+  if base.len == 0 { return 0 }
+  entries := fs.list(arena, base) catch { return 0 }
+  removed: usize = 0
+  prefix := "deck-job-"
+  for *e in entries {
+    if !bytes.starts_with(e.name, prefix) { continue }
+    n := leading_number(e.name, prefix.len)
+    if !n.ok { continue }
+    if fs.exists(strings.format(arena, "/proc/{}", n.value)) { continue }
+    cg := JobCgroup{ ok: true, path: strings.format(arena, "{}/{}", base, e.name) }
+    job_cgroup_close(arena, &cg)
+    removed += 1
+  }
+  return removed
+}
+
+fn count_lines(b: []const u8) usize {
+  n: usize = 0
+  for i in 0..b.len {
+    if b[i] == '\n' { n += 1 }
+  }
+  return n
+}
+
+/// Empties and removes the job's cgroup.
+pub fn job_cgroup_close(arena: *mem.Arena, cg: *JobCgroup) {
+  if !cg.ok { return }
+  _ = job_cgroup_kill(arena, cg)
+  fs.remove_directory(cg.path) catch {}
+  cg.ok = false
+}
+
+fn no_bytes() []u8 {
+  empty: []u8
+  return empty
 }

@@ -2,13 +2,18 @@
 // The /proc reading behind the worker's process-tree kill on Linux.
 
 use "heap/mem"
+use "std/fs"
+use "std/process"
+use "heap/strings"
+use "std/time"
+use unix "std/os/unix"
 use "std/testing"
 
 fn test_proc_stat_parses_odd_command_names() {
   // The command name may hold spaces and parentheses: fields are counted from its last ')'.
   line := "4242 (a) b (c d)) S 100 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 987654 1 2 3\n"
   st := parse_proc_stat(line)
-  testing.expect(st.ok && st.pid == 4242 && st.ppid == 100 && st.pgrp == 4242 && st.start == 987654, "fields")
+  testing.expect(st.ok && st.state == 'S' && st.pid == 4242 && st.ppid == 100 && st.pgrp == 4242 && st.start == 987654, "fields")
   testing.expect(!parse_proc_stat("").ok, "empty")
   testing.expect(!parse_proc_stat("12 (x) S 1 2").ok, "too short")
   testing.expect(!parse_proc_stat("12 no-parens S 1 2 3").ok, "no command name")
@@ -38,4 +43,54 @@ fn test_this_process_reads_its_own_stat() {
   for *p in procs {
     testing.expect(p.ok && p.pid > 0 && p.start > 0 || p.pid == 1, "parsed")
   }
+}
+
+fn test_subreaper_sweep_kills_escaped_daemons() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(become_subreaper(), "subreaper")
+  // A job step that leaves a daemon in a session of its own and exits.
+  argv: [3][]const u8 = ["/bin/sh", "-c", "setsid sleep 60 </dev/null >/dev/null 2>&1 &"]
+  child := process.spawn(arena, argv[0], argv[..], process.Options{}) catch {
+    testing.expect(false, "spawn")
+    return
+  }
+  _ = process.wait(child, false) catch process.Exit{}
+  process.close(child)
+  found: isize = 0
+  for i in 0..100 {
+    tree := descendants(arena, snapshot(arena), process.process_id())
+    for *d in tree {
+      if d.state != 'Z' { found = d.pid }
+    }
+    if found != 0 { break }
+    time.sleep(10 * time.Millisecond)
+  }
+  testing.expect(found != 0, "the daemon was reparented to the worker")
+  killed := sweep_descendants("")
+  testing.expect(killed >= 1, "swept")
+  gone := false
+  unix.send_signal(found, 0) catch { gone = true }
+  left := descendants(arena, snapshot(arena), process.process_id())
+  testing.expect(gone && left.len == 0, "nothing left, zombies reaped")
+}
+
+fn test_a_dead_workers_job_cgroups_are_swept() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  base := cgroup_base(arena)
+  if base.len == 0 { return } // no delegated cgroup v2 here
+  // A job cgroup of a worker that no longer exists (no pid is this large), and one of ours.
+  stale := strings.format(arena, "{}/deck-job-4194399999-run-test", base)
+  fs.make_directory(stale) catch {
+    testing.expect(false, "mkdir")
+    return
+  }
+  mine := job_cgroup_open(arena, base, "run-test-live")
+  testing.expect(mine.ok, "open")
+  testing.expect(sweep_stale_cgroups(arena, base) == 1, "one stale cgroup")
+  testing.expect(!fs.exists(stale), "the stale cgroup is gone")
+  testing.expect(fs.exists(mine.path), "a live worker's cgroup is kept")
+  job_cgroup_close(arena, &mine)
+  testing.expect(!fs.exists(mine.path), "closed")
 }
