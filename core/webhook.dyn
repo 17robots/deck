@@ -94,8 +94,13 @@ fn github_push(arena: *mem.Arena, d: *Deck, v: *const json.Value, repo: *const j
   deleted := json.get<bool>(v, "deleted") catch false
   sha := obj_str(v, "after")
   if deleted || !valid_commit_sha(sha) || bytes.equal(sha, "0000000000000000000000000000000000000000") { return hook(arena, 200, "branch deleted") }
-  pusher := obj_str(json.object_get(v, "pusher"), "name")
-  if pusher.len == 0 { pusher = obj_str(json.object_get(v, "sender"), "login") }
+  // The GitHub account that pushed: `sender` is the authenticated user, `pusher.name` the
+  // same login for a push. Recorded against every commit the push brought, so approvals of
+  // any run that would apply them can be checked, whatever triggers that run.
+  login := obj_str(json.object_get(v, "sender"), "login")
+  if login.len == 0 { login = obj_str(json.object_get(v, "pusher"), "name") }
+  pusher := normalize_identity(arena, strings.format(arena, "github:{}", login))
+  if pusher.len > 0 { record_push(arena, d, repo, v, sha, pusher) }
   message := first_line(obj_str(json.object_get(v, "head_commit"), "message"))
   stacks := list_stacks(arena, d.store) catch []
   ids := array.make_borrowing<str>(arena)
@@ -110,12 +115,38 @@ fn github_push(arena: *mem.Arena, d: *Deck, v: *const json.Value, repo: *const j
       array.push(&errs, strings.format(arena, "{}: commit {} was already planned or applied", s.name, sha))
       continue
     }
-    author := strings.format(arena, "github:{}", clip(pusher, 80))
+    author := pusher
+    if author.len == 0 { author = "github:unknown" }
     req := RunRequest{ stack: s.name, run_type: TypeTracked, trigger: "github_push", actor: author, author: author, branch: branch, commit_sha: sha, message: message }
     o := create_run(arena, d, &req)
     if o.ok { array.push(&ids, o.id) } else { array.push(&errs, strings.format(arena, "{}: {}", s.name, o.error)) }
   }
   return hook_runs(arena, ids.items, errs.items)
+}
+
+/// Records `pusher` against the pushed head and every commit the push lists.
+fn record_push(arena: *mem.Arena, d: *Deck, repo: *const json.Value, v: *const json.Value, after: str, pusher: str) {
+  url := ""
+  keys: [4]str = ["clone_url", "ssh_url", "html_url", "git_url"]
+  for k in keys {
+    u := obj_str(repo, k)
+    if u.len > 0 {
+      url = u
+      break
+    }
+  }
+  if url.len == 0 { return }
+  norm := normalize_repo_url(arena, url)
+  record_pusher(d.store, norm, after, pusher) catch {}
+  list := json.object_get(v, "commits")
+  if json.kind(list) == .Array {
+    for i in 0..json.count(list) {
+      id := obj_str(json.at(list, i), "id")
+      if valid_commit_sha(id) { record_pusher(d.store, norm, id, pusher) catch {} }
+    }
+  }
+  hc := obj_str(json.object_get(v, "head_commit"), "id")
+  if valid_commit_sha(hc) { record_pusher(d.store, norm, hc, pusher) catch {} }
 }
 
 fn github_pull_request(arena: *mem.Arena, d: *Deck, v: *const json.Value, repo: *const json.Value) HookResult {
@@ -144,7 +175,8 @@ fn github_pull_request(arena: *mem.Arena, d: *Deck, v: *const json.Value, repo: 
   errs := array.make_borrowing<str>(arena)
   for *s in stacks {
     if !bytes.equal(s.branch, base_ref) || !repo_matches(arena, repo, s.repo_url) { continue }
-    author := strings.format(arena, "github:{}", clip(user, 80))
+    author := normalize_identity(arena, strings.format(arena, "github:{}", user))
+    if author.len == 0 { author = "github:unknown" }
     req := RunRequest{ stack: s.name, run_type: TypeProposed, trigger: "github_pull_request", actor: author, author: author, branch: head_ref, commit_sha: sha, pr_number: number, message: title }
     o := create_run(arena, d, &req)
     if o.ok { array.push(&ids, o.id) } else { array.push(&errs, strings.format(arena, "{}: {}", s.name, o.error)) }

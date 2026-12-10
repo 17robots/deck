@@ -2,6 +2,7 @@
 // approvals, the per-stack apply slot, policy gates, leases, cancel and drift scheduling.
 
 use "core/bytes"
+use "heap/container/array"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -25,6 +26,8 @@ fn new_deck(arena: *mem.Arena) *Deck {
   st := open_test_store(arena)
   d := mem.push<Deck>(arena)
   d.* = Deck{ store: st, lock: sync.mutex(), lease_secs: 30 }
+  // The commits the tests' workers report are by dev@example.com, a deck subject "dev".
+  set_identity(st, "email:dev@example.com", "dev", "test") catch {}
   return d
 }
 
@@ -71,7 +74,16 @@ fn plan_in(arena: *mem.Arena, lease: str, plan: str, policy: str) CompleteIn {
     plan_b64: base64.encode(arena, plan),
     plan_sha256: sha256_hex(arena, plan),
     policy_json: policy,
+    commits: dev_commits(arena),
   }
+}
+
+/// A range report naming both test commits, so it fits whichever a run planned.
+fn dev_commits(arena: *mem.Arena) []RunCommit {
+  list := array.make_borrowing<RunCommit>(arena)
+  array.push(&list, RunCommit{ sha: ShaA, author: "dev@example.com", committer: "dev@example.com" })
+  array.push(&list, RunCommit{ sha: ShaB, author: "dev@example.com", committer: "dev@example.com" })
+  return list.items
 }
 
 fn plan_ok(arena: *mem.Arena, lease: str, changes: bool, policy: str) CompleteIn {
@@ -433,6 +445,23 @@ fn test_drift_runs_pin_the_applied_commit_and_rollback_is_admin_only() {
   testing.expect(spec.rollback && bytes.equal(spec.base_sha, ShaA) && bytes.equal(spec.stack_branch, "main"), "the job spec carries the ancestry check")
 }
 
+fn commits_by(arena: *mem.Arena, sha: str, email: str) []RunCommit {
+  list := array.make_borrowing<RunCommit>(arena)
+  array.push(&list, RunCommit{ sha: sha, author: email, committer: email })
+  return list.items
+}
+
+/// Completes a run's plan with a range report of one commit by `email`.
+fn plan_by(arena: *mem.Arena, d: *Deck, id: str, lease: str, email: str) Outcome {
+  r := run_of(arena, d, id)
+  sha := r.commit_sha
+  if sha.len == 0 { sha = ShaA }
+  inp := plan_ok(arena, lease, true, "")
+  inp.commit_sha = sha
+  inp.commits = commits_by(arena, sha, email)
+  return worker_complete(arena, d, id, pool_of(arena, d, id), &inp)
+}
+
 fn test_authors_cannot_approve_their_own_runs() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -445,12 +474,16 @@ fn test_authors_cannot_approve_their_own_runs() {
   l := claim_expect(arena, d, t.id)
   _ = complete_plan(arena, d, t.id, l, true, "")
   own := decide_run(arena, d, &alice, t.id, "approve", "")
-  testing.expect(!own.ok && own.status == 403 && bytes.contains(own.error, "self-approval"), own.error)
+  testing.expect(!own.ok && own.status == 403 && bytes.contains(own.error, "triggered this run"), own.error)
   alice_admin := Principal{ ok: true, subject: "alice", role: RoleAdmin, stacks: "*", token_id: "x" }
   own2 := decide_run(arena, d, &alice_admin, t.id, "approve", "")
   testing.expect(!own2.ok && own2.status == 403, "not with another token either")
-  // A pusher (github:login) maps to a deck subject of the same login.
-  testing.expect(same_person("github:Alice", "alice") && same_person("github:alice", "github:ALICE") && !same_person("github:alice", "bob") && !same_person("", "alice"), "same person")
+  // The commit's author ("dev", through the identity map) cannot approve either.
+  dev := writer_p("dev", "app")
+  wrote := decide_run(arena, d, &dev, t.id, "approve", "")
+  testing.expect(!wrote.ok && wrote.status == 403 && bytes.contains(wrote.error, "email:dev@example.com"), wrote.error)
+  // Names are never matched: only the identity map counts.
+  testing.expect(same_person("alice", "alice") && !same_person("github:alice", "alice") && !same_person("", ""), "exact subjects only")
   bob := writer_p("bob", "app")
   b := decide_run(arena, d, &bob, t.id, "approve", "")
   testing.expect(b.ok && bytes.equal(state_of(arena, d, t.id), StateConfirmed), "another person approves")
@@ -463,6 +496,167 @@ fn test_authors_cannot_approve_their_own_runs() {
   _ = complete_plan(arena, d, t2.id, l2, true, "")
   mine := decide_run(arena, d, &alice, t2.id, "approve", "")
   testing.expect(mine.ok, "a stack can allow self-approval")
+}
+
+fn test_identity_map_decides_who_wrote_a_run() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", "")
+  p := admin_p()
+  mallory := writer_p("mallory@corp", "app")
+  bob := writer_p("bob", "app")
+  // A pushed commit: GitHub says mallory pushed it, git says mallory@corp.com wrote it.
+  record_pusher(d.store, normalize_repo_url(arena, "https://github.com/acme/infra.git"), ShaA, "github:mallory") catch {}
+  req := RunRequest{ stack: "app", run_type: TypeTracked, trigger: "github_push", actor: "github:mallory", author: "github:mallory", commit_sha: ShaA }
+  id := create_run(arena, d, &req).id
+  l := claim_expect(arena, d, id)
+  o := plan_by(arena, d, id, l, "mallory@corp.com")
+  testing.expect(o.ok, o.error)
+  // Nothing mapped: the GitHub login does not match the deck subject by name, and approval
+  // fails closed for everyone.
+  closed := decide_run(arena, d, &mallory, id, "approve", "")
+  testing.expect(!closed.ok && closed.status == 403 && bytes.contains(closed.error, "no deck identity") && bytes.contains(closed.error, "github:mallory"), closed.error)
+  closed2 := decide_run(arena, d, &bob, id, "approve", "")
+  testing.expect(!closed2.ok && bytes.contains(closed2.error, "email:mallory@corp.com"), closed2.error)
+  // Writers cannot map identities; admins can, and it is audited.
+  w := writer_p("w", "*")
+  testing.expect(map_identity(arena, d, &w, "github:mallory", "bob").status == 403, "writers cannot map")
+  testing.expect(map_identity(arena, d, &p, "mallory", "x").status == 400, "identities are typed")
+  testing.expect(map_identity(arena, d, &p, "github:Mallory", "mallory@corp").ok, "mapped")
+  testing.expect(map_identity(arena, d, &p, "email:Mallory@Corp.com", "mallory@corp").ok, "mapped")
+  testing.expect(bytes.equal(identity_subject(arena, d.store, "github:mallory") catch "", "mallory@corp"), "lowercased")
+  own := decide_run(arena, d, &mallory, id, "approve", "")
+  testing.expect(!own.ok && own.status == 403 && bytes.contains(own.error, "you are "), own.error)
+  ok := decide_run(arena, d, &bob, id, "approve", "")
+  testing.expect(ok.ok, ok.error)
+  audit := list_audit(arena, d.store, 50) catch []
+  maps: usize = 0
+  for *a in audit {
+    if bytes.equal(a.action, "identity_map") { maps += 1 }
+  }
+  testing.expect(maps == 2, "mappings are audited")
+  testing.expect(unmap_identity(arena, d, &p, "github:mallory").ok && unmap_identity(arena, d, &p, "github:mallory").status == 404, "unmap")
+}
+
+fn test_generic_webhook_and_laundered_runs_keep_their_authors() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", "")
+  p := admin_p()
+  _ = map_identity(arena, d, &p, "github:mallory", "mallory")
+  _ = map_identity(arena, d, &p, "email:mallory@corp.com", "mallory")
+  mallory := writer_p("mallory", "app")
+  bob := writer_p("bob", "app")
+  // A CI system's generic webhook triggers the run: its author is no one, its commits are
+  // mallory's.
+  req := RunRequest{ stack: "app", run_type: TypeTracked, trigger: "webhook", actor: "webhook", author: "webhook", commit_sha: ShaA }
+  id := create_run(arena, d, &req).id
+  l := claim_expect(arena, d, id)
+  _ = plan_by(arena, d, id, l, "mallory@corp.com")
+  no := decide_run(arena, d, &mallory, id, "approve", "")
+  testing.expect(!no.ok && no.status == 403 && bytes.contains(no.error, "email:mallory@corp.com"), no.error)
+  // Discarding and re-triggering as someone else does not launder the authorship: the
+  // commits are the same, and so is GitHub's record of who pushed them, even when the
+  // commit's author field is forged.
+  _ = decide_run(arena, d, &mallory, id, "discard", "")
+  record_pusher(d.store, normalize_repo_url(arena, "https://github.com/acme/infra.git"), ShaA, "github:mallory") catch {}
+  id2 := trigger(arena, d, "app", TypeTracked, ShaA)
+  l2 := claim_expect(arena, d, id2)
+  _ = plan_by(arena, d, id2, l2, "dev@example.com")
+  again := decide_run(arena, d, &mallory, id2, "approve", "")
+  testing.expect(!again.ok && again.status == 403 && bytes.contains(again.error, "github:mallory"), again.error)
+  testing.expect(decide_run(arena, d, &bob, id2, "approve", "").ok, "someone else approves")
+}
+
+fn test_drift_remediation_is_pinned_and_checked() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", ",\"drift_schedule\":\"0 * * * *\",\"drift_remediate\":true")
+  p := admin_p()
+  _ = map_identity(arena, d, &p, "email:mallory@corp.com", "mallory")
+  exec_sql(d.store, strings.format(arena, "UPDATE stacks SET last_applied_sha = '{}'", ShaA)) catch {}
+  drift := trigger(arena, d, "app", TypeDrift, "")
+  l := claim_expect(arena, d, drift)
+  inp := plan_ok(arena, l, true, "")
+  inp.branch_head = ShaB
+  o := worker_complete(arena, d, drift, pool_of(arena, d, drift), &inp)
+  testing.expect(o.ok, o.error)
+  runs := list_runs(arena, d.store, "app", "", 10) catch []
+  testing.expect(runs.len == 2 && bytes.equal(runs[0].trigger, "drift_remediation"), "remediation queued")
+  rem := runs[0]
+  testing.expect(bytes.equal(rem.commit_sha, ShaB) && bytes.equal(rem.author, "deck:drift"), "pinned to the branch head the drift check saw")
+  l2 := claim_expect(arena, d, rem.id)
+  _ = plan_by(arena, d, rem.id, l2, "mallory@corp.com")
+  mallory := writer_p("mallory", "app")
+  no := decide_run(arena, d, &mallory, rem.id, "approve", "")
+  testing.expect(!no.ok && no.status == 403, "the commit's author cannot approve a drift remediation")
+  // A tracked run whose worker reports no range is refused.
+  bad := trigger(arena, d, "app", TypeTracked, ShaA)
+  _ = decide_run(arena, d, &p, rem.id, "discard", "")
+  lb := claim_expect(arena, d, bad)
+  nr := plan_ok(arena, lb, true, "")
+  empty_c: []RunCommit
+  nr.commits = empty_c
+  testing.expect(worker_complete(arena, d, bad, "default", &nr).status == 400, "a range report is required")
+  wrong := plan_ok(arena, lb, true, "")
+  wrong.commits = commits_by(arena, ShaB, "x@y.z")
+  testing.expect(worker_complete(arena, d, bad, "default", &wrong).status == 400, "the range must include the planned commit")
+}
+
+fn test_unmapped_authors_fail_closed_unless_allowed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", "")
+  bob := writer_p("bob", "app")
+  id := trigger(arena, d, "app", TypeTracked, ShaA)
+  l := claim_expect(arena, d, id)
+  _ = plan_by(arena, d, id, l, "stranger@elsewhere.example")
+  no := decide_run(arena, d, &bob, id, "approve", "")
+  testing.expect(!no.ok && no.status == 403 && bytes.contains(no.error, "email:stranger@elsewhere.example") && bytes.contains(no.error, "deck identity map"), no.error)
+  p := admin_p()
+  _ = save_stack(arena, d, &p, "app", body(arena, "{\"allow_unmapped_authors\":true}"), false)
+  exec_sql(d.store, "UPDATE runs SET state = 'finished', lease_hash = ''") catch {}
+  id2 := trigger(arena, d, "app", TypeTracked, ShaB)
+  l2 := claim_expect(arena, d, id2)
+  _ = plan_by(arena, d, id2, l2, "stranger@elsewhere.example")
+  testing.expect(decide_run(arena, d, &bob, id2, "approve", "").ok, "allowed when the stack says so")
+  // A truncated range fails closed too.
+  exec_sql(d.store, "UPDATE runs SET state = 'finished', lease_hash = ''") catch {}
+  _ = save_stack(arena, d, &p, "app", body(arena, "{\"allow_unmapped_authors\":false}"), false)
+  id3 := trigger(arena, d, "app", TypeTracked, ShaA)
+  l3 := claim_expect(arena, d, id3)
+  t := plan_ok(arena, l3, true, "")
+  t.commits_truncated = true
+  _ = worker_complete(arena, d, id3, "default", &t)
+  tr := decide_run(arena, d, &bob, id3, "approve", "")
+  testing.expect(!tr.ok && bytes.contains(tr.error, "more than"), tr.error)
+}
+
+fn test_identity_names_and_shared_pool_warnings() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(bytes.equal(normalize_identity(arena, " github:Octo-Cat "), "github:octo-cat"), "github")
+  testing.expect(bytes.equal(normalize_identity(arena, "email:A@B.example"), "email:a@b.example"), "email")
+  testing.expect(normalize_identity(arena, "github:bad login").len == 0 && normalize_identity(arena, "email:nope").len == 0 && normalize_identity(arena, "alice").len == 0, "refused")
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "a", "")
+  make_stack(arena, d, "b", "")
+  testing.expect(shared_pool_warnings(arena, d).len == 0, "one repository per pool")
+  p := admin_p()
+  _ = save_stack(arena, d, &p, "c", body(arena, "{\"repo\":\"https://github.com/acme/other.git\"}"), true)
+  w := shared_pool_warnings(arena, d)
+  testing.expect(w.len == 2 && bytes.contains(w[0], "2 repositories"), "default and proposed pools are shared")
+  _ = save_stack(arena, d, &p, "c", body(arena, "{\"worker_pool\":\"other\",\"proposed_pool\":\"other-prs\"}"), false)
+  testing.expect(shared_pool_warnings(arena, d).len == 0, "separate pools")
 }
 
 fn test_writer_tokens_need_explicit_stacks() {

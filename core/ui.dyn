@@ -330,7 +330,13 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   sched: str = "off"
   if s.drift_schedule.len > 0 { sched = s.drift_schedule }
   self_ok: str = "no: a run's author cannot approve it"
-  if s.allow_self_approval { self_ok = "yes" }
+  if s.allow_self_approval {
+    self_ok = "yes"
+  } else if s.allow_unmapped_authors {
+    self_ok = "no (authors without a deck identity are not checked)"
+  } else {
+    self_ok = "no: neither the run's author nor anyone who pushed or wrote its commits (unmapped identities block approval)"
+  }
   html.print(&pg.w, "<dt>Autodeploy</dt><dd>{}</dd><dt>Approvals needed</dt><dd>{}</dd><dt>Self-approval</dt><dd>{}</dd><dt>Drift schedule</dt><dd>{} (remediate: {})</dd>", s.autodeploy, s.required_approvals, self_ok, sched, s.drift_remediate)
   drift_cls: str = "muted"
   drift: str = "in sync"
@@ -455,6 +461,14 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
   }
   if r.policy_denies > 0 || r.policy_warns > 0 {
     html.print(&pg.w, "<h2>Policy</h2><pre>{}</pre>", policy_text(arena, dt.policy))
+  }
+  if dt.commits.len > 0 {
+    html.print(&pg.w, "<h2>Commits since the last applied one</h2><p class=\"muted\">Their pushers, authors and committers cannot approve this run.</p><table><tr><th>Commit</th><th>Author</th><th>Committer</th></tr>")
+    for *c in dt.commits {
+      html.print(&pg.w, "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>", short_sha(c.sha), c.author, c.committer)
+    }
+    if dt.commits_truncated { html.print(&pg.w, "<tr><td colspan=\"3\" class=\"muted\">more not listed</td></tr>") }
+    html.print(&pg.w, "</table>")
   }
   if dt.actions.len > 0 {
     html.print(&pg.w, "<h2>Planned changes</h2><p class=\"muted\">Read from the stored plan artifact.</p><table><tr><th>Action</th><th>Address</th><th>Kind</th><th>Summary</th></tr>")

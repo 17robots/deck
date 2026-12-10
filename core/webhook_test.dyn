@@ -41,6 +41,8 @@ fn test_github_push_queues_tracked_runs() {
   runs := list_runs(arena, d.store, "", "", 10) catch []
   testing.expect(runs.len == 1 && bytes.equal(runs[0].stack, "app") && bytes.equal(runs[0].run_type, TypeTracked), "only the stack on main of that repo")
   testing.expect(bytes.equal(runs[0].commit_sha, PushSha) && bytes.equal(runs[0].message, "change it") && bytes.equal(runs[0].trigger, "github_push"), "pinned to the pushed commit")
+  pushers := pushers_of(arena, d.store, normalize_repo_url(arena, "https://github.com/acme/infra.git"), PushSha) catch []
+  testing.expect(pushers.len == 1 && bytes.equal(pushers[0], "github:dev") && bytes.equal(runs[0].author, "github:dev"), "the pusher is recorded against the commit")
   dup := github_webhook(arena, d, HookSecret, "push", "d2", gh_sig(arena, payload), payload)
   testing.expect(dup.status == 409 && bytes.contains(dup.body, "replay"), "a replayed delivery is refused")
   // The delivery id is not signed: a replay with a fresh one is still refused.

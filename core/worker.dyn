@@ -37,6 +37,8 @@ pub struct WorkerConfig {
   once: bool,
   poll_wait_secs: i64,
   keep_workspaces: bool,
+  /// Contain jobs with the subreaper only, even where cgroup v2 is delegated.
+  no_cgroup: bool,
 }
 
 struct Worker {
@@ -45,6 +47,8 @@ struct Worker {
   signals: *signal.Watch,
   stopping: bool,
   ps: str,
+  /// The worker's own cgroup, under which each job gets one ("" without cgroup delegation).
+  cgroup_base: str,
 }
 
 fn stop_requested(w: *Worker) bool {
@@ -81,6 +85,21 @@ pub fn run_worker(arena: *mem.Arena, cfg: *const WorkerConfig) i32 {
   }
   ps := process.find_executable(arena, "ps") catch no_body()
   w := Worker{ cfg: cfg, client: client, signals: &signals, ps: ps }
+  // Containment: orphans of a job are reparented to the worker (subreaper) and every
+  // leftover process is killed after each step; with cgroup v2 delegated, each job also runs
+  // in a cgroup of its own.
+  subreaper := become_subreaper()
+  if !cfg.no_cgroup { w.cgroup_base = cgroup_base(arena) }
+  _ = sweep_descendants(ps)
+  stale := sweep_stale_cgroups(arena, w.cgroup_base)
+  if stale > 0 { console.println("deck worker: killed and removed {} job cgroup(s) a stopped worker left behind", stale) }
+  if w.cgroup_base.len > 0 {
+    console.println("deck worker: each job runs in a cgroup under {}", w.cgroup_base)
+  } else if subreaper {
+    console.println("deck worker: no delegated cgroup v2; jobs are contained by the subreaper")
+  } else {
+    console.eprintln("deck worker: note: this platform cannot contain jobs: a process a job starts with setsid can outlive it (SECURITY.md)")
+  }
   console.println("deck worker {} polling {} as '{}' (dam: {}, git: {})", deck_version(), client.base, cfg.name, cfg.dam, cfg.git)
   backoff: i64 = 1
   for !stop_requested(&w) {
@@ -152,6 +171,13 @@ struct Job {
   /// What redaction removes: every secret, in its likely encodings.
   patterns: []str,
   commit_sha: str,
+  /// Tracked runs (plan phase): the commits from the last applied one to the planned one.
+  commits: []RunCommit,
+  commits_truncated: bool,
+  /// Drift runs: the head of the stack's branch as fetched.
+  branch_head: str,
+  /// The job's cgroup, when the worker has cgroup delegation.
+  cg: JobCgroup,
 }
 
 fn log_line(job: *Job, text: str) {
@@ -235,6 +261,20 @@ enum Out { Log, Capture, Both }
 /// stream), heartbeats while it runs, and the whole process tree killed when the job must
 /// stop.
 fn run_step(job: *Job, argv: [][]const u8, dir: str, env: [][]const u8, mode: Out, state: str) StepResult {
+  r := run_step_raw(job, argv, dir, env, mode, state)
+  step_cleanup(job)
+  return r
+}
+
+/// Kills whatever the step left running: its cgroup, then every remaining descendant of the
+/// worker (orphans included), so nothing a step starts lives on into the next step or job.
+fn step_cleanup(job: *Job) {
+  n := job_cgroup_kill(job.arena, &job.cg)
+  n += sweep_descendants(job.w.ps)
+  if n > 0 { log_line(job, strings.format(job.arena, "deck: killed {} process(es) the step left running", n)) }
+}
+
+fn run_step_raw(job: *Job, argv: [][]const u8, dir: str, env: [][]const u8, mode: Out, state: str) StepResult {
   a := job.arena
   shown := strings.make_builder(a, 128)
   for i in 0..argv.len {
@@ -274,6 +314,7 @@ fn run_step(job: *Job, argv: [][]const u8, dir: str, env: [][]const u8, mode: Ou
     log_line(job, strings.format(a, "deck: cannot start {}", argv[0]))
     return StepResult{}
   }
+  _ = job_cgroup_add(a, &job.cg, child.handle)
   process.close_pipe(outp.output)
   process.close_pipe(errp.output)
   defer process.close(child)
@@ -496,6 +537,7 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
   out := JobOutcome{ outcome: "failed", error: "the job did not run" }
   made := true
   fs.make_directory_mode(ws, 448) catch { made = false }
+  job.cg = job_cgroup_open(arena, w.cgroup_base, strings.format(arena, "{}-{}", spec.run_id, random_hex(arena, 4)))
   if made {
     fs.make_directory_mode(strings.format(arena, "{}/home", ws), 448) catch {}
     fs.make_directory_mode(strings.format(arena, "{}/tmp", ws), 448) catch {}
@@ -512,6 +554,8 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
   } else {
     out = JobOutcome{ outcome: "failed", error: strings.format(arena, "cannot create the workspace {}", ws) }
   }
+  job_cgroup_close(arena, &job.cg)
+  _ = sweep_descendants(w.ps)
   if !w.cfg.keep_workspaces { fs.remove_tree_in(arena, ws) catch {} }
   if out.error.len > 0 { log_line(&job, strings.format(arena, "deck: {}", out.error)) }
   if job.abort.len > 0 && bytes.starts_with(job.abort, "lost the run") {
@@ -529,6 +573,9 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
     plan_b64: base64.encode(arena, out.plan),
     plan_sha256: sha,
     policy_json: redact_all(arena, job.patterns, out.policy_json),
+    commits: job.commits,
+    commits_truncated: job.commits_truncated,
+    branch_head: job.branch_head,
   }
   body := json.marshal<CompleteIn>(arena, inp) catch no_body()
   for attempt in 0..10 {
@@ -616,7 +663,85 @@ fn checkout(job: *Job, ws: str, src: str) str {
   if !bytes.equal(head, want) { return strings.format(a, "checked out {} but the run is pinned to {}", head, want) }
   job.commit_sha = strings.clone(a, head)
   log_line(job, strings.format(a, "deck: checked out {} (on {})", head, spec.branch))
+  if bytes.equal(spec.phase, "plan") && bytes.equal(spec.run_type, TypeTracked) {
+    why := commit_range(job, ws, src, want)
+    if why.len > 0 { return why }
+  }
+  if bytes.equal(spec.run_type, TypeDrift) {
+    bh_argv: [2][]const u8 = ["rev-parse", RunBranchRef]
+    bh := git_ok(job, src, ws, bh_argv[..], .Capture)
+    if exited_ok(&bh) && valid_commit_sha(trim_ascii(bh.stdout)) { job.branch_head = strings.clone(a, trim_ascii(bh.stdout)) }
+  }
   return ""
+}
+
+/// The commits a tracked run would apply: from the last applied commit (exclusive) to `want`,
+/// `want` always included, with author and committer emails, newest first. The server checks
+/// approvers against them.
+fn commit_range(job: *Job, ws: str, src: str, want: str) str {
+  a := job.arena
+  spec := job.spec
+  args := array.make_borrowing<[]const u8>(a)
+  for x in ["log", "--no-mailmap", "--format=%H%x09%ae%x09%ce", strings.format(a, "--max-count={}", MaxRangeCommits + 1), want] { array.push(&args, x) }
+  if spec.base_sha.len > 0 {
+    probe: [4][]const u8 = ["rev-parse", "--verify", "--quiet", strings.format(a, "{}^{{commit}}", spec.base_sha)]
+    pr := git_ok(job, src, ws, probe[..], .Capture)
+    if exited_ok(&pr) { array.push(&args, strings.format(a, "^{}", spec.base_sha)) }
+  }
+  array.push(&args, "--")
+  r := git_ok(job, src, ws, args.items, .Capture)
+  if !exited_ok(&r) { return "cannot list the run's commits" }
+  list := parse_commit_log(a, r.stdout)
+  if list.len > MaxRangeCommits {
+    job.commits_truncated = true
+    list = list[..MaxRangeCommits]
+  }
+  found := false
+  for *c in list {
+    if bytes.equal(c.sha, want) { found = true }
+  }
+  if !found {
+    // A rollback's commit is an ancestor of the applied one: the range is empty, the commit
+    // itself still counts.
+    one: [4][]const u8 = ["log", "--no-mailmap", "-1", "--format=%H%x09%ae%x09%ce"]
+    argv := array.make_borrowing<[]const u8>(a)
+    for x in one { array.push(&argv, x) }
+    array.push(&argv, want)
+    h := git_ok(job, src, ws, argv.items, .Capture)
+    head := parse_commit_log(a, h.stdout)
+    if head.len != 1 { return "cannot read the planned commit's author" }
+    merged := array.make_borrowing<RunCommit>(a)
+    array.push(&merged, head[0])
+    for *c in list { array.push(&merged, c.*) }
+    list = merged.items
+    if list.len > MaxRangeCommits {
+      job.commits_truncated = true
+      list = list[..MaxRangeCommits]
+    }
+  }
+  job.commits = list
+  log_line(job, strings.format(a, "deck: {} commit(s) since the last applied commit", list.len))
+  return ""
+}
+
+/// Lines of `git log --format=%H%x09%ae%x09%ce`.
+pub fn parse_commit_log(arena: *mem.Arena, out: []const u8) []RunCommit {
+  list := array.make_borrowing<RunCommit>(arena)
+  start: usize = 0
+  for i in 0..out.len + 1 {
+    if i < out.len && out[i] != '\n' { continue }
+    line := out[start..i]
+    start = i + 1
+    t1 := find_byte(line, '\t')
+    if t1 >= line.len { continue }
+    rest := line[t1 + 1..]
+    t2 := find_byte(rest, '\t')
+    if t2 >= rest.len { continue }
+    sha := line[..t1]
+    if !valid_commit_sha(sha) { continue }
+    array.push(&list, RunCommit{ sha: strings.clone(arena, sha), author: strings.clone(arena, rest[..t2]), committer: strings.clone(arena, trim_ascii(rest[t2 + 1..])) })
+  }
+  return list.items
 }
 
 /// The policy files to pass to dam, written into the workspace: deck's own copy of the

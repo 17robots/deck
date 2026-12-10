@@ -166,6 +166,7 @@ pub fn apply_stack_json(c: *BodyCheck, s: *StackRecord, obj: *const json.Value) 
   s.worker_pool = bc_str(c, obj, "worker_pool", s.worker_pool)
   s.proposed_pool = bc_str(c, obj, "proposed_pool", s.proposed_pool)
   s.allow_self_approval = bc_bool(c, obj, "allow_self_approval", s.allow_self_approval)
+  s.allow_unmapped_authors = bc_bool(c, obj, "allow_unmapped_authors", s.allow_unmapped_authors)
   s.policy = bc_str(c, obj, "policy", s.policy)
   s.timeout_secs = bc_i64(c, obj, "timeout_secs", s.timeout_secs)
   vars := array.make_borrowing<StackVar>(c.arena)
@@ -276,7 +277,7 @@ pub fn save_stack(arena: *mem.Arena, d: *Deck, p: *const Principal, name: str, o
   }
   action: str = "stack_update"
   if create { action = "stack_create" }
-  detail := strings.format(arena, "repo={} branch={} path={} {}={} policy_file={} policy_sha256={} autodeploy={} approvals={} self_approval={} drift='{}' remediate={} pool={} proposed_pool={} timeout={} vars=[{}]", display_url(arena, s.repo_url), s.branch, s.path, s.target_kind, s.target, s.policy_file, policy_digest(arena, s.policy), s.autodeploy, s.required_approvals, s.allow_self_approval, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.timeout_secs, strings.join(arena, names.items, ","))
+  detail := strings.format(arena, "repo={} branch={} path={} {}={} policy_file={} policy_sha256={} autodeploy={} approvals={} self_approval={} unmapped_authors={} drift='{}' remediate={} pool={} proposed_pool={} timeout={} vars=[{}]", display_url(arena, s.repo_url), s.branch, s.path, s.target_kind, s.target, s.policy_file, policy_digest(arena, s.policy), s.autodeploy, s.required_approvals, s.allow_self_approval, s.allow_unmapped_authors, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.timeout_secs, strings.join(arena, names.items, ","))
   record_audit(d.store, actor_name(arena, p), action, name, "ok", detail) catch {}
   return outcome_ok(name)
 }
@@ -635,7 +636,18 @@ pub struct CompleteIn {
   /// The policy report: `dam policy check --json` output, or for a project the worker's merge
   /// of dam's per-stack reports ("" when the stack has no policy).
   policy_json: str,
+  /// Tracked runs: the commits from the last applied commit to the planned one (the planned
+  /// commit always included), with their author and committer email addresses.
+  commits: []RunCommit,
+  /// The range had more than MaxRangeCommits commits; `commits` holds the newest.
+  commits_truncated: bool,
+  /// Drift runs: the head of the stack's branch when the worker fetched it, which a drift
+  /// remediation run is pinned to.
+  branch_head: str,
 }
+
+/// The most commits of a run's range a worker reports.
+pub const MaxRangeCommits: usize = 1000
 
 /// A worker's result for the phase it holds.
 pub fn worker_complete(arena: *mem.Arena, d: *Deck, run_id: str, pool: str, inp: *const CompleteIn) Outcome {
@@ -674,6 +686,20 @@ fn plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, inp: *const
     r.commit_sha = inp.commit_sha
   }
   if r.commit_sha.len == 0 { return outcome_err(400, "the worker did not report the commit it planned") }
+  if bytes.equal(r.run_type, TypeTracked) {
+    // Who wrote the commits this run would apply, for the self-approval rule.
+    if inp.commits.len == 0 { return outcome_err(400, "the worker did not report the run's commit range") }
+    if inp.commits.len > MaxRangeCommits { return outcome_err(400, "too many commits in the range report") }
+    clean := array.make_borrowing<RunCommit>(arena)
+    head_seen := false
+    for *c in inp.commits {
+      if !valid_commit_sha(c.sha) { return outcome_err(400, "the range report has an invalid commit id") }
+      if bytes.equal(c.sha, r.commit_sha) { head_seen = true }
+      array.push(&clean, RunCommit{ sha: c.sha, author: clean_email(arena, c.author), committer: clean_email(arena, c.committer) })
+    }
+    if !head_seen { return outcome_err(400, "the range report does not include the planned commit") }
+    set_run_range(d.store, r.id, clean.items, inp.commits_truncated) catch { return outcome_err(500, "cannot store the commit range") }
+  }
   needs_plan := bytes.equal(r.run_type, TypeTracked) || bytes.equal(r.run_type, TypeProposed) || bytes.equal(r.run_type, TypeDrift)
   has_changes := bytes.equal(r.run_type, TypeDestroy)
   summary: str = "destroy every resource of the stack"
@@ -725,7 +751,11 @@ fn plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, inp: *const
     if has_changes {
       record_audit(d.store, "deck:drift", "stack_drifted", r.stack, "drifted", strings.format(arena, "run={} {}", r.id, clip(summary, 300))) catch {}
       if s.drift_remediate {
-        req := RunRequest{ stack: s.name, run_type: TypeTracked, trigger: "drift_remediation", actor: "deck:drift", author: "deck:drift", branch: s.branch, message: strings.format(arena, "remediate drift found by {}", r.id) }
+        // Pinned to the branch head the drift check fetched (or the drifted commit), so what
+        // reviewers approve is one known commit range.
+        pin := r.commit_sha
+        if valid_commit_sha(inp.branch_head) { pin = inp.branch_head }
+        req := RunRequest{ stack: s.name, run_type: TypeTracked, trigger: "drift_remediation", actor: "deck:drift", author: "deck:drift", branch: s.branch, commit_sha: pin, message: strings.format(arena, "remediate drift found by {}", r.id) }
         _ = create_run(arena, d, &req)
       }
     }
@@ -748,8 +778,9 @@ pub fn decide_run(arena: *mem.Arena, d: *Deck, p: *const Principal, run_id: str,
       _ = transition_run(d.store, &r, StateFailed, "the stack's settings changed after this run was planned; trigger a new run") catch false
       return outcome_err(409, "the stack's settings changed after this run was planned; it was failed, trigger a new run")
     }
-    if bytes.equal(action, "approve") && !s.allow_self_approval && same_person(r.author, p.subject) {
-      return outcome_err(403, "the run's author cannot approve it (the stack does not allow self-approval)")
+    if bytes.equal(action, "approve") && !s.allow_self_approval {
+      why := approval_conflict(arena, d, &r, &s, p.subject)
+      if why.len > 0 { return outcome_err(403, why) }
     }
     decision := "approve"
     if bytes.equal(action, "reject") { decision = "reject" }
@@ -792,26 +823,151 @@ pub fn decide_run(arena: *mem.Arena, d: *Deck, p: *const Principal, run_id: str,
   return outcome_err(400, "action must be approve, reject, discard or cancel")
 }
 
-/// Whether a run's author is the deck subject `subject`. A GitHub author (github:<login>)
-/// matches a subject named after that login, with or without the github: prefix.
+/// Whether a run's author is the deck subject `subject`: exact equality only. External
+/// identities (GitHub logins, commit emails) are matched through the identity map, never by
+/// name.
 pub fn same_person(author: str, subject: str) bool {
-  if author.len == 0 || subject.len == 0 { return false }
-  if bytes.equal(author, subject) { return true }
-  if bytes.starts_with(author, "github:") {
-    login := author[7..]
-    s := subject
-    if bytes.starts_with(s, "github:") { s = s[7..] }
-    return equal_fold(login, s)
-  }
-  return false
+  return author.len > 0 && bytes.equal(author, subject)
 }
 
-fn equal_fold(a: str, b: str) bool {
-  if a.len != b.len { return false }
-  for c, i in a {
-    if bytes.ascii_lower(c) != bytes.ascii_lower(b[i]) { return false }
+/// Authors deck itself puts on runs: not people, never matched.
+fn system_author(a: str) bool {
+  return a.len == 0 || bytes.equal(a, "webhook") || bytes.starts_with(a, "deck:") || bytes.equal(a, "deck")
+}
+
+fn clean_email(arena: *mem.Arena, e: str) str {
+  out := strings.make_builder(arena, e.len)
+  for c in trim_ascii(clip(e, 254)) {
+    if c < 0x20 || c == 0x7f { continue }
+    strings.push_byte(&out, bytes.ascii_lower(c))
   }
-  return true
+  return strings.bytes(&out)
+}
+
+/// Why `approver` may not approve run `r`, or "" when they may. The people behind a run are
+/// its author (the deck subject that triggered it, or the GitHub sender of the push or pull
+/// request) and, for a tracked run, everyone who pushed (as GitHub reported) or authored or
+/// committed (as git records) a commit between the last applied commit and the planned one,
+/// whatever triggered the run. External identities count through the admin-managed identity
+/// map; one with no mapping fails the approval closed unless the stack allows unmapped
+/// authors.
+pub fn approval_conflict(arena: *mem.Arena, d: *Deck, r: *const RunRecord, s: *const StackRecord, approver: str) str {
+  externals := array.make_borrowing<str>(arena)
+  if !system_author(r.author) {
+    if bytes.starts_with(r.author, "github:") {
+      add_unique(&externals, r.author)
+    } else if bytes.equal(r.author, approver) {
+      return "you triggered this run; another person must approve it (the stack does not allow self-approval)"
+    }
+  }
+  if bytes.equal(r.run_type, TypeTracked) {
+    rng := get_run_range(arena, d.store, r.id) catch { return "cannot read the run's commit range" }
+    if !rng.reported { return "the run has no commit range report, so its authors are unknown; trigger a new run" }
+    repo := normalize_repo_url(arena, s.repo_url)
+    for *c in rng.commits {
+      if c.author.len > 0 { add_unique(&externals, strings.format(arena, "email:{}", c.author)) }
+      if c.committer.len > 0 { add_unique(&externals, strings.format(arena, "email:{}", c.committer)) }
+      pushers := pushers_of(arena, d.store, repo, c.sha) catch []
+      for x in pushers { add_unique(&externals, x) }
+    }
+    if rng.truncated && !s.allow_unmapped_authors {
+      return strings.format(arena, "the run spans more than {} commits, so not all of their authors are known; apply it in smaller steps, or an admin sets allow_unmapped_authors on the stack", MaxRangeCommits)
+    }
+  }
+  unmapped := array.make_borrowing<str>(arena)
+  for x in externals.items {
+    who := identity_subject(arena, d.store, x) catch { return "cannot read the identity map" }
+    if who.len == 0 {
+      array.push(&unmapped, x)
+      continue
+    }
+    if bytes.equal(who, approver) {
+      return strings.format(arena, "you are {} in this run (its author, or a pusher or author of its commits); another person must approve it", x)
+    }
+  }
+  if unmapped.items.len > 0 && !s.allow_unmapped_authors {
+    return strings.format(arena, "cannot tell whether you wrote this change: {} has no deck identity; an admin maps it with `deck identity map IDENTITY SUBJECT` (or sets allow_unmapped_authors on the stack)", strings.join(arena, unmapped.items, ", "))
+  }
+  return ""
+}
+
+fn add_unique(list: *array.Array<str>, x: str) {
+  for y in list.items {
+    if bytes.equal(y, x) { return }
+  }
+  array.push(list, x)
+}
+
+// --- Identity map ---
+
+/// An external identity deck can map: `github:<login>` or `email:<address>`, lowercased.
+pub fn normalize_identity(arena: *mem.Arena, raw: str) str {
+  t := trim_ascii(raw)
+  if bytes.starts_with(t, "github:") {
+    login := t[7..]
+    if login.len == 0 || login.len > 39 || login[0] == '-' { return "" }
+    for c in login {
+      if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') { return "" }
+    }
+    return strings.format(arena, "github:{}", clean_email(arena, login))
+  }
+  if bytes.starts_with(t, "email:") {
+    addr := t[6..]
+    if addr.len < 3 || addr.len > 254 || find_byte(addr, '@') >= addr.len { return "" }
+    for c in addr {
+      if c <= ' ' || c == 127 || c == ',' { return "" }
+    }
+    return strings.format(arena, "email:{}", clean_email(arena, addr))
+  }
+  return ""
+}
+
+pub fn map_identity(arena: *mem.Arena, d: *Deck, p: *const Principal, raw: str, subject: str) Outcome {
+  if !is_admin(p) { return outcome_err(403, "admin role required") }
+  ext := normalize_identity(arena, raw)
+  if ext.len == 0 { return outcome_err(400, "the identity must be github:<login> or email:<address>") }
+  sub := trim_ascii(subject)
+  if sub.len == 0 || sub.len > 200 { return outcome_err(400, "subject must be a deck subject (1-200 characters)") }
+  set_identity(d.store, ext, sub, actor_name(arena, p)) catch { return outcome_err(500, "cannot store the mapping") }
+  record_audit(d.store, actor_name(arena, p), "identity_map", ext, "ok", strings.format(arena, "subject={}", sub)) catch {}
+  return outcome_ok(ext)
+}
+
+pub fn unmap_identity(arena: *mem.Arena, d: *Deck, p: *const Principal, raw: str) Outcome {
+  if !is_admin(p) { return outcome_err(403, "admin role required") }
+  ext := normalize_identity(arena, raw)
+  if ext.len == 0 { return outcome_err(400, "the identity must be github:<login> or email:<address>") }
+  gone := delete_identity(d.store, ext) catch { return outcome_err(500, "cannot remove the mapping") }
+  if !gone { return outcome_err(404, "no such mapping") }
+  record_audit(d.store, actor_name(arena, p), "identity_unmap", ext, "ok", "") catch {}
+  return outcome_ok(ext)
+}
+
+/// Warnings about pools that run stacks of more than one repository: a job can leave
+/// something behind on a worker that the next job (another repository's) then meets.
+pub fn shared_pool_warnings(arena: *mem.Arena, d: *Deck) []str {
+  stacks := list_stacks(arena, d.store) catch []
+  out := array.make_borrowing<str>(arena)
+  pools := array.make_borrowing<str>(arena)
+  for *s in stacks {
+    add_unique(&pools, s.worker_pool)
+    add_unique(&pools, s.proposed_pool)
+  }
+  for pool in pools.items {
+    repos := array.make_borrowing<str>(arena)
+    names := array.make_borrowing<str>(arena)
+    for *s in stacks {
+      if !bytes.equal(s.worker_pool, pool) && !bytes.equal(s.proposed_pool, pool) { continue }
+      n := normalize_repo_url(arena, s.repo_url)
+      before := repos.items.len
+      add_unique(&repos, n)
+      if repos.items.len > before { array.push(&names, s.name) }
+    }
+    if repos.items.len > 1 {
+      array.push(&out, strings.format(arena, "worker pool '{}' runs stacks of {} repositories (stacks {}): anyone who can change one repository's code can reach jobs of the others on those workers; give each repository (trust boundary) its own pools", pool, repos.items.len, strings.join(arena, names.items, ", ")))
+    }
+  }
+  return out.items
 }
 
 // --- Background work ---

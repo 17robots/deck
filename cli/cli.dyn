@@ -115,6 +115,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "stack") { return cmd_stack(arena, rest) }
   if bytes.equal(cmd, "run") { return cmd_run(arena, rest) }
   if bytes.equal(cmd, "token") { return cmd_token(arena, rest) }
+  if bytes.equal(cmd, "identity") { return cmd_identity(arena, rest) }
   if bytes.equal(cmd, "audit") { return cmd_audit(arena, rest) }
   console.eprintln("deck: unknown command '{}'", cmd)
   print_usage()
@@ -129,12 +130,13 @@ fn print_usage() {
   console.println("              [--github-secret-file F] [--webhook-secret-file F] [--lease-secs 60] [--poll-wait-secs 25]")
   console.println("              [--secure-cookies] [--port-file F] [--audit-anchor F]")
   console.println("  deck worker --server URL [--token-file F] [--name N] [--work-dir DIR] [--dam PATH] [--git PATH]")
-  console.println("              [--inherit-env A,B] [--ca FILE] [--once] [--keep-workspaces]")
+  console.println("              [--inherit-env A,B] [--ca FILE] [--once] [--keep-workspaces] [--no-cgroup]")
   console.println("  deck stack list | show NAME | delete NAME")
   console.println("  deck stack create|update NAME [--repo URL] [--branch B] [--path P] [--stack-file F | --project-file F]")
   console.println("              [--policy-file F] [--autodeploy true|false] [--approvals N] [--drift-schedule CRON]")
   console.println("              [--drift-remediate true|false] [--pool P] [--proposed-pool P] [--timeout SECS]")
-  console.println("              [--allow-self-approval true|false] [--policy-local FILE | --clear-policy-local]")
+  console.println("              [--allow-self-approval true|false] [--allow-unmapped-authors true|false]")
+  console.println("              [--policy-local FILE | --clear-policy-local]")
   console.println("              [--env K=V]... [--unset K]... [--secret K=V]... [--secret-file K=PATH]... [--secret-env K=ENVVAR]...")
   console.println("              [--plan-safe-secret K=V]... [--plan-safe-secret-file K=PATH]...")
   console.println("  deck run list [--stack S] [--state X] [--limit N] | show ID | logs ID [--follow] | plan ID [--out F]")
@@ -143,6 +145,7 @@ fn print_usage() {
   console.println("  deck run approve|reject|cancel|discard ID [--note TEXT]")
   console.println("  deck token create --subject S --role admin|writer|reader|worker [--stacks GLOBS|'*'] [--pool P] [--ttl SECS]")
   console.println("  deck token list | revoke ID")
+  console.println("  deck identity list | map github:LOGIN|email:ADDRESS SUBJECT | unmap IDENTITY")
   console.println("  deck audit [--limit N] | --verify [--data-dir DIR [--anchor F]]")
   console.println("  deck self-update [VERSION] [--check] [--force]")
   console.println("  deck --version")
@@ -254,6 +257,7 @@ fn cmd_worker(arena: *mem.Arena, args: [][]const u8) i32 {
     once: has_flag(args, "--once"),
     poll_wait_secs: wait,
     keep_workspaces: has_flag(args, "--keep-workspaces"),
+    no_cgroup: has_flag(args, "--no-cgroup"),
   }
   return core.run_worker(arena, &cfg)
 }
@@ -408,6 +412,7 @@ fn print_stack(arena: *mem.Arena, s: *const core.StackView) {
   console.println("autodeploy:         {}", s.autodeploy)
   console.println("approvals needed:   {}", s.required_approvals)
   console.println("self-approval:      {}", s.allow_self_approval)
+  console.println("unmapped authors:   {}", s.allow_unmapped_authors)
   console.println("drift schedule:     {} (remediate: {})", s.drift_schedule, s.drift_remediate)
   console.println("drifted:            {}", s.drifted)
   console.println("last applied:       {}", s.last_applied_sha)
@@ -452,7 +457,7 @@ fn stack_body(arena: *mem.Arena, args: [][]const u8, name: str, create: bool) st
     first = false
     strings.push(&b, strings.format(arena, "{}:{}", core.json_str(arena, f[1]), core.json_str(arena, find_flag(args, f[0], ""))))
   }
-  bool_flags: [3][2]str = [["--autodeploy", "autodeploy"], ["--drift-remediate", "drift_remediate"], ["--allow-self-approval", "allow_self_approval"]]
+  bool_flags: [4][2]str = [["--autodeploy", "autodeploy"], ["--drift-remediate", "drift_remediate"], ["--allow-self-approval", "allow_self_approval"], ["--allow-unmapped-authors", "allow_unmapped_authors"]]
   for f in bool_flags {
     if !has_flag(args, f[0]) { continue }
     v := find_flag(args, f[0], "")
@@ -696,6 +701,18 @@ fn print_run(dt: *const core.RunDetail) {
   for *a in dt.approvals { console.println("  {} by {} {}", a.decision, a.subject, a.note) }
   if r.worker.len > 0 { console.println("worker:       {}", r.worker) }
   if r.error.len > 0 { console.println("error:        {}", r.error) }
+  if dt.commits.len > 0 {
+    more := ""
+    if dt.commits_truncated { more = " (truncated)" }
+    console.println("commits:      {} since the last applied commit{}", dt.commits.len, more)
+    for *c in dt.commits {
+      if c.author.len > 0 && bytes.equal(c.author, c.committer) {
+        console.println("  {} {}", c.sha[..12], c.author)
+      } else {
+        console.println("  {} {} (committed by {})", c.sha[..12], c.author, c.committer)
+      }
+    }
+  }
   shown: usize = 0
   for *pa in dt.actions {
     if bytes.equal(pa.action, "noop") || bytes.equal(pa.action, "unchanged") { continue }
@@ -780,6 +797,69 @@ fn cmd_token(arena: *mem.Arena, args: [][]const u8) i32 {
     return exit_for(&r)
   }
   console.eprintln("deck: unknown token command '{}'", sub)
+  return 2
+}
+
+// --- identity ---
+
+struct IdentityList {
+  identities: []core.IdentityRecord,
+}
+
+fn cmd_identity(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len == 0 {
+    console.eprintln("usage: deck identity list | map IDENTITY SUBJECT | unmap IDENTITY")
+    return 2
+  }
+  sub := args[0]
+  rest := args[1..]
+  c := client_for(arena, rest)
+  if c == nil { return 2 }
+  defer core.close_client(c)
+  if bytes.equal(sub, "list") {
+    r := request(arena, c, "GET", "/v1/identities", "")
+    if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
+    empty_l := IdentityList{}
+    l := json.unmarshal<IdentityList>(arena, r.body) catch empty_l
+    if l.identities.len == 0 {
+      console.println("no identities mapped")
+      return 0
+    }
+    console.println("{:<40} {:<24} {}", "IDENTITY", "SUBJECT", "MAPPED BY")
+    for *x in l.identities { console.println("{:<40} {:<24} {}", x.external, x.subject, x.created_by) }
+    return 0
+  }
+  plain := array.make_borrowing<[]const u8>(arena)
+  i: usize = 0
+  for i < rest.len {
+    if bytes.starts_with(rest[i], "--") {
+      if !bytes.equal(rest[i], "--json") { i += 1 }
+      i += 1
+      continue
+    }
+    array.push(&plain, rest[i])
+    i += 1
+  }
+  if bytes.equal(sub, "map") {
+    if plain.items.len != 2 {
+      console.eprintln("usage: deck identity map github:LOGIN|email:ADDRESS SUBJECT")
+      return 2
+    }
+    body := strings.format(arena, "{{\"identity\":{},\"subject\":{}}}", core.json_str(arena, plain.items[0]), core.json_str(arena, plain.items[1]))
+    r := request(arena, c, "POST", "/v1/identities", body)
+    if ok_reply(&r) { console.println("mapped {} to {}", json_field(arena, r.body, "identity"), plain.items[1]) }
+    return exit_for(&r)
+  }
+  if bytes.equal(sub, "unmap") {
+    if plain.items.len != 1 {
+      console.eprintln("usage: deck identity unmap IDENTITY")
+      return 2
+    }
+    r := request(arena, c, "POST", "/v1/identities/delete", strings.format(arena, "{{\"identity\":{}}}", core.json_str(arena, plain.items[0])))
+    if ok_reply(&r) { console.println("unmapped {}", json_field(arena, r.body, "identity")) }
+    return exit_for(&r)
+  }
+  console.eprintln("deck: unknown identity command '{}'", sub)
   return 2
 }
 

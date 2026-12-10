@@ -67,6 +67,9 @@ server_routes: [_]http.Route<ServerState> = [
   http.get("/v1/tokens", h_tokens_list),
   http.post("/v1/tokens", h_token_create),
   http.post("/v1/tokens/:id/revoke", h_token_revoke),
+  http.get("/v1/identities", h_identities_list),
+  http.post("/v1/identities", h_identity_map),
+  http.post("/v1/identities/delete", h_identity_unmap),
   http.get("/v1/audit", h_audit_list),
   http.get("/v1/audit/verify", h_audit_verify),
   http.post("/v1/webhooks/github", h_github_webhook),
@@ -182,6 +185,7 @@ pub struct StackView {
   autodeploy: bool,
   required_approvals: i64,
   allow_self_approval: bool,
+  allow_unmapped_authors: bool,
   drift_schedule: str,
   drift_remediate: bool,
   worker_pool: str,
@@ -216,7 +220,7 @@ pub fn stack_view(arena: *mem.Arena, s: *const StackRecord, vars: []const StackV
   return StackView{
     name: s.name, repo: display_url(arena, s.repo_url), branch: s.branch, path: s.path, target_kind: s.target_kind, target: s.target,
     policy_file: s.policy_file, policy_sha256: policy_sha, autodeploy: s.autodeploy, required_approvals: s.required_approvals,
-    allow_self_approval: s.allow_self_approval,
+    allow_self_approval: s.allow_self_approval, allow_unmapped_authors: s.allow_unmapped_authors,
     drift_schedule: s.drift_schedule, drift_remediate: s.drift_remediate, worker_pool: s.worker_pool, proposed_pool: s.proposed_pool,
     timeout_secs: s.timeout_secs, drifted: s.drifted, last_applied_sha: s.last_applied_sha,
     config_version: s.config_version, created_at: s.created_at, updated_at: s.updated_at,
@@ -273,6 +277,9 @@ pub struct RunDetail {
   policy: str,
   /// What the stored plan would do, read from the artifact itself.
   actions: []PlanAction,
+  /// Tracked runs: the commits since the last applied one, as the worker reported them.
+  commits: []RunCommit,
+  commits_truncated: bool,
 }
 
 fn marshal_or<T>(arena: *mem.Arena, value: T) str {
@@ -446,7 +453,9 @@ pub fn run_detail(arena: *mem.Arena, d: *Deck, id: str) RunDetail {
     facts := plan_facts(arena, art.data)
     if facts.ok { actions = facts.actions }
   }
-  return RunDetail{ run: run_view(&r), approvals: apps, required_approvals: required, plan_sha256: art.sha256, policy: r.policy_json, actions: actions }
+  empty_rng := RunRange{}
+  rng := get_run_range(arena, d.store, r.id) catch empty_rng
+  return RunDetail{ run: run_view(&r), approvals: apps, required_approvals: required, plan_sha256: art.sha256, policy: r.policy_json, actions: actions, commits: rng.commits, commits_truncated: rng.truncated }
 }
 
 fn h_run_logs(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -580,7 +589,7 @@ fn h_token_create(res: *http.Response, req: *const http.Request, st: *ServerStat
   c := BodyCheck{ arena: arena }
   subject := bc_str(&c, v, "subject", "")
   role := bc_str(&c, v, "role", RoleReader)
-  stacks := bc_str(&c, v, "stacks", "*")
+  stacks := bc_str(&c, v, "stacks", "")
   pool := bc_str(&c, v, "pool", "")
   ttl := bc_i64(&c, v, "ttl_secs", 0)
   if c.error.len > 0 {
@@ -609,6 +618,54 @@ fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerStat
   o := revoke_token_by(arena, st.deck, &p, id)
   sync.unlock(&st.deck.lock)
   try send_outcome(arena, res, &o, "revoked")
+}
+
+fn h_identities_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try require_reader(arena, res, req, st)
+  if !p.ok { return }
+  sync.lock(&st.deck.lock)
+  rows := list_identities(arena, st.deck.store) catch []
+  sync.unlock(&st.deck.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"identities\":{}}}", marshal_or<[]IdentityRecord>(arena, rows)))
+}
+
+fn h_identity_map(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  v := try parse_object(arena, res, req)
+  if v == nil { return }
+  c := BodyCheck{ arena: arena }
+  ext := bc_str(&c, v, "identity", "")
+  subject := bc_str(&c, v, "subject", "")
+  if c.error.len > 0 {
+    try send_err(arena, res, 400, c.error)
+    return
+  }
+  sync.lock(&st.deck.lock)
+  o := map_identity(arena, st.deck, &p, ext, subject)
+  sync.unlock(&st.deck.lock)
+  try send_outcome(arena, res, &o, "identity")
+}
+
+fn h_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  v := try parse_object(arena, res, req)
+  if v == nil { return }
+  c := BodyCheck{ arena: arena }
+  ext := bc_str(&c, v, "identity", "")
+  if c.error.len > 0 {
+    try send_err(arena, res, 400, c.error)
+    return
+  }
+  sync.lock(&st.deck.lock)
+  o := unmap_identity(arena, st.deck, &p, ext)
+  sync.unlock(&st.deck.lock)
+  try send_outcome(arena, res, &o, "identity")
 }
 
 fn h_audit_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -946,6 +1003,14 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
   }
 
   console.println("deck server {} listening on {}://{}:{} (ui at /ui)", deck_version(), scheme, host, port)
+  {
+    wa := mem.arena_alloc(0)
+    sync.lock(&st.deck.lock)
+    warns := shared_pool_warnings(wa, st.deck)
+    sync.unlock(&st.deck.lock)
+    for w in warns { console.eprintln("deck: warning: {}", w) }
+    mem.arena_release(wa)
+  }
   if cfg.port_file.len > 0 {
     fs.write_all(cfg.port_file, strings.format(arena, "{}\n", port)) catch {
       console.eprintln("deck: cannot write --port-file '{}'", cfg.port_file)

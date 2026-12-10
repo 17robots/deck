@@ -222,3 +222,11 @@ fn test_stack_view_never_carries_secret_values() {
   sv := stack_view(arena, &ssh, [])
   testing.expect(bytes.equal(sv.repo, "ssh://git@github.com/acme/infra.git"), sv.repo)
 }
+
+fn test_commit_log_parses() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  out := "1111111111111111111111111111111111111111\tA@x.example\tc@x.example\nnot a line\n2222222222222222222222222222222222222222\t\tweb@github.example\n"
+  list := parse_commit_log(arena, out)
+  testing.expect(list.len == 2 && bytes.equal(list[0].author, "A@x.example") && bytes.equal(list[1].committer, "web@github.example") && list[1].author.len == 0, "parsed")
+}
