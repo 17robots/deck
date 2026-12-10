@@ -1,0 +1,42 @@
+#target(kernel: darwin)
+// macOS: the host's name for {{deck.os}}, and this process's environment for the steps
+// `deck run` starts (read through _NSGetEnviron, as libSystem keeps it).
+
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use unix "std/os/unix"
+use cstr "heap/c"
+
+extern fn native_ns_get_environ "_NSGetEnviron"() *const *const cstr.string
+
+pub fn host_os() str {
+  return "macos"
+}
+
+pub fn process_env(arena: *mem.Arena) []KV {
+  out := array.make_borrowing<KV>(arena)
+  holder := native_ns_get_environ()
+  if holder == nil { return out.items }
+  envp := holder.*
+  if envp == nil { return out.items }
+  count: usize = 0
+  for count < 100000 {
+    view := cstr.array(envp, count + 1)
+    if view[count] == nil { break }
+    count += 1
+  }
+  entries := cstr.array(envp, count)
+  for p in entries {
+    entry := cstr.bytes_from_string(p, 1024 * 1024) catch { continue }
+    eq := find_byte(entry, '=')
+    if eq == 0 || eq >= entry.len { continue }
+    array.push(&out, KV{ name: strings.clone(arena, entry[..eq]), value: strings.clone(arena, entry[eq + 1..]) })
+  }
+  return out.items
+}
+
+/// Sends `sig` to process `pid`, ignoring failure (it may have ended).
+pub fn send_signal_to(pid: isize, sig: usize) {
+  unix.send_signal(pid, sig) catch {}
+}

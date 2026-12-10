@@ -1,0 +1,562 @@
+// deck.dcf, the recipe file: its model, and the parser that checks a file against the
+// embedded schema (schemas/deck.schema.dcf) and the rules a schema cannot say (one action per
+// step, argument specs, {{arg}} in shell code, deps and aliases that name real recipes).
+//
+// The same parse serves `deck run` on a laptop and the worker on the server; recipe_plan.dyn
+// turns a recipe and its arguments into the ordered steps to run.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use dcf "../deps/dcf"
+use schemas "../schemas"
+
+/// The recipe file deck looks for.
+pub const RecipeFileName: str = "deck.dcf"
+
+pub struct KV {
+  name: str,
+  value: str,
+}
+
+/// A file-level variable.
+pub struct VarDef {
+  name: str,
+  /// A plain string value (may hold {{...}}); used when `env`, `default` and `sh` are unset.
+  value: str,
+  plain: bool,
+  env: str,
+  has_default: bool,
+  default: str,
+  sh: str,
+  path: bool,
+}
+
+/// A recipe parameter: "name", "name=default", "+name" or "*name".
+pub struct ArgDef {
+  name: str,
+  has_default: bool,
+  default: str,
+  /// 0, '+' (one or more) or '*' (zero or more).
+  variadic: u8,
+}
+
+pub struct DamDef {
+  /// plan, apply, destroy or drift.
+  action: str,
+  stack: str,
+  project: str,
+  policy: []str,
+}
+
+pub enum StepKind { Cmd, Sh, Dam, Approve }
+
+pub struct StepDef {
+  name: str,
+  doc: str,
+  kind: StepKind,
+  cmd: []str,
+  sh: str,
+  dam: DamDef,
+  approve: str,
+  approvals: i64,
+  artifacts: []str,
+  changes_exit_code: i64,
+  env: []KV,
+  dir: str,
+  shell: []str,
+}
+
+pub struct RecipeDef {
+  name: str,
+  doc: str,
+  args: []ArgDef,
+  deps: []str,
+  env: []KV,
+  dir: str,
+  private: bool,
+  aliases: []str,
+  group: str,
+  shell: []str,
+  secrets: []str,
+  interpolate_args: bool,
+  steps: []StepDef,
+}
+
+pub struct RecipeFile {
+  /// The directory of deck.dcf (absolute when loaded from disk).
+  dir: str,
+  shell: []str,
+  dotenv: str,
+  dotenv_required: bool,
+  vars: []VarDef,
+  env: []KV,
+  secrets: []str,
+  default_recipe: str,
+  recipes: []RecipeDef,
+  /// SHA-256 of the file-wide settings (shell, dotenv, vars, env, secrets): part of every
+  /// step's identity, so changing them changes every step (recipe_plan.dyn, gates).
+  settings_digest: str,
+}
+
+pub struct RecipeLoad {
+  ok: bool,
+  error: str,
+  file: RecipeFile,
+}
+
+fn load_err(msg: str) RecipeLoad {
+  return RecipeLoad{ error: msg }
+}
+
+/// The default shell of `sh` steps.
+pub fn default_shell(arena: *mem.Arena) []str {
+  out := array.make_borrowing<str>(arena)
+  for x in ["sh", "-eu", "-c"] { array.push(&out, x) }
+  return out.items
+}
+
+/// Whether `n` can name an argument: it is also exported to `sh` steps as $n.
+pub fn valid_arg_name(n: str) bool {
+  if n.len == 0 || n.len > 63 { return false }
+  for i in 0..n.len {
+    c := n[i]
+    if c == '_' || (c >= 'a' && c <= 'z') { continue }
+    if i > 0 && c >= '0' && c <= '9' { continue }
+    return false
+  }
+  return true
+}
+
+/// Whether `n` can name a recipe or a step.
+pub fn valid_recipe_name(n: str) bool {
+  if n.len == 0 || n.len > 63 { return false }
+  for i in 0..n.len {
+    c := n[i]
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' { continue }
+    if i > 0 && ((c >= '0' && c <= '9') || c == '-' || c == '.') { continue }
+    return false
+  }
+  return true
+}
+
+/// Parses "name", "name=default", "+name" or "*name".
+pub fn parse_arg_spec(arena: *mem.Arena, spec: str) ArgDef {
+  a := ArgDef{}
+  s := spec
+  if s.len > 0 && (s[0] == '+' || s[0] == '*') {
+    a.variadic = s[0]
+    s = s[1..]
+  }
+  eq := find_byte(s, '=')
+  if eq < s.len {
+    a.has_default = true
+    a.default = strings.clone(arena, s[eq + 1..])
+    s = s[..eq]
+  }
+  a.name = strings.clone(arena, s)
+  return a
+}
+
+fn str_list(arena: *mem.Arena, v: *const dcf.Value) []str {
+  out := array.make_borrowing<str>(arena)
+  if dcf.kind(v) != .List { return out.items }
+  c := v.first
+  for c != nil {
+    array.push(&out, dcf.text(c))
+    c = c.next
+  }
+  return out.items
+}
+
+fn kv_list(arena: *mem.Arena, v: *const dcf.Value) []KV {
+  out := array.make_borrowing<KV>(arena)
+  if dcf.kind(v) != .Table { return out.items }
+  c := v.first
+  for c != nil {
+    array.push(&out, KV{ name: c.key, value: dcf.text(c) })
+    c = c.next
+  }
+  return out.items
+}
+
+fn text_of(v: *const dcf.Value, key: str) str {
+  return dcf.text(dcf.get(v, key))
+}
+
+fn has_key(v: *const dcf.Value, key: str) bool {
+  return !dcf.is_missing(dcf.get(v, key))
+}
+
+fn parse_dam(arena: *mem.Arena, v: *const dcf.Value) DamDef {
+  return DamDef{ action: text_of(v, "action"), stack: text_of(v, "stack"), project: text_of(v, "project"), policy: str_list(arena, dcf.get(v, "policy")) }
+}
+
+/// Fills a step from `v` (a Step table, or a recipe holding the shorthand cmd/sh/dam). Returns
+/// why it is not a step, or "".
+fn parse_step(arena: *mem.Arena, v: *const dcf.Value, name: str, out: *StepDef) str {
+  out.name = name
+  out.doc = text_of(v, "doc")
+  out.approvals = 1
+  ap := dcf.get(v, "approvals")
+  if dcf.kind(ap) == .Integer { out.approvals = #cast(i64, dcf.uint64(ap)) }
+  ce := dcf.get(v, "changes_exit_code")
+  if dcf.kind(ce) == .Integer { out.changes_exit_code = #cast(i64, dcf.uint64(ce)) }
+  out.artifacts = str_list(arena, dcf.get(v, "artifacts"))
+  out.env = kv_list(arena, dcf.get(v, "env"))
+  out.dir = text_of(v, "dir")
+  out.shell = str_list(arena, dcf.get(v, "shell"))
+  count := 0
+  if has_key(v, "cmd") {
+    count += 1
+    out.kind = .Cmd
+    out.cmd = str_list(arena, dcf.get(v, "cmd"))
+    if out.cmd.len == 0 { return "cmd is empty" }
+    if out.cmd[0].len == 0 { return "cmd names no program" }
+  }
+  if has_key(v, "sh") {
+    count += 1
+    out.kind = .Sh
+    out.sh = text_of(v, "sh")
+  }
+  if has_key(v, "dam") {
+    count += 1
+    out.kind = .Dam
+    out.dam = parse_dam(arena, dcf.get(v, "dam"))
+    if (out.dam.stack.len > 0) == (out.dam.project.len > 0) { return "dam takes exactly one of stack and project" }
+  }
+  if has_key(v, "approve") {
+    count += 1
+    out.kind = .Approve
+    out.approve = text_of(v, "approve")
+    if out.approve.len == 0 { out.approve = "continue?" }
+  }
+  if count == 0 { return "has none of cmd, sh, dam and approve" }
+  if count > 1 { return "has more than one of cmd, sh, dam and approve" }
+  for p in out.artifacts {
+    if !valid_rel_path(p) || p.len == 0 { return strings.format(arena, "artifact '{}' must be a path relative to the recipe's directory, without '..'", p) }
+  }
+  if out.dir.len > 0 && !valid_rel_path(out.dir) { return "dir must be relative, without '..'" }
+  return ""
+}
+
+/// The names `{{...}}` in `s` refers to (trimmed), in order.
+pub fn template_names(arena: *mem.Arena, s: str) []str {
+  out := array.make_borrowing<str>(arena)
+  i: usize = 0
+  for i + 1 < s.len {
+    if s[i] == '{' && s[i + 1] == '{' {
+      j := i + 2
+      found := false
+      for j + 1 < s.len {
+        if s[j] == '}' && s[j + 1] == '}' {
+          found = true
+          break
+        }
+        j += 1
+      }
+      if !found { break }
+      array.push(&out, trim_ascii(s[i + 2..j]))
+      i = j + 2
+      continue
+    }
+    i += 1
+  }
+  return out.items
+}
+
+fn names_an_arg(r: *const RecipeDef, n: str) bool {
+  for *a in r.args {
+    if bytes.equal(a.name, n) { return true }
+  }
+  return false
+}
+
+/// Parses and checks a recipe file. `dir` is the directory it was read from.
+pub fn parse_recipe_file(arena: *mem.Arena, src: []const u8, dir: str) RecipeLoad {
+  problem: dcf.Problem
+  rules := dcf.schema(arena, schemas.DeckSchemaSrc, &problem) catch {
+    return load_err(strings.format(arena, "deck's own schema is broken: {}", dcf.describe(arena, &problem)))
+  }
+  raw := dcf.parse_tree(arena, src, &problem) catch {
+    return load_err(dcf.describe(arena, &problem))
+  }
+  problems := dcf.check_all(arena, raw, rules)
+  if problems.len > 0 {
+    out := strings.make_builder(arena, 256)
+    for i in 0..problems.len {
+      if i > 0 { strings.push(&out, "\n") }
+      strings.push(&out, dcf.describe(arena, &problems[i]))
+    }
+    return load_err(strings.bytes(&out))
+  }
+  root := dcf.resolve(arena, raw, rules, &problem) catch {
+    return load_err(dcf.describe(arena, &problem))
+  }
+  f := RecipeFile{ dir: dir }
+  f.shell = str_list(arena, dcf.get(root, "shell"))
+  if f.shell.len == 0 { f.shell = default_shell(arena) }
+  f.dotenv = text_of(root, "dotenv")
+  f.dotenv_required = dcf.boolean(dcf.get(root, "dotenv_required"))
+  f.env = kv_list(arena, dcf.get(root, "env"))
+  f.secrets = str_list(arena, dcf.get(root, "secrets"))
+  f.default_recipe = text_of(root, "default")
+  vars := array.make_borrowing<VarDef>(arena)
+  vt := dcf.get(root, "vars")
+  if dcf.kind(vt) == .Table {
+    c := vt.first
+    for c != nil {
+      if !valid_arg_name(c.key) { return load_err(strings.format(arena, "var '{}': names are a-z, 0-9 and '_', starting with a letter or '_'", c.key)) }
+      vd := VarDef{ name: c.key }
+      if dcf.kind(c) == .String {
+        vd.plain = true
+        vd.value = dcf.text(c)
+      } else {
+        vd.env = text_of(c, "env")
+        d := dcf.get(c, "default")
+        if !dcf.is_missing(d) {
+          vd.has_default = true
+          vd.default = dcf.text(d)
+        }
+        vd.sh = text_of(c, "sh")
+        vd.path = dcf.boolean(dcf.get(c, "path"))
+        if vd.sh.len > 0 && vd.has_default { return load_err(strings.format(arena, "var '{}': sh and default exclude each other", c.key)) }
+      }
+      array.push(&vars, vd)
+      c = c.next
+    }
+  }
+  f.vars = vars.items
+  recipes := array.make_borrowing<RecipeDef>(arena)
+  rt := dcf.get(root, "recipes")
+  c := rt.first
+  for c != nil {
+    r := RecipeDef{ name: c.key }
+    if !valid_recipe_name(r.name) { return load_err(strings.format(arena, "recipe '{}': names are letters, digits, '_', '-' and '.', starting with a letter or '_'", r.name)) }
+    r.doc = text_of(c, "doc")
+    r.deps = str_list(arena, dcf.get(c, "deps"))
+    r.env = kv_list(arena, dcf.get(c, "env"))
+    r.dir = text_of(c, "dir")
+    if r.dir.len > 0 && !valid_rel_path(r.dir) { return load_err(strings.format(arena, "recipe '{}': dir must be relative, without '..'", r.name)) }
+    r.private = dcf.boolean(dcf.get(c, "private")) || bytes.starts_with(r.name, "_")
+    r.aliases = str_list(arena, dcf.get(c, "aliases"))
+    r.group = text_of(c, "group")
+    r.shell = str_list(arena, dcf.get(c, "shell"))
+    r.secrets = str_list(arena, dcf.get(c, "secrets"))
+    r.interpolate_args = dcf.boolean(dcf.get(c, "interpolate_args"))
+    args := array.make_borrowing<ArgDef>(arena)
+    seen_default := false
+    specs := str_list(arena, dcf.get(c, "args"))
+    for i in 0..specs.len {
+      a := parse_arg_spec(arena, specs[i])
+      if !valid_arg_name(a.name) { return load_err(strings.format(arena, "recipe '{}': argument '{}': names are a-z, 0-9 and '_', starting with a letter or '_'", r.name, specs[i])) }
+      if a.variadic != 0 && i + 1 != specs.len { return load_err(strings.format(arena, "recipe '{}': the variadic argument '{}' must be the last", r.name, a.name)) }
+      if a.variadic == 0 {
+        if seen_default && !a.has_default { return load_err(strings.format(arena, "recipe '{}': argument '{}' needs a default: it follows one that has one", r.name, a.name)) }
+        if a.has_default { seen_default = true }
+      }
+      for *b in args.items {
+        if bytes.equal(b.name, a.name) { return load_err(strings.format(arena, "recipe '{}': argument '{}' appears twice", r.name, a.name)) }
+      }
+      array.push(&args, a)
+    }
+    r.args = args.items
+    steps := array.make_borrowing<StepDef>(arena)
+    shorthand := has_key(c, "cmd") || has_key(c, "sh") || has_key(c, "dam")
+    st := dcf.get(c, "steps")
+    if shorthand && !dcf.is_missing(st) { return load_err(strings.format(arena, "recipe '{}': use steps, or one of cmd, sh and dam, not both", r.name)) }
+    if shorthand {
+      sd := StepDef{}
+      why := parse_step(arena, c, "main", &sd)
+      if why.len > 0 { return load_err(strings.format(arena, "recipe '{}': {}", r.name, why)) }
+      array.push(&steps, sd)
+    } else if dcf.kind(st) == .Table {
+      s := st.first
+      for s != nil {
+        if !valid_recipe_name(s.key) { return load_err(strings.format(arena, "recipe '{}': step '{}': names are letters, digits, '_', '-' and '.'", r.name, s.key)) }
+        sd := StepDef{}
+        why := parse_step(arena, s, s.key, &sd)
+        if why.len > 0 { return load_err(strings.format(arena, "recipe '{}', step '{}': {}", r.name, s.key, why)) }
+        array.push(&steps, sd)
+        s = s.next
+      }
+    }
+    r.steps = steps.items
+    // {{arg}} inside shell code pastes argument text into the script: refused unless asked for.
+    if !r.interpolate_args {
+      for *sd in r.steps {
+        if sd.kind != .Sh { continue }
+        for n in template_names(arena, sd.sh) {
+          if names_an_arg(&r, n) {
+            return load_err(strings.format(arena, "recipe '{}', step '{}': {{{{{}}}}} pastes an argument into shell code; use \"${}\" (or \"$1\"...), or set interpolate_args = true if you accept the injection risk", r.name, sd.name, n, n))
+          }
+        }
+      }
+    }
+    array.push(&recipes, r)
+    c = c.next
+  }
+  f.recipes = recipes.items
+  // Names, aliases and deps.
+  for *r in f.recipes {
+    for al in r.aliases {
+      if count_named(&f, al) > 1 { return load_err(strings.format(arena, "alias '{}' of recipe '{}' is already a recipe or an alias", al, r.name)) }
+    }
+    if count_named(&f, r.name) > 1 { return load_err(strings.format(arena, "recipe '{}' is defined twice", r.name)) }
+  }
+  for *r in f.recipes {
+    for dep in r.deps {
+      words := split_words(arena, dep)
+      if words.len == 0 { return load_err(strings.format(arena, "recipe '{}': an empty dep", r.name)) }
+      if find_recipe(&f, words[0]) == nil { return load_err(strings.format(arena, "recipe '{}': dep '{}' is not a recipe", r.name, words[0])) }
+    }
+  }
+  if f.default_recipe.len > 0 && find_recipe(&f, f.default_recipe) == nil { return load_err(strings.format(arena, "default '{}' is not a recipe", f.default_recipe)) }
+  f.settings_digest = settings_digest(arena, &f)
+  return RecipeLoad{ ok: true, file: f }
+}
+
+fn count_named(f: *const RecipeFile, n: str) usize {
+  k: usize = 0
+  for *r in f.recipes {
+    if bytes.equal(r.name, n) { k += 1 }
+    for al in r.aliases {
+      if bytes.equal(al, n) { k += 1 }
+    }
+  }
+  return k
+}
+
+/// The recipe named (or aliased) `n`, or nil.
+pub fn find_recipe(f: *const RecipeFile, n: str) *const RecipeDef {
+  for *r in f.recipes {
+    if bytes.equal(r.name, n) { return r }
+  }
+  for *r in f.recipes {
+    for al in r.aliases {
+      if bytes.equal(al, n) { return r }
+    }
+  }
+  return nil
+}
+
+/// The recipe `deck run` runs with no name: `default`, else the first public recipe.
+pub fn default_recipe(f: *const RecipeFile) *const RecipeDef {
+  if f.default_recipe.len > 0 { return find_recipe(f, f.default_recipe) }
+  for *r in f.recipes {
+    if !r.private { return r }
+  }
+  return nil
+}
+
+/// Splits on spaces and tabs.
+pub fn split_words(arena: *mem.Arena, s: str) []str {
+  out := array.make_borrowing<str>(arena)
+  i: usize = 0
+  for i < s.len {
+    for i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+    if i >= s.len { break }
+    start := i
+    for i < s.len && s[i] != ' ' && s[i] != '\t' { i += 1 }
+    array.push(&out, s[start..i])
+  }
+  return out.items
+}
+
+fn canon_push(b: *strings.Builder, key: str, value: str) {
+  strings.push(b, key)
+  strings.push(b, "=")
+  strings.push(b, json_str(b.arena, value))
+  strings.push(b, ";")
+}
+
+fn canon_list(b: *strings.Builder, key: str, values: []const str) {
+  strings.push(b, key)
+  strings.push(b, "=[")
+  for v in values {
+    strings.push(b, json_str(b.arena, v))
+    strings.push(b, ",")
+  }
+  strings.push(b, "];")
+}
+
+fn canon_kv(b: *strings.Builder, key: str, values: []const KV) {
+  strings.push(b, key)
+  strings.push(b, "={")
+  for *v in values {
+    strings.push(b, json_str(b.arena, v.name))
+    strings.push(b, ":")
+    strings.push(b, json_str(b.arena, v.value))
+    strings.push(b, ",")
+  }
+  strings.push(b, "};")
+}
+
+fn settings_digest(arena: *mem.Arena, f: *const RecipeFile) str {
+  b := strings.make_builder(arena, 512)
+  canon_list(&b, "shell", f.shell)
+  canon_push(&b, "dotenv", f.dotenv)
+  canon_push(&b, "dotenv_required", bool_text(f.dotenv_required))
+  canon_kv(&b, "env", f.env)
+  canon_list(&b, "secrets", f.secrets)
+  for *v in f.vars {
+    canon_push(&b, "var", v.name)
+    canon_push(&b, "value", v.value)
+    canon_push(&b, "plain", bool_text(v.plain))
+    canon_push(&b, "env", v.env)
+    canon_push(&b, "has_default", bool_text(v.has_default))
+    canon_push(&b, "default", v.default)
+    canon_push(&b, "sh", v.sh)
+    canon_push(&b, "path", bool_text(v.path))
+  }
+  return sha256_hex(arena, strings.bytes(&b))
+}
+
+/// The identity of a step as written: what it runs and with what settings, before any
+/// {{...}} is filled in. Two steps with the same canonical text do the same thing given the
+/// same arguments, vars and environment.
+pub fn step_canon(arena: *mem.Arena, f: *const RecipeFile, r: *const RecipeDef, s: *const StepDef, args: []const str) str {
+  b := strings.make_builder(arena, 512)
+  canon_push(&b, "file", f.settings_digest)
+  canon_push(&b, "recipe", r.name)
+  canon_list(&b, "args", args)
+  canon_kv(&b, "recipe_env", r.env)
+  canon_push(&b, "recipe_dir", r.dir)
+  canon_list(&b, "recipe_shell", r.shell)
+  canon_list(&b, "recipe_secrets", r.secrets)
+  canon_push(&b, "interpolate_args", bool_text(r.interpolate_args))
+  arg_specs := array.make_borrowing<str>(arena)
+  for *a in r.args { array.push(&arg_specs, strings.format(arena, "{}{}={}:{}", variadic_mark(a.variadic), a.name, bool_text(a.has_default), a.default)) }
+  canon_list(&b, "arg_specs", arg_specs.items)
+  canon_push(&b, "step", s.name)
+  canon_push(&b, "kind", step_kind_name(s.kind))
+  canon_list(&b, "cmd", s.cmd)
+  canon_push(&b, "sh", s.sh)
+  canon_push(&b, "dam_action", s.dam.action)
+  canon_push(&b, "dam_stack", s.dam.stack)
+  canon_push(&b, "dam_project", s.dam.project)
+  canon_list(&b, "dam_policy", s.dam.policy)
+  canon_push(&b, "approve", s.approve)
+  canon_push(&b, "approvals", strings.format(arena, "{}", s.approvals))
+  canon_list(&b, "artifacts", s.artifacts)
+  canon_push(&b, "changes_exit_code", strings.format(arena, "{}", s.changes_exit_code))
+  canon_kv(&b, "env", s.env)
+  canon_push(&b, "dir", s.dir)
+  canon_list(&b, "shell", s.shell)
+  return strings.bytes(&b)
+}
+
+pub fn step_kind_name(k: StepKind) str {
+  case k {
+    .Cmd => return "cmd"
+    .Sh => return "sh"
+    .Dam => return "dam"
+    .Approve => return "approve"
+  }
+}
+
+/// The text of schemas/deck.schema.dcf.
+pub fn recipe_schema_source() str {
+  return schemas.DeckSchemaSrc
+}

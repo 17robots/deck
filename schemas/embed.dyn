@@ -1,0 +1,4 @@
+// The schema of deck.dcf, embedded: `deck` validates recipe files with it and `deck schemas`
+// installs it for dcf lsp.
+
+pub const DeckSchemaSrc: []const u8 = #load("deck.schema.dcf")

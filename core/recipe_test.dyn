@@ -1,0 +1,291 @@
+// deck.dcf: the parser, argument binding, the dependency DAG, interpolation and the gate rule.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+
+const Sample: str = `shell = [bash, "-euo", pipefail, "-c"]
+vars {
+  dyn = { env = DECK_TEST_DYN, default = "mise exec -- dyn" }
+  build = { env = DECK_TEST_BUILD, default = out, path = true }
+  greeting = "hi {{dyn}}"
+}
+env {
+  OUT = "{{build}}/bin"
+}
+default = build
+recipes {
+  build {
+    doc = "Build it"
+    args = ["mode=debug"]
+    deps = [deps, "gen {{mode}}"]
+    aliases = [b]
+    cmd = [echo, building, "{{mode}}", "{{greeting}}"]
+  }
+  deps {
+    private = true
+    sh = """
+      echo "deps $OUT"
+      """
+  }
+  gen {
+    args = [what]
+    deps = [deps]
+    cmd = [echo, gen, "{{what}}"]
+  }
+  _helper { cmd = ["true"] }
+  many {
+    args = [first, "*rest"]
+    cmd = [printf, "%s\n", "{{first}}", "{{rest}}"]
+  }
+  some {
+    args = ["+names"]
+    sh = """
+      for n in "$@"; do echo "$n"; done
+      """
+  }
+  deploy {
+    steps {
+      plan { dam = { action = plan, stack = stack.dcf } }
+      review { approve = "apply the plan?", approvals = 2 }
+      apply { dam = { action = apply, stack = stack.dcf } }
+    }
+  }
+}
+`
+
+fn load(arena: *mem.Arena, src: str) RecipeLoad {
+  return parse_recipe_file(arena, src, "/work/repo")
+}
+
+fn ctx_of(arena: *mem.Arena, f: *const RecipeFile, env: []KV, overrides: []KV) RecipeCtx {
+  return make_recipe_ctx(arena, f, env, overrides, "/work/repo/sub", nil)
+}
+
+fn no_kv() []KV {
+  empty: []KV
+  return empty
+}
+
+fn no_args() []str {
+  empty: []str
+  return empty
+}
+
+fn test_recipe_file_parses() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  l := load(arena, Sample)
+  testing.expect(l.ok, l.error)
+  f := &l.file
+  testing.expect(f.recipes.len == 7, "seven recipes")
+  testing.expect(f.shell.len == 4 && bytes.equal(f.shell[0], "bash"), "file shell")
+  b := find_recipe(f, "b")
+  testing.expect(b != nil && bytes.equal(b.name, "build"), "alias")
+  testing.expect(b.args.len == 1 && b.args[0].has_default && bytes.equal(b.args[0].default, "debug"), "arg default")
+  testing.expect(find_recipe(f, "deps").private && find_recipe(f, "_helper").private, "private recipes")
+  testing.expect(bytes.equal(default_recipe(f).name, "build"), "default recipe")
+  d := find_recipe(f, "deploy")
+  testing.expect(d.steps.len == 3 && d.steps[1].kind == .Approve && d.steps[1].approvals == 2, "steps")
+  testing.expect(d.steps[0].kind == .Dam && bytes.equal(d.steps[0].dam.action, "plan"), "dam step")
+  testing.expect(find_recipe(f, "many").args[1].variadic == '*', "variadic")
+}
+
+fn expect_load_error(arena: *mem.Arena, src: str, want: str) {
+  l := load(arena, src)
+  testing.expect(!l.ok, strings.format(arena, "should fail: {}", want))
+  testing.expect(bytes.contains(l.error, want), strings.format(arena, "error '{}' does not mention '{}'", l.error, want))
+}
+
+fn test_recipe_file_errors() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  expect_load_error(arena, "recipes { a { cmd = [x], sh = y } }", "more than one")
+  expect_load_error(arena, "recipes { a { cmd = [x], steps { s { cmd = [y] } } } }", "not both")
+  expect_load_error(arena, "recipes { a { steps { s { cmd = [x], approve = ok } } } }", "more than one")
+  expect_load_error(arena, "recipes { a { steps { s { doc = nothing } } } }", "none of")
+  expect_load_error(arena, "recipes { a { args = [who], sh = \"echo {{who}}\" } }", "pastes an argument into shell code")
+  expect_load_error(arena, "recipes { a { deps = [nope], cmd = [x] } }", "dep 'nope' is not a recipe")
+  expect_load_error(arena, "recipes { a { args = [\"*rest\", last], cmd = [x] } }", "must be the last")
+  expect_load_error(arena, "recipes { a { args = [\"x=1\", y], cmd = [x] } }", "needs a default")
+  expect_load_error(arena, "recipes { a { cmd = [x], bogus = 1 } }", "bogus")
+  expect_load_error(arena, "recipes { a { cmd = [x], aliases = [b] }\n b { cmd = [y] } }", "already a recipe")
+  expect_load_error(arena, "recipes { a { steps { s { cmd = [x], artifacts = [\"../up\"] } } } }", "without '..'")
+  ok := load(arena, "recipes { a { args = [who], interpolate_args = true, sh = \"echo {{who}}\" } }")
+  testing.expect(ok.ok, ok.error)
+}
+
+fn keys_of(arena: *mem.Arena, p: *const FlatPlan) str {
+  ks := array.make_borrowing<str>(arena)
+  for *s in p.steps { array.push(&ks, s.key) }
+  return strings.join(arena, ks.items, ",")
+}
+
+fn test_flatten_runs_deps_once_in_order() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  l := load(arena, Sample)
+  ctx := ctx_of(arena, &l.file, no_kv(), no_kv())
+  p := flatten(&ctx, "build", no_args())
+  testing.expect(p.ok, p.error)
+  // deps once, although build and gen both depend on it; gen gets build's argument.
+  got := keys_of(arena, &p)
+  testing.expect(bytes.equal(got, "deps/main,gen/main,build/main"), got)
+  testing.expect(p.steps[1].args.len == 1 && bytes.equal(p.steps[1].args[0], "debug"), "dep args interpolated")
+  cyc := load(arena, "recipes { a { deps = [b], cmd = [x] }\n b { deps = [c], cmd = [x] }\n c { deps = [a], cmd = [x] } }")
+  testing.expect(cyc.ok, cyc.error)
+  c2 := ctx_of(arena, &cyc.file, no_kv(), no_kv())
+  cp := flatten(&c2, "a", no_args())
+  testing.expect(!cp.ok && bytes.contains(cp.error, "dependency cycle: a -> b -> c -> a"), cp.error)
+  missing := flatten(&c2, "zzz", no_args())
+  testing.expect(!missing.ok && bytes.contains(missing.error, "no recipe"), missing.error)
+}
+
+fn test_arguments_bind_and_expand() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  l := load(arena, Sample)
+  ctx := ctx_of(arena, &l.file, no_kv(), no_kv())
+  three: [3]str = ["a b", "c", "d"]
+  p := flatten(&ctx, "many", three[..])
+  testing.expect(p.ok, p.error)
+  r := resolve_step(&ctx, &p.steps[0])
+  testing.expect(r.ok, r.error)
+  // The variadic argument: one argv element per value, a value with a space stays one.
+  testing.expect(r.argv.len == 5 && bytes.equal(r.argv[2], "a b") && bytes.equal(r.argv[3], "c") && bytes.equal(r.argv[4], "d"), strings.join(arena, r.argv, "|"))
+  none := flatten(&ctx, "some", no_args())
+  testing.expect(!none.ok && bytes.contains(none.error, "takes +names"), none.error)
+  two: [2]str = ["x;rm -rf /", "$(id)"]
+  sp := flatten(&ctx, "some", two[..])
+  testing.expect(sp.ok, sp.error)
+  sr := resolve_step(&ctx, &sp.steps[0])
+  testing.expect(sr.ok, sr.error)
+  // sh: the script is fixed; the arguments follow as $0 (the recipe) and "$1"...
+  testing.expect(sr.argv.len == 8 && bytes.equal(sr.argv[0], "bash") && bytes.equal(sr.argv[5], "some") && bytes.equal(sr.argv[6], "x;rm -rf /") && bytes.equal(sr.argv[7], "$(id)"), strings.join(arena, sr.argv, "|"))
+  testing.expect(!bytes.contains(sr.argv[4], "rm -rf"), "the script holds no argument text")
+  too_many: [2]str = ["x", "y"]
+  tm := flatten(&ctx, "build", too_many[..])
+  testing.expect(!tm.ok && bytes.contains(tm.error, "takes mode=\"debug\"; got 2"), tm.error)
+}
+
+fn test_vars_env_and_overrides() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  l := load(arena, Sample)
+  env: [1]KV = [KV{ name: "DECK_TEST_DYN", value: "/opt/dyn" }]
+  ctx := ctx_of(arena, &l.file, env[..], no_kv())
+  p := flatten(&ctx, "build", no_args())
+  testing.expect(p.ok, p.error)
+  r := resolve_step(&ctx, &p.steps[2])
+  testing.expect(r.ok, r.error)
+  testing.expect(bytes.equal(r.argv[3], "hi /opt/dyn"), r.argv[3])
+  testing.expect(bytes.equal(r.dir, "/work/repo"), r.dir)
+  out := env_lookup(r.env, "OUT")
+  testing.expect(out.ok && bytes.equal(out.value, "/work/repo/out/bin"), out.value)
+  mode := env_lookup(r.env, "mode")
+  testing.expect(mode.ok && bytes.equal(mode.value, "debug"), "args are exported")
+  ov: [1]KV = [KV{ name: "dyn", value: "mydyn" }]
+  c2 := ctx_of(arena, &l.file, env[..], ov[..])
+  r2 := resolve_step(&c2, &p.steps[2])
+  testing.expect(bytes.equal(r2.argv[3], "hi mydyn"), r2.argv[3])
+  bad := load(arena, "vars { v = { env = NOPE_DECK_X } }\nrecipes { a { cmd = [echo, \"{{v}}\"] } }")
+  c3 := ctx_of(arena, &bad.file, no_kv(), no_kv())
+  bp := flatten(&c3, "a", no_args())
+  br := resolve_step(&c3, &bp.steps[0])
+  testing.expect(!br.ok && bytes.contains(br.error, "NOPE_DECK_X is not set"), br.error)
+  shv := load(arena, "vars { v = { sh = \"echo hi\" } }\nrecipes { a { cmd = [echo, \"{{v}}\"] } }")
+  c4 := ctx_of(arena, &shv.file, no_kv(), no_kv())
+  sp := flatten(&c4, "a", no_args())
+  sr := resolve_step(&c4, &sp.steps[0])
+  testing.expect(!sr.ok && bytes.contains(sr.error, "not allowed here"), sr.error)
+}
+
+// --- The gate rule ---
+
+const Guarded: str = `recipes {
+  deploy {
+    steps {
+      build { cmd = [make] }
+      review { approve = "ship it?" }
+      ship { sh = "./ship.sh" }
+    }
+  }
+}
+`
+
+fn source_of(arena: *mem.Arena, src: str, label: str) GateSource {
+  l := load(arena, src)
+  testing.expect(l.ok, l.error)
+  f := mem.push<RecipeFile>(arena)
+  f.* = l.file
+  ctx := ctx_of(arena, f, no_kv(), no_kv())
+  p := flatten(&ctx, "deploy", no_args())
+  testing.expect(p.ok, p.error)
+  return gate_source(arena, label, &p)
+}
+
+fn no_protected() []str {
+  empty: []str
+  return empty
+}
+
+fn test_gate_follows_the_commit_when_it_matches() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  base := source_of(arena, Guarded, "last applied")
+  commit := source_of(arena, Guarded, "commit")
+  trusted: [1]GateSource = [base]
+  d := merge_gate(arena, &commit, trusted[..], no_protected(), 1)
+  testing.expect(d.gate == 1 && d.approvals == 1, d.reason)
+}
+
+fn test_a_commit_cannot_remove_or_dodge_the_gate() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  base := source_of(arena, Guarded, "last applied")
+  trusted: [1]GateSource = [base]
+  // The approve step deleted: still gated in front of ship.
+  removed := source_of(arena, "recipes { deploy { steps { build { cmd = [make] }\n ship { sh = \"./ship.sh\" } } } }", "commit")
+  d := merge_gate(arena, &removed, trusted[..], no_protected(), 1)
+  testing.expect(d.gate == 1 && d.approvals >= 1, d.reason)
+  // ship moved in front of the approve step.
+  moved := source_of(arena, "recipes { deploy { steps { build { cmd = [make] }\n ship { sh = \"./ship.sh\" }\n review { approve = ok } } } }", "commit")
+  d2 := merge_gate(arena, &moved, trusted[..], no_protected(), 1)
+  testing.expect(d2.gate == 1, d2.reason)
+  // The step before the gate changed to do the deploying itself.
+  changed := source_of(arena, "recipes { deploy { steps { build { sh = \"./ship.sh\" }\n review { approve = ok }\n ship { sh = \"./ship.sh\" } } } }", "commit")
+  d3 := merge_gate(arena, &changed, trusted[..], no_protected(), 1)
+  testing.expect(d3.gate == 0 && bytes.contains(d3.reason, "differs"), d3.reason)
+  // Renamed and ungated.
+  renamed := source_of(arena, "recipes { deploy { steps { build { cmd = [make] }\n release { sh = \"./ship.sh\" } } } }", "commit")
+  d4 := merge_gate(arena, &renamed, trusted[..], no_protected(), 1)
+  testing.expect(d4.gate == 1, d4.reason)
+  // A commit may add gates: an earlier one, and more approvals.
+  more := source_of(arena, "recipes { deploy { steps { check { approve = first, approvals = 3 }\n build { cmd = [make] }\n review { approve = \"ship it?\" }\n ship { sh = \"./ship.sh\" } } } }", "commit")
+  d5 := merge_gate(arena, &more, trusted[..], no_protected(), 1)
+  testing.expect(d5.gate == 0 && d5.approvals == 3, d5.reason)
+}
+
+fn test_gate_without_trusted_gates_and_protected_steps() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  plain := "recipes { deploy { steps { build { cmd = [make] }\n ship { sh = \"./ship.sh\" } } } }"
+  base := source_of(arena, plain, "last applied")
+  trusted: [1]GateSource = [base]
+  // A pipeline with no gate anywhere runs straight through, even when its recipe changes.
+  grown := source_of(arena, "recipes { deploy { steps { build { cmd = [make] }\n test { cmd = [make, test] }\n ship { sh = \"./ship.sh\" } } } }", "commit")
+  d := merge_gate(arena, &grown, trusted[..], no_protected(), 1)
+  testing.expect(d.gate == 3 && d.approvals == 0, d.reason)
+  // The admin protects ship, or every step.
+  prot: [1]str = ["deploy/ship"]
+  d2 := merge_gate(arena, &grown, trusted[..], prot[..], 2)
+  testing.expect(d2.gate == 2 && d2.approvals == 2, d2.reason)
+  all: [1]str = ["*"]
+  d3 := merge_gate(arena, &grown, trusted[..], all[..], 1)
+  testing.expect(d3.gate == 0, d3.reason)
+  testing.expect(protected_match(prot[..], "deploy/ship") && !protected_match(prot[..], "deploy/build"), "protected names")
+  whole: [1]str = ["deploy"]
+  testing.expect(protected_match(whole[..], "deploy/build"), "a recipe name protects all its steps")
+}

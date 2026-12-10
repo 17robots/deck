@@ -1,0 +1,111 @@
+// deck.dcf: the recipes `deck run` runs on your machine and deck's workers run on the server
+// (docs/recipes.md). Strings in `cmd`, `sh`, `env`, `dir`, deps and var defaults may hold
+// {{name}}: a var, an arg (not inside `sh` unless the recipe sets interpolate_args), env.NAME,
+// deck.dir, deck.invocation_dir, deck.os, deck.arch or deck.recipe.
+
+type Name = string min 1 max 63
+
+/// A file-level variable: a plain string, or a table that reads it from the environment, a
+/// default, or the standard output of a shell command.
+type VarDecl = string | {
+  /// The environment variable that sets it when present.
+  env?: string min 1
+  /// The value when `env` is unset (may hold {{...}}).
+  default?: string
+  /// A shell command (run with the file's shell) whose trimmed standard output is the value;
+  /// run at most once per invocation, and only when the var is used.
+  sh?: string min 1
+  /// Make the value an absolute path, relative to the directory of deck.dcf.
+  path: bool = false
+}
+
+/// `dam` as a step: plan saves a plan artifact a later apply of the same stack applies;
+/// drift plans and reports changes; destroy tears the stack down.
+type DamStep = {
+  action: plan | apply | destroy | drift
+  /// The stack file, relative to the recipe's directory.
+  stack?: string min 1
+  /// The project file (`dam project ...`), relative to the recipe's directory.
+  project?: string min 1
+  /// Policy files dam checks (`--policy`); on the server deck adds the pipeline's policies.
+  policy?: [string min 1]
+}
+
+/// One step: exactly one of cmd, sh, dam or approve.
+type Step = {
+  /// What the step does, for `deck show` and the UI.
+  doc?: string
+  /// A program and its arguments, run without a shell. An element that is exactly
+  /// "{{name}}" of a variadic arg expands to one element per value.
+  cmd?: [string]
+  /// A shell script, run with the recipe's shell; the recipe's args are "$1".. and $name.
+  sh?: string
+  dam?: DamStep
+  /// A gate: run the steps after it only once a person approves. Locally deck asks (or
+  /// --yes answers); on the server the run waits for approvals.
+  approve?: string
+  /// How many distinct people must approve (server); at least the pipeline's own count.
+  approvals: u8 = 1 min 1 max 10
+  /// Files the step writes, relative to the recipe's directory. On the server, the artifacts
+  /// of steps before a gate are hashed and stored with the run, and the steps after it get
+  /// exactly those files.
+  artifacts?: [string min 1]
+  /// The exit code that means "changes found" (like `--detailed-exitcode`): the step still
+  /// succeeds, and a drift run reports the pipeline as drifted.
+  changes_exit_code?: u8 min 1
+  env?: map { string }
+  /// The step's working directory, relative to the recipe's directory.
+  dir?: string
+  /// The shell for `sh`, e.g. [python3, -c]; default the recipe's.
+  shell?: [string min 1] min 1
+}
+
+/// A recipe.
+type Recipe = {
+  /// One line about the recipe, for `deck list`.
+  doc?: string
+  /// Parameters, in order: "name", "name=default", "+name" (one or more) or "*name" (zero or
+  /// more, variadic last).
+  args?: [string min 1]
+  /// Recipes to run first, each at most once per invocation: "name" or "name arg ...".
+  deps?: [string min 1]
+  /// Variables for every step of this recipe (over the file's `env`).
+  env?: map { string }
+  /// The working directory, relative to the directory of deck.dcf (default: that directory).
+  dir?: string
+  /// Hidden from `deck list` (names starting with "_" are private too).
+  private: bool = false
+  /// Other names `deck run` accepts for this recipe.
+  aliases?: [Name]
+  /// A heading `deck list` groups the recipe under.
+  group?: string
+  /// The shell for `sh` steps; default the file's.
+  shell?: [string min 1] min 1
+  /// Environment variables that hold secrets: required, never printed, redacted from output.
+  secrets?: [string min 1]
+  /// DANGEROUS: allow {{arg}} inside `sh`, pasting argument text into shell code. Args from a
+  /// webhook or the UI can then inject commands. Prefer "$1" or $name.
+  interpolate_args: bool = false
+  /// Shorthands for a one-step recipe.
+  cmd?: [string]
+  sh?: string
+  dam?: DamStep
+  /// Steps, run in order.
+  steps?: map (string min 1 max 63) { Step }
+}
+
+/// The shell for `sh` steps (default [sh, -eu, -c]).
+shell?: [string min 1] min 1
+/// A dotenv file (KEY=value lines) loaded into the environment when it exists.
+dotenv?: string min 1
+/// Fail when the dotenv file is missing.
+dotenv_required: bool = false
+/// Variables usable as {{name}}; `deck run --set name=value` overrides one.
+vars?: map (string min 1 max 63) { VarDecl }
+/// Environment for every step; values may hold {{...}}.
+env?: map { string }
+/// Environment variables that hold secrets, for every recipe.
+secrets?: [string min 1]
+/// The recipe `deck run` runs with no name (default: the first public one).
+default?: Name
+recipes: map (string min 1 max 63) { Recipe }

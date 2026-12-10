@@ -1,0 +1,6 @@
+#target(arch: x86_64)
+// The host architecture for {{deck.arch}}.
+
+pub fn host_arch_name() str {
+  return "x86_64"
+}

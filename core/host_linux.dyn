@@ -1,0 +1,35 @@
+#target(kernel: linux)
+// Linux: the host's name for {{deck.os}}, and this process's environment for the steps
+// `deck run` starts.
+
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use unix "std/os/unix"
+use "std/fs"
+
+pub fn host_os() str {
+  return "linux"
+}
+
+/// This process's environment (as it started; deck never changes its own).
+pub fn process_env(arena: *mem.Arena) []KV {
+  out := array.make_borrowing<KV>(arena)
+  empty: []u8
+  data := fs.read_all(arena, "/proc/self/environ", 16 * mem.MiB) catch empty
+  start: usize = 0
+  for i in 0..data.len + 1 {
+    if i < data.len && data[i] != 0 { continue }
+    entry := data[start..i]
+    start = i + 1
+    eq := find_byte(entry, '=')
+    if eq == 0 || eq >= entry.len { continue }
+    array.push(&out, KV{ name: strings.clone(arena, entry[..eq]), value: strings.clone(arena, entry[eq + 1..]) })
+  }
+  return out.items
+}
+
+/// Sends `sig` to process `pid`, ignoring failure (it may have ended).
+pub fn send_signal_to(pid: isize, sig: usize) {
+  unix.send_signal(pid, sig) catch {}
+}

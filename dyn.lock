@@ -2,6 +2,13 @@
 // Commit it, and do not edit it; dyn get -u moves the pins.
 version = 1
 packages {
+  dcf {
+    git = "https://github.com/17robots/dcf"
+    rev = "v0.15.0"
+    dir = "dyn/dcf"
+    commit = "0756c1b9c5d7ebbac709f9fd0741818e90a65fa6"
+    hash = "sha256:8b17756595da11dbd2928292e0e07909278b8297d55084268d8860c784a71f32"
+  }
   kit {
     git = "https://github.com/17robots/kit"
     rev = "v0.1.4"
