@@ -17,8 +17,8 @@ ROOT=$(mktemp -d "${TMPDIR:-/tmp}/deck-smoke-basic.XXXXXX")
 SERVER_PID=""
 cleanup() {
   status=$?
-  [ -n "$SERVER_PID" ] && kill -TERM "$SERVER_PID" 2>/dev/null || true
-  [ -n "$SERVER_PID" ] && wait "$SERVER_PID" 2>/dev/null || true
+  if [ -n "$SERVER_PID" ]; then kill -TERM "$SERVER_PID" 2>/dev/null || true; fi
+  if [ -n "$SERVER_PID" ]; then wait "$SERVER_PID" 2>/dev/null || true; fi
   [ "$status" -ne 0 ] && tail -n 30 "$ROOT/server.log" >&2 2>/dev/null
   rm -rf "$ROOT"
 }

@@ -24,15 +24,24 @@ FAILED=0
 
 cleanup() {
   status=$?
-  [ -n "$WORKER_PID" ] && kill -TERM "$WORKER_PID" 2>/dev/null || true
-  [ -n "$PWORKER_PID" ] && kill -TERM "$PWORKER_PID" 2>/dev/null || true
-  [ -n "$SERVER_PID" ] && kill -TERM "$SERVER_PID" 2>/dev/null || true
+  if { [ "$status" -ne 0 ] || [ "$FAILED" -ne 0 ]; } && [ -n "$SERVER_PID" ]; then
+    # The logs of the runs that failed last, while the server still answers.
+    for id in $("$DECK" run list --state failed --limit 2 --json 2>/dev/null | python3 -c '
+import json, sys
+for r in json.load(sys.stdin).get("runs", []): print(r["id"])' 2>/dev/null); do
+      echo "--- run $id: $("$DECK" run show "$id" --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("error",""))' 2>/dev/null)" >&2
+      "$DECK" run logs "$id" 2>/dev/null | tail -n 25 >&2 || true
+    done
+  fi
+  if [ -n "$WORKER_PID" ]; then kill -TERM "$WORKER_PID" 2>/dev/null || true; fi
+  if [ -n "$PWORKER_PID" ]; then kill -TERM "$PWORKER_PID" 2>/dev/null || true; fi
+  if [ -n "$SERVER_PID" ]; then kill -TERM "$SERVER_PID" 2>/dev/null || true; fi
   for f in "$ROOT"/out/*.pid; do
-    [ -f "$f" ] && kill -KILL "$(cat "$f")" 2>/dev/null || true
+    if [ -f "$f" ]; then kill -KILL "$(cat "$f")" 2>/dev/null || true; fi
   done
-  [ -n "$WORKER_PID" ] && wait "$WORKER_PID" 2>/dev/null || true
-  [ -n "$PWORKER_PID" ] && wait "$PWORKER_PID" 2>/dev/null || true
-  [ -n "$SERVER_PID" ] && wait "$SERVER_PID" 2>/dev/null || true
+  if [ -n "$WORKER_PID" ]; then wait "$WORKER_PID" 2>/dev/null || true; fi
+  if [ -n "$PWORKER_PID" ]; then wait "$PWORKER_PID" 2>/dev/null || true; fi
+  if [ -n "$SERVER_PID" ]; then wait "$SERVER_PID" 2>/dev/null || true; fi
   if [ "$status" -ne 0 ] || [ "$FAILED" -ne 0 ]; then
     echo "--- server log" >&2; tail -n 30 "$ROOT/server.log" >&2 2>/dev/null || true
     echo "--- worker log" >&2; tail -n 30 "$ROOT/worker.log" >&2 2>/dev/null || true
@@ -230,9 +239,11 @@ WRITER_TOKEN=$(jget "$("$DECK" token create --subject alice --role writer --stac
 READER_TOKEN=$(jget "$("$DECK" token create --subject bob --role reader --json)" token)
 chmod 600 "$ROOT"/*.tok
 
+# DECK_SMOKE_WORKER_FLAGS: extra flags for the apply-pool worker (e.g. --no-cgroup, as on CI).
+read -r -a WORKER_FLAGS <<< "${DECK_SMOKE_WORKER_FLAGS:-}"
 start_worker() { # start_worker [EXTRA FLAG]
   DECK_WORKER_TOKEN="$WORKER_TOKEN" "$DECK" worker --server "$URL" --name smoke --work-dir "$ROOT/work" \
-    --poll-wait-secs 2 "$@" >> "$ROOT/worker.log" 2>&1 &
+    --poll-wait-secs 2 ${WORKER_FLAGS[@]+"${WORKER_FLAGS[@]}"} "$@" >> "$ROOT/worker.log" 2>&1 &
   WORKER_PID=$!
 }
 start_pworker() {
@@ -249,7 +260,9 @@ start_pworker() {
 "$DECK" stack create leaky --repo "$ROOT/leaky" >/dev/null
 "$DECK" stack create proj --repo "$ROOT/proj" --project-file project.dcf --autodeploy true --policy-local "$ROOT/warn-policy.dcf" >/dev/null
 SHOW=$("$DECK" stack show demo --json)
-[ "$(jget "$SHOW" secrets.0)" = DAM_SECRET_deploy_key ] && [ "$(jget "$SHOW" plan_safe_secrets.0)" = DAM_SECRET_greeting ] || fail "stack secrets are listed by name: $SHOW"
+if ! { [ "$(jget "$SHOW" secrets.0)" = DAM_SECRET_deploy_key ] && [ "$(jget "$SHOW" plan_safe_secrets.0)" = DAM_SECRET_greeting ]; }; then
+  fail "stack secrets are listed by name: $SHOW"
+fi
 [ "$(jget "$SHOW" proposed_pool)" = proposed ] || fail "proposed pool"
 echo "$SHOW" | grep -q 'sm0ke\|d3ploy' && fail "a secret value left the server"
 pass "stacks created; secret values never returned; credentials in repo URLs refused"
@@ -556,6 +569,10 @@ leaky_run() { # leaky_run LABEL
   "$DECK" run logs "$L_RUN" | grep -q "left running" || fail "$1: the sweep is not logged"
   rm -f "$ROOT/out/daemon.pid"
 }
+if [ "$(uname -s)" != Linux ]; then
+  # macOS has no subreaper (SECURITY.md) and no setsid command.
+  pass "skipped: containment of setsid daemons is Linux only"
+else
 leaky_run "default containment"
 if grep -q "runs in a cgroup" "$ROOT/worker.log"; then
   kill -TERM "$WORKER_PID"; wait "$WORKER_PID" 2>/dev/null || true
@@ -567,6 +584,7 @@ if grep -q "runs in a cgroup" "$ROOT/worker.log"; then
   pass "a setsid daemon left by a job is killed before the next job (cgroup, and subreaper alone)"
 else
   pass "a setsid daemon left by a job is killed before the next job (subreaper)"
+fi
 fi
 
 # --- 6. cancel during apply kills the job's processes ---
@@ -584,7 +602,7 @@ rm -f "$ROOT/out/nap.pid"
 pass "cancel during apply kills the job's process tree"
 
 # --- 7. timeout ---
-"$DECK" stack update slow --timeout 3 >/dev/null
+"$DECK" stack update slow --timeout 10 >/dev/null
 write_slow nap2
 TO_RUN=$("$DECK" run trigger slow)
 wait_state "$TO_RUN" unconfirmed

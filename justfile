@@ -40,5 +40,7 @@ example:
 lint:
     mise x actionlint@1.7.12 aqua:koalaman/shellcheck@0.11.0 -- actionlint
     mise x actionlint@1.7.12 aqua:koalaman/shellcheck@0.11.0 -- shellcheck scripts/*.sh
+    # CI's lint job uses ubuntu-24.04's shellcheck 0.9.0, which reports notes 0.11.0 does not.
+    mise x aqua:koalaman/shellcheck@0.9.0 -- shellcheck scripts/*.sh
 
 verify: check vet test smoke lint

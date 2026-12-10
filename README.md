@@ -229,11 +229,19 @@ never returned. Run triggers take `type`, `branch`, `commit_sha`, `message` and 
 ## Building
 
 ```sh
-mise install          # the pinned Dyn SDK and dcf
+mise install          # the pinned Dyn SDK, dcf and dam
 just deps build       # dyn get; dyn build . --output build/deck
 just test             # unit tests, plain, --race and --check-memory --check-overflow
 just smoke            # live suites: scripts/smoke.sh (needs dam, git, curl, python3) and smoke_basic.sh
 ```
+
+### Supported dam versions
+
+Workers need dam 0.29.0 through 0.31.0; the smoke suite and CI run 0.31.0, pinned in
+`mise.toml` and `.github/workflows/test.yml`. deck relies on `dam-plan/v2` plan files,
+`dam plan --out --detailed-exitcode`, `dam policy check --plan --json`, `dam apply PLAN` and
+`dam project plan|apply|destroy` with `--policy`/`--policy-json`. A newer dam is supported once
+the pin is raised and the suite passes against it.
 
 Serving TLS (`--tls-cert`, `--tls-key`) needs a Linux build; on macOS terminate TLS in front
 of deck. See [SECURITY.md](SECURITY.md) for the security model.
