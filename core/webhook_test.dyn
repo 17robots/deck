@@ -1,0 +1,98 @@
+// Webhook triggers: signatures, replays, push and pull request routing, forks, generic hooks.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+
+const HookSecret: str = "gh-secret"
+const PushSha: str = "3333333333333333333333333333333333333333"
+
+fn gh_sig(arena: *mem.Arena, payload: str) str {
+  return strings.format(arena, "sha256={}", hmac_sha256_hex(arena, HookSecret, payload))
+}
+
+fn push_payload(arena: *mem.Arena, ref: str, url: str) str {
+  return strings.format(arena, "{{\"ref\":\"{}\",\"after\":\"{}\",\"deleted\":false,\"repository\":{{\"clone_url\":\"{}\",\"full_name\":\"acme/infra\"}},\"pusher\":{{\"name\":\"dev\"}},\"head_commit\":{{\"message\":\"change it\\nmore\"}}}}", ref, PushSha, url)
+}
+
+fn pr_payload(arena: *mem.Arena, action: str, head_repo: str) str {
+  return strings.format(arena, "{{\"action\":\"{}\",\"number\":7,\"pull_request\":{{\"number\":7,\"title\":\"try\",\"user\":{{\"login\":\"dev\"}},\"head\":{{\"sha\":\"{}\",\"ref\":\"feature\",\"repo\":{{\"full_name\":\"{}\"}}}},\"base\":{{\"ref\":\"main\",\"repo\":{{\"full_name\":\"acme/infra\"}}}}}},\"repository\":{{\"ssh_url\":\"git@github.com:acme/infra.git\"}}}}", action, PushSha, head_repo)
+}
+
+fn test_github_push_queues_tracked_runs() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", "")
+  make_stack(arena, d, "app-release", ",\"branch\":\"release\"")
+  p := admin_p()
+  _ = save_stack(arena, d, &p, "elsewhere", body(arena, "{\"repo\":\"https://github.com/acme/other\"}"), true)
+  payload := push_payload(arena, "refs/heads/main", "https://github.com/acme/infra.git")
+  off := github_webhook(arena, d, "", "push", "d0", gh_sig(arena, payload), payload)
+  testing.expect(off.status == 404, "off without a secret")
+  bad := github_webhook(arena, d, HookSecret, "push", "d1", "sha256=00", payload)
+  testing.expect(bad.status == 401, "a bad signature is refused")
+  forged := github_webhook(arena, d, HookSecret, "push", "d1", gh_sig(arena, payload), push_payload(arena, "refs/heads/main", "https://github.com/acme/other"))
+  testing.expect(forged.status == 401, "a signature for another body is refused")
+  ok := github_webhook(arena, d, HookSecret, "push", "d2", gh_sig(arena, payload), payload)
+  testing.expect(ok.status == 202 && bytes.contains(ok.body, "run-"), ok.body)
+  runs := list_runs(arena, d.store, "", "", 10) catch []
+  testing.expect(runs.len == 1 && bytes.equal(runs[0].stack, "app") && bytes.equal(runs[0].run_type, TypeTracked), "only the stack on main of that repo")
+  testing.expect(bytes.equal(runs[0].commit_sha, PushSha) && bytes.equal(runs[0].message, "change it") && bytes.equal(runs[0].trigger, "github_push"), "pinned to the pushed commit")
+  dup := github_webhook(arena, d, HookSecret, "push", "d2", gh_sig(arena, payload), payload)
+  testing.expect(dup.status == 200 && bytes.contains(dup.body, "duplicate"), "a replayed delivery is ignored")
+  tag := push_payload(arena, "refs/tags/v1", "https://github.com/acme/infra.git")
+  t := github_webhook(arena, d, HookSecret, "push", "d3", gh_sig(arena, tag), tag)
+  testing.expect(t.status == 200 && bytes.contains(t.body, "ignored"), "tags are ignored")
+  ping := github_webhook(arena, d, HookSecret, "ping", "d4", gh_sig(arena, "{}"), "{}")
+  testing.expect(ping.status == 200, "ping")
+}
+
+fn test_github_pull_request_queues_proposed_runs() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", "")
+  pr := pr_payload(arena, "opened", "acme/infra")
+  o := github_webhook(arena, d, HookSecret, "pull_request", "p1", gh_sig(arena, pr), pr)
+  testing.expect(o.status == 202, o.body)
+  runs := list_runs(arena, d.store, "app", "", 10) catch []
+  testing.expect(runs.len == 1 && bytes.equal(runs[0].run_type, TypeProposed) && runs[0].pr_number == 7 && bytes.equal(runs[0].branch, "feature"), "a proposed run for the pull request")
+  fork := pr_payload(arena, "synchronize", "mallory/infra")
+  f := github_webhook(arena, d, HookSecret, "pull_request", "p2", gh_sig(arena, fork), fork)
+  testing.expect(f.status == 200 && bytes.contains(f.body, "forks"), "fork pull requests are not planned")
+  closed := pr_payload(arena, "closed", "acme/infra")
+  c := github_webhook(arena, d, HookSecret, "pull_request", "p3", gh_sig(arena, closed), closed)
+  testing.expect(c.status == 200 && bytes.contains(c.body, "not handled"), "closed is ignored")
+  after := list_runs(arena, d.store, "app", "", 10) catch []
+  testing.expect(after.len == 1, "no other runs")
+}
+
+fn test_generic_webhook() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", "")
+  now: i64 = 1800000000
+  payload := "{\"type\":\"proposed\",\"branch\":\"feature\"}"
+  sig := strings.format(arena, "sha256={}", hmac_sha256_hex(arena, "generic", strings.format(arena, "{}.{}", now, payload)))
+  ts := strings.format(arena, "{}", now)
+  old := generic_webhook(arena, d, "generic", "app", strings.format(arena, "{}", now - 1000), sig, payload, now)
+  testing.expect(old.status == 401, "an old timestamp is refused")
+  wrong := generic_webhook(arena, d, "generic", "app", ts, sig, "{\"type\":\"tracked\"}", now)
+  testing.expect(wrong.status == 401, "the signature covers the body")
+  ok := generic_webhook(arena, d, "generic", "app", ts, sig, payload, now + 10)
+  testing.expect(ok.status == 202, ok.body)
+  replay := generic_webhook(arena, d, "generic", "app", ts, sig, payload, now + 20)
+  testing.expect(replay.status == 409, "a replay is refused")
+  dp := "{\"type\":\"destroy\"}"
+  dsig := strings.format(arena, "sha256={}", hmac_sha256_hex(arena, "generic", strings.format(arena, "{}.{}", now, dp)))
+  destroy := generic_webhook(arena, d, "generic", "app", ts, dsig, dp, now)
+  testing.expect(destroy.status == 400, "no destroy by webhook")
+  missing := generic_webhook(arena, d, "generic", "nope", ts, sig, payload, now)
+  testing.expect(missing.status == 409 || missing.status == 404, "unknown stack")
+}

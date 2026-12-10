@@ -1,0 +1,174 @@
+// Run triggers from webhooks.
+//
+// GitHub (POST /v1/webhooks/github): X-Hub-Signature-256 over the body with the server's
+// GitHub secret. A push to a stack's branch queues a tracked run at the pushed commit; a pull
+// request opened, reopened or pushed to against a stack's branch queues a proposed run at the
+// head commit. Pull requests from forks are ignored: their code would run on a worker with the
+// stack's secrets. Delivery ids are remembered for a week, so a replayed delivery is ignored.
+//
+// Generic (POST /v1/webhooks/generic/:stack): X-Deck-Timestamp (unix seconds) and
+// X-Deck-Signature: sha256=HMAC(secret, "<timestamp>.<body>") with the server's webhook secret.
+// The timestamp must be within five minutes, and each signature is accepted once.
+
+use "core/bytes"
+use "core/parse"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+
+pub const GenericMaxSkewSecs: i64 = 300
+
+pub struct HookResult {
+  status: u16,
+  body: str,
+}
+
+fn hook(arena: *mem.Arena, status: u16, msg: str) HookResult {
+  if status >= 400 { return HookResult{ status: status, body: json_err(arena, msg) } }
+  return HookResult{ status: status, body: strings.format(arena, "{{\"ignored\":{}}}", json_str(arena, msg)) }
+}
+
+fn hook_runs(arena: *mem.Arena, ids: []const str, skipped: []const str) HookResult {
+  b := strings.Builder{ arena: arena }
+  strings.push(&b, "{\"runs\":[")
+  for id, i in ids {
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(&b, json_str(arena, id))
+  }
+  strings.push(&b, "],\"errors\":[")
+  for e, i in skipped {
+    if i > 0 { strings.push(&b, ",") }
+    strings.push(&b, json_str(arena, e))
+  }
+  strings.push(&b, "]}")
+  return HookResult{ status: 202, body: strings.bytes(&b) }
+}
+
+fn obj_str(v: *const json.Value, key: str) str {
+  x := json.object_get(v, key)
+  if json.kind(x) != .String { return "" }
+  return x.text
+}
+
+/// Whether the repository object of a GitHub payload names the stack's repository.
+fn repo_matches(arena: *mem.Arena, repo: *const json.Value, stack_url: str) bool {
+  want := normalize_repo_url(arena, stack_url)
+  keys: [4]str = ["clone_url", "ssh_url", "html_url", "git_url"]
+  for k in keys {
+    u := obj_str(repo, k)
+    if u.len > 0 && bytes.equal(normalize_repo_url(arena, u), want) { return true }
+  }
+  return false
+}
+
+fn first_line(s: str) str {
+  return s[..find_byte(s, '\n')]
+}
+
+pub fn github_webhook(arena: *mem.Arena, d: *Deck, secret: str, event: str, delivery: str, signature: str, payload: []const u8) HookResult {
+  if secret.len == 0 { return hook(arena, 404, "GitHub webhooks are off: start the server with --github-webhook-secret") }
+  if !verify_hmac_signature(arena, secret, payload, signature) {
+    record_audit(d.store, "github", "webhook_rejected", "", "denied", "bad or missing X-Hub-Signature-256") catch {}
+    return hook(arena, 401, "bad or missing X-Hub-Signature-256")
+  }
+  if delivery.len > 0 {
+    fresh := record_delivery(d.store, strings.format(arena, "github:{}", clip(delivery, 100)), "github") catch true
+    if !fresh { return hook(arena, 200, "duplicate delivery") }
+  }
+  if bytes.equal(event, "ping") { return hook(arena, 200, "ping") }
+  v := json.parse(arena, payload) catch { return hook(arena, 400, "the body is not JSON") }
+  if json.kind(v) != .Object { return hook(arena, 400, "the body is not a JSON object") }
+  repo := json.object_get(v, "repository")
+  if json.kind(repo) != .Object { return hook(arena, 400, "the payload has no repository") }
+  if bytes.equal(event, "push") { return github_push(arena, d, v, repo) }
+  if bytes.equal(event, "pull_request") { return github_pull_request(arena, d, v, repo) }
+  return hook(arena, 200, strings.format(arena, "event '{}' is not handled", clip(event, 60)))
+}
+
+fn github_push(arena: *mem.Arena, d: *Deck, v: *const json.Value, repo: *const json.Value) HookResult {
+  ref := obj_str(v, "ref")
+  if !bytes.starts_with(ref, "refs/heads/") { return hook(arena, 200, "not a branch push") }
+  branch := ref[11..]
+  deleted := json.get<bool>(v, "deleted") catch false
+  sha := obj_str(v, "after")
+  if deleted || !valid_commit_sha(sha) || bytes.equal(sha, "0000000000000000000000000000000000000000") { return hook(arena, 200, "branch deleted") }
+  pusher := obj_str(json.object_get(v, "pusher"), "name")
+  if pusher.len == 0 { pusher = obj_str(json.object_get(v, "sender"), "login") }
+  message := first_line(obj_str(json.object_get(v, "head_commit"), "message"))
+  stacks := list_stacks(arena, d.store) catch []
+  ids := array.make_borrowing<str>(arena)
+  errs := array.make_borrowing<str>(arena)
+  for *s in stacks {
+    if !bytes.equal(s.branch, branch) || !repo_matches(arena, repo, s.repo_url) { continue }
+    req := RunRequest{ stack: s.name, run_type: TypeTracked, trigger: "github_push", actor: strings.format(arena, "github:{}", clip(pusher, 80)), branch: branch, commit_sha: sha, message: message }
+    o := create_run(arena, d, &req)
+    if o.ok { array.push(&ids, o.id) } else { array.push(&errs, strings.format(arena, "{}: {}", s.name, o.error)) }
+  }
+  return hook_runs(arena, ids.items, errs.items)
+}
+
+fn github_pull_request(arena: *mem.Arena, d: *Deck, v: *const json.Value, repo: *const json.Value) HookResult {
+  action := obj_str(v, "action")
+  if !bytes.equal(action, "opened") && !bytes.equal(action, "synchronize") && !bytes.equal(action, "reopened") {
+    return hook(arena, 200, strings.format(arena, "pull_request action '{}' is not handled", clip(action, 40)))
+  }
+  pr := json.object_get(v, "pull_request")
+  head := json.object_get(pr, "head")
+  base := json.object_get(pr, "base")
+  number := json.get<i64>(pr, "number") catch 0
+  if number <= 0 { number = json.get<i64>(v, "number") catch 0 }
+  head_repo := obj_str(json.object_get(head, "repo"), "full_name")
+  base_repo := obj_str(json.object_get(base, "repo"), "full_name")
+  if head_repo.len == 0 || !bytes.equal(head_repo, base_repo) {
+    return hook(arena, 200, "pull requests from forks are not planned (their code would run with the stack's secrets)")
+  }
+  sha := obj_str(head, "sha")
+  head_ref := obj_str(head, "ref")
+  base_ref := obj_str(base, "ref")
+  if !valid_commit_sha(sha) || !valid_branch(head_ref) { return hook(arena, 400, "the pull request has no valid head commit or branch") }
+  title := first_line(obj_str(pr, "title"))
+  user := obj_str(json.object_get(pr, "user"), "login")
+  stacks := list_stacks(arena, d.store) catch []
+  ids := array.make_borrowing<str>(arena)
+  errs := array.make_borrowing<str>(arena)
+  for *s in stacks {
+    if !bytes.equal(s.branch, base_ref) || !repo_matches(arena, repo, s.repo_url) { continue }
+    req := RunRequest{ stack: s.name, run_type: TypeProposed, trigger: "github_pull_request", actor: strings.format(arena, "github:{}", clip(user, 80)), branch: head_ref, commit_sha: sha, pr_number: number, message: title }
+    o := create_run(arena, d, &req)
+    if o.ok { array.push(&ids, o.id) } else { array.push(&errs, strings.format(arena, "{}: {}", s.name, o.error)) }
+  }
+  return hook_runs(arena, ids.items, errs.items)
+}
+
+pub fn generic_webhook(arena: *mem.Arena, d: *Deck, secret: str, stack: str, timestamp: str, signature: str, payload: []const u8, now: i64) HookResult {
+  if secret.len == 0 { return hook(arena, 404, "generic webhooks are off: start the server with --webhook-secret") }
+  ts := parse.value<i64>(trim_ascii(timestamp)) catch { return hook(arena, 401, "missing or bad X-Deck-Timestamp") }
+  if ts < now - GenericMaxSkewSecs || ts > now + GenericMaxSkewSecs { return hook(arena, 401, "X-Deck-Timestamp is more than five minutes off") }
+  signed := strings.format(arena, "{}.{}", ts, payload)
+  if !verify_hmac_signature(arena, secret, signed, signature) {
+    record_audit(d.store, "webhook", "webhook_rejected", stack, "denied", "bad or missing X-Deck-Signature") catch {}
+    return hook(arena, 401, "bad or missing X-Deck-Signature")
+  }
+  fresh := record_delivery(d.store, strings.format(arena, "generic:{}", trim_ascii(signature)), "generic") catch false
+  if !fresh { return hook(arena, 409, "this signature was used before (replay)") }
+  v := json.parse(arena, payload) catch { return hook(arena, 400, "the body is not JSON") }
+  if json.kind(v) != .Object { return hook(arena, 400, "the body is not a JSON object") }
+  c := BodyCheck{ arena: arena }
+  t := bc_str(&c, v, "type", TypeTracked)
+  req := RunRequest{
+    stack: stack,
+    run_type: t,
+    trigger: "webhook",
+    actor: "webhook",
+    branch: bc_str(&c, v, "branch", ""),
+    commit_sha: bc_str(&c, v, "commit_sha", ""),
+    message: bc_str(&c, v, "message", ""),
+  }
+  if c.error.len > 0 { return hook(arena, 400, c.error) }
+  if bytes.equal(t, TypeDestroy) { return hook(arena, 400, "destroy runs are never triggered by webhook") }
+  o := create_run(arena, d, &req)
+  if !o.ok { return hook(arena, o.status, o.error) }
+  one: [1]str = [o.id]
+  return hook_runs(arena, one[..], [])
+}
