@@ -163,7 +163,10 @@ with the run's arguments (`--arg`, the API's or generic webhook's `args` list: a
 pasted into `sh` code unless the recipe sets `interpolate_args`). The worker flattens the
 recipe and its deps into steps and places the **gate**: the commit's first `approve` step,
 moved earlier, never later, by the recipe at the last applied commit, the recipe at the head
-of the tracked branch, and the pipeline's `protected_steps` (SECURITY.md has the rule).
+of the tracked branch, and the pipeline's `protected_steps` (SECURITY.md has the rule). Once
+a trusted recipe has a gate, every run waits for approval, also one whose recipe stops
+before it. No command of the commit's runs while the gate is placed, so deps and argument
+defaults cannot use `sh` vars on a server.
 
 - Steps before the gate run in the first phase. Their `artifacts`, and the plan files of
   `dam` steps, are bundled with a manifest (the canonical text of every step, hashed) and

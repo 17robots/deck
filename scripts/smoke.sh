@@ -711,11 +711,17 @@ pass "a tracked run of an older commit is refused unless an admin asks for a rol
 
 # --- 12. recipe pipelines: any recipe, gates that a commit cannot remove ---
 new_repo pipe
-write_pipe() { # write_pipe GATED|UNGATED|SNEAK
+write_pipe() { # write_pipe GATED|UNGATED|SNEAK|SHORT
   {
     cat <<'EOF'
 shell = [bash, "-c"]
+vars { leak { sh = "touch \"$OUTDIR/sh-var-ran\"; echo x" } }
 recipes {
+  early {
+    deps = ["_note {{leak}}"]
+    steps { ok { approve = "go?" } }
+  }
+  _note { args = [v], cmd = [echo, "{{v}}"] }
   hello {
     args = [who]
     sh = """
@@ -742,7 +748,7 @@ EOF
           """
       }
 EOF
-    else
+    elif [ "$1" != SHORT ]; then
       cat <<'EOF'
       publish {
         sh = """
@@ -805,9 +811,23 @@ wait_state "$A_RUN" unconfirmed
 [ -e "$ROOT/out/published-attack.txt" ] && fail "a commit removed its approve step and published"
 "$DECK" runs logs "$A_RUN" | grep -q "gate before step release/publish" || fail "the inherited gate is not logged"
 "$DECK" runs discard "$A_RUN" >/dev/null
+write_pipe SHORT
+git_in "$ROOT/pipe" commit -qam "cut release short before the approve step"
+S_RUN=$("$DECK" runs trigger rel --arg short)
+wait_state "$S_RUN" unconfirmed
+"$DECK" runs logs "$S_RUN" | grep -q "gate after the last step" || fail "a recipe cut short is not held after its last step"
+[ "$(jget "$("$DECK" pipeline show rel --json)" last_applied_sha)" = "$(git -C "$ROOT/pipe" rev-parse HEAD)" ] && fail "a recipe cut short became the last applied commit"
+"$DECK" runs discard "$S_RUN" >/dev/null
 "$DECK" pipeline update rel --protect release/publish >/dev/null
 "$DECK" pipeline show rel | grep -q "release/publish" || fail "protected steps are shown"
-pass "a commit that deletes its approve step still waits for approval"
+pass "a commit that deletes its approve step, or stops before it, still waits for approval"
+
+"$DECK" pipeline create early --repo "$ROOT/pipe" --recipe early --env "OUTDIR=$ROOT/out" --protect '*' >/dev/null
+E_RUN=$("$DECK" runs trigger early)
+wait_state "$E_RUN" failed
+run_field "$E_RUN" error | grep -q "computed by a shell command" || fail "sh var in a dep: $(run_field "$E_RUN" error)"
+[ -e "$ROOT/out/sh-var-ran" ] && fail "a sh var of the commit ran before the gate was placed"
+pass "a sh var in a dep is refused on the server, and never runs before the gate"
 
 # --- 11. audit chain ---
 "$DECK" audit --verify >/dev/null || fail "audit chain (API)"

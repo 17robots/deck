@@ -111,6 +111,10 @@ Strings in `cmd`, `sh`, `env`, `dir`, `deps`, artifacts, dam paths and var defau
 A var's value comes from `--set`, then its `env` variable, then `default`, then `sh`. A
 `sh` var runs at most once per invocation and only when something uses it.
 
+On a server, deps and argument defaults cannot use a var computed by `sh` (directly or
+through another var): they are resolved to place the approval gate, before any of the
+commit's commands may run, and such a run fails. Use them in steps instead.
+
 ## Environment
 
 A step's environment is deck's own environment (plus the dotenv file's entries for names not

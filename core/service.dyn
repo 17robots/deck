@@ -913,7 +913,7 @@ fn recipe_plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, s: *
     }
   }
   put_artifact(d.store, r.id, sha, data) catch { return outcome_err(500, "cannot store the artifact") }
-  waiting := m.gate < m.total
+  waiting := manifest_waits(m)
   has_changes := m.changes
   if bytes.equal(r.run_type, TypeTracked) { has_changes = waiting }
   summary := manifest_summary(arena, &br.bundle)

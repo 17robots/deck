@@ -31,31 +31,47 @@ worker applies is pinned to the reviewed plan by its SHA-256.
 
 A recipe pipeline's run executes the steps before its **gate** at once, and the steps from
 the gate on only after approval. The gate cannot be weakened by the commit it guards: a
-commit can add gates, never remove or move them. The worker places it, before any step runs:
+commit can add gates, never remove or move them, in one commit or over several. The worker
+places it before any of the commit's code runs:
 
 1. Start at the commit's own first `approve` step (or after the last step when it has none).
-2. For each trusted source that has an approve step: the recipe at the pipeline's last
-   applied commit, and the recipe at the head of the tracked branch when that is not the
-   run's commit. The run may go on without approval only while its steps are, one for one,
-   the steps that source runs before its own gate, compared by canonical text. The first
+2. Trusted sources are the recipe at the pipeline's last applied commit, and the recipe at
+   the head of the tracked branch when that is not the run's commit. A source's gate is its
+   first approve step, or the first of its steps the pipeline protects, whichever comes
+   first. When any trusted source has a gate, **the run waits for approval**, whatever its
+   own recipe says. It may run steps before approval only while they are, one for one, the
+   steps that source runs before its gate, compared by canonical text. The first
    difference, or the source's gate, whichever comes first, becomes the gate when it is
    earlier. Deleting the approve step, moving it later, renaming or changing a step before
-   it, or inserting a step before it all leave the gate where the trusted recipe had it.
+   it, or inserting a step before it all leave the gate where the trusted recipe had it. A
+   recipe that ends before the source's gate (cut short, or emptied) waits for approval
+   after its last step, so it cannot become the last applied commit, and so the next run's
+   trusted source, without an approval: a gate cannot be dropped over two commits either.
 3. The pipeline's `protected_steps` (set by an admin: `"*"`, `"recipe"` or `"recipe/step"`)
    move the gate before the first matching step.
 4. The approvals needed are the most any source's approve steps ask for, and at least the
-   pipeline's `required_approvals`.
+   pipeline's `required_approvals` and one.
+
+**No command of the commit's runs while the gate is placed.** The worker reads the recipe
+and resolves its deps and argument defaults without running anything: a `sh` var that a dep
+or an argument default uses fails the run ("computed by a shell command, which is not allowed
+here"), because computing it would run the commit's code with every secret of the pipeline
+in its environment before anyone approved. `sh` vars are computed only when a step that uses
+them runs (in its command, script, env, dir, dam paths or artifacts): a step before the gate,
+which runs the commit's code anyway, or a step after approval. The worker reads no dotenv
+file; the recipes of the trusted sources are resolved the same way.
 
 A step's canonical text holds the step's fields, its recipe's settings, the bound arguments
 and the file-level settings (shell, dotenv, vars, env, secrets), so a commit that edits any
 of those moves the gate to the first step. A trusted recipe that no longer parses or
 flattens fails closed: the gate moves to the first step. A trusted source without an approve
-step imposes nothing, so a pipeline's first run follows the commit's own recipe: set
-`protected_steps` when creating a pipeline whose first run must already wait.
+step or a protected step imposes nothing, so a pipeline's first run follows the commit's own
+recipe: set `protected_steps` when creating a pipeline whose first run must already wait.
 
 The server does not take the worker's word for everything: it refuses an artifact whose
 arguments are not the run's or that ran a protected step before the gate, asks for the larger
-of the manifest's and the pipeline's approvals, and applies the same self-approval and
+of the manifest's and the pipeline's approvals, never finishes a tracked run whose manifest
+says it waits (even with no step left after the gate) without them, and applies the same self-approval and
 identity-map rules as for dam runs (the commit range is reported the same way).
 
 What the gate does not cover:

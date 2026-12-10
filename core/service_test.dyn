@@ -902,3 +902,31 @@ fn test_recipe_without_a_gate_finishes_and_drift_reports_changes() {
   s2 := stack_of(arena, d, "app")
   testing.expect(s2.drifted, "a step that reported changes marks the pipeline drifted")
 }
+
+fn test_recipe_that_stops_before_a_trusted_gate_still_waits() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_recipe_stack(arena, d, "app", "")
+  o := trigger_args(arena, d, "app", TypeTracked, [])
+  lease := claim_expect(arena, d, o.id)
+  // Every step ran, but the worker found a trusted gate the recipe never reaches.
+  doc := strings.replace(arena, bundle_doc(arena, "[]", 3, 1, false), "\"total\":3,", "\"total\":3,\"wait\":true,")
+  done := complete_bundle(arena, d, o.id, lease, doc)
+  testing.expect(done.ok, done.error)
+  testing.expect(bytes.equal(state_of(arena, d, o.id), StateUnconfirmed), "the run waits although no step is left")
+  s := stack_of(arena, d, "app")
+  testing.expect(s.last_applied_sha.len == 0, "it is not the last applied commit before approval")
+  bob := writer_p("bob", "app")
+  a := decide_run(arena, d, &bob, o.id, "approve", "")
+  testing.expect(a.ok && bytes.equal(state_of(arena, d, o.id), StateConfirmed), a.error)
+  alease := claim_expect(arena, d, o.id)
+  fin := worker_complete(arena, d, o.id, pool_of(arena, d, o.id), &CompleteIn{ lease: alease, outcome: "ok", log: "nothing left to run\n" })
+  testing.expect(fin.ok && bytes.equal(state_of(arena, d, o.id), StateFinished), "finished")
+  s2 := stack_of(arena, d, "app")
+  testing.expect(bytes.equal(s2.last_applied_sha, ShaA), "applied once approved")
+  bad := strings.replace(arena, bundle_doc(arena, "[]", 3, 0, false), "\"total\":3,", "\"total\":3,\"wait\":true,")
+  br := read_artifact_bundle(arena, bad)
+  testing.expect(!br.ok && bytes.contains(br.error, "without approvals"), br.error)
+}

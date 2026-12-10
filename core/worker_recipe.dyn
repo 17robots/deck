@@ -64,7 +64,7 @@ fn trusted_recipe(job: *Job, ws: str, src: str, rev: str, label: str, dir: str, 
   probe: [3][]const u8 = ["cat-file", "-e", strings.format(a, "{}:{}", rev, rel)]
   pr := git_ok(job, src, ws, probe[..], .Capture)
   if !exited_ok(&pr) { return TrustedRecipe{} }
-  closed := TrustedRecipe{ found: true, source: GateSource{ label: label, gate: 0, approvals: 1 } }
+  closed := TrustedRecipe{ found: true, source: GateSource{ label: label, approvals: 1, closed: true } }
   show: [2][]const u8 = ["show", strings.format(a, "{}:{}", rev, rel)]
   r := git_ok(job, src, ws, show[..], .Capture)
   if !exited_ok(&r) { return closed }
@@ -231,10 +231,16 @@ fn recipe_job(job: *Job, ws: str, src: str, dir: str, policies: []const []const 
   f.* = l.file
   env := env_kvs(a, job.env)
   shell := VarShell{ run: worker_var_shell, user: #cast(rawptr, job) }
-  ctx := make_recipe_ctx(a, f, env, no_overrides(), dir, &shell)
-  plan := flatten(&ctx, spec.target, spec.args)
+  // No command of the commit's runs before the gate is placed: the steps are resolved
+  // without `sh` vars (which run with every secret in the environment), and those are
+  // computed only when a step that uses them runs.
+  ctx := make_recipe_ctx(a, f, env, no_overrides(), dir, nil)
+  plan := flatten_for_gate(&ctx, spec.target, spec.args)
   if !plan.ok { return job_failed(job, plan.error) }
-  if !bytes.equal(spec.phase, "plan") { return recipe_apply(job, src, &ctx, &plan, policies) }
+  if !bytes.equal(spec.phase, "plan") {
+    ctx.shell = &shell
+    return recipe_apply(job, src, &ctx, &plan, policies)
+  }
   commit_src := gate_source(a, "run's commit", &plan)
   trusted := array.make_borrowing<GateSource>(a)
   if spec.applied_sha.len > 0 && !bytes.equal(spec.applied_sha, job.commit_sha) {
@@ -252,9 +258,12 @@ fn recipe_job(job: *Job, ws: str, src: str, dir: str, policies: []const []const 
   total := plan.steps.len
   if dec.gate < total {
     log_line(job, strings.format(a, "deck: gate before step {} ({} approval(s)): {}", plan.steps[dec.gate].key, dec.approvals, dec.reason))
+  } else if dec.wait {
+    log_line(job, strings.format(a, "deck: gate after the last step ({} approval(s)): {}", dec.approvals, dec.reason))
   } else {
     log_line(job, strings.format(a, "deck: no gate: all {} step(s) run now", total))
   }
+  ctx.shell = &shell
   heartbeat(job, StatePlanning, true)
   plans := array.make_borrowing<RunPlan>(a)
   steps := array.make_borrowing<ManifestStep>(a)
@@ -287,7 +296,7 @@ fn recipe_job(job: *Job, ws: str, src: str, dir: str, policies: []const []const 
   }
   b := ArtifactBundle{
     format: ArtifactFormat,
-    manifest: RunManifest{ recipe: spec.target, args: spec.args, gate: #cast(i64, dec.gate), total: #cast(i64, total), approvals: dec.approvals, reason: dec.reason, changes: changed, steps: steps.items },
+    manifest: RunManifest{ recipe: spec.target, args: spec.args, gate: #cast(i64, dec.gate), total: #cast(i64, total), wait: dec.wait, approvals: dec.approvals, reason: dec.reason, changes: changed, steps: steps.items },
     files: files.items,
   }
   out := json.marshal<ArtifactBundle>(a, b) catch { return job_failed(job, "cannot encode the run's artifact") }
