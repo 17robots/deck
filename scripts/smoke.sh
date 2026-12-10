@@ -182,11 +182,13 @@ rules {
 }
 EOF
 
-# Each slow run gets a new resource name, so every plan has a change to apply.
+# Each slow run gets a new resource name, so every plan has a change to apply, and a state
+# file of its own: dam keeps its state lock as a row, so an apply killed by a cancel or a
+# timeout leaves that state locked.
 write_slow() { # write_slow NAME
   cat > "$ROOT/slow/stack.dcf" <<EOF
 name = slow
-state { path = "$ROOT/state/slow.db" }
+state { path = "$ROOT/state/slow-$1.db" }
 resources {
   $1 {
     kind = local.exec

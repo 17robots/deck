@@ -1,6 +1,7 @@
 #target(kernel: darwin)
 // macOS: the host's name for {{deck.os}}, and this process's environment for the steps
-// `deck run` starts (read through _NSGetEnviron, as libSystem keeps it).
+// `deck run` starts (read through _NSGetEnviron, as libSystem keeps it). Dyn links against a
+// fixed libSystem surface without _NSGetEnviron, so it is looked up through the loader.
 
 use "heap/container/array"
 use "heap/mem"
@@ -8,7 +9,21 @@ use "heap/strings"
 use unix "std/os/unix"
 use cstr "heap/c"
 
-extern fn native_ns_get_environ "_NSGetEnviron"() *const *const cstr.string
+extern fn native_dlopen "dlopen"(path: *const u8, flags: i32) rawptr
+extern fn native_dlsym "dlsym"(handle: rawptr, name: *const u8) rawptr
+
+fn ns_get_environ() *const *const cstr.string {
+  path: [64 + mem.ArenaBufferOverhead]u8
+  name: [32 + mem.ArenaBufferOverhead]u8
+  lib_path := cstr.string_into(path[..], "/usr/lib/libSystem.B.dylib") catch { return nil }
+  lib := native_dlopen(lib_path, 2)
+  if lib == nil { return nil }
+  sym_name := cstr.string_into(name[..], "_NSGetEnviron") catch { return nil }
+  sym := native_dlsym(lib, sym_name)
+  if sym == nil { return nil }
+  get := #cast(fn() *const *const cstr.string, sym)
+  return get()
+}
 
 pub fn host_os() str {
   return "macos"
@@ -16,7 +31,7 @@ pub fn host_os() str {
 
 pub fn process_env(arena: *mem.Arena) []KV {
   out := array.make_borrowing<KV>(arena)
-  holder := native_ns_get_environ()
+  holder := ns_get_environ()
   if holder == nil { return out.items }
   envp := holder.*
   if envp == nil { return out.items }
