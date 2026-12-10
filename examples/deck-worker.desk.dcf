@@ -1,0 +1,37 @@
+// A deck worker run by desk as a process workload. It dials out to the deck server, so it
+// needs no inbound port. Create its token first and store it in desk's secret store:
+//
+//   deck token create --subject desk-workers --role worker --pool default
+//   desk secret set deck-worker-token "deck_..." --ns infra
+//   desk apply examples/deck-worker.desk.dcf
+//
+// Check it with: dcf check examples/deck-worker.desk.dcf --schema <desk>/schemas/workload.schema.dcf
+
+name = deck-worker
+namespace = infra
+runtime = process
+cmd = [
+  /usr/local/bin/deck, worker,
+  "--server", "https://deck.internal.example:9300",
+  "--name", deck-worker,
+  "--work-dir", /var/lib/deck-worker,
+  "--dam", /usr/local/bin/dam,
+  "--git", /usr/bin/git,
+]
+// Two workers run two jobs at once; each holds at most one.
+replicas = 2
+
+resources {
+  cpu_millicores = 1000
+  memory = 1GiB
+}
+
+env {
+  // Private CA for the server's certificate, if it has one.
+  DECK_CA = /etc/deck/ca.pem
+}
+
+secrets {
+  // The worker reads its token from the environment, never from the command line.
+  DECK_WORKER_TOKEN = deck-worker-token
+}

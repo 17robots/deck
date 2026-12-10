@@ -1,0 +1,112 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    env:
+      DYN_VERSION: 0.1.0-preview.72
+      DAM_VERSION: 0.29.0
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev libssl-dev
+
+      - name: Install Dyn and dam
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v$DYN_VERSION" -R 17robots/dyn \
+            -p "dyn-$DYN_VERSION-linux-x86_64-glibc2.39.tar.gz" -D "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/dyn" "$RUNNER_TEMP/dam"
+          tar -xzf "$RUNNER_TEMP/dyn-$DYN_VERSION-linux-x86_64-glibc2.39.tar.gz" \
+            -C "$RUNNER_TEMP/dyn" --strip-components 1
+          echo "$RUNNER_TEMP/dyn/bin" >> "$GITHUB_PATH"
+          gh release download "v$DAM_VERSION" -R 17robots/dam \
+            -p "dam-$DAM_VERSION-linux-x86_64.tar.gz" -D "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/dam-$DAM_VERSION-linux-x86_64.tar.gz" \
+            -C "$RUNNER_TEMP/dam" --strip-components 1
+          echo "$RUNNER_TEMP/dam/bin" >> "$GITHUB_PATH"
+
+      - name: Vet, check, test (sanitized and race) and build
+        run: |
+          dyn vet .
+          dyn check .
+          dyn check . --target aarch64-macos
+          dyn test core
+          dyn test core --check-memory --check-overflow
+          dyn test core --race
+          mkdir -p build
+          dyn build . --release --output build/deck
+
+      - name: Run live smoke suites
+        run: |
+          ./scripts/smoke.sh ./build/deck
+          ./scripts/smoke_basic.sh ./build/deck
+
+  macos:
+    # Release builds for macOS are otherwise only compiled; run them for real.
+    runs-on: macos-15
+    env:
+      DYN_VERSION: 0.1.0-preview.72
+      DAM_VERSION: 0.29.0
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system dependencies
+        run: |
+          brew install sqlite
+          SQLITE_LIB="$(brew --prefix sqlite)/lib"
+          {
+            echo "DYN_LIBRARY_PATH=${SQLITE_LIB}"
+            echo "LIBRARY_PATH=${SQLITE_LIB}:${LIBRARY_PATH:-}"
+            echo "DYLD_LIBRARY_PATH=${SQLITE_LIB}:${DYLD_LIBRARY_PATH:-}"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Dyn and dam
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v$DYN_VERSION" -R 17robots/dyn \
+            -p "dyn-$DYN_VERSION-macos-aarch64.tar.gz" -D "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/dyn" "$RUNNER_TEMP/dam"
+          tar -xzf "$RUNNER_TEMP/dyn-$DYN_VERSION-macos-aarch64.tar.gz" \
+            -C "$RUNNER_TEMP/dyn" --strip-components 1
+          echo "$RUNNER_TEMP/dyn/bin" >> "$GITHUB_PATH"
+          gh release download "v$DAM_VERSION" -R 17robots/dam \
+            -p "dam-$DAM_VERSION-macos-aarch64.tar.gz" -D "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/dam-$DAM_VERSION-macos-aarch64.tar.gz" \
+            -C "$RUNNER_TEMP/dam" --strip-components 1
+          echo "$RUNNER_TEMP/dam/bin" >> "$GITHUB_PATH"
+
+      - name: Test and build
+        run: |
+          dyn test core
+          mkdir -p build
+          dyn build . --release --output build/deck
+
+      - name: Run live smoke suites
+        run: |
+          ./scripts/smoke.sh ./build/deck
+          ./scripts/smoke_basic.sh ./build/deck
+
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: actionlint and shellcheck
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/al.tar.gz" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          tar -xzf "$RUNNER_TEMP/al.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+          shellcheck scripts/*.sh

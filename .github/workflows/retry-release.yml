@@ -1,0 +1,15 @@
+name: retry-release
+
+# GitHub sometimes cannot find a hosted runner (most often macOS arm64) and cancels the
+# job before it runs a single step; kit's workflow re-runs just those jobs.
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    uses: 17robots/kit/.github/workflows/retry-release.yml@v0.1.4

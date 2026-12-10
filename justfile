@@ -1,0 +1,44 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+dyn := env('DYN', 'mise exec -- dyn')
+dcf := env('DCF', 'mise exec -- dcf')
+
+deps:
+    {{dyn}} get
+
+check:
+    {{dyn}} check .
+    {{dyn}} check . --target aarch64-macos
+
+vet:
+    {{dyn}} vet .
+
+test:
+    {{dyn}} test core
+    {{dyn}} test core --race
+    {{dyn}} test core --check-memory --check-overflow
+
+build:
+    mkdir -p build
+    {{dyn}} build . --output build/deck
+
+release:
+    mkdir -p build
+    {{dyn}} build . --release --output build/deck
+
+fmt:
+    {{dyn}} fmt .
+
+# Live end-to-end suite: a real server and worker running dam (needs dam, git, curl, python3)
+smoke: release
+    ./scripts/smoke.sh ./build/deck
+    ./scripts/smoke_basic.sh ./build/deck
+
+# The example desk manifest against desk's workload schema (DESK_SCHEMAS: a desk checkout's schemas/)
+example:
+    {{dcf}} check examples/deck-worker.desk.dcf --schema "${DESK_SCHEMAS:-../desk/schemas}/workload.schema.dcf"
+
+lint:
+    mise x actionlint@1.7.12 aqua:koalaman/shellcheck@0.11.0 -- actionlint
+    mise x actionlint@1.7.12 aqua:koalaman/shellcheck@0.11.0 -- shellcheck scripts/*.sh
+
+verify: check vet test smoke lint

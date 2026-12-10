@@ -1,0 +1,25 @@
+name: release
+
+# The build, arm64 check and publish steps live in kit (github.com/17robots/kit).
+# Release runners have no dam, so they run the server-only smoke suite; test.yml runs the
+# full suite with a worker and dam on every push.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    uses: 17robots/kit/.github/workflows/release.yml@v0.1.4
+    with:
+      tool: deck
+      dyn_version: 0.1.0-preview.72
+      apt_packages: libsqlite3-dev libssl-dev
+      smoke: scripts/smoke_basic.sh
+      files: LICENSE README.md SECURITY.md
+      docs: docs/ROADMAP.md examples/deck-worker.desk.dcf
+      sbom: true
