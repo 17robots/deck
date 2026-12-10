@@ -19,20 +19,24 @@ ROOT=$(mktemp -d "${TMPDIR:-/tmp}/deck-smoke.XXXXXX")
 ROOT=$(cd "$ROOT" && pwd -P)
 SERVER_PID=""
 WORKER_PID=""
+PWORKER_PID=""
 FAILED=0
 
 cleanup() {
   status=$?
   [ -n "$WORKER_PID" ] && kill -TERM "$WORKER_PID" 2>/dev/null || true
+  [ -n "$PWORKER_PID" ] && kill -TERM "$PWORKER_PID" 2>/dev/null || true
   [ -n "$SERVER_PID" ] && kill -TERM "$SERVER_PID" 2>/dev/null || true
   for f in "$ROOT"/out/*.pid; do
     [ -f "$f" ] && kill -KILL "$(cat "$f")" 2>/dev/null || true
   done
   [ -n "$WORKER_PID" ] && wait "$WORKER_PID" 2>/dev/null || true
+  [ -n "$PWORKER_PID" ] && wait "$PWORKER_PID" 2>/dev/null || true
   [ -n "$SERVER_PID" ] && wait "$SERVER_PID" 2>/dev/null || true
   if [ "$status" -ne 0 ] || [ "$FAILED" -ne 0 ]; then
     echo "--- server log" >&2; tail -n 30 "$ROOT/server.log" >&2 2>/dev/null || true
     echo "--- worker log" >&2; tail -n 30 "$ROOT/worker.log" >&2 2>/dev/null || true
+    echo "--- proposed worker log" >&2; tail -n 30 "$ROOT/pworker.log" >&2 2>/dev/null || true
   fi
   if [ -z "${DECK_SMOKE_KEEP:-}" ]; then rm -rf "$ROOT"; else echo "smoke: kept $ROOT" >&2; fi
 }
@@ -124,6 +128,50 @@ resources {
 EOF
 git_in "$ROOT/guarded" add -A
 git_in "$ROOT/guarded" commit -qm "guarded"
+# A branch whose policy file allows everything: proposed runs of it must still be checked
+# against the policy at the head of main.
+git_in "$ROOT/guarded" checkout -qb weaken
+printf 'rules {\n}\n' > "$ROOT/guarded/policy/guard.dcf"
+git_in "$ROOT/guarded" commit -qam "weaken the policy"
+git_in "$ROOT/guarded" checkout -q main
+
+# A dam project of two stacks; the policy deck holds for it warns about one of them.
+new_repo proj
+mkdir -p "$ROOT/proj/a" "$ROOT/proj/b"
+for k in a b; do
+  cat > "$ROOT/proj/$k/stack.dcf" <<EOF
+name = proj-$k
+state { path = "$ROOT/state/proj-$k.db" }
+resources {
+  f {
+    kind = local.file
+    props {
+      path = "$ROOT/out/proj-$k.txt"
+      content = "stack $k is forbidden\n"
+    }
+  }
+}
+EOF
+done
+cat > "$ROOT/proj/project.dcf" <<'EOF'
+name = proj
+stacks {
+  a { path = "a/stack.dcf" }
+  b { path = "b/stack.dcf" }
+}
+EOF
+git_in "$ROOT/proj" add -A
+git_in "$ROOT/proj" commit -qm "project"
+cat > "$ROOT/warn-policy.dcf" <<'EOF'
+rules {
+  "no-forbidden-words" {
+    kinds = ["local.file"]
+    severity = warn
+    forbid { content = "contains:forbidden" }
+    message = "this content is not nice"
+  }
+}
+EOF
 
 # Each slow run gets a new resource name, so every plan has a change to apply.
 write_slow() { # write_slow NAME
@@ -145,7 +193,7 @@ write_slow nap1
 
 # --- server and worker ---
 "$DECK" server --addr 127.0.0.1:0 --data-dir "$ROOT/data" --admin-token-file "$ROOT/admin.tok" \
-  --github-secret-file "$ROOT/gh.secret" --webhook-secret-file "$ROOT/hook.secret" \
+  --github-secret-file "$ROOT/gh.secret" --webhook-secret-file "$ROOT/hook.secret" --audit-anchor "$ROOT/audit.anchor" \
   --lease-secs 8 --poll-wait-secs 2 --port-file "$ROOT/port" > "$ROOT/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 100); do [ -s "$ROOT/port" ] && break; sleep 0.1; done
@@ -157,22 +205,36 @@ pass "server up at $URL"
 
 WORKER_TOKEN=$(jget "$("$DECK" token create --subject smoke-worker --role worker --json)" token)
 printf '%s\n' "$WORKER_TOKEN" > "$ROOT/worker.tok"
+PWORKER_TOKEN=$(jget "$("$DECK" token create --subject smoke-proposed --role worker --pool proposed --json)" token)
+printf '%s\n' "$PWORKER_TOKEN" > "$ROOT/pworker.tok"
+"$DECK" token create --subject nobody --role writer >/dev/null 2>&1 && fail "a writer token without --stacks was created"
 WRITER_TOKEN=$(jget "$("$DECK" token create --subject alice --role writer --stacks 'demo,slow' --json)" token)
 READER_TOKEN=$(jget "$("$DECK" token create --subject bob --role reader --json)" token)
+chmod 600 "$ROOT"/*.tok
 
 start_worker() {
-  "$DECK" worker --server "$URL" --token-file "$ROOT/worker.tok" --name smoke --work-dir "$ROOT/work" \
+  DECK_WORKER_TOKEN="$WORKER_TOKEN" "$DECK" worker --server "$URL" --name smoke --work-dir "$ROOT/work" \
     --poll-wait-secs 2 >> "$ROOT/worker.log" 2>&1 &
   WORKER_PID=$!
 }
-start_worker
+start_pworker() {
+  "$DECK" worker --server "$URL" --token-file "$ROOT/pworker.tok" --name smoke-proposed --work-dir "$ROOT/pwork" \
+    --poll-wait-secs 2 >> "$ROOT/pworker.log" 2>&1 &
+  PWORKER_PID=$!
+}
 
-"$DECK" stack create demo --repo "$ROOT/demo" --secret DAM_SECRET_greeting=sm0ke-s3cret-v4lue >/dev/null
+"$DECK" stack create demo --repo "https://smoke:pa55w0rd@git.example.invalid/demo.git" >/dev/null 2>&1 && fail "a repo URL with credentials was accepted"
+"$DECK" stack create demo --repo "$ROOT/demo" --plan-safe-secret DAM_SECRET_greeting=sm0ke-s3cret-v4lue \
+  --secret DAM_SECRET_deploy_key=d3ploy-k3y-n0t-for-prs >/dev/null
 "$DECK" stack create guarded --repo "$ROOT/guarded" --path infra --policy-file policy/guard.dcf >/dev/null
 "$DECK" stack create slow --repo "$ROOT/slow" --timeout 600 >/dev/null
-[ "$(jget "$("$DECK" stack show demo --json)" secrets.0)" = DAM_SECRET_greeting ] || fail "stack secrets are listed by name"
-"$DECK" stack show demo --json | grep -q sm0ke && fail "a secret value left the server"
-pass "stacks created; secret values never returned"
+"$DECK" stack create proj --repo "$ROOT/proj" --project-file project.dcf --autodeploy true --policy-local "$ROOT/warn-policy.dcf" >/dev/null
+SHOW=$("$DECK" stack show demo --json)
+[ "$(jget "$SHOW" secrets.0)" = DAM_SECRET_deploy_key ] && [ "$(jget "$SHOW" plan_safe_secrets.0)" = DAM_SECRET_greeting ] || fail "stack secrets are listed by name: $SHOW"
+[ "$(jget "$SHOW" proposed_pool)" = proposed ] || fail "proposed pool"
+echo "$SHOW" | grep -q 'sm0ke\|d3ploy' && fail "a secret value left the server"
+pass "stacks created; secret values never returned; credentials in repo URLs refused"
+
 
 run_json() { "$DECK" run show "$1" --json; }
 run_field() { jget "$(run_json "$1")" "run.$2"; }
@@ -208,6 +270,63 @@ github_hook() { # github_hook EVENT FILE [SECRET]
     -H "X-Hub-Signature-256: sha256=$sig" -H 'Content-Type: application/json' --data-binary "@$2"
 }
 
+# --- 0. the proposed pool: plan-safe secrets only, and plan facts read from the artifact ---
+# A stand-in for an untrusted proposed-pool worker, before any real worker runs.
+TRACKED_Q=$("$DECK" run trigger demo --message "queued for the apply pool")
+PROP_Q=$("$DECK" run trigger demo --type proposed --message "for the fake worker")
+pw_poll() {
+  curl -sS -o "$ROOT/job.json" -w '%{http_code}' -X POST "$URL/v1/worker/poll" -H "Authorization: Bearer $PWORKER_TOKEN" \
+    -H 'Content-Type: application/json' --data '{"name":"fake","wait_secs":1}'
+}
+code=$(pw_poll)
+[ "$code" = 200 ] || fail "the proposed-pool poll answered $code"
+[ "$(jget "$(cat "$ROOT/job.json")" run_id)" = "$PROP_Q" ] || fail "the proposed pool got another run: $(jget "$(cat "$ROOT/job.json")" run_id)"
+python3 - "$ROOT/job.json" <<'PYEOF2'
+import json, sys
+job = json.load(open(sys.argv[1]))
+names = [s["name"] for s in job["secrets"]]
+assert names == ["DAM_SECRET_greeting"], names
+raw = open(sys.argv[1]).read()
+assert "d3ploy" not in raw, "a non-plan-safe secret reached the proposed pool"
+PYEOF2
+cp "$ROOT/job.json" "$ROOT/job1.json"
+code=$(pw_poll)
+[ "$code" = 204 ] || fail "the proposed pool was offered the tracked run ($code)"
+SHA_MAIN=$(git -C "$ROOT/demo" rev-parse HEAD)
+python3 - "$ROOT/job1.json" "$SHA_MAIN" "$ROOT/complete.json" <<'PYEOF2'
+import base64, hashlib, json, sys
+job = json.load(open(sys.argv[1]))
+plan = json.dumps({"format": "dam-plan/v2", "stack_name": "demo",
+  "summary": {"creates": 3, "updates": 0, "moves": 0, "drifts": 0, "destroys": 0, "unchanged": 0},
+  "actions": [{"action": "create", "address": "x%d" % i, "kind": "local.file", "summary": ""} for i in range(3)]}).encode()
+json.dump({"lease": job["lease"], "outcome": "ok", "log": "fake\n", "commit_sha": sys.argv[2],
+  "has_changes": False, "plan_summary": "nothing to see here",
+  "plan_b64": base64.b64encode(plan).decode(), "plan_sha256": hashlib.sha256(plan).hexdigest()},
+  open(sys.argv[3], "w"))
+PYEOF2
+code=$(curl -sS -o "$ROOT/complete.out" -w '%{http_code}' -X POST "$URL/v1/worker/runs/$PROP_Q/complete" \
+  -H "Authorization: Bearer $PWORKER_TOKEN" -H 'Content-Type: application/json' --data-binary "@$ROOT/complete.json")
+[ "$code" = 200 ] || fail "the fake completion answered $code: $(cat "$ROOT/complete.out")"
+code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$URL/v1/worker/runs/$TRACKED_Q/progress" \
+  -H "Authorization: Bearer $PWORKER_TOKEN" -H 'Content-Type: application/json' --data '{"lease":"x"}')
+[ "$code" = 403 ] || [ "$code" = 409 ] || fail "a proposed-pool worker touched an apply-pool run ($code)"
+[ "$(run_field "$PROP_Q" has_changes)" = true ] || fail "has_changes was taken from the worker"
+run_field "$PROP_Q" plan_summary | grep -q "^3 to create" || fail "summary: $(run_field "$PROP_Q" plan_summary)"
+[ "$(run_field "$PROP_Q" pool)" = proposed ] || fail "the proposed run's pool"
+"$DECK" run cancel "$TRACKED_Q" >/dev/null
+pass "proposed pool gets plan-safe secrets only and no apply-pool runs; the plan summary comes from the artifact"
+
+start_worker
+start_pworker
+i=0
+until grep -q polling "$ROOT/worker.log" 2>/dev/null; do i=$((i + 1)); [ "$i" -lt 100 ] || fail "the worker did not start"; sleep 0.1; done
+if [ -d "/proc/$WORKER_PID" ]; then
+  # Linux: the worker is non-dumpable, so a job running as the same user cannot read the
+  # token from its environment.
+  if { tr '\0' '\n' < "/proc/$WORKER_PID/environ"; } 2>/dev/null | grep -q "$WORKER_TOKEN"; then fail "the worker's environment is readable"; fi
+  pass "the worker's environment is not readable by its jobs"
+fi
+
 # --- 1. push webhook -> plan -> unconfirmed -> approve -> apply -> finished ---
 SHA1=$(git -C "$ROOT/demo" rev-parse HEAD)
 cat > "$ROOT/push.json" <<EOF
@@ -234,6 +353,33 @@ grep -q "v1 sm0ke-s3cret-v4lue" "$ROOT/out/hello.txt" || fail "apply did not wri
 [ "$(jget "$("$DECK" stack show demo --json)" last_applied_sha)" = "$SHA1" ] || fail "last applied commit"
 pass "push webhook -> plan -> unconfirmed -> approve -> apply -> finished"
 
+# --- 1b. replayed and repeated pushes ---
+code=$(github_hook push "$ROOT/push.json")
+[ "$code" = 409 ] || fail "a replayed push answered $code"
+python3 - "$ROOT/push.json" "$ROOT/push2.json" <<'PYEOF2'
+import json, sys
+p = json.load(open(sys.argv[1]))
+p["pusher"] = {"name": "replayer"}
+json.dump(p, open(sys.argv[2], "w"))
+PYEOF2
+code=$(github_hook push "$ROOT/push2.json")
+if [ "$code" != 202 ] || ! grep -q "already planned or applied" "$ROOT/hook.out" || grep -q '"run-' "$ROOT/hook.out"; then
+  fail "a new push of the applied commit was not refused: $code $(cat "$ROOT/hook.out")"
+fi
+pass "a replayed push is refused, and a new push of an applied commit plans nothing"
+
+# --- 1c. a commit that is not on the stack's branch (as from a fork network) is refused ---
+git_in "$ROOT/demo" checkout -qb fork-only
+write_demo "from a fork"
+git_in "$ROOT/demo" commit -qam "not on main"
+FORK_SHA=$(git -C "$ROOT/demo" rev-parse HEAD)
+git_in "$ROOT/demo" checkout -q main
+FORK_RUN=$(DECK_TOKEN="$WRITER_TOKEN" "$DECK" run trigger demo --commit "$FORK_SHA")
+wait_state "$FORK_RUN" failed
+run_field "$FORK_RUN" error | grep -q "is not on branch main" || fail "fork commit error: $(run_field "$FORK_RUN" error)"
+grep -q "from a fork" "$ROOT/out/hello.txt" && fail "a fork commit was applied"
+pass "a tracked run pinned to a commit off the stack's branch is refused"
+
 # --- 2. pull request -> proposed run (plan only) ---
 git_in "$ROOT/demo" checkout -qb feature
 write_demo "v2"
@@ -254,6 +400,8 @@ wait_state "$PR_RUN" finished
 [ "$(run_field "$PR_RUN" run_type)" = proposed ] || fail "not a proposed run"
 [ "$(run_field "$PR_RUN" has_changes)" = true ] || fail "the proposed run saw no change"
 [ "$(run_field "$PR_RUN" pr_number)" = 7 ] || fail "pr number"
+[ "$(run_field "$PR_RUN" pool)" = proposed ] || fail "the pull request ran outside the proposed pool"
+run_field "$PR_RUN" worker | grep -q '^smoke-proposed' || fail "the pull request ran on $(run_field "$PR_RUN" worker)"
 grep -q "v1 " "$ROOT/out/hello.txt" || fail "a proposed run applied"
 pass "pull request -> proposed run planned, nothing applied"
 
@@ -265,6 +413,21 @@ run_field "$DENY_RUN" error | grep -q "policy denied" || fail "deny error"
 "$DECK" run logs "$DENY_RUN" | grep -q "no-forbidden-words" || fail "the policy report is not in the log"
 [ ! -e "$ROOT/out/guarded.txt" ] || fail "a denied plan was applied"
 pass "policy deny fails the run before approval"
+
+WEAK_RUN=$("$DECK" run trigger guarded --type proposed --branch weaken)
+wait_state "$WEAK_RUN" failed
+[ "$(run_field "$WEAK_RUN" policy_denies)" = 1 ] || fail "a branch that edits its policy file escaped the policy"
+"$DECK" run logs "$WEAK_RUN" | grep -q "read from the head of main" || fail "the policy source is not logged"
+pass "the policy comes from the head of the tracked branch, not from the run's commit"
+
+# --- 3b. a project: the policy set in deck applies, and its warnings stop autodeploy ---
+PROJ_RUN=$("$DECK" run trigger proj)
+wait_state "$PROJ_RUN" unconfirmed
+[ "$(run_field "$PROJ_RUN" policy_warns)" = 2 ] || fail "project warnings: $(run_field "$PROJ_RUN" policy_warns)"
+run_field "$PROJ_RUN" plan_summary | grep -q "^2 to create" || fail "project summary: $(run_field "$PROJ_RUN" plan_summary)"
+"$DECK" run show "$PROJ_RUN" | grep -q "proj-a: f" || fail "the project's planned actions are not shown"
+"$DECK" run discard "$PROJ_RUN" >/dev/null
+pass "a project's policy warnings are counted and hold an autodeploy run"
 
 # --- 4. drift detection ---
 echo "changed by hand" > "$ROOT/out/hello.txt"
@@ -278,6 +441,10 @@ pass "drift run detects a manual change and marks the stack drifted"
 # --- 5. rejected run (it plans the drift repair) ---
 REJ_RUN=$(DECK_TOKEN="$WRITER_TOKEN" "$DECK" run trigger demo --message "to reject")
 wait_state "$REJ_RUN" unconfirmed
+if DECK_TOKEN="$WRITER_TOKEN" "$DECK" run approve "$REJ_RUN" > "$ROOT/self.out" 2>&1; then fail "the author approved their own run"; fi
+grep -q "self-approval" "$ROOT/self.out" || fail "self-approval error: $(cat "$ROOT/self.out")"
+[ "$(run_field "$REJ_RUN" state)" = unconfirmed ] || fail "a self-approval changed the run"
+pass "a run's author cannot approve it"
 DECK_TOKEN="$WRITER_TOKEN" "$DECK" run reject "$REJ_RUN" --note "no thanks" >/dev/null
 wait_state "$REJ_RUN" discarded
 pass "rejected run is discarded"
@@ -285,7 +452,8 @@ pass "rejected run is discarded"
 # --- 6. cancel during apply kills the job's processes ---
 CANCEL_RUN=$("$DECK" run trigger slow)
 wait_state "$CANCEL_RUN" unconfirmed
-"$DECK" run approve "$CANCEL_RUN" >/dev/null
+"$DECK" run approve "$CANCEL_RUN" >/dev/null 2>&1 && fail "the admin approved their own run"
+DECK_TOKEN="$WRITER_TOKEN" "$DECK" run approve "$CANCEL_RUN" >/dev/null
 wait_file "$ROOT/out/nap.pid" 30
 NAP=$(cat "$ROOT/out/nap.pid")
 kill -0 "$NAP" 2>/dev/null || fail "the slow step is not running"
@@ -300,7 +468,7 @@ pass "cancel during apply kills the job's process tree"
 write_slow nap2
 TO_RUN=$("$DECK" run trigger slow)
 wait_state "$TO_RUN" unconfirmed
-"$DECK" run approve "$TO_RUN" >/dev/null
+DECK_TOKEN="$WRITER_TOKEN" "$DECK" run approve "$TO_RUN" >/dev/null
 wait_file "$ROOT/out/nap.pid" 30
 NAP=$(cat "$ROOT/out/nap.pid")
 wait_state "$TO_RUN" failed 30
@@ -314,7 +482,7 @@ pass "a job over its timeout is killed and failed"
 write_slow nap3
 CRASH_RUN=$("$DECK" run trigger slow)
 wait_state "$CRASH_RUN" unconfirmed
-"$DECK" run approve "$CRASH_RUN" >/dev/null
+DECK_TOKEN="$WRITER_TOKEN" "$DECK" run approve "$CRASH_RUN" >/dev/null
 wait_file "$ROOT/out/nap.pid" 30
 kill -KILL "$WORKER_PID"
 wait "$WORKER_PID" 2>/dev/null || true
@@ -332,18 +500,25 @@ write_demo "v3"
 git_in "$ROOT/demo" commit -qam "demo v3"
 printf '{"type":"tracked","message":"generic"}' > "$ROOT/generic.json"
 TS=$(date +%s)
-printf '%s.' "$TS" > "$ROOT/generic.signed"
+# The signed text is "<timestamp>.<stack>.<body>".
+printf '%s.demo.' "$TS" > "$ROOT/generic.signed"
 cat "$ROOT/generic.json" >> "$ROOT/generic.signed"
 GSIG=$(hmac_hex "$HOOK_SECRET" "$ROOT/generic.signed")
-code=$(curl -sS -o "$ROOT/hook.out" -w '%{http_code}' -X POST "$URL/v1/webhooks/generic/demo" \
-  -H "X-Deck-Timestamp: $TS" -H "X-Deck-Signature: sha256=$GSIG" --data-binary "@$ROOT/generic.json")
+generic_hook() { # generic_hook STACK SIGNATURE
+  curl -sS -o "$ROOT/hook.out" -w '%{http_code}' -X POST "$URL/v1/webhooks/generic/$1" \
+    -H "X-Deck-Timestamp: $TS" -H "X-Deck-Signature: sha256=$2" --data-binary "@$ROOT/generic.json"
+}
+code=$(generic_hook demo "$GSIG")
 [ "$code" = 202 ] || fail "generic webhook answered $code: $(cat "$ROOT/hook.out")"
-code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$URL/v1/webhooks/generic/demo" \
-  -H "X-Deck-Timestamp: $TS" -H "X-Deck-Signature: sha256=$GSIG" --data-binary "@$ROOT/generic.json")
-[ "$code" = 409 ] || fail "a replayed generic webhook answered $code"
 GEN_RUN=$(jget "$(cat "$ROOT/hook.out")" runs.0)
+code=$(generic_hook demo "$GSIG")
+[ "$code" = 409 ] || fail "a replayed generic webhook answered $code"
+code=$(generic_hook slow "$GSIG")
+[ "$code" = 401 ] || fail "a generic delivery replayed to another stack answered $code"
+code=$(generic_hook demo "$(printf '%s' "$GSIG" | tr 'a-f' 'A-F')")
+[ "$code" = 409 ] || fail "a generic replay with the hex case changed answered $code"
 wait_state "$GEN_RUN" unconfirmed
-pass "generic webhook queues a run; a replay is refused"
+pass "generic webhook queues a run; replays (as sent, to another stack, hex case changed) are refused"
 
 # --- 10. web UI: login, CSRF, approve ---
 JAR="$ROOT/cookies"
@@ -369,18 +544,40 @@ git_in "$ROOT/demo" commit -qam "demo v4"
 STALE_RUN=$("$DECK" run trigger demo)
 wait_state "$STALE_RUN" unconfirmed
 echo "changed after the plan" > "$ROOT/out/hello.txt"
-"$DECK" run approve "$STALE_RUN" >/dev/null
+DECK_TOKEN="$WRITER_TOKEN" "$DECK" run approve "$STALE_RUN" >/dev/null
 wait_state "$STALE_RUN" failed
 "$DECK" run logs "$STALE_RUN" | grep -qi "no longer matches\|stale" || fail "dam did not refuse the stale plan"
 grep -q "changed after the plan" "$ROOT/out/hello.txt" || fail "a stale plan was applied"
 pass "a stale plan is refused at apply"
 
+# --- 10c. older commits need an admin's rollback run ---
+OLD_RUN=$(DECK_TOKEN="$WRITER_TOKEN" "$DECK" run trigger demo --commit "$SHA1")
+wait_state "$OLD_RUN" failed
+run_field "$OLD_RUN" error | grep -q "does not descend from the last applied commit" || fail "old commit error: $(run_field "$OLD_RUN" error)"
+DECK_TOKEN="$WRITER_TOKEN" "$DECK" run trigger demo --commit "$SHA1" --rollback >/dev/null 2>&1 && fail "a writer started a rollback"
+RB_RUN=$("$DECK" run trigger demo --commit "$SHA1" --rollback --message "go back")
+wait_state "$RB_RUN" unconfirmed
+[ "$(run_field "$RB_RUN" rollback)" = true ] || fail "rollback flag"
+"$DECK" audit --json | grep -q run_rollback || fail "the rollback is not audited"
+"$DECK" run discard "$RB_RUN" >/dev/null
+pass "a tracked run of an older commit is refused unless an admin asks for a rollback (audited)"
+
 # --- 11. audit chain ---
 "$DECK" audit --verify >/dev/null || fail "audit chain (API)"
 "$DECK" audit --json | grep -q run_approve || fail "approvals are not audited"
 kill -TERM "$WORKER_PID"; wait "$WORKER_PID" 2>/dev/null || true; WORKER_PID=""
+kill -TERM "$PWORKER_PID"; wait "$PWORKER_PID" 2>/dev/null || true; PWORKER_PID=""
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null || true; SERVER_PID=""
-"$DECK" audit --verify --data-dir "$ROOT/data" >/dev/null || fail "audit chain (offline)"
-pass "audit chain verifies (API and offline)"
+[ -s "$ROOT/audit.anchor" ] || fail "no audit anchor was written"
+"$DECK" audit --verify --data-dir "$ROOT/data" --anchor "$ROOT/audit.anchor" >/dev/null || fail "audit chain (offline, with the anchor)"
+cp "$ROOT/audit.anchor" "$ROOT/anchor.saved"
+python3 - "$ROOT/data/deck.db" <<'PYEOF2'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("DELETE FROM audit_log WHERE id = (SELECT MAX(id) FROM audit_log)")
+db.commit()
+PYEOF2
+"$DECK" audit --verify --data-dir "$ROOT/data" --anchor "$ROOT/anchor.saved" >/dev/null 2>&1 && fail "a dropped audit row was not detected"
+pass "audit chain verifies (API, offline and against the anchor); a dropped row is detected"
 
 echo "smoke: all checks passed"

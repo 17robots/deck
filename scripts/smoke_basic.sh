@@ -55,7 +55,9 @@ READER=$(jget "$("$DECK" token create --subject reader1 --role reader --json)" t
 "$DECK" stack create app --repo https://git.example.invalid/app.git --secret DB_PASSWORD=hunter2-hunter2 >/dev/null
 DECK_TOKEN="$READER" "$DECK" stack create other --repo https://git.example.invalid/o.git >/dev/null 2>&1 && fail "a reader created a stack"
 "$DECK" stack show app --json | grep -q hunter2 && fail "a secret value left the server"
-pass "roles enforced; secret values never returned"
+"$DECK" token create --subject w --role writer >/dev/null 2>&1 && fail "a writer token without --stacks was created"
+"$DECK" stack create creds --repo https://u:hunter3@git.example.invalid/c.git >/dev/null 2>&1 && fail "a repo URL with credentials was accepted"
+pass "roles enforced; secret values never returned; writer tokens name their stacks; no credentials in repo URLs"
 
 RUN=$("$DECK" run trigger app)
 [ "$(jget "$("$DECK" run show "$RUN" --json)" run.state)" = queued ] || fail "the run is not queued"
