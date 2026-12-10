@@ -54,6 +54,11 @@ deck stack create network --repo https://github.com/acme/infra.git --path networ
 deck token create --subject worker-1 --role worker --json                    # prints the token once
 deck token create --subject pr-worker-1 --role worker --pool proposed --json
 
+# People: a writer token each, and who they are in git and on GitHub (approvals need this).
+deck token create --subject alice --role writer --stacks network --json
+deck identity map github:alice-gh alice
+deck identity map email:alice@acme.example alice
+
 # Workers (anywhere that can reach the server; need dam and git). Proposed-pool workers run
 # pull request code: give them their own machine or user (SECURITY.md).
 DECK_WORKER_TOKEN=deck_... deck worker --server http://127.0.0.1:9300 --work-dir /var/lib/deck-worker
@@ -78,7 +83,7 @@ stacks, runs, plans, policy results and logs, and to trigger, approve, reject or
 | GitHub pull request | `pull_request` opened/synchronize/reopened against a stack's branch: a proposed run of the head commit. Pull requests from forks are ignored (their code would run with the stack's secrets). |
 | Generic webhook | `POST /v1/webhooks/generic/<stack>` with `X-Deck-Timestamp` (unix seconds, within 5 minutes) and `X-Deck-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<stack>.<body>">`. Body: `{"type": "tracked"|"proposed"|"drift", "branch", "commit_sha", "message"}`. A delivery is accepted once: replays, also with the hex in another case, are refused, and the stack name in the signed text stops a delivery for one stack being sent to another. |
 | Manual | `deck run trigger`, the UI, or `POST /v1/stacks/<stack>/runs`. |
-| Drift schedule | a stack's `drift_schedule` (5-field cron, UTC) queues drift runs of the last applied commit. A drift run that finds changes marks the stack drifted and, with `drift_remediate`, queues a tracked run. |
+| Drift schedule | a stack's `drift_schedule` (5-field cron, UTC) queues drift runs of the last applied commit. A drift run that finds changes marks the stack drifted and, with `drift_remediate`, queues a tracked run pinned to the branch head the drift run saw. |
 
 GitHub webhooks need `--github-secret-file` (or `DECK_GITHUB_WEBHOOK_SECRET`) and the
 generic one `--webhook-secret-file` (or `DECK_WEBHOOK_SECRET`); each is off without its
@@ -99,9 +104,22 @@ curl -X POST "$DECK_SERVER/v1/webhooks/generic/network" -H "X-Deck-Timestamp: $t
 
 A tracked run stops at `unconfirmed` after planning. It needs `required_approvals` approvals
 from distinct people with the admin role or the writer role for that stack; one rejection
-discards it. The run's author (the token that triggered it, or the GitHub pusher or pull
-request author, matched to a deck subject of the same login) never counts unless the stack
-sets `allow_self_approval`. With `autodeploy` on, a tracked run whose plan passed policy with
+discards it. Nobody approves their own change: approval is refused to the subject that
+triggered the run and, for tracked runs, to anyone mapped to a pusher, author or committer
+of the commits between the last applied commit and the planned one, whatever triggered the
+run (the worker reports them from `git log`; GitHub pushers come from push deliveries).
+People are matched only through an admin-managed identity map:
+
+```sh
+deck identity map github:mallory mallory@corp     # a GitHub login
+deck identity map email:mallory@corp.example mallory@corp   # a commit author or committer
+deck identity list
+deck identity unmap github:mallory
+```
+
+An approval fails closed, naming the identity, while any pusher or author of the range has
+no mapping, unless the stack sets `allow_unmapped_authors`. `allow_self_approval` turns the
+whole check off for a stack. With `autodeploy` on, a tracked run whose plan passed policy with
 no warnings goes straight to `confirmed`. Destroy runs always need approval.
 
 - **Policy**: two sources, used together. `policy` is DCF an admin sets in deck
@@ -143,7 +161,12 @@ environment. Repository URLs with credentials in them are refused. Mark the toke
 `plan_safe` only if proposed runs may read the repository with it.
 
 A cancel, the stack's timeout or SIGTERM kills the job's process tree (dam's process group and
-the groups it starts) and nothing else. A worker that dies stops heartbeating; the server fails
+the groups it starts) and nothing else. On Linux the worker is a child subreaper and kills
+every process a step left running (also ones that escaped with `setsid`) before the next
+step or job; with delegated cgroup v2 each job also gets a cgroup of its own (`--no-cgroup`
+turns that off). The worker prints which containment it uses at start. Stacks sharing a
+pool share a trust boundary: the server warns at start about pools whose stacks span more
+than one repository (SECURITY.md). A worker that dies stops heartbeating; the server fails
 its run when the lease expires (`--lease-secs`, default 60).
 
 Stacks must keep dam state in a backend that outlives the workspace (an absolute
@@ -188,12 +211,15 @@ All API calls take `Authorization: Bearer <token>`.
 | `GET /v1/runs?stack=&state=&limit=`, `GET /v1/runs/:id`, `GET /v1/runs/:id/logs?after=`, `GET /v1/runs/:id/plan` | reader |
 | `POST /v1/runs/:id/approve`, `/reject`, `/cancel`, `/discard` | writer |
 | `GET /v1/tokens`, `POST /v1/tokens`, `POST /v1/tokens/:id/revoke` | admin |
+| `GET /v1/identities` | reader |
+| `POST /v1/identities` (`identity`, `subject`), `POST /v1/identities/delete` (`identity`) | admin |
 | `GET /v1/audit?limit=`, `GET /v1/audit/verify` | admin |
 | `POST /v1/webhooks/github`, `POST /v1/webhooks/generic/:stack` | signature |
 | `POST /v1/worker/poll`, `POST /v1/worker/runs/:id/progress`, `/complete` | worker |
 
 Stack bodies take `repo`, `branch`, `path`, `stack_file` or `project_file`, `policy_file`,
-`policy`, `autodeploy`, `required_approvals`, `allow_self_approval`, `drift_schedule`,
+`policy`, `autodeploy`, `required_approvals`, `allow_self_approval`,
+`allow_unmapped_authors`, `drift_schedule`,
 `drift_remediate`, `worker_pool`, `proposed_pool`, `timeout_secs`, `env {}`, `secrets {}` and
 `unset []`. A secret is a string, or `{"value": "...", "plan_safe": true}` for one proposed
 runs get too. Secret values are sealed with the server's master key (ChaCha20-Poly1305) and

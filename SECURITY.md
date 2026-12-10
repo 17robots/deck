@@ -35,10 +35,25 @@ worker applies is pinned to the reviewed plan by its SHA-256.
 - Roles: admin; writer, limited to the stacks it names (a writer token must be created with
   `--stacks`; `'*'` for every stack is explicit); reader; worker, limited to one pool.
 - An apply needs `required_approvals` approvals from distinct subjects with the right role,
-  or autodeploy with a plan that passed policy without warnings. The run's author (the token
-  subject that triggered it, or the GitHub pusher or pull request author, matched to a deck
-  subject of the same login) never counts unless the stack sets `allow_self_approval`.
-  Destroy always needs approval. A rejection discards the run.
+  or autodeploy with a plan that passed policy without warnings. Destroy always needs
+  approval. A rejection discards the run.
+- Nobody approves their own change (unless the stack sets `allow_self_approval`). For a
+  tracked run, whatever triggered it (a push, a generic webhook, a person, drift
+  remediation), the apply-pool worker reports every commit between the last applied commit
+  and the planned one, with its author and committer email (`git log --no-mailmap`); the
+  server adds the GitHub pushers of those commits, recorded from verified push deliveries as
+  they arrive. Approval is refused when the approver is any of those identities, or the
+  subject that triggered the run. Identities are matched only through an admin-managed map
+  (`deck identity map github:<login> <subject>`, `email:<address>`; audited), never by name:
+  GitHub login `mallory` is not deck subject `mallory@corp` unless an admin says so. If any
+  pusher or author has no mapping, approval fails closed with a message naming it, unless
+  the stack sets `allow_unmapped_authors`. A range over 1000 commits also fails closed.
+  Because the rule follows the commits, not the run, discarding a run and re-triggering it
+  (by hand, by a CI webhook or through drift remediation) does not launder who wrote it.
+  Drift remediation is pinned to the branch head the drift run saw. Git authors can be
+  forged, but a forged author can only block approval, never clear an approver; commits pushed
+  without a webhook delivery have no recorded pusher, so only their authors and committers
+  count.
 - Webhooks: GitHub deliveries must carry a valid `X-Hub-Signature-256` and are accepted once,
   keyed on the SHA-256 of the signed body (not the unsigned `X-GitHub-Delivery` id). A push
   of a commit the stack already applied or planned is not planned again. Generic webhooks
@@ -118,9 +133,26 @@ worker applies is pinned to the reviewed plan by its SHA-256.
   verified to be the same process. On macOS the tree comes from `ps` and processes are
   signalled by pid: a pid that exits and is reused within that window could be signalled.
   Run production workers on Linux.
+- Nothing a job starts outlives it. On Linux the worker is a child subreaper
+  (`PR_SET_CHILD_SUBREAPER`), so a process a step double-forks into a session of its own
+  (`setsid`) is reparented to the worker instead of init; after every step and every job the
+  worker kills all its remaining descendants, before it takes the next job. When cgroup v2
+  is delegated to the worker's user (as in a systemd user scope or a container with its own
+  cgroup namespace), each job also runs in a cgroup of its own (`deck-job-<worker pid>-...`)
+  emptied with `cgroup.kill` and removed afterwards; a worker that starts removes the job
+  cgroups a killed worker left, killing what is in them. `--no-cgroup` turns cgroups off.
+  The limit: a job can still ask a service outside the worker's process tree to run
+  something for it (`systemd-run --user`, `at`, cron, a user's D-Bus services). Run workers
+  as a user with no such services (no lingering systemd user manager, no crontab access).
+  On macOS there is no subreaper: an escaped `setsid` process survives the job.
 - Workspace isolation is a directory, not a sandbox: a stack's code runs as the worker's
-  user. Run workers as a dedicated user, one worker per trust boundary, in pools per
-  environment.
+  user, so it can read whatever that user can, including (while a job runs) other jobs'
+  files on the same worker. Everything that shares a worker pool shares one trust
+  boundary: a stack whose repository can be pushed to by one team can attack jobs of
+  another team's stack in the same pool. Give each set of repositories with different
+  writers its own pool. The server prints a warning at start for each pool whose stacks use
+  more than one repository. Run workers as a dedicated user, one worker per trust
+  boundary, in pools per environment.
 
 ## Audit chain
 
