@@ -1,0 +1,676 @@
+// `deck run`, `deck list` and `deck show` on your own machine: the recipe file in the current
+// directory (or the nearest one above it), run step by step with no server and no network.
+// Output streams live (through a redactor only when the recipe declares secrets), Ctrl-C and
+// SIGTERM reach the running step, a failing step's exit status becomes deck's, and an
+// approve step asks at the terminal (or --yes answers it; without a terminal it fails).
+
+use "core/bytes"
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+use "std/process/signal"
+use "std/terminal"
+use "std/time"
+
+pub struct LocalOptions {
+  /// The recipe file; "" searches the current directory and its parents.
+  file: str,
+  recipe: str,
+  args: []str,
+  overrides: []KV,
+  dry_run: bool,
+  yes: bool,
+  quiet: bool,
+  /// The dam program for dam steps ("" finds dam on PATH, or $DAM).
+  dam: str,
+}
+
+/// The recipe file to use: `explicit`, else deck.dcf in `start` or the nearest parent.
+pub fn find_recipe_path(arena: *mem.Arena, start: str, explicit: str) str {
+  if explicit.len > 0 { return explicit }
+  dir := start
+  for i in 0..64 {
+    p := join_dir(arena, dir, RecipeFileName)
+    if fs.exists(p) { return p }
+    if dir.len <= 1 { break }
+    slash := last_slash(dir)
+    if slash >= dir.len { break }
+    if slash == 0 {
+      dir = "/"
+    } else {
+      dir = dir[..slash]
+    }
+  }
+  return ""
+}
+
+fn last_slash(s: str) usize {
+  i := s.len
+  for i > 0 {
+    i -= 1
+    if s[i] == '/' { return i }
+  }
+  return s.len
+}
+
+fn dir_of(arena: *mem.Arena, path: str, cwd: str) str {
+  abs := path
+  if !bytes.starts_with(abs, "/") { abs = join_dir(arena, cwd, path) }
+  slash := last_slash(abs)
+  if slash >= abs.len { return cwd }
+  if slash == 0 { return "/" }
+  return abs[..slash]
+}
+
+/// Reads and parses the recipe file at `path`.
+pub fn load_recipe_path(arena: *mem.Arena, path: str, cwd: str) RecipeLoad {
+  src := fs.read_all(arena, path, 4 * mem.MiB) catch {
+    return RecipeLoad{ error: strings.format(arena, "cannot read {}", path) }
+  }
+  l := parse_recipe_file(arena, src, dir_of(arena, path, cwd))
+  if !l.ok { l.error = strings.format(arena, "{}: {}", path, l.error) }
+  return l
+}
+
+pub fn working_dir(arena: *mem.Arena) str {
+  d := process.current_directory(arena) catch { return "." }
+  return d
+}
+
+fn open_file(arena: *mem.Arena, opts: *const LocalOptions) RecipeLoad {
+  cwd := working_dir(arena)
+  path := find_recipe_path(arena, cwd, opts.file)
+  if path.len == 0 { return RecipeLoad{ error: strings.format(arena, "no {} here or in any parent directory (deck init writes one)", RecipeFileName) } }
+  return load_recipe_path(arena, path, cwd)
+}
+
+/// `deck list`: the public recipes, grouped, with their arguments and docs.
+pub fn list_recipes(arena: *mem.Arena, opts: *const LocalOptions) i32 {
+  l := open_file(arena, opts)
+  if !l.ok {
+    console.eprintln("deck: {}", l.error)
+    return 2
+  }
+  f := &l.file
+  groups := array.make_borrowing<str>(arena)
+  array.push(&groups, "")
+  for *r in f.recipes {
+    if r.private || r.group.len == 0 { continue }
+    known := false
+    for g in groups.items {
+      if bytes.equal(g, r.group) { known = true }
+    }
+    if !known { array.push(&groups, r.group) }
+  }
+  console.println("Recipes:")
+  for g in groups.items {
+    if g.len > 0 { console.println("  [{}]", g) }
+    for *r in f.recipes {
+      if r.private || !bytes.equal(r.group, g) { continue }
+      head := r.name
+      if r.args.len > 0 { head = strings.format(arena, "{} {}", r.name, usage_of(arena, r)) }
+      if r.aliases.len > 0 { head = strings.format(arena, "{} (alias: {})", head, strings.join(arena, r.aliases, ", ")) }
+      if r.doc.len > 0 {
+        console.println("    {} {}# {}", head, pad_to(arena, head.len, 30), r.doc)
+      } else {
+        console.println("    {}", head)
+      }
+    }
+  }
+  return 0
+}
+
+fn pad_to(arena: *mem.Arena, used: usize, width: usize) str {
+  if used >= width { return " " }
+  b := mem.push_bytes(arena, width - used)
+  for i in 0..b.len { b[i] = ' ' }
+  return b
+}
+
+/// `deck show NAME`: a recipe as written, and the steps a run of it takes.
+pub fn show_recipe(arena: *mem.Arena, opts: *const LocalOptions) i32 {
+  l := open_file(arena, opts)
+  if !l.ok {
+    console.eprintln("deck: {}", l.error)
+    return 2
+  }
+  f := &l.file
+  r := find_recipe(f, opts.recipe)
+  if r == nil {
+    console.eprintln("deck: no recipe '{}' in {}", opts.recipe, RecipeFileName)
+    return 2
+  }
+  console.println("recipe {}", r.name)
+  if r.doc.len > 0 { console.println("  doc: {}", r.doc) }
+  console.println("  args: {}", usage_of(arena, r))
+  if r.deps.len > 0 { console.println("  deps: {}", strings.join(arena, r.deps, ", ")) }
+  if r.aliases.len > 0 { console.println("  aliases: {}", strings.join(arena, r.aliases, ", ")) }
+  if r.dir.len > 0 { console.println("  dir: {}", r.dir) }
+  if r.private { console.println("  private") }
+  secrets := array.make_borrowing<str>(arena)
+  for s in f.secrets { array.push(&secrets, s) }
+  for s in r.secrets { array.push(&secrets, s) }
+  if secrets.items.len > 0 { console.println("  secrets (values never shown): {}", strings.join(arena, secrets.items, ", ")) }
+  for *s in r.steps {
+    console.println("  step {}: {}", s.name, describe_step(arena, s))
+  }
+  return 0
+}
+
+/// One line about a step as written.
+pub fn describe_step(arena: *mem.Arena, s: *const StepDef) str {
+  case s.kind {
+    .Cmd => return strings.format(arena, "cmd {}", strings.join(arena, s.cmd, " "))
+    .Sh => return strings.format(arena, "sh {}", one_line(arena, s.sh))
+    .Dam => {
+      target := s.dam.stack
+      if target.len == 0 { target = strings.format(arena, "project {}", s.dam.project) }
+      return strings.format(arena, "dam {} {}", s.dam.action, target)
+    }
+    .Approve => return strings.format(arena, "approve \"{}\" ({} approval(s) on the server)", s.approve, s.approvals)
+  }
+}
+
+fn one_line(arena: *mem.Arena, s: str) str {
+  out := mem.push_bytes(arena, s.len)
+  for i in 0..s.len {
+    if s[i] == '\n' {
+      out[i] = ';'
+    } else {
+      out[i] = s[i]
+    }
+  }
+  return clip(out, 120)
+}
+
+// --- Running ---
+
+struct LocalRun {
+  arena: *mem.Arena,
+  opts: *const LocalOptions,
+  ctx: *RecipeCtx,
+  /// The environment every step starts from (this process's, plus the dotenv file).
+  base_env: []KV,
+  patterns: []str,
+  signals: *signal.Watch,
+  interrupted: bool,
+  dam: str,
+  /// Plans saved by dam plan steps of this invocation: target -> (path, changed).
+  plans: array.Array<LocalPlan>,
+}
+
+struct LocalPlan {
+  target: str,
+  path: str,
+  changed: bool,
+}
+
+fn shell_runner(arena: *mem.Arena, user: rawptr, argv: []const str, dir: str) ShellOut {
+  lr := #cast(*LocalRun, user)
+  env := env_entries(arena, lr.base_env, empty_kvs())
+  path := program_path(arena, argv[0], lr.base_env)
+  copy := array.make_borrowing<[]const u8>(arena)
+  for x in argv { array.push(&copy, x) }
+  got := process.capture(arena, path, copy.items, process.Options{ environment: env, directory: dir }, process.CaptureOptions{ timeout: 600 * time.Second, output_limit: 1024 * 1024 }) catch {
+    return ShellOut{ error: strings.format(arena, "cannot start {}", argv[0]) }
+  }
+  if got.exit.code != 0 || got.exit.signal != 0 {
+    return ShellOut{ error: strings.format(arena, "exit status {}: {}", got.exit.code, clip(trim_ascii(got.errors), 300)) }
+  }
+  return ShellOut{ ok: true, output: got.output }
+}
+
+/// NAME=value entries: `base`, then `extra` (later entries win; each name once).
+fn env_entries(arena: *mem.Arena, base: []const KV, extra: []const KV) [][]const u8 {
+  merged := array.make_borrowing<KV>(arena)
+  for *kv in base { set_kv(&merged, kv.name, kv.value) }
+  for *kv in extra { set_kv(&merged, kv.name, kv.value) }
+  out := array.make_borrowing<[]const u8>(arena)
+  for *kv in merged.items { array.push(&out, strings.format(arena, "{}={}", kv.name, kv.value)) }
+  return out.items
+}
+
+fn set_kv(list: *array.Array<KV>, name: str, value: str) {
+  for *kv in list.items {
+    if bytes.equal(kv.name, name) {
+      kv.value = value
+      return
+    }
+  }
+  array.push(list, KV{ name: name, value: value })
+}
+
+/// A program name resolved against PATH (as given when it holds a '/').
+fn program_path(arena: *mem.Arena, name: str, env: []const KV) str {
+  if find_byte(name, '/') < name.len { return name }
+  p := env_lookup(env, "PATH")
+  search := "/usr/local/bin:/usr/bin:/bin"
+  if p.ok { search = p.value }
+  found := process.find_executable_in(arena, name, search) catch { return name }
+  return found
+}
+
+/// KEY=value lines of a dotenv file ('#' comments, optional quotes, optional `export `).
+pub fn parse_dotenv(arena: *mem.Arena, data: []const u8) []KV {
+  out := array.make_borrowing<KV>(arena)
+  start: usize = 0
+  for i in 0..data.len + 1 {
+    if i < data.len && data[i] != '\n' { continue }
+    line := trim_ascii(data[start..i])
+    start = i + 1
+    if line.len == 0 || line[0] == '#' { continue }
+    if bytes.starts_with(line, "export ") { line = trim_ascii(line[7..]) }
+    eq := find_byte(line, '=')
+    if eq == 0 || eq >= line.len { continue }
+    name := trim_ascii(line[..eq])
+    if !valid_env_name(name) { continue }
+    v := trim_ascii(line[eq + 1..])
+    if v.len >= 2 && ((v[0] == '"' && v[v.len - 1] == '"') || (v[0] == '\'' && v[v.len - 1] == '\'')) { v = v[1..v.len - 1] }
+    array.push(&out, KV{ name: strings.clone(arena, name), value: strings.clone(arena, v) })
+  }
+  return out.items
+}
+
+/// Quotes an argument for display.
+pub fn shell_quote(arena: *mem.Arena, s: str) str {
+  if s.len == 0 { return "''" }
+  plain := true
+  for c in s {
+    if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/' || c == ':' || c == '=' || c == '@' || c == ',' || c == '+') { plain = false }
+  }
+  if plain { return s }
+  out := strings.make_builder(arena, s.len + 8)
+  strings.push(&out, "'")
+  for i in 0..s.len {
+    if s[i] == '\'' {
+      strings.push(&out, "'\\''")
+    } else {
+      strings.push(&out, s[i..i + 1])
+    }
+  }
+  strings.push(&out, "'")
+  return strings.bytes(&out)
+}
+
+fn say(lr: *LocalRun, text: str) {
+  if lr.opts.quiet { return }
+  console.eprintln("{}", redact_all(lr.arena, lr.patterns, text))
+}
+
+/// `deck run`: runs a recipe and its deps. Returns the exit status for deck.
+pub fn run_local(arena: *mem.Arena, opts: *const LocalOptions) i32 {
+  l := open_file(arena, opts)
+  if !l.ok {
+    console.eprintln("deck: {}", l.error)
+    return 2
+  }
+  f := mem.push<RecipeFile>(arena)
+  f.* = l.file
+  name := opts.recipe
+  if name.len == 0 {
+    d := default_recipe(f)
+    if d == nil {
+      console.eprintln("deck: {} has no public recipe to run", RecipeFileName)
+      return 2
+    }
+    name = d.name
+  }
+  base := array.make_borrowing<KV>(arena)
+  for *kv in process_env(arena) { array.push(&base, kv.*) }
+  if f.dotenv.len > 0 {
+    p := join_dir(arena, f.dir, f.dotenv)
+    if fs.exists(p) {
+      data := fs.read_all(arena, p, 1024 * 1024) catch {
+        console.eprintln("deck: cannot read {}", p)
+        return 2
+      }
+      // The environment wins over the dotenv file.
+      for *kv in parse_dotenv(arena, data) {
+        if !env_lookup(base.items, kv.name).ok { array.push(&base, kv.*) }
+      }
+    } else if f.dotenv_required {
+      console.eprintln("deck: the dotenv file {} is missing", p)
+      return 2
+    }
+  }
+  signals := signal.watch(signal.Set{ interrupt: true, terminate: true }) catch {
+    console.eprintln("deck: cannot watch signals")
+    return 1
+  }
+  defer signal.close(&signals)
+  lr := LocalRun{ arena: arena, opts: opts, base_env: base.items, signals: &signals, plans: array.make_borrowing<LocalPlan>(arena) }
+  shell := VarShell{ run: shell_runner, user: #cast(rawptr, &lr) }
+  ctx := make_recipe_ctx(arena, f, base.items, opts.overrides, working_dir(arena), &shell)
+  lr.ctx = &ctx
+  lr.dam = opts.dam
+  if lr.dam.len == 0 {
+    e := env_lookup(base.items, "DAM")
+    lr.dam = "dam"
+    if e.ok && e.value.len > 0 { lr.dam = e.value }
+  }
+  plan := flatten(&ctx, name, opts.args)
+  if !plan.ok {
+    console.eprintln("deck: {}", plan.error)
+    return 2
+  }
+  // Secrets: required, and their values never reach the terminal.
+  values := array.make_borrowing<str>(arena)
+  for s in plan.secrets {
+    v := env_lookup(base.items, s)
+    if !v.ok || v.value.len == 0 {
+      if opts.dry_run { continue }
+      console.eprintln("deck: secret {} is not set: export it, or run under `dial run -- deck run ...`", s)
+      return 2
+    }
+    array.push(&values, v.value)
+  }
+  lr.patterns = redaction_patterns(arena, values.items)
+  for i in 0..plan.steps.len {
+    st := &plan.steps[i]
+    code := run_one(&lr, st)
+    if code != 0 { return code }
+    if lr.interrupted { return 130 }
+  }
+  return 0
+}
+
+fn run_one(lr: *LocalRun, st: *const FlatStep) i32 {
+  a := lr.arena
+  rs := resolve_step(lr.ctx, st)
+  if !rs.ok {
+    console.eprintln("deck: {}: {}", st.key, rs.error)
+    return 2
+  }
+  argv := array.make_borrowing<str>(a)
+  changes_code := rs.changes_exit_code
+  skip_note: str = ""
+  case rs.kind {
+    .Approve => return approve_local(lr, st, &rs)
+    .Cmd => { for x in rs.argv { array.push(&argv, x) } }
+    .Sh => { for x in rs.argv { array.push(&argv, x) } }
+    .Dam => {
+      built := dam_local_argv(lr, &rs)
+      if built.skip.len > 0 { skip_note = built.skip }
+      for x in built.argv { array.push(&argv, x) }
+      if built.changes_code != 0 { changes_code = built.changes_code }
+    }
+  }
+  if skip_note.len > 0 {
+    say(lr, strings.format(a, "deck: {}: {}", st.key, skip_note))
+    return 0
+  }
+  shown := strings.make_builder(a, 128)
+  if rs.kind == .Sh {
+    strings.push(&shown, "$ ")
+    strings.push(&shown, trim_ascii(rs.argv[rs.argv.len - 1 - bound_count(st)]))
+  } else {
+    strings.push(&shown, "$")
+    for x in argv.items {
+      strings.push(&shown, " ")
+      strings.push(&shown, shell_quote(a, x))
+    }
+  }
+  say(lr, strings.format(a, "deck: {}", st.key))
+  say(lr, strings.bytes(&shown))
+  if lr.opts.dry_run { return 0 }
+  if rs.kind == .Dam {
+    fs.make_directory_all(join_dir(a, lr.ctx.file.dir, ".deck/plans")) catch {}
+  }
+  extra := array.make_borrowing<KV>(a)
+  for *kv in rs.env { array.push(&extra, kv.*) }
+  array.push(&extra, KV{ name: "DECK_RECIPE", value: st.recipe.name })
+  array.push(&extra, KV{ name: "DECK_STEP", value: st.step.name })
+  array.push(&extra, KV{ name: "DECK_DIR", value: lr.ctx.file.dir })
+  env_list := array.make_borrowing<KV>(a)
+  for *kv in lr.base_env { array.push(&env_list, kv.*) }
+  for *kv in extra.items { array.push(&env_list, kv.*) }
+  ex := spawn_local(lr, argv.items, rs.dir, env_list.items)
+  if !ex.started {
+    console.eprintln("deck: {}: cannot start {}", st.key, argv.items[0])
+    return 127
+  }
+  if ex.signal != 0 {
+    console.eprintln("deck: {} was killed by signal {}", st.key, ex.signal)
+    return 128 + #cast(i32, ex.signal)
+  }
+  if ex.code == 0 { return 0 }
+  if changes_code != 0 && ex.code == changes_code {
+    say(lr, strings.format(a, "deck: {}: changes found (exit status {})", st.key, ex.code))
+    mark_plan_changed(lr, &rs)
+    return 0
+  }
+  console.eprintln("deck: {} failed (exit status {})", st.key, ex.code)
+  return #cast(i32, ex.code)
+}
+
+fn bound_count(st: *const FlatStep) usize {
+  // sh argv: shell..., script, $0, values...
+  n: usize = 1
+  for *b in st.bound { n += b.values.len }
+  return n
+}
+
+fn approve_local(lr: *LocalRun, st: *const FlatStep, rs: *const ResolvedStep) i32 {
+  a := lr.arena
+  if lr.opts.dry_run {
+    say(lr, strings.format(a, "deck: {}: would ask: {}", st.key, rs.approve))
+    return 0
+  }
+  if lr.opts.yes {
+    say(lr, strings.format(a, "deck: {}: {} yes (--yes)", st.key, rs.approve))
+    return 0
+  }
+  if !terminal.is_attached(0) {
+    console.eprintln("deck: {}: \"{}\" needs an answer: run in a terminal, or pass --yes", st.key, rs.approve)
+    return 1
+  }
+  console.eprint("deck: {} [y/N] ", rs.approve)
+  line := console.read_line(a) catch ""
+  answer := trim_ascii(line)
+  if bytes.equal(answer, "y") || bytes.equal(answer, "Y") || bytes.equal(answer, "yes") || bytes.equal(answer, "YES") { return 0 }
+  console.eprintln("deck: {}: not approved; stopping", st.key)
+  return 1
+}
+
+struct DamArgv {
+  argv: []str,
+  changes_code: i64,
+  skip: str,
+}
+
+fn find_plan(lr: *LocalRun, target: str) *LocalPlan {
+  for *p in lr.plans.items {
+    if bytes.equal(p.target, target) { return p }
+  }
+  return nil
+}
+
+fn mark_plan_changed(lr: *LocalRun, rs: *const ResolvedStep) {
+  if rs.kind != .Dam || !bytes.equal(rs.dam.action, "plan") { return }
+  p := find_plan(lr, dam_target(&rs.dam))
+  if p != nil { p.changed = true }
+}
+
+fn dam_target(d: *const DamDef) str {
+  if d.stack.len > 0 { return d.stack }
+  return d.project
+}
+
+/// The dam command of a dam step run locally.
+fn dam_local_argv(lr: *LocalRun, rs: *const ResolvedStep) DamArgv {
+  a := lr.arena
+  d := &rs.dam
+  rel := dam_plan_path(a, d)
+  abs := join_dir(a, lr.ctx.file.dir, rel)
+  existing := find_plan(lr, dam_target(d))
+  saved: str = ""
+  if existing != nil {
+    if bytes.equal(d.action, "apply") && !existing.changed { return DamArgv{ skip: "the plan found no changes; nothing to apply" } }
+    saved = existing.path
+  }
+  if bytes.equal(d.action, "plan") {
+    if existing == nil {
+      array.push(&lr.plans, LocalPlan{ target: dam_target(d), path: abs })
+    } else {
+      existing.changed = false
+    }
+  }
+  argv := dam_argv(a, lr.dam, d, abs, saved, d.policy)
+  code: i64 = 0
+  if bytes.equal(d.action, "plan") || bytes.equal(d.action, "drift") { code = 2 }
+  return DamArgv{ argv: argv, changes_code: code }
+}
+
+/// The dam command for a dam step: `plan_out` is where plan saves its plan (a file for a
+/// stack, a directory for a project); `saved` is a plan apply applies ("" plans and applies
+/// in one go). Plan and drift run with --detailed-exitcode: exit status 2 means changes.
+pub fn dam_argv(arena: *mem.Arena, dam: str, d: *const DamDef, plan_out: str, saved: str, policies: []const str) []str {
+  argv := array.make_borrowing<str>(arena)
+  array.push(&argv, dam)
+  project := d.project.len > 0
+  if project { array.push(&argv, "project") }
+  if bytes.equal(d.action, "drift") {
+    array.push(&argv, "plan")
+  } else {
+    array.push(&argv, d.action)
+  }
+  if project {
+    array.push(&argv, "--project")
+    array.push(&argv, d.project)
+  } else if !(bytes.equal(d.action, "apply") && saved.len > 0) {
+    array.push(&argv, d.stack)
+  }
+  if bytes.equal(d.action, "plan") {
+    array.push(&argv, "--out")
+    array.push(&argv, plan_out)
+    array.push(&argv, "--detailed-exitcode")
+  } else if bytes.equal(d.action, "drift") {
+    array.push(&argv, "--detailed-exitcode")
+  } else if bytes.equal(d.action, "apply") && saved.len > 0 {
+    if project {
+      array.push(&argv, "--plans")
+    }
+    array.push(&argv, saved)
+  }
+  for p in policies {
+    array.push(&argv, "--policy")
+    array.push(&argv, p)
+  }
+  return argv.items
+}
+
+struct LocalExit {
+  started: bool,
+  code: u32,
+  signal: u32,
+}
+
+/// Runs one step with the terminal: its output straight through (or through the redactor
+/// when there are secrets), signals passed on.
+fn spawn_local(lr: *LocalRun, argv: []const str, dir: str, env: []const KV) LocalExit {
+  a := lr.arena
+  path := program_path(a, argv[0], env)
+  args := array.make_borrowing<[]const u8>(a)
+  for x in argv { array.push(&args, x) }
+  entries := env_entries(a, env, empty_kvs())
+  redacting := lr.patterns.len > 0
+  if !redacting {
+    child := process.spawn(a, path, args.items, process.Options{ environment: entries, directory: dir }) catch { return LocalExit{} }
+    defer process.close(child)
+    for {
+      ex := process.wait(child, true) catch process.Exit{ finished: true, code: 255 }
+      if ex.finished { return LocalExit{ started: true, code: ex.code, signal: ex.signal } }
+      forward_signals(lr, child.handle)
+      time.sleep(10 * time.Millisecond)
+    }
+  }
+  outp := process.open_pipe(process.PipeOptions{ nonblocking_input: true }) catch { return LocalExit{} }
+  defer process.close_pipe(outp.input)
+  errp := process.open_pipe(process.PipeOptions{ nonblocking_input: true }) catch {
+    process.close_pipe(outp.output)
+    return LocalExit{}
+  }
+  defer process.close_pipe(errp.input)
+  child := process.spawn(a, path, args.items, process.Options{ output: process.redirect(outp.output), error: process.redirect(errp.output), environment: entries, directory: dir }) catch {
+    process.close_pipe(outp.output)
+    process.close_pipe(errp.output)
+    return LocalExit{}
+  }
+  process.close_pipe(outp.output)
+  process.close_pipe(errp.output)
+  defer process.close(child)
+  reds: [2]Redactor = [make_redactor(a, lr.patterns), make_redactor(a, lr.patterns)]
+  buf: [16384]u8
+  for {
+    got := false
+    for idx in 0..2 {
+      h := outp.input
+      if idx == 1 { h = errp.input }
+      n := process.read_pipe(h, buf[..]) catch 0
+      if n > 0 {
+        got = true
+        emit(a, &reds[idx], idx, buf[..n], false)
+      }
+    }
+    ex := process.wait(child, true) catch process.Exit{ finished: true, code: 255 }
+    if ex.finished {
+      for idx in 0..2 {
+        h := outp.input
+        if idx == 1 { h = errp.input }
+        for k in 0..64 {
+          n := process.read_pipe(h, buf[..]) catch 0
+          if n == 0 { break }
+          emit(a, &reds[idx], idx, buf[..n], false)
+        }
+        emit(a, &reds[idx], idx, buf[..0], true)
+      }
+      return LocalExit{ started: true, code: ex.code, signal: ex.signal }
+    }
+    forward_signals(lr, child.handle)
+    if !got { time.sleep(10 * time.Millisecond) }
+  }
+}
+
+fn emit(arena: *mem.Arena, r: *Redactor, idx: usize, data: []const u8, flush: bool) {
+  out := strings.make_builder(arena, data.len + 64)
+  if flush {
+    redact_flush(r, &out)
+  } else {
+    redact_feed(r, data, &out)
+  }
+  text := strings.bytes(&out)
+  if text.len == 0 { return }
+  if idx == 0 {
+    io.write(console.stdout(), text) catch {}
+  } else {
+    io.write(console.stderr(), text) catch {}
+  }
+}
+
+/// Passes SIGINT and SIGTERM deck received on to the running step.
+fn forward_signals(lr: *LocalRun, pid: isize) {
+  for {
+    k := signal.poll(lr.signals) catch { return }
+    case k {
+      .Interrupt => {
+        lr.interrupted = true
+        send_signal_to(pid, 2)
+      }
+      .Terminate => {
+        lr.interrupted = true
+        send_signal_to(pid, 15)
+      }
+      .None => { return }
+      _ => {}
+    }
+  }
+}
+
+fn empty_kvs() []KV {
+  empty: []KV
+  return empty
+}

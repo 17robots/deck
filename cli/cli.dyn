@@ -95,6 +95,12 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   cmd := args[1]
   rest := args[2..]
   core.ignore_sigpipe()
+  // The local runner first: a recipe's own arguments may look like deck's flags.
+  if bytes.equal(cmd, "run") { return cmd_run_any(arena, rest) }
+  if bytes.equal(cmd, "list") || bytes.equal(cmd, "--list") || bytes.equal(cmd, "-l") { return cmd_list(arena, rest) }
+  if bytes.equal(cmd, "show") { return cmd_show(arena, rest) }
+  if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
+  if bytes.equal(cmd, "schemas") { return cmd_schemas(arena, rest) }
   if bytes.equal(cmd, "help") || bytes.equal(cmd, "-h") || bytes.equal(cmd, "--help") {
     print_usage()
     return 0
@@ -113,7 +119,8 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "server") { return cmd_server(arena, rest) }
   if bytes.equal(cmd, "worker") { return cmd_worker(arena, rest) }
   if bytes.equal(cmd, "stack") { return cmd_stack(arena, rest) }
-  if bytes.equal(cmd, "run") { return cmd_run(arena, rest) }
+  if bytes.equal(cmd, "runs") { return cmd_run(arena, rest) }
+  if bytes.equal(cmd, "pipeline") { return cmd_stack(arena, rest) }
   if bytes.equal(cmd, "token") { return cmd_token(arena, rest) }
   if bytes.equal(cmd, "identity") { return cmd_identity(arena, rest) }
   if bytes.equal(cmd, "audit") { return cmd_audit(arena, rest) }
@@ -123,26 +130,35 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn print_usage() {
-  console.println("deck {} - runs, gates and approves dam plans and applies for stacks kept in git", core.deck_version())
+  console.println("deck {} - a recipe runner for your machine and a run service that gates and approves them", core.deck_version())
   console.println("")
-  console.println("Usage:")
+  console.println("Recipes (deck.dcf in this directory or a parent; no server needed):")
+  console.println("  deck run [--file F] [--dry-run] [--yes] [--quiet] [--set VAR=VALUE]... [--dam PATH] [RECIPE [ARG...]]")
+  console.println("  deck list | deck --list            the recipes, with their arguments")
+  console.println("  deck show RECIPE                   a recipe's arguments, deps and steps")
+  console.println("  deck init [FILE]                   write a starter deck.dcf")
+  console.println("  deck schemas [DIR]                 install deck.schema.dcf for dcf lsp (prefix $deck)")
+  console.println("")
+  console.println("Server:")
   console.println("  deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--tls-cert C --tls-key K]")
   console.println("              [--github-secret-file F] [--webhook-secret-file F] [--lease-secs 60] [--poll-wait-secs 25]")
   console.println("              [--secure-cookies] [--port-file F] [--audit-anchor F]")
   console.println("  deck worker --server URL [--token-file F] [--name N] [--work-dir DIR] [--dam PATH] [--git PATH]")
   console.println("              [--inherit-env A,B] [--ca FILE] [--once] [--keep-workspaces] [--no-cgroup]")
-  console.println("  deck stack list | show NAME | delete NAME")
-  console.println("  deck stack create|update NAME [--repo URL] [--branch B] [--path P] [--stack-file F | --project-file F]")
+  console.println("  deck stack (or pipeline) list | show NAME | delete NAME")
+  console.println("  deck stack create|update NAME [--repo URL] [--branch B] [--path P] [--stack-file F | --project-file F | --recipe R]")
+  console.println("              [--protect STEP,...] (recipe pipelines: steps that always need approval; '*' for all)")
   console.println("              [--policy-file F] [--autodeploy true|false] [--approvals N] [--drift-schedule CRON]")
   console.println("              [--drift-remediate true|false] [--pool P] [--proposed-pool P] [--timeout SECS]")
   console.println("              [--allow-self-approval true|false] [--allow-unmapped-authors true|false]")
   console.println("              [--policy-local FILE | --clear-policy-local]")
   console.println("              [--env K=V]... [--unset K]... [--secret K=V]... [--secret-file K=PATH]... [--secret-env K=ENVVAR]...")
   console.println("              [--plan-safe-secret K=V]... [--plan-safe-secret-file K=PATH]...")
-  console.println("  deck run list [--stack S] [--state X] [--limit N] | show ID | logs ID [--follow] | plan ID [--out F]")
-  console.println("  deck run trigger STACK [--type tracked|proposed|drift|destroy] [--branch B] [--commit SHA] [--message M]")
-  console.println("              [--rollback]  (admin; tracked run of an older --commit)")
-  console.println("  deck run approve|reject|cancel|discard ID [--note TEXT]")
+  console.println("  deck runs list [--stack S] [--state X] [--limit N] | show ID | logs ID [--follow] | plan ID [--out F]")
+  console.println("  deck runs trigger STACK [--type tracked|proposed|drift|destroy] [--branch B] [--commit SHA] [--message M]")
+  console.println("              [--arg VALUE]... (recipe pipelines) [--rollback]  (admin; tracked run of an older --commit)")
+  console.println("  deck runs approve|reject|cancel|discard ID [--note TEXT]")
+  console.println("  (`deck run list|show|logs|plan|trigger|approve|reject|cancel|discard` still work when no recipe has that name)")
   console.println("  deck token create --subject S --role admin|writer|reader|worker [--stacks GLOBS|'*'] [--pool P] [--ttl SECS]")
   console.println("  deck token list | revoke ID")
   console.println("  deck identity list | map github:LOGIN|email:ADDRESS SUBJECT | unmap IDENTITY")
@@ -405,6 +421,7 @@ fn print_stack(arena: *mem.Arena, s: *const core.StackView) {
   console.println("branch:             {}", s.branch)
   console.println("path:               {}", s.path)
   console.println("target:             {} {}", s.target_kind, s.target)
+  if s.protected_steps.len > 0 { console.println("protected steps:    {}", strings.join(arena, s.protected_steps, ", ")) }
   console.println("policy file:        {} (read from the head of {})", s.policy_file, s.branch)
   pol := "-"
   if s.policy_sha256.len > 0 { pol = strings.format(arena, "set in deck, sha256 {}", s.policy_sha256) }
@@ -446,10 +463,10 @@ fn stack_body(arena: *mem.Arena, args: [][]const u8, name: str, create: bool) st
     strings.push(&b, strings.format(arena, "\"name\":{}", core.json_str(arena, name)))
     first = false
   }
-  str_flags: [9][2]str = [
+  str_flags: [10][2]str = [
     ["--repo", "repo"], ["--branch", "branch"], ["--path", "path"], ["--stack-file", "stack_file"],
     ["--project-file", "project_file"], ["--policy-file", "policy_file"], ["--drift-schedule", "drift_schedule"], ["--pool", "worker_pool"],
-    ["--proposed-pool", "proposed_pool"],
+    ["--proposed-pool", "proposed_pool"], ["--recipe", "recipe"],
   ]
   for f in str_flags {
     if !has_flag(args, f[0]) { continue }
@@ -479,6 +496,17 @@ fn stack_body(arena: *mem.Arena, args: [][]const u8, name: str, create: bool) st
     if !first { strings.push(&b, ",") }
     first = false
     strings.push(&b, strings.format(arena, "\"{}\":{}", f[1], n))
+  }
+  if has_flag(args, "--protect") {
+    names := core.protected_list(arena, find_flag(args, "--protect", ""))
+    if !first { strings.push(&b, ",") }
+    first = false
+    strings.push(&b, "\"protected_steps\":[")
+    for i in 0..names.len {
+      if i > 0 { strings.push(&b, ",") }
+      strings.push(&b, core.json_str(arena, names[i]))
+    }
+    strings.push(&b, "]")
   }
   if has_flag(args, "--policy-local") || has_flag(args, "--clear-policy-local") {
     text: str = ""
@@ -587,9 +615,165 @@ struct LogPage {
 
 const RunBoolFlags: [4]str = ["--json", "--follow", "--help", "--rollback"]
 
+// --- local recipes ---
+
+const RemoteRunSubs: [9]str = ["list", "show", "logs", "plan", "trigger", "approve", "reject", "cancel", "discard"]
+
+/// The flags of `deck run` before the recipe name; the rest are the recipe's arguments.
+struct LocalArgs {
+  /// The index of the recipe name in args.
+  next: usize,
+  /// Stop with this exit status (after --help or a bad option).
+  stop: bool,
+  code: i32,
+}
+
+fn local_options(arena: *mem.Arena, args: [][]const u8, opts: *core.LocalOptions) LocalArgs {
+  sets := array.make_borrowing<core.KV>(arena)
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if bytes.equal(a, "--") {
+      i += 1
+      break
+    }
+    if !bytes.starts_with(a, "-") { break }
+    if bytes.equal(a, "--dry-run") || bytes.equal(a, "-n") {
+      opts.dry_run = true
+    } else if bytes.equal(a, "--yes") || bytes.equal(a, "-y") {
+      opts.yes = true
+    } else if bytes.equal(a, "--quiet") || bytes.equal(a, "-q") {
+      opts.quiet = true
+    } else if (bytes.equal(a, "--file") || bytes.equal(a, "-f")) && i + 1 < args.len {
+      opts.file = args[i + 1]
+      i += 1
+    } else if bytes.equal(a, "--dam") && i + 1 < args.len {
+      opts.dam = args[i + 1]
+      i += 1
+    } else if bytes.equal(a, "--set") && i + 1 < args.len {
+      kv := args[i + 1]
+      eq := core.find_byte(kv, '=')
+      if eq == 0 || eq >= kv.len {
+        console.eprintln("deck: --set takes NAME=VALUE")
+        return LocalArgs{ stop: true, code: 2 }
+      }
+      array.push(&sets, core.KV{ name: kv[..eq], value: kv[eq + 1..] })
+      i += 1
+    } else if bytes.equal(a, "--help") || bytes.equal(a, "-h") {
+      print_usage()
+      return LocalArgs{ stop: true }
+    } else {
+      console.eprintln("deck: unknown option '{}' for deck run (put the recipe's own arguments after its name)", a)
+      return LocalArgs{ stop: true, code: 2 }
+    }
+    i += 1
+  }
+  opts.overrides = sets.items
+  return LocalArgs{ next: i }
+}
+
+/// `deck run`: a local recipe, or (for compatibility) `deck run list|show|...` against the
+/// server when no recipe has that name.
+fn cmd_run_any(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len > 0 {
+    for sub in RemoteRunSubs {
+      if !bytes.equal(args[0], sub) { continue }
+      cwd := core.working_dir(arena)
+      path := core.find_recipe_path(arena, cwd, "")
+      if path.len == 0 { return cmd_run(arena, args) }
+      l := core.load_recipe_path(arena, path, cwd)
+      if !l.ok || core.find_recipe(&l.file, sub) == nil { return cmd_run(arena, args) }
+    }
+  }
+  opts := core.LocalOptions{}
+  la := local_options(arena, args, &opts)
+  if la.stop { return la.code }
+  if la.next < args.len {
+    opts.recipe = args[la.next]
+    opts.args = args[la.next + 1..]
+  }
+  return core.run_local(arena, &opts)
+}
+
+fn cmd_list(arena: *mem.Arena, args: [][]const u8) i32 {
+  opts := core.LocalOptions{}
+  la := local_options(arena, args, &opts)
+  if la.stop { return la.code }
+  return core.list_recipes(arena, &opts)
+}
+
+fn cmd_show(arena: *mem.Arena, args: [][]const u8) i32 {
+  opts := core.LocalOptions{}
+  la := local_options(arena, args, &opts)
+  if la.stop { return la.code }
+  if la.next >= args.len {
+    console.eprintln("usage: deck show RECIPE")
+    return 2
+  }
+  opts.recipe = args[la.next]
+  return core.show_recipe(arena, &opts)
+}
+
+const StarterRecipes: str = "//@schema $deck/deck.schema.dcf\n// Recipes for `deck run` (docs: https://github.com/17robots/deck/blob/main/docs/recipes.md).\nshell = [bash, \"-euo\", pipefail, \"-c\"]\n\nrecipes {\n  build {\n    doc = \"Build the project\"\n    cmd = [echo, \"building...\"]\n  }\n  test {\n    doc = \"Run the tests\"\n    deps = [build]\n    sh = \"\"\"\n      echo \"testing $DECK_RECIPE\"\n      \"\"\"\n  }\n}\n"
+
+fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
+  path := core.RecipeFileName
+  if args.len > 0 { path = args[0] }
+  if fs.exists(path) {
+    console.eprintln("deck: {} already exists", path)
+    return 1
+  }
+  fs.write_all(path, StarterRecipes) catch {
+    console.eprintln("deck: cannot write {}", path)
+    return 1
+  }
+  console.println("wrote {}; `deck schemas` sets up completion in dcf lsp; `deck list` shows the recipes", path)
+  return 0
+}
+
+fn cmd_schemas(arena: *mem.Arena, args: [][]const u8) i32 {
+  dir := ""
+  if args.len > 0 {
+    dir = args[0]
+  } else {
+    home := env_or(arena, "HOME", "")
+    if home.len == 0 {
+      console.eprintln("usage: deck schemas DIR (HOME is not set)")
+      return 2
+    }
+    dir = strings.format(arena, "{}/.deck/schemas", home)
+  }
+  fs.make_directory_all(dir) catch {
+    console.eprintln("deck: cannot create {}", dir)
+    return 1
+  }
+  path := strings.format(arena, "{}/deck.schema.dcf", dir)
+  fs.write_all(path, core.recipe_schema_source()) catch {
+    console.eprintln("deck: cannot write {}", path)
+    return 1
+  }
+  console.println("installed {}", path)
+  dcf := process.find_executable(arena, "dcf") catch {
+    console.println("register it for dcf lsp with: dcf prefixes set deck {}", dir)
+    console.println("then start deck.dcf with: //@schema $deck/deck.schema.dcf")
+    return 0
+  }
+  argv: [5][]const u8 = [dcf, "prefixes", "set", "deck", dir]
+  got := process.capture(arena, dcf, argv[..], process.Options{}, process.CaptureOptions{ timeout: 30 * time.Second }) catch {
+    console.println("register it for dcf lsp with: dcf prefixes set deck {}", dir)
+    return 0
+  }
+  if got.exit.code != 0 {
+    console.println("register it for dcf lsp with: dcf prefixes set deck {}", dir)
+    return 0
+  }
+  console.println("registered the $deck schema prefix with dcf; start deck.dcf with: //@schema $deck/deck.schema.dcf")
+  return 0
+}
+
 fn cmd_run(arena: *mem.Arena, args: [][]const u8) i32 {
   if args.len == 0 {
-    console.eprintln("usage: deck run list|show|logs|plan|trigger|approve|reject|cancel|discard")
+    console.eprintln("usage: deck runs list|show|logs|plan|trigger|approve|reject|cancel|discard")
     return 2
   }
   sub := args[0]
@@ -619,12 +803,15 @@ fn cmd_run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(sub, "trigger") {
     stack := positional(rest, RunBoolFlags[..])
     if stack.len == 0 {
-      console.eprintln("usage: deck run trigger STACK [--type T] [--branch B] [--commit SHA] [--message M]")
+      console.eprintln("usage: deck runs trigger STACK [--type T] [--branch B] [--commit SHA] [--message M] [--arg VALUE]...")
       return 2
     }
-    body := strings.format(arena, "{{\"rollback\":{},\"type\":{},\"branch\":{},\"commit_sha\":{},\"message\":{}}}", core.bool_text(has_flag(rest, "--rollback")),
+    run_args := all_flags(arena, rest, "--arg")
+    args_json := "[]"
+    if run_args.len > 0 { args_json = json.marshal<[][]const u8>(arena, run_args) catch "[]" }
+    body := strings.format(arena, "{{\"rollback\":{},\"type\":{},\"branch\":{},\"commit_sha\":{},\"message\":{},\"args\":{}}}", core.bool_text(has_flag(rest, "--rollback")),
       core.json_str(arena, find_flag(rest, "--type", "tracked")), core.json_str(arena, find_flag(rest, "--branch", "")),
-      core.json_str(arena, find_flag(rest, "--commit", "")), core.json_str(arena, find_flag(rest, "--message", "")))
+      core.json_str(arena, find_flag(rest, "--commit", "")), core.json_str(arena, find_flag(rest, "--message", "")), args_json)
     r := request(arena, c, "POST", strings.format(arena, "/v1/stacks/{}/runs", url_part(arena, stack)), body)
     if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
     id := json_field(arena, r.body, "id")
@@ -693,6 +880,7 @@ fn print_run(dt: *const core.RunDetail) {
   console.println("commit:       {}", r.commit_sha)
   if r.pr_number > 0 { console.println("pull request: #{}", r.pr_number) }
   if r.message.len > 0 { console.println("message:      {}", r.message) }
+  if r.args.len > 0 { console.println("args:         {}", r.args) }
   console.println("plan:         {}", r.plan_summary)
   if dt.plan_sha256.len > 0 { console.println("plan sha256:  {}", dt.plan_sha256) }
   console.println("changes:      {}", r.has_changes)
