@@ -172,10 +172,54 @@ pub fn valid_repo_url(s: str) bool {
   for c in s {
     if c <= ' ' || c == 127 { return false }
   }
-  if bytes.starts_with(s, "https://") || bytes.starts_with(s, "http://") || bytes.starts_with(s, "ssh://") || bytes.starts_with(s, "file://") { return true }
+  if bytes.starts_with(s, "https://") || bytes.starts_with(s, "http://") {
+    // Credentials never go in the URL (it is shown, logged and audited): use the stack's
+    // git_token secret.
+    return url_userinfo(s).len == 0
+  }
+  if bytes.starts_with(s, "ssh://") {
+    // A user name is fine (ssh://git@host/...), a password is not.
+    return !bytes.contains(url_userinfo(s), ":")
+  }
+  if bytes.starts_with(s, "file://") { return true }
   if s[0] == '/' { return true }
   if bytes.starts_with(s, "git@") && bytes.contains(s, ":") { return true }
   return false
+}
+
+/// The user[:password] part of a scheme://user[:password]@host/... URL, or "".
+pub fn url_userinfo(s: str) str {
+  scheme := bytes.find(s, "://") catch { return "" }
+  rest := s[scheme + 3..]
+  end := rest.len
+  for c, i in rest {
+    if c == '/' || c == '?' || c == '#' {
+      end = i
+      break
+    }
+  }
+  authority := rest[..end]
+  at := authority.len
+  i := authority.len
+  for i > 0 {
+    if authority[i - 1] == '@' {
+      at = i - 1
+      break
+    }
+    i -= 1
+  }
+  if at == authority.len { return "" }
+  return authority[..at]
+}
+
+/// A URL for display: any password in it replaced, and any user name of an http(s) URL too.
+pub fn display_url(arena: *mem.Arena, s: str) str {
+  ui := url_userinfo(s)
+  if ui.len == 0 { return s }
+  scheme := bytes.find(s, "://") catch { return s }
+  keep_user := bytes.starts_with(s, "ssh://") && !bytes.contains(ui, ":")
+  if keep_user { return s }
+  return strings.format(arena, "{}://[redacted]@{}", s[..scheme], s[scheme + 3 + ui.len + 1..])
 }
 
 /// A repository URL reduced to compare the forms GitHub sends (clone_url, ssh_url, html_url)

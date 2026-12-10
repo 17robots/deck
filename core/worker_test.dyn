@@ -1,4 +1,4 @@
-// Worker helpers (log redaction, process listing, plan bundles) and the API's views.
+// Worker helpers (log redaction, plan bundles, project policy reports) and the API's views.
 
 use "core/bytes"
 use base64 "heap/encoding/base64"
@@ -8,38 +8,139 @@ use "heap/strings"
 use "std/fs"
 use "std/testing"
 
+fn redacted(arena: *mem.Arena, secrets: []const str, text: str) str {
+  return redact_all(arena, redaction_patterns(arena, secrets), text)
+}
+
+fn hidden(arena: *mem.Arena, secrets: []const str, text: str, secret_form: str) bool {
+  out := redacted(arena, secrets, text)
+  return !bytes.contains(out, secret_form) && bytes.contains(out, Redacted)
+}
+
 fn test_redact_replaces_every_secret_value() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   secrets: [3]str = ["hunter22", "ab", "tok-123"]
-  out := redact(arena, secrets[..], "user=hunter22 token=tok-123 again hunter22 short=ab\n")
+  out := redacted(arena, secrets[..], "user=hunter22 token=tok-123 again hunter22 short=ab\n")
   testing.expect(bytes.equal(out, "user=[redacted] token=[redacted] again [redacted] short=ab\n"), out)
-  same := redact(arena, secrets[..], "nothing to hide")
+  same := redacted(arena, secrets[..], "nothing to hide")
   testing.expect(bytes.equal(same, "nothing to hide"), same)
 }
 
-fn test_take_log_keeps_partial_lines_back() {
+fn test_redact_encoded_forms() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  secrets: [1]str = ["s3cr3t"]
-  job := Job{ arena: arena, pending: strings.make_builder(arena, 64), secrets: secrets[..] }
-  strings.push(&job.pending, "line one s3cr3t\nhalf a li")
-  first := take_log(&job, false)
-  testing.expect(bytes.equal(first, "line one [redacted]\n"), first)
-  // A secret split across two reads is redacted once its line is complete.
-  strings.push(&job.pending, "ne s3c")
-  testing.expect(take_log(&job, false).len == 0, "a partial line was sent")
-  strings.push(&job.pending, "r3t end")
-  rest := take_log(&job, true)
-  testing.expect(bytes.equal(rest, "half a line [redacted] end"), rest)
+  secret := "p@ss/w\"rd+ x?y"
+  one: [1]str = [secret]
+  s := one[..]
+  // base64, standard and URL alphabets, at every alignment inside a larger encoded text.
+  std := base64.encode(arena, secret)
+  testing.expect(hidden(arena, s, strings.format(arena, "b64={}", std), std[..8]), "standard base64")
+  basic := base64.encode(arena, strings.format(arena, "x-access-token:{}", secret))
+  testing.expect(hidden(arena, s, strings.format(arena, "Authorization: Basic {}", basic), basic[20..28]), "base64 inside a Basic credential")
+  for k in 0..3 {
+    pre := strings.format(arena, "{}{}", "abc"[..k], secret)
+    enc := base64.encode(arena, pre)
+    core := base64_core(arena, secret, k)
+    testing.expect(core.len >= 6 && bytes.contains(enc, core), "the core is in the encoding")
+    testing.expect(!bytes.contains(redacted(arena, s, enc), core), strings.format(arena, "alignment {}", k))
+  }
+  urlsafe := strings.clone(arena, std)
+  for i in 0..urlsafe.len {
+    if urlsafe[i] == '+' { urlsafe[i] = '-' } else if urlsafe[i] == '/' { urlsafe[i] = '_' }
+  }
+  testing.expect(hidden(arena, s, strings.format(arena, "u={}", urlsafe), urlsafe[..8]), "URL-safe base64")
+  // JSON string escaping, with and without an escaped slash.
+  testing.expect(hidden(arena, s, "{\"pw\":\"p@ss/w\\\"rd+ x?y\"}", "w\\\"rd"), "JSON escaped")
+  testing.expect(hidden(arena, s, "{\"pw\":\"p@ss\\/w\\\"rd+ x?y\"}", "w\\\"rd"), "JSON escaped with \\/")
+  // URL encoding, both hex cases, and form encoding.
+  up := url_encoded(arena, secret, true, false)
+  low := url_encoded(arena, secret, false, false)
+  form := url_encoded(arena, secret, true, true)
+  testing.expect(bytes.contains(up, "%40") && bytes.contains(low, "%2f") && bytes.contains(form, "+x"), up)
+  testing.expect(hidden(arena, s, strings.format(arena, "https://h/?t={}&a=1", up), up), "URL encoded")
+  testing.expect(hidden(arena, s, strings.format(arena, "https://h/?t={}&a=1", low), low), "URL encoded, lower case hex")
+  testing.expect(hidden(arena, s, strings.format(arena, "t={}", form), form), "form encoded")
 }
 
-fn test_ps_lines_parse() {
-  a := fields2("  123   45")
-  testing.expect(a.ok && a.a == 123 && a.b == 45, "pid and ppid")
-  testing.expect(!fields2("").ok, "empty line")
-  testing.expect(!fields2("  77").ok, "one field")
-  testing.expect(!fields2("PID PPID").ok, "header")
+fn test_redactor_finds_a_secret_split_across_reads() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  one: [1]str = ["s3cr3t-value"]
+  pats := redaction_patterns(arena, one[..])
+  text := "start s3cr3t-value middle s3cr3t-value end\n"
+  // Every way of cutting the stream in two, and one byte at a time.
+  for cut in 0..text.len + 1 {
+    out := strings.make_builder(arena, 64)
+    r := make_redactor(arena, pats)
+    redact_feed(&r, text[..cut], &out)
+    redact_feed(&r, text[cut..], &out)
+    redact_flush(&r, &out)
+    got := strings.bytes(&out)
+    testing.expect(bytes.equal(got, "start [redacted] middle [redacted] end\n"), got)
+  }
+  out := strings.make_builder(arena, 64)
+  r := make_redactor(arena, pats)
+  for i in 0..text.len { redact_feed(&r, text[i..i + 1], &out) }
+  redact_flush(&r, &out)
+  testing.expect(bytes.equal(strings.bytes(&out), "start [redacted] middle [redacted] end\n"), "byte by byte")
+}
+
+fn test_redactors_are_per_stream() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  one: [1]str = ["topsecret"]
+  pats := redaction_patterns(arena, one[..])
+  // stdout and stderr interleave in the log: each stream's half of a secret must still be
+  // found within that stream, and never mixed with the other's.
+  out := strings.make_builder(arena, 64)
+  so := make_redactor(arena, pats)
+  se := make_redactor(arena, pats)
+  redact_feed(&so, "out: top", &out)
+  redact_feed(&se, "err: line\n", &out)
+  redact_feed(&so, "secret\n", &out)
+  redact_flush(&so, &out)
+  redact_flush(&se, &out)
+  got := strings.bytes(&out)
+  testing.expect(!bytes.contains(got, "topsecret") && !bytes.contains(got, "secret\n"), got)
+  testing.expect(bytes.contains(got, "out: [redacted]\n") && bytes.contains(got, "err: line\n"), got)
+}
+
+fn test_take_log_cuts_at_newlines() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  one: [1]str = ["s3cr3t"]
+  job := Job{ arena: arena, pending: strings.make_builder(arena, 64), patterns: redaction_patterns(arena, one[..]) }
+  log_line(&job, "deck: s3cr3t in a message")
+  strings.push(&job.pending, "half a li")
+  first := take_log(&job, false)
+  testing.expect(bytes.equal(first, "deck: [redacted] in a message\n"), first)
+  testing.expect(take_log(&job, false).len == 0, "a partial line is held back")
+  strings.push(&job.pending, "ne\nmore")
+  testing.expect(bytes.equal(take_log(&job, false), "half a line\n"), "the line once complete")
+  testing.expect(bytes.equal(take_log(&job, true), "more"), "the rest at the end")
+  // A line longer than the hold limit goes out without waiting for its newline.
+  big := strings.make_builder(arena, MaxHeldLog + 10)
+  for i in 0..MaxHeldLog + 10 { strings.push_byte(&big, 'x') }
+  strings.push(&job.pending, strings.bytes(&big))
+  testing.expect(take_log(&job, false).len == MaxHeldLog + 10, "an endless line is not held forever")
+}
+
+fn test_inherit_env_never_passes_worker_secrets() {
+  testing.expect(worker_only_env("DECK_WORKER_TOKEN") && worker_only_env("DECK_TOKEN") && worker_only_env("DECK_GIT_TOKEN"), "worker variables")
+  testing.expect(!worker_only_env("AWS_REGION"), "others pass")
+  testing.expect(bytes.contains(AskpassScript, "$DECK_GIT_TOKEN") && !bytes.contains(AskpassScript, "echo"), "the askpass helper prints from the environment")
+}
+
+fn test_project_policy_reports_merge() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  out := "Plan for net: 1 to create\n{\"ok\":true,\"stack\":\"net\",\"denies\":0,\"warns\":1,\"violations\":[{\"rule\":\"tags\",\"severity\":\"warn\",\"address\":\"vpc\",\"message\":\"no tags\"}]}\nnoise {\"ok\": not a report\n{\"ok\":false,\"stack\":\"app\",\"denies\":1,\"warns\":0,\"violations\":[{\"rule\":\"open\",\"severity\":\"deny\",\"stack\":\"app\",\"address\":\"fw\",\"message\":\"world open\"}]}\n"
+  merged := merge_policy_reports(arena, out)
+  pc := policy_counts(arena, merged)
+  testing.expect(pc.ok && pc.denies == 1 && pc.warns == 1, merged)
+  testing.expect(bytes.contains(merged, "\"ok\":false") && bytes.contains(merged, "\"stack\":\"net\"") && bytes.contains(merged, "world open"), merged)
+  testing.expect(merge_policy_reports(arena, "no reports here\n").len == 0, "no report")
 }
 
 fn test_plan_bundles_round_trip() {
@@ -53,8 +154,9 @@ fn test_plan_bundles_round_trip() {
   dir := tmp.path
   src := strings.format(arena, "{}/src", dir)
   fs.make_directory(src) catch { testing.expect(false, "mkdir") }
-  fs.write_all(strings.format(arena, "{}/net.plan.json", src), "{\"summary\":{\"creates\":2}}") catch {}
-  fs.write_all(strings.format(arena, "{}/app.plan.json", src), "{\"summary\":{\"updates\":1}}") catch {}
+  net_plan := "{\"format\":\"dam-plan/v2\",\"stack_name\":\"net\",\"summary\":{\"creates\":2},\"actions\":[]}"
+  fs.write_all(strings.format(arena, "{}/net.plan.json", src), net_plan) catch {}
+  fs.write_all(strings.format(arena, "{}/app.plan.json", src), "{\"format\":\"dam-plan/v2\",\"stack_name\":\"app\",\"summary\":{\"updates\":1},\"actions\":[{\"action\":\"update\",\"address\":\"x\"}]}") catch {}
   fs.write_all(strings.format(arena, "{}/notes.txt", src), "ignored") catch {}
   bundle := bundle_dir(arena, src) catch {
     testing.expect(false, "bundle")
@@ -64,30 +166,59 @@ fn test_plan_bundles_round_trip() {
   testing.expect(unbundle(arena, bundle, out), "unbundle")
   empty_b: []u8
   got := fs.read_all(arena, strings.format(arena, "{}/net.plan.json", out), 1024) catch empty_b
-  testing.expect(bytes.equal(got, "{\"summary\":{\"creates\":2}}"), got)
+  testing.expect(bytes.equal(got, net_plan), got)
   testing.expect(!fs.exists(strings.format(arena, "{}/notes.txt", out)), "a non-plan file was bundled")
+  facts := plan_facts(arena, bundle)
+  testing.expect(facts.ok && facts.has_changes && facts.counts.creates == 2 && facts.counts.updates == 1 && facts.actions.len == 1, facts.error)
+  testing.expect(bytes.equal(facts.actions[0].stack, "app"), "actions keep their stack")
+  // dam saved no plan (a policy deny): an empty bundle, which changes nothing.
+  none := bundle_dir(arena, strings.format(arena, "{}/missing", dir)) catch ""
+  nf := plan_facts(arena, none)
+  testing.expect(nf.ok && !nf.has_changes, "an empty bundle")
   // Names that leave the directory are refused.
   evil := strings.format(arena, "{{\"format\":\"deck-plan-bundle/v1\",\"files\":[{{\"name\":\"../x.plan.json\",\"data_b64\":\"{}\"}}]}}", base64.encode(arena, "x"))
   testing.expect(!unbundle(arena, evil, strings.format(arena, "{}/evil", dir)), "a path escaped the bundle")
   testing.expect(!safe_bundle_name(".hidden") && !safe_bundle_name("a/b") && safe_bundle_name("net.plan.json"), "bundle names")
-  c := PlanCounts{}
-  add_counts(arena, "{\"summary\":{\"creates\":2,\"drifts\":1}}", &c)
-  add_counts(arena, "not json", &c)
-  testing.expect(c.creates == 2 && c.drifts == 1, "plan counts")
+}
+
+fn test_plan_facts_come_from_the_artifact() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  f := plan_facts(arena, "{\"format\":\"dam-plan/v2\",\"summary\":{\"creates\":3,\"destroys\":1},\"actions\":[]}")
+  testing.expect(f.ok && f.has_changes && bytes.equal(f.summary, "3 to create, 0 to update, 0 to move, 0 drifted, 1 to destroy, 0 unchanged"), f.summary)
+  // An action that changes something counts even when the summary says nothing.
+  g := plan_facts(arena, "{\"format\":\"dam-plan/v2\",\"summary\":{},\"actions\":[{\"action\":\"replace\",\"address\":\"a\"}]}")
+  testing.expect(g.ok && g.has_changes, "actions count")
+  n := plan_facts(arena, "{\"format\":\"dam-plan/v2\",\"summary\":{\"unchanged\":4},\"actions\":[{\"action\":\"noop\",\"address\":\"a\"}]}")
+  testing.expect(n.ok && !n.has_changes, "nothing to do")
+  testing.expect(!plan_facts(arena, "{\"format\":\"dam-plan-unrefreshed/v1\",\"summary\":{}}").ok, "other formats are refused")
+  testing.expect(!plan_facts(arena, "{\"format\":\"dam-plan/v2\",\"summary\":{\"creates\":-5}}").ok, "negative counts")
+  testing.expect(!plan_facts(arena, "not json").ok, "not JSON")
+  // Policy counts: never fewer than the violations listed.
+  pc := policy_counts(arena, "{\"ok\":true,\"denies\":0,\"warns\":0,\"violations\":[{\"severity\":\"deny\"},{\"severity\":\"warn\"},{\"severity\":\"warn\"}]}")
+  testing.expect(pc.ok && pc.denies == 1 && pc.warns == 2, "counted from the violations")
+  testing.expect(!policy_counts(arena, "[1]").ok, "not a report")
 }
 
 fn test_stack_view_never_carries_secret_values() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  s := StackRecord{ name: "app", repo_url: "https://example.invalid/app.git" }
-  vars: [2]StackVar = [StackVar{ name: "REGION", value: "eu" }, StackVar{ name: "DB_PASSWORD", value: "v1:sealed:value", secret: true }]
+  s := StackRecord{ name: "app", repo_url: "https://example.invalid/app.git", proposed_pool: "proposed" }
+  vars: [3]StackVar = [
+    StackVar{ name: "REGION", value: "eu" },
+    StackVar{ name: "DB_PASSWORD", value: "v1:sealed:value", secret: true },
+    StackVar{ name: "DAM_SECRET_greeting", value: "v1:sealed:other", secret: true, plan_safe: true },
+  ]
   v := stack_view(arena, &s, vars[..])
   enc := json.marshal<StackView>(arena, v) catch {
     testing.expect(false, "marshal")
     return
   }
-  testing.expect(v.secrets.len == 1 && bytes.equal(v.secrets[0], "DB_PASSWORD"), "secret names are listed")
+  testing.expect(v.secrets.len == 2 && bytes.equal(v.secrets[0], "DB_PASSWORD"), "secret names are listed")
+  testing.expect(v.plan_safe_secrets.len == 1 && bytes.equal(v.plan_safe_secrets[0], "DAM_SECRET_greeting"), "plan-safe names are listed")
   testing.expect(v.env.len == 1 && bytes.equal(v.env[0].value, "eu"), "env values are listed")
-  _ = bytes.find(enc, "sealed") catch { return }
-  testing.expect(false, "a sealed secret value is in the view")
+  testing.expect(!bytes.contains(enc, "sealed"), "a sealed secret value is in the view")
+  ssh := StackRecord{ name: "x", repo_url: "ssh://git@github.com/acme/infra.git" }
+  sv := stack_view(arena, &ssh, [])
+  testing.expect(bytes.equal(sv.repo, "ssh://git@github.com/acme/infra.git"), sv.repo)
 }

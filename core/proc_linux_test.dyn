@@ -1,0 +1,41 @@
+#target(kernel: linux)
+// The /proc reading behind the worker's process-tree kill on Linux.
+
+use "heap/mem"
+use "std/testing"
+
+fn test_proc_stat_parses_odd_command_names() {
+  // The command name may hold spaces and parentheses: fields are counted from its last ')'.
+  line := "4242 (a) b (c d)) S 100 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 987654 1 2 3\n"
+  st := parse_proc_stat(line)
+  testing.expect(st.ok && st.pid == 4242 && st.ppid == 100 && st.pgrp == 4242 && st.start == 987654, "fields")
+  testing.expect(!parse_proc_stat("").ok, "empty")
+  testing.expect(!parse_proc_stat("12 (x) S 1 2").ok, "too short")
+  testing.expect(!parse_proc_stat("12 no-parens S 1 2 3").ok, "no command name")
+}
+
+fn test_descendants_walks_the_tree_only() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  procs: [6]ProcStat = [
+    ProcStat{ ok: true, pid: 10, ppid: 1, pgrp: 10, start: 1 },
+    ProcStat{ ok: true, pid: 11, ppid: 10, pgrp: 10, start: 2 },
+    ProcStat{ ok: true, pid: 12, ppid: 11, pgrp: 12, start: 3 },
+    ProcStat{ ok: true, pid: 13, ppid: 12, pgrp: 12, start: 4 },
+    ProcStat{ ok: true, pid: 20, ppid: 1, pgrp: 20, start: 5 },
+    ProcStat{ ok: true, pid: 21, ppid: 20, pgrp: 20, start: 6 },
+  ]
+  tree := descendants(arena, procs[..], 10)
+  testing.expect(tree.len == 3 && tree[0].pid == 11 && tree[1].pid == 12 && tree[2].pid == 13, "children and grandchildren, not the root or strangers")
+  testing.expect(descendants(arena, procs[..], 13).len == 0, "a leaf")
+}
+
+fn test_this_process_reads_its_own_stat() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  procs := snapshot(arena)
+  testing.expect(procs.len > 1, "/proc lists processes")
+  for *p in procs {
+    testing.expect(p.ok && p.pid > 0 && p.start > 0 || p.pid == 1, "parsed")
+  }
+}

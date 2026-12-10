@@ -168,17 +168,24 @@ pub struct VarView {
 
 pub struct StackView {
   name: str,
+  /// The repository URL with any credentials in it replaced (deck refuses URLs with
+  /// credentials; a git_token secret carries them instead).
   repo: str,
   branch: str,
   path: str,
   target_kind: str,
   target: str,
   policy_file: str,
+  /// SHA-256 of the policy an admin set in deck ("" when none); the text itself is shown by
+  /// `deck stack show --policy`.
+  policy_sha256: str,
   autodeploy: bool,
   required_approvals: i64,
+  allow_self_approval: bool,
   drift_schedule: str,
   drift_remediate: bool,
   worker_pool: str,
+  proposed_pool: str,
   timeout_secs: i64,
   drifted: bool,
   last_applied_sha: str,
@@ -188,21 +195,32 @@ pub struct StackView {
   env: []VarView,
   /// Secret names only: values never leave the server except to a worker running a job.
   secrets: []str,
+  /// The secrets proposed runs get too.
+  plan_safe_secrets: []str,
 }
 
 pub fn stack_view(arena: *mem.Arena, s: *const StackRecord, vars: []const StackVar) StackView {
   env := array.make_borrowing<VarView>(arena)
   secrets := array.make_borrowing<str>(arena)
+  safe := array.make_borrowing<str>(arena)
   for *v in vars {
-    if v.secret { array.push(&secrets, v.name) } else { array.push(&env, VarView{ name: v.name, value: v.value }) }
+    if v.secret {
+      array.push(&secrets, v.name)
+      if v.plan_safe { array.push(&safe, v.name) }
+    } else {
+      array.push(&env, VarView{ name: v.name, value: v.value })
+    }
   }
+  policy_sha := ""
+  if s.policy.len > 0 { policy_sha = sha256_hex(arena, s.policy) }
   return StackView{
-    name: s.name, repo: s.repo_url, branch: s.branch, path: s.path, target_kind: s.target_kind, target: s.target,
-    policy_file: s.policy_file, autodeploy: s.autodeploy, required_approvals: s.required_approvals,
-    drift_schedule: s.drift_schedule, drift_remediate: s.drift_remediate, worker_pool: s.worker_pool,
+    name: s.name, repo: display_url(arena, s.repo_url), branch: s.branch, path: s.path, target_kind: s.target_kind, target: s.target,
+    policy_file: s.policy_file, policy_sha256: policy_sha, autodeploy: s.autodeploy, required_approvals: s.required_approvals,
+    allow_self_approval: s.allow_self_approval,
+    drift_schedule: s.drift_schedule, drift_remediate: s.drift_remediate, worker_pool: s.worker_pool, proposed_pool: s.proposed_pool,
     timeout_secs: s.timeout_secs, drifted: s.drifted, last_applied_sha: s.last_applied_sha,
     config_version: s.config_version, created_at: s.created_at, updated_at: s.updated_at,
-    env: env.items, secrets: secrets.items,
+    env: env.items, secrets: secrets.items, plan_safe_secrets: safe.items,
   }
 }
 
@@ -213,6 +231,13 @@ pub struct RunView {
   state: str,
   trigger: str,
   triggered_by: str,
+  /// Who the run's change is from (a pusher, a pull request's author, a token's subject):
+  /// they cannot approve it unless the stack allows self-approval.
+  author: str,
+  /// An admin's rollback run: its commit need not descend from the last applied one.
+  rollback: bool,
+  /// The worker pool that runs it.
+  pool: str,
   branch: str,
   commit_sha: str,
   pr_number: i64,
@@ -233,7 +258,7 @@ pub struct RunView {
 pub fn run_view(r: *const RunRecord) RunView {
   return RunView{
     id: r.id, stack: r.stack, run_type: r.run_type, state: r.state, trigger: r.trigger, triggered_by: r.triggered_by,
-    branch: r.branch, commit_sha: r.commit_sha, pr_number: r.pr_number, message: r.message, has_changes: r.has_changes,
+    author: r.author, rollback: r.rollback, pool: r.pool, branch: r.branch, commit_sha: r.commit_sha, pr_number: r.pr_number, message: r.message, has_changes: r.has_changes,
     plan_summary: r.plan_summary, policy_denies: r.policy_denies, policy_warns: r.policy_warns, error: r.error,
     worker: r.worker, cancel_requested: r.cancel_requested, created_at: r.created_at, updated_at: r.updated_at,
     started_at: r.started_at, finished_at: r.finished_at,
@@ -246,6 +271,8 @@ pub struct RunDetail {
   required_approvals: i64,
   plan_sha256: str,
   policy: str,
+  /// What the stored plan would do, read from the artifact itself.
+  actions: []PlanAction,
 }
 
 fn marshal_or<T>(arena: *mem.Arena, value: T) str {
@@ -414,7 +441,12 @@ pub fn run_detail(arena: *mem.Arena, d: *Deck, id: str) RunDetail {
   empty_a := ArtifactRecord{}
   art := get_artifact(arena, d.store, r.id) catch empty_a
   apps := list_approvals(arena, d.store, r.id) catch []
-  return RunDetail{ run: run_view(&r), approvals: apps, required_approvals: required, plan_sha256: art.sha256, policy: r.policy_json }
+  actions: []PlanAction
+  if art.data.len > 0 {
+    facts := plan_facts(arena, art.data)
+    if facts.ok { actions = facts.actions }
+  }
+  return RunDetail{ run: run_view(&r), approvals: apps, required_approvals: required, plan_sha256: art.sha256, policy: r.policy_json, actions: actions }
 }
 
 fn h_run_logs(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -757,7 +789,7 @@ fn h_worker_progress(res: *http.Response, req: *const http.Request, st: *ServerS
   }
   id := http.param(req, "id") catch ""
   sync.lock(&st.deck.lock)
-  out := worker_progress(arena, st.deck, id, &inp, now_unix_secs())
+  out := worker_progress(arena, st.deck, id, p.pool, &inp, now_unix_secs())
   sync.unlock(&st.deck.lock)
   if !out.ok {
     try send_err(arena, res, out.status, out.error)
@@ -777,7 +809,7 @@ fn h_worker_complete(res: *http.Response, req: *const http.Request, st: *ServerS
   }
   id := http.param(req, "id") catch ""
   sync.lock(&st.deck.lock)
-  o := worker_complete(arena, st.deck, id, &inp)
+  o := worker_complete(arena, st.deck, id, p.pool, &inp)
   sync.unlock(&st.deck.lock)
   try send_outcome(arena, res, &o, "id")
 }

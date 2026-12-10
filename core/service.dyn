@@ -41,6 +41,11 @@ pub const TargetProject: str = "project"
 
 pub const MaxVarValueBytes: usize = 32 * 1024
 pub const MaxVarsPerStack: usize = 200
+pub const MaxPolicyBytes: usize = 64 * 1024
+/// The secret that holds a git credential: given to git through GIT_ASKPASS only, never to dam.
+pub const GitTokenVar: str = "git_token"
+/// The user name git sends with git_token (an env variable; default x-access-token).
+pub const GitUserVar: str = "git_username"
 
 /// A new stack's settings before the JSON body is applied.
 pub fn default_stack(name: str) StackRecord {
@@ -51,6 +56,7 @@ pub fn default_stack(name: str) StackRecord {
     target: "stack.dcf",
     required_approvals: 1,
     worker_pool: "default",
+    proposed_pool: "proposed",
     timeout_secs: 3600,
   }
 }
@@ -63,11 +69,17 @@ pub fn validate_stack(arena: *mem.Arena, s: *const StackRecord) str {
   if !valid_rel_path(s.path) { return "path must be relative to the repository root, without '..'" }
   if !bytes.equal(s.target_kind, TargetStack) && !bytes.equal(s.target_kind, TargetProject) { return "target kind must be stack or project" }
   if s.target.len == 0 || !valid_rel_path(s.target) { return "stack_file / project_file must be a path relative to the stack path, without '..'" }
-  if !valid_rel_path(s.policy_file) { return "policy_file must be a path relative to the stack path, without '..'" }
+  if !valid_rel_path(s.policy_file) { return "policy_file must be a path relative to the repository root, without '..'" }
+  if s.policy.len > MaxPolicyBytes { return strings.format(arena, "policy is longer than {} bytes", MaxPolicyBytes) }
+  for b in s.policy {
+    if b == 0 { return "policy holds a NUL byte" }
+  }
   if s.required_approvals < 1 || s.required_approvals > 10 { return "required_approvals must be between 1 and 10" }
   if s.drift_schedule.len > 0 && !cron_valid(s.drift_schedule) { return strings.format(arena, "drift_schedule '{}' is not a 5-field cron expression (UTC)", clip(s.drift_schedule, 80)) }
   if s.drift_remediate && s.drift_schedule.len == 0 { return "drift_remediate needs a drift_schedule" }
   if !valid_name(s.worker_pool) { return "worker_pool must be a valid name" }
+  if !valid_name(s.proposed_pool) { return "proposed_pool must be a valid name" }
+  if bytes.equal(s.proposed_pool, s.worker_pool) { return "proposed_pool must differ from worker_pool: pull request code must not run on the workers that apply" }
   if s.timeout_secs < 1 || s.timeout_secs > 86400 { return "timeout_secs must be between 1 and 86400" }
   return ""
 }
@@ -152,6 +164,9 @@ pub fn apply_stack_json(c: *BodyCheck, s: *StackRecord, obj: *const json.Value) 
   s.drift_schedule = trim_ascii(bc_str(c, obj, "drift_schedule", s.drift_schedule))
   s.drift_remediate = bc_bool(c, obj, "drift_remediate", s.drift_remediate)
   s.worker_pool = bc_str(c, obj, "worker_pool", s.worker_pool)
+  s.proposed_pool = bc_str(c, obj, "proposed_pool", s.proposed_pool)
+  s.allow_self_approval = bc_bool(c, obj, "allow_self_approval", s.allow_self_approval)
+  s.policy = bc_str(c, obj, "policy", s.policy)
   s.timeout_secs = bc_i64(c, obj, "timeout_secs", s.timeout_secs)
   vars := array.make_borrowing<StackVar>(c.arena)
   read_var_map(c, obj, "env", false, &vars)
@@ -184,11 +199,21 @@ fn read_var_map(c: *BodyCheck, obj: *const json.Value, key: str, secret: bool, o
   }
   e := m.first
   for e != nil {
-    if json.kind(e) != .String {
+    if json.kind(e) == .String {
+      array.push(out, StackVar{ name: e.key, value: e.text, secret: secret })
+    } else if secret && json.kind(e) == .Object {
+      // {"value": "...", "plan_safe": true}: a secret proposed runs may also have.
+      val := json.object_get(e, "value")
+      if json.kind(val) != .String {
+        bc_fail(c, key, "an object value needs a string 'value'")
+        return
+      }
+      safe := bc_bool(c, e, "plan_safe", false)
+      array.push(out, StackVar{ name: e.key, value: val.text, secret: true, plan_safe: safe })
+    } else {
       bc_fail(c, key, "values must be strings")
       return
     }
-    array.push(out, StackVar{ name: e.key, value: e.text, secret: secret })
     e = e.next
   }
 }
@@ -236,13 +261,14 @@ pub fn save_stack(arena: *mem.Arena, d: *Deck, p: *const Principal, name: str, o
   }
   names := array.make_borrowing<str>(arena)
   for *v in ch.set {
-    stored := StackVar{ name: v.name, value: v.value, secret: v.secret }
+    stored := StackVar{ name: v.name, value: v.value, secret: v.secret, plan_safe: v.plan_safe }
     if v.secret {
       stored.value = seal_secret(arena, &d.store.master_key, name, v.name, v.value) catch { return outcome_err(500, "cannot seal the secret") }
     }
     set_stack_var(d.store, name, &stored) catch { return outcome_err(500, "cannot save a variable") }
     kind: str = "env"
     if v.secret { kind = "secret" }
+    if v.plan_safe { kind = "secret(plan_safe)" }
     array.push(&names, strings.format(arena, "{}:{}", kind, v.name))
   }
   for u in ch.unset {
@@ -250,9 +276,14 @@ pub fn save_stack(arena: *mem.Arena, d: *Deck, p: *const Principal, name: str, o
   }
   action: str = "stack_update"
   if create { action = "stack_create" }
-  detail := strings.format(arena, "repo={} branch={} path={} {}={} policy={} autodeploy={} approvals={} drift='{}' remediate={} pool={} timeout={} vars=[{}]", s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.timeout_secs, strings.join(arena, names.items, ","))
+  detail := strings.format(arena, "repo={} branch={} path={} {}={} policy_file={} policy_sha256={} autodeploy={} approvals={} self_approval={} drift='{}' remediate={} pool={} proposed_pool={} timeout={} vars=[{}]", display_url(arena, s.repo_url), s.branch, s.path, s.target_kind, s.target, s.policy_file, policy_digest(arena, s.policy), s.autodeploy, s.required_approvals, s.allow_self_approval, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.timeout_secs, strings.join(arena, names.items, ","))
   record_audit(d.store, actor_name(arena, p), action, name, "ok", detail) catch {}
   return outcome_ok(name)
+}
+
+fn policy_digest(arena: *mem.Arena, policy: str) str {
+  if policy.len == 0 { return "-" }
+  return sha256_hex(arena, policy)
 }
 
 pub fn remove_stack(arena: *mem.Arena, d: *Deck, p: *const Principal, name: str) Outcome {
@@ -279,6 +310,11 @@ pub struct RunRequest {
   /// manual, webhook, github_push, github_pull_request, drift, drift_remediation.
   trigger: str,
   actor: str,
+  /// Who asked for the run, for the self-approval rule: a deck subject or github:<login>.
+  author: str,
+  /// A tracked run an admin asked for although its commit may not descend from the last
+  /// applied one.
+  rollback: bool,
   branch: str,
   commit_sha: str,
   pr_number: i64,
@@ -297,7 +333,15 @@ pub fn create_run(arena: *mem.Arena, d: *Deck, req: *const RunRequest) Outcome {
   }
   sha := req.commit_sha
   if sha.len > 0 && !valid_commit_sha(sha) { return outcome_err(400, "commit_sha must be a full 40- or 64-digit lowercase hex commit id") }
-  if sha.len == 0 && bytes.equal(req.run_type, TypeDrift) { sha = s.last_applied_sha }
+  if bytes.equal(req.run_type, TypeDrift) {
+    // A drift run checks what was applied, and nothing else.
+    if sha.len > 0 && !bytes.equal(sha, s.last_applied_sha) { return outcome_err(400, "a drift run checks the last applied commit; it takes no other commit_sha") }
+    sha = s.last_applied_sha
+  }
+  if req.rollback {
+    if !bytes.equal(req.run_type, TypeTracked) { return outcome_err(400, "only tracked runs can be rollbacks") }
+    if sha.len == 0 { return outcome_err(400, "a rollback names the commit_sha to go back to") }
+  }
   r := RunRecord{
     id: strings.format(arena, "run-{}", random_hex(arena, 8)),
     stack: s.name,
@@ -305,6 +349,8 @@ pub fn create_run(arena: *mem.Arena, d: *Deck, req: *const RunRequest) Outcome {
     state: StateQueued,
     trigger: req.trigger,
     triggered_by: clip(req.actor, 200),
+    author: clip(req.author, 200),
+    rollback: req.rollback,
     branch: branch,
     commit_sha: sha,
     pr_number: req.pr_number,
@@ -313,8 +359,11 @@ pub fn create_run(arena: *mem.Arena, d: *Deck, req: *const RunRequest) Outcome {
     created_at: now_unix_secs(),
   }
   insert_run(d.store, &r) catch { return outcome_err(500, "cannot queue the run") }
-  detail := strings.format(arena, "run={} type={} trigger={} branch={} sha={} pr={}", r.id, r.run_type, r.trigger, r.branch, r.commit_sha, r.pr_number)
+  detail := strings.format(arena, "run={} type={} trigger={} branch={} sha={} pr={} rollback={}", r.id, r.run_type, r.trigger, r.branch, r.commit_sha, r.pr_number, r.rollback)
   record_audit(d.store, r.triggered_by, "run_trigger", s.name, "ok", detail) catch {}
+  if r.rollback {
+    record_audit(d.store, r.triggered_by, "run_rollback", s.name, "ok", strings.format(arena, "run={} sha={} last_applied={}", r.id, r.commit_sha, s.last_applied_sha)) catch {}
+  }
   return outcome_ok(r.id)
 }
 
@@ -326,11 +375,14 @@ pub fn trigger_run(arena: *mem.Arena, d: *Deck, p: *const Principal, stack: str,
     run_type: bc_str(&c, obj, "type", TypeTracked),
     trigger: "manual",
     actor: actor_name(arena, p),
+    author: p.subject,
+    rollback: bc_bool(&c, obj, "rollback", false),
     branch: bc_str(&c, obj, "branch", ""),
     commit_sha: bc_str(&c, obj, "commit_sha", ""),
     message: bc_str(&c, obj, "message", ""),
   }
   if c.error.len > 0 { return outcome_err(400, c.error) }
+  if req.rollback && !is_admin(p) { return outcome_err(403, "only an admin can ask for a rollback run") }
   return create_run(arena, d, &req)
 }
 
@@ -365,7 +417,7 @@ pub fn claim_next(arena: *mem.Arena, d: *Deck, pool: str, worker: str, now: i64)
   }
   for *r in queued {
     s := get_stack(arena, d.store, r.stack) catch { continue }
-    if !bytes.equal(s.worker_pool, pool) { continue }
+    if !bytes.equal(run_pool(&s, r.run_type), pool) { continue }
     to := StatePreparing
     if bytes.equal(r.state, StateConfirmed) {
       if r.config_version != s.config_version {
@@ -378,7 +430,7 @@ pub fn claim_next(arena: *mem.Arena, d: *Deck, pool: str, worker: str, now: i64)
       array.push(&held, r.stack)
     }
     lease := random_hex(arena, 24)
-    won := claim_run(d.store, r, to, clip(worker, 100), sha256_hex(arena, lease), now + d.lease_secs) catch false
+    won := claim_run(d.store, r, to, clip(worker, 100), pool, sha256_hex(arena, lease), now + d.lease_secs) catch false
     if !won { continue }
     if bytes.equal(to, StateApplying) {
       record_audit(d.store, strings.format(arena, "worker:{}", clip(worker, 100)), "run_apply_start", r.stack, "ok", strings.format(arena, "run={} sha={}", r.id, r.commit_sha)) catch {}
@@ -386,6 +438,13 @@ pub fn claim_next(arena: *mem.Arena, d: *Deck, pool: str, worker: str, now: i64)
     return Claim{ ok: true, run_id: r.id, lease: lease }
   }
   return Claim{}
+}
+
+/// The pool whose workers run jobs of this type for stack `s`: proposed runs (pull request
+/// code) go to the untrusted proposed pool, everything else to the stack's worker pool.
+pub fn run_pool(s: *const StackRecord, run_type: str) str {
+  if bytes.equal(run_type, TypeProposed) { return s.proposed_pool }
+  return s.worker_pool
 }
 
 pub struct JobVar {
@@ -402,8 +461,20 @@ pub struct JobSpec {
   run_type: str,
   stack: str,
   repo_url: str,
+  /// The branch the run's commit must be on (the stack's branch, or a proposed run's branch).
   branch: str,
+  /// The stack's tracked branch: the policy file is read from its head.
+  stack_branch: str,
   commit_sha: str,
+  /// For tracked runs: the last applied commit, which the run's commit must descend from
+  /// unless `rollback` is set.
+  base_sha: str,
+  rollback: bool,
+  /// Policy DCF an admin set in deck.
+  policy: str,
+  /// git credentials (the git_token secret), for git only.
+  git_token: str,
+  git_username: str,
   path: str,
   target_kind: str,
   target: str,
@@ -423,14 +494,28 @@ pub fn job_spec(arena: *mem.Arena, d: *Deck, run_id: str, lease: str) JobSpec!io
   vars := try list_stack_vars(arena, d.store, s.name)
   env := array.make_borrowing<JobVar>(arena)
   secrets := array.make_borrowing<JobVar>(arena)
+  proposed := bytes.equal(r.run_type, TypeProposed)
+  git_token: str = ""
+  git_user: str = ""
   for *v in vars {
     if v.secret {
+      // Proposed runs plan pull request code on untrusted workers: only plan-safe secrets
+      // (the git_token too).
+      if proposed && !v.plan_safe { continue }
+      if bytes.equal(v.name, GitTokenVar) {
+        git_token = try open_secret(arena, &d.store.master_key, s.name, v.name, v.value)
+        continue
+      }
       plain := try open_secret(arena, &d.store.master_key, s.name, v.name, v.value)
       array.push(&secrets, JobVar{ name: v.name, value: plain })
+    } else if bytes.equal(v.name, GitUserVar) {
+      git_user = v.value
     } else {
       array.push(&env, JobVar{ name: v.name, value: v.value })
     }
   }
+  base: str = ""
+  if bytes.equal(r.run_type, TypeTracked) { base = s.last_applied_sha }
   hb := d.lease_secs / 4
   if hb < 1 { hb = 1 }
   spec := JobSpec{
@@ -441,7 +526,13 @@ pub fn job_spec(arena: *mem.Arena, d: *Deck, run_id: str, lease: str) JobSpec!io
     stack: s.name,
     repo_url: s.repo_url,
     branch: r.branch,
+    stack_branch: s.branch,
     commit_sha: r.commit_sha,
+    base_sha: base,
+    rollback: r.rollback,
+    policy: s.policy,
+    git_token: git_token,
+    git_username: git_user,
     path: s.path,
     target_kind: s.target_kind,
     target: s.target,
@@ -469,8 +560,9 @@ struct LeasedRun {
   run: RunRecord,
 }
 
-fn leased_run(arena: *mem.Arena, d: *Deck, run_id: str, lease: str) LeasedRun {
+fn leased_run(arena: *mem.Arena, d: *Deck, run_id: str, lease: str, pool: str) LeasedRun {
   r := get_run(arena, d.store, run_id) catch { return LeasedRun{ outcome: outcome_err(404, "run not found") } }
+  if !bytes.equal(r.pool, pool) { return LeasedRun{ outcome: outcome_err(403, "this run belongs to another worker pool") } }
   if !worker_state(r.state) || r.lease_hash.len == 0 { return LeasedRun{ outcome: outcome_err(409, strings.format(arena, "run is {}; this worker no longer holds it", r.state)) } }
   if !ct_equal(sha256_hex(arena, lease), r.lease_hash) { return LeasedRun{ outcome: outcome_err(403, "lease does not match: another worker holds this run") } }
   return LeasedRun{ ok: true, run: r }
@@ -506,8 +598,8 @@ fn append_run_log(arena: *mem.Arena, d: *Deck, r: *const RunRecord, text: str) {
 
 /// A worker's heartbeat: log output, the commit it checked out, and the start of planning.
 /// Answers whether the run was canceled.
-pub fn worker_progress(arena: *mem.Arena, d: *Deck, run_id: str, inp: *const ProgressIn, now: i64) ProgressOut {
-  lr := leased_run(arena, d, run_id, inp.lease)
+pub fn worker_progress(arena: *mem.Arena, d: *Deck, run_id: str, pool: str, inp: *const ProgressIn, now: i64) ProgressOut {
+  lr := leased_run(arena, d, run_id, inp.lease, pool)
   if !lr.ok { return ProgressOut{ status: lr.outcome.status, error: lr.outcome.error } }
   r := lr.run
   if inp.commit_sha.len > 0 {
@@ -536,27 +628,18 @@ pub struct CompleteIn {
   error: str,
   log: str,
   commit_sha: str,
-  has_changes: bool,
-  plan_summary: str,
+  /// The plan artifact. Whether it changes anything, and its summary, are read from it on the
+  /// server; the worker does not report them.
   plan_b64: str,
   plan_sha256: str,
-  /// `dam policy check --json` output ("" when the stack has no policy file).
+  /// The policy report: `dam policy check --json` output, or for a project the worker's merge
+  /// of dam's per-stack reports ("" when the stack has no policy).
   policy_json: str,
-  policy_denies: i64,
-  policy_warns: i64,
-}
-
-fn count_policy(arena: *mem.Arena, raw: str, denies: *i64, warns: *i64) bool {
-  v := json.parse(arena, raw) catch { return false }
-  if json.kind(v) != .Object { return false }
-  denies.* = json.get<i64>(v, "denies") catch denies.*
-  warns.* = json.get<i64>(v, "warns") catch warns.*
-  return true
 }
 
 /// A worker's result for the phase it holds.
-pub fn worker_complete(arena: *mem.Arena, d: *Deck, run_id: str, inp: *const CompleteIn) Outcome {
-  lr := leased_run(arena, d, run_id, inp.lease)
+pub fn worker_complete(arena: *mem.Arena, d: *Deck, run_id: str, pool: str, inp: *const CompleteIn) Outcome {
+  lr := leased_run(arena, d, run_id, inp.lease, pool)
   if !lr.ok { return lr.outcome }
   r := lr.run
   append_run_log(arena, d, &r, inp.log)
@@ -592,23 +675,33 @@ fn plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, inp: *const
   }
   if r.commit_sha.len == 0 { return outcome_err(400, "the worker did not report the commit it planned") }
   needs_plan := bytes.equal(r.run_type, TypeTracked) || bytes.equal(r.run_type, TypeProposed) || bytes.equal(r.run_type, TypeDrift)
+  has_changes := bytes.equal(r.run_type, TypeDestroy)
+  summary: str = "destroy every resource of the stack"
   if needs_plan {
     data := base64.decode(arena, inp.plan_b64) catch { return outcome_err(400, "plan_b64 is not base64") }
     if data.len == 0 { return outcome_err(400, "the plan artifact is missing") }
     if data.len > MaxArtifactBytes { return outcome_err(413, "the plan artifact is too large") }
     sha := sha256_hex(arena, data)
     if !bytes.equal(sha, inp.plan_sha256) { return outcome_err(400, "plan_sha256 does not match the plan artifact") }
+    facts := plan_facts(arena, data)
+    if !facts.ok { return outcome_err(400, strings.format(arena, "the plan artifact is not a plan deck can read: {}", facts.error)) }
     put_artifact(d.store, r.id, sha, data) catch { return outcome_err(500, "cannot store the plan artifact") }
+    has_changes = facts.has_changes
+    summary = facts.summary
   }
-  denies := inp.policy_denies
-  warns := inp.policy_warns
+  denies: i64 = 0
+  warns: i64 = 0
   policy := ""
   if inp.policy_json.len > 0 {
-    if !count_policy(arena, inp.policy_json, &denies, &warns) { return outcome_err(400, "policy_json is not a JSON object") }
+    pc := policy_counts(arena, inp.policy_json)
+    if !pc.ok { return outcome_err(400, "policy_json is not a policy report") }
+    denies = pc.denies
+    warns = pc.warns
     policy = inp.policy_json
+  } else if s.policy.len > 0 || s.policy_file.len > 0 {
+    if !bytes.equal(r.run_type, TypeDestroy) { return outcome_err(400, "the stack has a policy but the worker sent no policy report") }
   }
-  has_changes := inp.has_changes || bytes.equal(r.run_type, TypeDestroy)
-  f := PlanFields{ has_changes: has_changes, plan_summary: clip(inp.plan_summary, 2000), policy_json: clip(policy, 256 * 1024), policy_denies: denies, policy_warns: warns }
+  f := PlanFields{ has_changes: has_changes, plan_summary: clip(summary, 2000), policy_json: clip(policy, 256 * 1024), policy_denies: denies, policy_warns: warns }
   set_run_plan(d.store, r.id, &f) catch { return outcome_err(500, "cannot store the plan result") }
   if bytes.equal(r.state, StatePreparing) {
     if !(transition_run(d.store, &r, StatePlanning, "") catch false) { return outcome_err(409, "run changed state") }
@@ -630,9 +723,9 @@ fn plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, inp: *const
   if bytes.equal(r.run_type, TypeDrift) && denies == 0 {
     set_stack_drift(d.store, r.stack, has_changes) catch {}
     if has_changes {
-      record_audit(d.store, "deck:drift", "stack_drifted", r.stack, "drifted", strings.format(arena, "run={} {}", r.id, clip(inp.plan_summary, 300))) catch {}
+      record_audit(d.store, "deck:drift", "stack_drifted", r.stack, "drifted", strings.format(arena, "run={} {}", r.id, clip(summary, 300))) catch {}
       if s.drift_remediate {
-        req := RunRequest{ stack: s.name, run_type: TypeTracked, trigger: "drift_remediation", actor: "deck:drift", branch: s.branch, message: strings.format(arena, "remediate drift found by {}", r.id) }
+        req := RunRequest{ stack: s.name, run_type: TypeTracked, trigger: "drift_remediation", actor: "deck:drift", author: "deck:drift", branch: s.branch, message: strings.format(arena, "remediate drift found by {}", r.id) }
         _ = create_run(arena, d, &req)
       }
     }
@@ -654,6 +747,9 @@ pub fn decide_run(arena: *mem.Arena, d: *Deck, p: *const Principal, run_id: str,
     if bytes.equal(action, "approve") && r.config_version != s.config_version {
       _ = transition_run(d.store, &r, StateFailed, "the stack's settings changed after this run was planned; trigger a new run") catch false
       return outcome_err(409, "the stack's settings changed after this run was planned; it was failed, trigger a new run")
+    }
+    if bytes.equal(action, "approve") && !s.allow_self_approval && same_person(r.author, p.subject) {
+      return outcome_err(403, "the run's author cannot approve it (the stack does not allow self-approval)")
     }
     decision := "approve"
     if bytes.equal(action, "reject") { decision = "reject" }
@@ -694,6 +790,28 @@ pub fn decide_run(arena: *mem.Arena, d: *Deck, p: *const Principal, run_id: str,
     return outcome_ok(r.id)
   }
   return outcome_err(400, "action must be approve, reject, discard or cancel")
+}
+
+/// Whether a run's author is the deck subject `subject`. A GitHub author (github:<login>)
+/// matches a subject named after that login, with or without the github: prefix.
+pub fn same_person(author: str, subject: str) bool {
+  if author.len == 0 || subject.len == 0 { return false }
+  if bytes.equal(author, subject) { return true }
+  if bytes.starts_with(author, "github:") {
+    login := author[7..]
+    s := subject
+    if bytes.starts_with(s, "github:") { s = s[7..] }
+    return equal_fold(login, s)
+  }
+  return false
+}
+
+fn equal_fold(a: str, b: str) bool {
+  if a.len != b.len { return false }
+  for c, i in a {
+    if bytes.ascii_lower(c) != bytes.ascii_lower(b[i]) { return false }
+  }
+  return true
 }
 
 // --- Background work ---
@@ -737,7 +855,7 @@ pub fn drift_tick(arena: *mem.Arena, d: *Deck, now: i64) i64 {
     if due < 0 || due <= s.drift_checked_at { continue }
     set_stack_drift_checked(d.store, s.name, due) catch { continue }
     if stack_busy_for_drift(arena, d, s.name) { continue }
-    req := RunRequest{ stack: s.name, run_type: TypeDrift, trigger: "drift", actor: "deck:scheduler", branch: s.branch, message: "scheduled drift detection" }
+    req := RunRequest{ stack: s.name, run_type: TypeDrift, trigger: "drift", actor: "deck:scheduler", author: "deck:scheduler", branch: s.branch, message: "scheduled drift detection" }
     o := create_run(arena, d, &req)
     if o.ok { n += 1 }
   }
@@ -773,8 +891,8 @@ pub fn create_token(arena: *mem.Arena, d: *Deck, p: *const Principal, subject: s
   if bytes.starts_with(subject, "deck") || bytes.starts_with(subject, "worker:") { return NewToken{ status: 400, error: "subjects starting with 'deck' or 'worker:' are reserved" } }
   if !valid_role(role) { return NewToken{ status: 400, error: "role must be admin, writer, reader or worker" } }
   if ttl_secs < 0 || ttl_secs > MaxTokenTtlSecs { return NewToken{ status: 400, error: strings.format(arena, "ttl_secs must be between 0 (no expiry) and {}", MaxTokenTtlSecs) } }
-  st := stacks
-  if st.len == 0 { st = "*" }
+  st := trim_ascii(stacks)
+  if bytes.equal(role, RoleWriter) && st.len == 0 { return NewToken{ status: 400, error: "a writer token needs stacks: the names or globs it may operate ('*' for every stack)" } }
   pl := pool
   if bytes.equal(role, RoleWorker) {
     if pl.len == 0 { pl = "default" }

@@ -1,0 +1,160 @@
+#target(kernel: linux)
+// Process handling for the worker on Linux.
+//
+// Killing a job's process tree: the tree is read from /proc (pid, parent, process group and
+// start time of each process). Each descendant is then opened as a pidfd and its start time
+// read again: only when it still matches is the signal sent, through the pidfd. A process that
+// exited and whose pid was reused by an unrelated process between the snapshot and the kill
+// therefore never gets the signal. A descendant leading its own process group (dam runs
+// local.exec commands that way) also gets a kill of the group, sent while its verified leader
+// still holds the group's id. On kernels without pidfd_open (before 5.3) the start time is
+// still checked just before kill(2), which leaves only a window of a few microseconds.
+
+use "core/bytes"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use unix "std/os/unix"
+use sys "std/os/linux/sys"
+
+pub struct ProcStat {
+  ok: bool,
+  pid: isize,
+  ppid: isize,
+  pgrp: isize,
+  start: u64,
+}
+
+/// The fields deck needs from a /proc/PID/stat line. The command name (field 2) may hold any
+/// bytes, parentheses and spaces included, so fields are counted from its last ')'.
+pub fn parse_proc_stat(line: []const u8) ProcStat {
+  r := ProcStat{}
+  close: usize = 0
+  found := false
+  for i in 0..line.len {
+    if line[i] == ')' {
+      close = i
+      found = true
+    }
+  }
+  if !found { return r }
+  pid := leading_number(line, 0)
+  if !pid.ok { return r }
+  r.pid = #cast(isize, pid.value)
+  // After ") ": state(3) ppid(4) pgrp(5) session(6) tty(7) tpgid(8) flags(9) minflt(10)
+  // cminflt(11) majflt(12) cmajflt(13) utime(14) stime(15) cutime(16) cstime(17)
+  // priority(18) nice(19) threads(20) itrealvalue(21) starttime(22).
+  field: usize = 3
+  i := close + 1
+  for i < line.len {
+    for i < line.len && line[i] == ' ' { i += 1 }
+    if i >= line.len { break }
+    if field == 4 || field == 5 || field == 22 {
+      n := leading_number(line, i)
+      if !n.ok { return ProcStat{} }
+      if field == 4 { r.ppid = #cast(isize, n.value) }
+      if field == 5 { r.pgrp = #cast(isize, n.value) }
+      if field == 22 {
+        r.start = n.value
+        r.ok = r.pid > 0
+        return r
+      }
+    }
+    for i < line.len && line[i] != ' ' { i += 1 }
+    field += 1
+  }
+  return ProcStat{}
+}
+
+struct Num {
+  ok: bool,
+  value: u64,
+}
+
+fn leading_number(s: []const u8, from: usize) Num {
+  r := Num{}
+  i := from
+  for i < s.len && s[i] >= '0' && s[i] <= '9' {
+    r.value = r.value * 10 + (s[i] - '0')
+    r.ok = true
+    i += 1
+  }
+  return r
+}
+
+fn read_stat(arena: *mem.Arena, pid: isize) ProcStat {
+  path := strings.format(arena, "/proc/{}/stat", pid)
+  data := fs.read_all(arena, path, 4096) catch { return ProcStat{} }
+  return parse_proc_stat(data)
+}
+
+fn snapshot(arena: *mem.Arena) []ProcStat {
+  out := array.make_borrowing<ProcStat>(arena)
+  entries := fs.list(arena, "/proc") catch { return out.items }
+  for *e in entries {
+    if e.name.len == 0 || e.name[0] < '0' || e.name[0] > '9' { continue }
+    n := leading_number(e.name, 0)
+    if !n.ok { continue }
+    st := read_stat(arena, #cast(isize, n.value))
+    if st.ok { array.push(&out, st) }
+  }
+  return out.items
+}
+
+/// The descendants of `root` in `procs` (not `root` itself), parents before children.
+pub fn descendants(arena: *mem.Arena, procs: []const ProcStat, root: isize) []ProcStat {
+  tree := array.make_borrowing<ProcStat>(arena)
+  parents := array.make_borrowing<isize>(arena)
+  array.push(&parents, root)
+  k: usize = 0
+  for k < parents.items.len {
+    parent := parents.items[k]
+    for *p in procs {
+      if p.ppid == parent && p.pid != root {
+        array.push(&tree, p.*)
+        array.push(&parents, p.pid)
+      }
+    }
+    k += 1
+  }
+  return tree.items
+}
+
+const SigKill: usize = 9
+const Enosys: isize = -38
+
+/// Kills every descendant of `root` (a child the caller has not reaped), and the process groups
+/// they lead. `ps` is unused on Linux.
+pub fn kill_process_tree(root: isize, ps: str) {
+  for round in 0..2 {
+    a := mem.arena_alloc(0)
+    tree := descendants(a, snapshot(a), root)
+    for *d in tree { kill_verified(a, d) }
+    mem.arena_release(a)
+  }
+}
+
+fn kill_verified(arena: *mem.Arena, d: *const ProcStat) {
+  fd := sys.syscall2(sys.PidfdOpen, d.pid, 0)
+  if fd < 0 && fd != Enosys { return }
+  now := read_stat(arena, d.pid)
+  if now.ok && now.start == d.start {
+    if d.pgrp == d.pid { unix.send_signal(0 - d.pid, SigKill) catch {} }
+    if fd >= 0 {
+      _ = sys.syscall4(sys.PidfdSendSignal, fd, SigKill, 0, 0)
+    } else {
+      unix.send_signal(d.pid, SigKill) catch {}
+    }
+  }
+  if fd >= 0 { unix.close_descriptor(fd) }
+}
+
+const PrSetDumpable: usize = 4
+
+/// Makes this process non-dumpable: its /proc/PID/environ, mem and fd entries become root's,
+/// so a job running as the same user cannot read the worker token from them. Returns whether
+/// it took effect.
+pub fn harden_process() bool {
+  return sys.syscall2(sys.Prctl, PrSetDumpable, 0) == 0
+}

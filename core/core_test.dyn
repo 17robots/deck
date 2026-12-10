@@ -4,6 +4,7 @@
 use "core/bytes"
 use "heap/mem"
 use "heap/strings"
+use "std/fs"
 use "std/testing"
 use "std/time"
 use sq "vendor/sqlite"
@@ -307,4 +308,80 @@ fn test_sqlite_constraint_helper() {
   dup := false
   insert_stack(st, &s) catch err { dup = sq.constraint(err) }
   testing.expect(dup, "a duplicate stack is a constraint failure")
+}
+
+fn test_audit_chain_is_keyed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  st := open_test_store(arena)
+  defer close_store(st)
+  for i in 0..4 {
+    record_audit(st, "alice", "run_approve", "app", "ok", strings.format(arena, "run=r{}", i)) catch {}
+  }
+  rows := list_audit(arena, st, 10) catch []
+  testing.expect(rows.len == 4, "four rows")
+  // Someone with write access to the database but not the master key edits row 2 and
+  // recomputes its hash the way an unkeyed chain would: SHA-256 of the preimage.
+  r2 := rows[2]
+  testing.expect(r2.id == 2, "row 2")
+  pre := audit_preimage(arena, r2.id, r2.prev_hash, r2.created_at, r2.subject, "run_approve", r2.target, r2.outcome, "run=forged")
+  forged_hash := sha256_hex(arena, pre)
+  exec_sql(st, strings.format(arena, "UPDATE audit_log SET detail = 'run=forged', entry_hash = '{}' WHERE id = 2", forged_hash)) catch {}
+  v := verify_audit_chain(arena, st)
+  testing.expect(!v.ok && v.broken_id == 2 && bytes.contains(v.error, "tampered"), v.error)
+  testing.expect(!bytes.equal(audit_entry_mac(arena, st, pre), forged_hash), "entry hashes are MACs, not plain hashes")
+}
+
+fn test_audit_checkpoint_forgery_is_detected() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  st := open_test_store(arena)
+  defer close_store(st)
+  for i in 0..3 {
+    record_audit(st, "bob", "x", "y", "ok", strings.format(arena, "n={}", i)) catch {}
+  }
+  rows := list_audit(arena, st, 10) catch []
+  // Dropping the newest row and pointing the checkpoint at the new head needs the checkpoint's
+  // MAC, which only the master key gives.
+  exec_sql(st, "DELETE FROM audit_log WHERE id = 3") catch {}
+  exec_sql(st, strings.format(arena, "UPDATE meta SET value = '2 2 {} 00ff' WHERE key = 'audit_checkpoint'", rows[1].entry_hash)) catch {}
+  v := verify_audit_chain(arena, st)
+  testing.expect(!v.ok && bytes.contains(v.error, "forged"), v.error)
+  // And a forged checkpoint is never advanced over by new rows.
+  record_audit(st, "bob", "x", "y", "ok", "later") catch {}
+  again := verify_audit_chain(arena, st)
+  testing.expect(!again.ok, "still failing")
+}
+
+fn test_audit_anchor_detects_a_restored_database() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  tmp := testing.temporary_directory(arena, "deck-anchor") catch {
+    testing.expect(false, "temp dir")
+    return
+  }
+  defer testing.remove_temporary_in(arena, &tmp) catch {}
+  st := open_test_store(arena)
+  defer close_store(st)
+  st.audit_anchor = strings.format(arena, "{}/audit.anchor", tmp.path)
+  for i in 0..3 {
+    record_audit(st, "carol", "x", "y", "ok", strings.format(arena, "n={}", i)) catch {}
+  }
+  empty_ck := AuditCheckpoint{}
+  q_old := read_checkpoint(arena, st) catch empty_ck
+  old_line := format_checkpoint(arena, st, &q_old)
+  for i in 0..2 {
+    record_audit(st, "carol", "x", "y", "ok", strings.format(arena, "m={}", i)) catch {}
+  }
+  testing.expect(check_audit_anchor(arena, st, st.audit_anchor).len == 0, "the anchor matches the live log")
+  // Restore an older copy of the database: rows 4 and 5 gone, the older (valid) checkpoint
+  // back. The chain alone verifies; the anchor outside the database does not.
+  exec_sql(st, "DELETE FROM audit_log WHERE id > 3") catch {}
+  exec_sql(st, strings.format(arena, "UPDATE meta SET value = '{}' WHERE key = 'audit_checkpoint'", old_line)) catch {}
+  v := verify_audit_chain(arena, st)
+  testing.expect(v.ok, v.error)
+  why := check_audit_anchor(arena, st, st.audit_anchor)
+  testing.expect(bytes.contains(why, "no row 5"), why)
+  fs.write_all(st.audit_anchor, "5 5 abc 00") catch {}
+  testing.expect(bytes.contains(check_audit_anchor(arena, st, st.audit_anchor), "MAC"), "an edited anchor")
 }

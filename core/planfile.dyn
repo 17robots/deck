@@ -1,0 +1,143 @@
+// Reading dam's saved plans on the server. The facts reviewers and the run state machine rely
+// on (whether a plan changes anything, its counts, its actions) come from the stored artifact
+// itself, never from what a worker says about it.
+
+use "core/bytes"
+use base64 "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+
+/// The plan format dam applies (`dam plan --out`). dam's unrefreshed and snapshot plans are
+/// refused: apply would refuse them too.
+pub const DamPlanFormat: str = "dam-plan/v2"
+/// The plans of a dam project (`dam project plan --out DIR`), bundled by the worker.
+pub const BundleFormat: str = "deck-plan-bundle/v1"
+
+pub struct BundleFile {
+  name: str,
+  data_b64: str,
+}
+
+pub struct Bundle {
+  format: str,
+  files: []BundleFile,
+}
+
+pub struct PlanCounts {
+  creates: i64,
+  updates: i64,
+  moves: i64,
+  drifts: i64,
+  destroys: i64,
+  unchanged: i64,
+}
+
+pub struct PlanAction {
+  stack: str,
+  address: str,
+  action: str,
+  kind: str,
+  summary: str,
+}
+
+pub struct PlanFacts {
+  ok: bool,
+  error: str,
+  has_changes: bool,
+  counts: PlanCounts,
+  summary: str,
+  actions: []PlanAction,
+}
+
+struct SavedAction {
+  action: str,
+  address: str,
+  kind: str,
+  summary: str,
+}
+
+struct SavedPlan {
+  format: str,
+  stack_name: str,
+  summary: PlanCounts,
+  actions: []SavedAction,
+}
+
+pub fn counts_text(arena: *mem.Arena, c: *const PlanCounts) str {
+  return strings.format(arena, "{} to create, {} to update, {} to move, {} drifted, {} to destroy, {} unchanged", c.creates, c.updates, c.moves, c.drifts, c.destroys, c.unchanged)
+}
+
+fn add_plan(arena: *mem.Arena, data: []const u8, f: *PlanFacts, actions: *array.Array<PlanAction>) str {
+  p := json.unmarshal<SavedPlan>(arena, data) catch { return "a plan file is not JSON" }
+  if !bytes.equal(p.format, DamPlanFormat) { return strings.format(arena, "a plan file has format '{}', not {}", clip(p.format, 40), DamPlanFormat) }
+  c := &f.counts
+  if p.summary.creates < 0 || p.summary.updates < 0 || p.summary.moves < 0 || p.summary.drifts < 0 || p.summary.destroys < 0 || p.summary.unchanged < 0 { return "a plan file has negative counts" }
+  c.creates += p.summary.creates
+  c.updates += p.summary.updates
+  c.moves += p.summary.moves
+  c.drifts += p.summary.drifts
+  c.destroys += p.summary.destroys
+  c.unchanged += p.summary.unchanged
+  for *a in p.actions {
+    array.push(actions, PlanAction{ stack: p.stack_name, address: a.address, action: a.action, kind: a.kind, summary: a.summary })
+    if !bytes.equal(a.action, "noop") && !bytes.equal(a.action, "unchanged") { f.has_changes = true }
+  }
+  return ""
+}
+
+/// What a stored plan artifact (one dam plan, or a bundle of a project's plans) would do.
+pub fn plan_facts(arena: *mem.Arena, data: []const u8) PlanFacts {
+  f := PlanFacts{}
+  actions := array.make_borrowing<PlanAction>(arena)
+  probe := json.parse(arena, data) catch { return PlanFacts{ error: "the plan artifact is not JSON" } }
+  format := json.get<str>(probe, "format") catch ""
+  if bytes.equal(format, BundleFormat) {
+    b := json.unmarshal<Bundle>(arena, data) catch { return PlanFacts{ error: "the plan bundle is malformed" } }
+    for *file in b.files {
+      raw := base64.decode(arena, file.data_b64) catch { return PlanFacts{ error: "a bundled plan is not base64" } }
+      why := add_plan(arena, raw, &f, &actions)
+      if why.len > 0 { return PlanFacts{ error: why } }
+    }
+  } else {
+    why := add_plan(arena, data, &f, &actions)
+    if why.len > 0 { return PlanFacts{ error: why } }
+  }
+  c := &f.counts
+  if c.creates + c.updates + c.moves + c.drifts + c.destroys > 0 { f.has_changes = true }
+  f.ok = true
+  f.summary = counts_text(arena, c)
+  f.actions = actions.items
+  return f
+}
+
+pub struct PolicyCounts {
+  ok: bool,
+  denies: i64,
+  warns: i64,
+}
+
+/// Deny and warning counts of a policy report (`dam policy check --json`, or the worker's
+/// merge of a project's reports): the larger of the report's own totals and its violations by
+/// severity, so a report cannot under-count what it lists.
+pub fn policy_counts(arena: *mem.Arena, raw: str) PolicyCounts {
+  v := json.parse(arena, raw) catch { return PolicyCounts{} }
+  if json.kind(v) != .Object { return PolicyCounts{} }
+  r := PolicyCounts{ ok: true }
+  r.denies = json.get<i64>(v, "denies") catch 0
+  r.warns = json.get<i64>(v, "warns") catch 0
+  list := json.object_get(v, "violations")
+  if json.kind(list) == .Array {
+    d: i64 = 0
+    w: i64 = 0
+    for i in 0..json.count(list) {
+      sev := json.get<str>(json.at(list, i), "severity") catch ""
+      if bytes.equal(sev, "deny") { d += 1 } else if bytes.equal(sev, "warn") { w += 1 }
+    }
+    if d > r.denies { r.denies = d }
+    if w > r.warns { r.warns = w }
+  }
+  if r.denies < 0 || r.warns < 0 { return PolicyCounts{} }
+  return r
+}

@@ -284,7 +284,7 @@ fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !i
         cls = "drifted"
       }
       html.print(&pg.w, "<tr><td><a href=\"/ui/stacks/{}\">{}</a></td><td>{}</td><td>{}</td><td>{}: {}/{}</td><td>{}</td><td class=\"{}\">{}</td><td><code>{}</code></td></tr>",
-        s.name, s.name, s.repo_url, s.branch, s.target_kind, s.path, s.target, s.autodeploy, cls, drift, short_sha(s.last_applied_sha))
+        s.name, s.name, display_url(arena, s.repo_url), s.branch, s.target_kind, s.path, s.target, s.autodeploy, cls, drift, short_sha(s.last_applied_sha))
     }
     html.print(&pg.w, "</table>")
   }
@@ -321,29 +321,40 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   pg := new_page(arena)
   page_head(pg, s.name, &p, 0)
   html.print(&pg.w, "<h1>Stack {}</h1><dl>", s.name)
-  html.print(&pg.w, "<dt>Repository</dt><dd>{}</dd><dt>Branch</dt><dd>{}</dd><dt>Path</dt><dd>{}</dd><dt>Target</dt><dd>{} {}</dd>", s.repo_url, s.branch, s.path, s.target_kind, s.target)
-  pol: str = "-"
-  if s.policy_file.len > 0 { pol = s.policy_file }
+  html.print(&pg.w, "<dt>Repository</dt><dd>{}</dd><dt>Branch</dt><dd>{}</dd><dt>Path</dt><dd>{}</dd><dt>Target</dt><dd>{} {}</dd>", display_url(arena, s.repo_url), s.branch, s.path, s.target_kind, s.target)
+  html.print(&pg.w, "<dt>Policy</dt><dd>")
+  if s.policy.len == 0 && s.policy_file.len == 0 { html.print(&pg.w, "-") }
+  if s.policy.len > 0 { html.print(&pg.w, "set in deck (<code>sha256:{}</code>)<br>", short_sha(sha256_hex(arena, s.policy))) }
+  if s.policy_file.len > 0 { html.print(&pg.w, "<code>{}</code> at the head of {}", s.policy_file, s.branch) }
+  html.print(&pg.w, "</dd>")
   sched: str = "off"
   if s.drift_schedule.len > 0 { sched = s.drift_schedule }
-  html.print(&pg.w, "<dt>Policy</dt><dd>{}</dd><dt>Autodeploy</dt><dd>{}</dd><dt>Approvals needed</dt><dd>{}</dd><dt>Drift schedule</dt><dd>{} (remediate: {})</dd>", pol, s.autodeploy, s.required_approvals, sched, s.drift_remediate)
+  self_ok: str = "no: a run's author cannot approve it"
+  if s.allow_self_approval { self_ok = "yes" }
+  html.print(&pg.w, "<dt>Autodeploy</dt><dd>{}</dd><dt>Approvals needed</dt><dd>{}</dd><dt>Self-approval</dt><dd>{}</dd><dt>Drift schedule</dt><dd>{} (remediate: {})</dd>", s.autodeploy, s.required_approvals, self_ok, sched, s.drift_remediate)
   drift_cls: str = "muted"
   drift: str = "in sync"
   if s.drifted {
     drift_cls = "drifted"
     drift = "drifted"
   }
-  html.print(&pg.w, "<dt>Drift</dt><dd class=\"{}\">{}</dd><dt>Last applied</dt><dd><code>{}</code></dd><dt>Worker pool</dt><dd>{}</dd><dt>Timeout</dt><dd>{}s</dd><dt>Config version</dt><dd>{}</dd>", drift_cls, drift, short_sha(s.last_applied_sha), s.worker_pool, s.timeout_secs, s.config_version)
+  html.print(&pg.w, "<dt>Drift</dt><dd class=\"{}\">{}</dd><dt>Last applied</dt><dd><code>{}</code></dd><dt>Worker pools</dt><dd>{} (proposed runs: {})</dd><dt>Timeout</dt><dd>{}s</dd><dt>Config version</dt><dd>{}</dd>", drift_cls, drift, short_sha(s.last_applied_sha), s.worker_pool, s.proposed_pool, s.timeout_secs, s.config_version)
   html.print(&pg.w, "<dt>Variables</dt><dd>")
   if vars.len == 0 { html.print(&pg.w, "-") }
   for *v in vars {
-    if v.secret { html.print(&pg.w, "<code>{}</code> (secret) ", v.name) } else { html.print(&pg.w, "<code>{}={}</code> ", v.name, clip(v.value, 200)) }
+    if v.secret && v.plan_safe {
+      html.print(&pg.w, "<code>{}</code> (secret, plan-safe) ", v.name)
+    } else if v.secret {
+      html.print(&pg.w, "<code>{}</code> (secret) ", v.name)
+    } else { html.print(&pg.w, "<code>{}={}</code> ", v.name, clip(v.value, 200)) }
   }
   html.print(&pg.w, "</dd></dl>")
   if can_operate(&p, s.name) {
     html.print(&pg.w, "<h2>Trigger a run</h2><div class=\"actions\"><form method=\"post\" action=\"/ui/stacks/{}/trigger\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", s.name, p.csrf)
     html.print(&pg.w, "<label>Type<select name=\"type\"><option value=\"tracked\">tracked (plan, then apply)</option><option value=\"proposed\">proposed (plan only)</option><option value=\"drift\">drift check</option><option value=\"destroy\">destroy</option></select></label>")
-    html.print(&pg.w, "<label>Branch<input name=\"branch\" value=\"{}\" size=\"14\"></label><label>Commit (empty: branch head)<input name=\"commit_sha\" size=\"20\" pattern=\"[0-9a-f]{{40}}|[0-9a-f]{{64}}\"></label><label>Message<input name=\"message\" size=\"24\" maxlength=\"200\"></label><button class=\"primary\">Queue run</button></form></div>", s.branch)
+    html.print(&pg.w, "<label>Branch<input name=\"branch\" value=\"{}\" size=\"14\"></label><label>Commit (empty: branch head)<input name=\"commit_sha\" size=\"20\" pattern=\"[0-9a-f]{{40}}|[0-9a-f]{{64}}\"></label><label>Message<input name=\"message\" size=\"24\" maxlength=\"200\"></label>", s.branch)
+    if is_admin(&p) { html.print(&pg.w, "<label><input type=\"checkbox\" name=\"rollback\" value=\"1\"> rollback (tracked: apply an older commit)</label>") }
+    html.print(&pg.w, "<button class=\"primary\">Queue run</button></form></div>")
   }
   html.print(&pg.w, "<h2>Runs</h2>")
   run_rows(arena, pg, runs, false)
@@ -357,7 +368,8 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
   p := try ui_post_principal(arena, res, req, st)
   if !p.ok { return }
   name := http.param(req, "name") catch ""
-  body := strings.format(arena, "{{\"type\":{},\"branch\":{},\"commit_sha\":{},\"message\":{}}}",
+  rollback := bytes.equal(form_value(arena, req, "rollback", 8), "1")
+  body := strings.format(arena, "{{\"rollback\":{},\"type\":{},\"branch\":{},\"commit_sha\":{},\"message\":{}}}", bool_text(rollback),
     json_str(arena, form_value(arena, req, "type", 32)), json_str(arena, trim_ascii(form_value(arena, req, "branch", 300))),
     json_str(arena, trim_ascii(form_value(arena, req, "commit_sha", 80))), json_str(arena, form_value(arena, req, "message", 1024)))
   empty_obj: *const json.Value = nil
@@ -413,6 +425,9 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
   html.print(&pg.w, "<h1>Run {}</h1><dl>", r.id)
   html.print(&pg.w, "<dt>Stack</dt><dd><a href=\"/ui/stacks/{}\">{}</a></dd><dt>Type</dt><dd>{}</dd><dt>State</dt><dd class=\"{}\">{}</dd>", r.stack, r.stack, r.run_type, state_class(arena, r.state), r.state)
   html.print(&pg.w, "<dt>Commit</dt><dd><code>{}</code> on {}</dd><dt>Trigger</dt><dd>{} by {}</dd>", r.commit_sha, r.branch, r.trigger, r.triggered_by)
+  if r.author.len > 0 { html.print(&pg.w, "<dt>Author</dt><dd>{}</dd>", r.author) }
+  if r.rollback { html.print(&pg.w, "<dt>Rollback</dt><dd class=\"drifted\">yes: an admin allowed this commit even though it does not descend from the last applied one</dd>") }
+  if r.pool.len > 0 { html.print(&pg.w, "<dt>Worker pool</dt><dd>{}</dd>", r.pool) }
   if r.pr_number > 0 { html.print(&pg.w, "<dt>Pull request</dt><dd>#{}</dd>", r.pr_number) }
   if r.message.len > 0 { html.print(&pg.w, "<dt>Message</dt><dd>{}</dd>", r.message) }
   html.print(&pg.w, "<dt>Created</dt><dd>{}</dd><dt>Finished</dt><dd>{}</dd>", when(arena, r.created_at), when(arena, r.finished_at))
@@ -440,6 +455,22 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
   }
   if r.policy_denies > 0 || r.policy_warns > 0 {
     html.print(&pg.w, "<h2>Policy</h2><pre>{}</pre>", policy_text(arena, dt.policy))
+  }
+  if dt.actions.len > 0 {
+    html.print(&pg.w, "<h2>Planned changes</h2><p class=\"muted\">Read from the stored plan artifact.</p><table><tr><th>Action</th><th>Address</th><th>Kind</th><th>Summary</th></tr>")
+    shown: usize = 0
+    for *pa in dt.actions {
+      if bytes.equal(pa.action, "noop") || bytes.equal(pa.action, "unchanged") { continue }
+      if shown == 500 {
+        html.print(&pg.w, "<tr><td colspan=\"4\" class=\"muted\">more not shown</td></tr>")
+        break
+      }
+      shown += 1
+      addr := pa.address
+      if pa.stack.len > 0 { addr = strings.format(arena, "{}: {}", pa.stack, pa.address) }
+      html.print(&pg.w, "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td></tr>", pa.action, addr, pa.kind, clip(pa.summary, 300))
+    }
+    html.print(&pg.w, "</table>")
   }
   html.print(&pg.w, "<h2>Log</h2>")
   if size == 0 {

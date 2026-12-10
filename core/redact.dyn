@@ -1,0 +1,208 @@
+// Removing secret values from job output before it leaves the worker. Each output stream of a
+// step has its own Redactor: what it is fed comes out with every secret replaced, except its
+// last (longest pattern - 1) bytes, held back until more output (or the end of the stream)
+// shows whether they start a secret. A value split across reads, or across two heartbeats, is
+// still found.
+//
+// Besides each value itself the patterns cover the encodings a tool is likely to print it in:
+// base64 (standard and URL alphabets, at each of the three byte alignments, so a value inside
+// a larger encoded text such as an HTTP Basic credential is found too), JSON string escaping,
+// and URL encoding (upper and lower case hex, and form encoding). Other transformations (hex,
+// hashing, compression, splitting into characters) are not caught: a job that wants to leak a
+// secret can. Redaction protects against accidents; the trust model in SECURITY.md is what
+// protects against hostile code.
+
+use "core/bytes"
+use base64 "heap/encoding/base64"
+use "heap/container/array"
+use "heap/mem"
+use "heap/strings"
+
+pub const Redacted: str = "[redacted]"
+/// Values shorter than this are not redacted: they would hide ordinary text.
+pub const MinSecretLen: usize = 3
+/// Encoded forms shorter than this are not redacted, for the same reason.
+const MinEncodedLen: usize = 6
+
+/// Every pattern to remove for `secrets`, longest first, without duplicates.
+pub fn redaction_patterns(arena: *mem.Arena, secrets: []const str) []str {
+  list := array.make_borrowing<str>(arena)
+  for s in secrets {
+    if s.len < MinSecretLen { continue }
+    add_pattern(&list, s, MinSecretLen)
+    add_pattern(&list, json_escaped(arena, s, false), MinSecretLen)
+    add_pattern(&list, json_escaped(arena, s, true), MinSecretLen)
+    add_pattern(&list, url_encoded(arena, s, true, false), MinSecretLen)
+    add_pattern(&list, url_encoded(arena, s, false, false), MinSecretLen)
+    add_pattern(&list, url_encoded(arena, s, true, true), MinSecretLen)
+    for k in 0..3 {
+      b := base64_core(arena, s, k)
+      add_pattern(&list, b, MinEncodedLen)
+      add_pattern(&list, url_alphabet(arena, b), MinEncodedLen)
+    }
+  }
+  // Longest first, so a value is replaced whole even when a shorter pattern is its prefix.
+  items := list.items
+  for i in 1..items.len {
+    j := i
+    for j > 0 && items[j - 1].len < items[j].len {
+      t := items[j - 1]
+      items[j - 1] = items[j]
+      items[j] = t
+      j -= 1
+    }
+  }
+  return items
+}
+
+fn add_pattern(list: *array.Array<str>, p: str, min: usize) {
+  if p.len < min { return }
+  for *q in list.items {
+    if bytes.equal(q.*, p) { return }
+  }
+  array.push(list, p)
+}
+
+const HexUpper: str = "0123456789ABCDEF"
+const HexLower: str = "0123456789abcdef"
+
+/// `s` as it appears inside a JSON string (with or without `/` escaped as `\/`).
+pub fn json_escaped(arena: *mem.Arena, s: str, slash: bool) str {
+  b := strings.make_builder(arena, s.len + 8)
+  for c in s {
+    if c == '"' {
+      strings.push(&b, "\\\"")
+    } else if c == '\\' {
+      strings.push(&b, "\\\\")
+    } else if c == '/' && slash {
+      strings.push(&b, "\\/")
+    } else if c == '\n' {
+      strings.push(&b, "\\n")
+    } else if c == '\r' {
+      strings.push(&b, "\\r")
+    } else if c == '\t' {
+      strings.push(&b, "\\t")
+    } else if c < 0x20 || c == 0x7f {
+      strings.push(&b, "\\u00")
+      strings.push_byte(&b, HexLower[c >> 4])
+      strings.push_byte(&b, HexLower[c & 15])
+    } else {
+      strings.push_byte(&b, c)
+    }
+  }
+  return strings.bytes(&b)
+}
+
+/// `s` percent-encoded (every byte but the unreserved ones), with upper or lower case hex;
+/// `form` encodes a space as `+`.
+pub fn url_encoded(arena: *mem.Arena, s: str, upper: bool, form: bool) str {
+  hex := HexLower
+  if upper { hex = HexUpper }
+  b := strings.make_builder(arena, s.len * 3)
+  for c in s {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' {
+      strings.push_byte(&b, c)
+    } else if c == ' ' && form {
+      strings.push_byte(&b, '+')
+    } else {
+      strings.push_byte(&b, '%')
+      strings.push_byte(&b, hex[c >> 4])
+      strings.push_byte(&b, hex[c & 15])
+    }
+  }
+  return strings.bytes(&b)
+}
+
+/// The base64 characters that depend only on `s` when it is encoded after `k` other bytes:
+/// whatever comes before or after it in the encoded text, these appear.
+pub fn base64_core(arena: *mem.Arena, s: str, k: usize) str {
+  buf := strings.make_builder(arena, s.len + 2)
+  for i in 0..k { strings.push_byte(&buf, 0) }
+  strings.push(&buf, s)
+  enc := base64.encode(arena, strings.bytes(&buf))
+  first := (8 * k + 5) / 6
+  last := (8 * (k + s.len)) / 6
+  if last > enc.len { last = enc.len }
+  if first >= last { return "" }
+  return enc[first..last]
+}
+
+fn url_alphabet(arena: *mem.Arena, b: str) str {
+  out := strings.clone(arena, b)
+  for i in 0..out.len {
+    if out[i] == '+' { out[i] = '-' } else if out[i] == '/' { out[i] = '_' }
+  }
+  return out
+}
+
+fn match_at(patterns: []const str, data: []const u8, i: usize) usize {
+  for p in patterns {
+    if i + p.len <= data.len && bytes.equal(data[i..i + p.len], p) { return p.len }
+  }
+  return 0
+}
+
+/// Copies `data` into `out` with every pattern replaced, stopping before the last `keep` bytes
+/// (unless a match runs into them). Returns where it stopped.
+fn scan(patterns: []const str, data: []const u8, keep: usize, out: *strings.Builder) usize {
+  stop: usize = 0
+  if data.len > keep { stop = data.len - keep }
+  i: usize = 0
+  for i < stop {
+    m := match_at(patterns, data, i)
+    if m > 0 {
+      strings.push(out, Redacted)
+      i += m
+    } else {
+      strings.push_byte(out, data[i])
+      i += 1
+    }
+  }
+  return i
+}
+
+/// `text` with every pattern replaced.
+pub fn redact_all(arena: *mem.Arena, patterns: []const str, text: []const u8) str {
+  if patterns.len == 0 || text.len == 0 { return text }
+  b := strings.make_builder(arena, text.len)
+  _ = scan(patterns, text, 0, &b)
+  return strings.bytes(&b)
+}
+
+pub struct Redactor {
+  patterns: []const str,
+  longest: usize,
+  carry: strings.Builder,
+  scratch: strings.Builder,
+}
+
+pub fn make_redactor(arena: *mem.Arena, patterns: []const str) Redactor {
+  longest: usize = 0
+  for p in patterns {
+    if p.len > longest { longest = p.len }
+  }
+  return Redactor{ patterns: patterns, longest: longest, carry: strings.make_builder(arena, longest), scratch: strings.make_builder(arena, 4096) }
+}
+
+/// Redacts the next piece of a stream into `out`, holding back a tail that may start a secret.
+pub fn redact_feed(r: *Redactor, chunk: []const u8, out: *strings.Builder) {
+  if r.longest == 0 {
+    strings.push(out, chunk)
+    return
+  }
+  strings.clear(&r.scratch)
+  strings.push(&r.scratch, strings.bytes(&r.carry))
+  strings.push(&r.scratch, chunk)
+  data := strings.bytes(&r.scratch)
+  at := scan(r.patterns, data, r.longest - 1, out)
+  strings.clear(&r.carry)
+  strings.push(&r.carry, data[at..])
+}
+
+/// Ends the stream: what was held back, redacted, into `out`.
+pub fn redact_flush(r: *Redactor, out: *strings.Builder) {
+  data := strings.bytes(&r.carry)
+  if data.len == 0 { return }
+  _ = scan(r.patterns, data, 0, out)
+  strings.clear(&r.carry)
+}

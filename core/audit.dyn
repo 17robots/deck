@@ -1,17 +1,22 @@
-// Tamper-evident audit chain, after door's (core/store.dyn there).
+// Tamper-evident audit chain, after door's (core/store.dyn there), keyed as dial's is.
 //
 // Every row stores the hash of the row before it (`prev_hash`, "genesis" for the first) and its
-// own `entry_hash`: SHA-256 of "deck-audit-v1;" and each of id, prev_hash, ts, subject, action,
-// target, outcome and detail written as "<byte length>:<bytes>;". Editing, reordering or
-// deleting a row breaks the chain. The head (last id, row count, head hash) is checkpointed in
-// the `meta` table, so dropping the newest rows is detected as well.
+// own `entry_hash`: HMAC-SHA256, under a key derived from the server's master key, of
+// "deck-audit-v2;" and each of id, prev_hash, ts, subject, action, target, outcome and detail
+// written as "<byte length>:<bytes>;". Editing, reordering or deleting a row breaks the chain,
+// and without the master key nobody can compute a replacement chain. The head (last id, row
+// count, head hash) is checkpointed with its own MAC in the `meta` table, so dropping the
+// newest rows is detected as well; `--audit-anchor FILE` mirrors that checkpoint outside the
+// database, so restoring an older copy of the whole database is detected too.
 
 use "core/bytes"
+use "core/crypto/hmac"
 use "core/io"
 use "core/parse"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
+use "std/fs"
 use sq "vendor/sqlite"
 
 pub struct AuditRecord {
@@ -28,6 +33,8 @@ pub struct AuditRecord {
 
 pub struct AuditCheckpoint {
   present: bool,
+  /// A checkpoint line whose MAC does not verify.
+  forged: bool,
   last_id: i64,
   count: i64,
   head_hash: str,
@@ -50,7 +57,7 @@ fn lp_field(arena: *mem.Arena, b: *strings.Builder, field: []const u8) {
 
 pub fn audit_preimage(arena: *mem.Arena, id: i64, prev_hash: str, ts: i64, subject: str, action: str, target: str, outcome: str, detail: str) str {
   b := strings.Builder{ arena: arena }
-  strings.push(&b, "deck-audit-v1;")
+  strings.push(&b, "deck-audit-v2;")
   lp_field(arena, &b, strings.format(arena, "{}", id))
   lp_field(arena, &b, prev_hash)
   lp_field(arena, &b, strings.format(arena, "{}", ts))
@@ -62,16 +69,35 @@ pub fn audit_preimage(arena: *mem.Arena, id: i64, prev_hash: str, ts: i64, subje
   return strings.bytes(&b)
 }
 
-fn format_checkpoint(arena: *mem.Arena, ck: *const AuditCheckpoint) str {
-  return strings.format(arena, "{} {} {}", ck.last_id, ck.count, ck.head_hash)
+/// The key entry hashes and checkpoints are MACed with, derived from the master key: someone
+/// who can write the database but has not got the master key cannot forge or re-chain rows.
+fn audit_key(store: *const Store) [32]u8 {
+  k: [32]u8
+  _ = hmac.sha256(k[..], store.master_key[..], "deck-audit-key-v1")
+  return k
 }
 
-fn parse_checkpoint(arena: *mem.Arena, raw: []const u8) AuditCheckpoint {
+pub fn audit_entry_mac(arena: *mem.Arena, store: *const Store, preimage: str) str {
+  k := audit_key(store)
+  return hmac_sha256_hex(arena, k[..], preimage)
+}
+
+fn checkpoint_mac(arena: *mem.Arena, store: *const Store, last_id: i64, count: i64, head: str) str {
+  return audit_entry_mac(arena, store, strings.format(arena, "deck-audit-checkpoint-v1;{};{};{}", last_id, count, head))
+}
+
+fn format_checkpoint(arena: *mem.Arena, store: *const Store, ck: *const AuditCheckpoint) str {
+  return strings.format(arena, "{} {} {} {}", ck.last_id, ck.count, ck.head_hash, checkpoint_mac(arena, store, ck.last_id, ck.count, ck.head_hash))
+}
+
+/// A checkpoint line, or not present when it is malformed or its MAC is wrong.
+fn parse_checkpoint(arena: *mem.Arena, store: *const Store, raw: []const u8) AuditCheckpoint {
   parts := strings.split(arena, trim_ascii(raw), " ")
-  if parts.len != 3 { return AuditCheckpoint{} }
+  if parts.len != 4 { return AuditCheckpoint{} }
   lid := parse.value<i64>(parts[0]) catch -1
   cnt := parse.value<i64>(parts[1]) catch -1
   if lid <= 0 || cnt <= 0 || parts[2].len == 0 { return AuditCheckpoint{} }
+  if !ct_equal(checkpoint_mac(arena, store, lid, cnt, parts[2]), parts[3]) { return AuditCheckpoint{ forged: true } }
   return AuditCheckpoint{ present: true, last_id: lid, count: cnt, head_hash: parts[2] }
 }
 
@@ -79,13 +105,13 @@ fn read_checkpoint(arena: *mem.Arena, store: *const Store) AuditCheckpoint!io.Io
   q := try sq.prepare(store.db, "SELECT value FROM meta WHERE key = 'audit_checkpoint'")
   defer sq.finalize(&q.statement)
   if !(try sq.next(&q.statement)) { return AuditCheckpoint{} }
-  return parse_checkpoint(arena, sq.text(arena, &q.statement, 0))
+  return parse_checkpoint(arena, store, sq.text(arena, &q.statement, 0))
 }
 
 fn write_checkpoint(arena: *mem.Arena, store: *const Store, ck: *const AuditCheckpoint) !io.IoErr {
   p := try sq.prepare(store.db, "INSERT INTO meta (key, value) VALUES ('audit_checkpoint', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
   defer sq.finalize(&p.statement)
-  try sq.run(&p.statement, format_checkpoint(arena, ck))
+  try sq.run(&p.statement, format_checkpoint(arena, store, ck))
 }
 
 fn read_head(arena: *mem.Arena, store: *const Store) AuditCheckpoint!io.IoErr {
@@ -113,18 +139,47 @@ pub fn record_audit(store: *const Store, subject: str, action: str, target: str,
   defer sq.finalize(&ins.statement)
   try sq.run(&ins.statement, subject, action, target, outcome, detail, ts, prev_hash)
   id := sq.last_insert_rowid(store.db)
-  eh := sha256_hex(a, audit_preimage(a, id, prev_hash, ts, subject, action, target, outcome, detail))
+  eh := audit_entry_mac(a, store, audit_preimage(a, id, prev_hash, ts, subject, action, target, outcome, detail))
   upd := try sq.prepare(store.db, "UPDATE audit_log SET entry_hash = ? WHERE id = ?")
   defer sq.finalize(&upd.statement)
   try sq.run(&upd.statement, eh, id)
   // Advance the checkpoint only while it still describes the head this row chains onto: a
   // checkpoint that no longer matches (rows dropped or rewritten) stays, so verify keeps failing.
   old := try read_checkpoint(a, store)
-  if !old.present || checkpoint_is_head(&old, &prev) {
-    ck := AuditCheckpoint{ present: true, last_id: id, count: prev.count + 1, head_hash: eh }
+  advanced := false
+  ck := AuditCheckpoint{ present: true, last_id: id, count: prev.count + 1, head_hash: eh }
+  if !old.forged && (!old.present || checkpoint_is_head(&old, &prev)) {
     try write_checkpoint(a, store, &ck)
+    advanced = true
   }
   try sq.commit(store.db)
+  if advanced && store.audit_anchor.len > 0 { write_anchor(a, store, &ck) }
+}
+
+/// Mirrors the checkpoint to the anchor file (written to a temporary file, then renamed).
+fn write_anchor(arena: *mem.Arena, store: *const Store, ck: *const AuditCheckpoint) {
+  tmp := strings.format(arena, "{}.tmp", store.audit_anchor)
+  fs.write_all(tmp, strings.format(arena, "{}\n", format_checkpoint(arena, store, ck))) catch { return }
+  fs.rename(tmp, store.audit_anchor) catch {}
+}
+
+/// Checks the chain against an anchor file written by a server with --audit-anchor: the
+/// database must still hold the anchored row with the anchored hash. "" when it does.
+pub fn check_audit_anchor(arena: *mem.Arena, store: *const Store, anchor_path: str) str {
+  empty_b: []u8
+  raw := fs.read_all(arena, anchor_path, 4096) catch empty_b
+  if raw.len == 0 { return strings.format(arena, "cannot read the audit anchor {}", anchor_path) }
+  ck := parse_checkpoint(arena, store, raw)
+  if ck.forged { return "the audit anchor's MAC does not verify (not written with this master key, or edited)" }
+  if !ck.present { return "the audit anchor is malformed" }
+  q := sq.prepare(store.db, "SELECT entry_hash, (SELECT COUNT(*) FROM audit_log WHERE id <= ?) FROM audit_log WHERE id = ?") catch { return "cannot read the audit log" }
+  defer sq.finalize(&q.statement)
+  found := sq.first(&q.statement, ck.last_id, ck.last_id) catch false
+  if !found { return strings.format(arena, "the audit log has no row {} (the anchor's head): rows were removed or the database was restored from an older copy", ck.last_id) }
+  if !bytes.equal(sq.text(arena, &q.statement, 0), ck.head_hash) || sq.integer(&q.statement, 1) != ck.count {
+    return strings.format(arena, "row {} does not match the anchor: the log was rewritten", ck.last_id)
+  }
+  return ""
 }
 
 /// The newest audit rows, newest first.
@@ -176,7 +231,7 @@ pub fn verify_audit_chain(arena: *mem.Arena, store: *const Store) AuditVerifyRes
     if !bytes.equal(r.prev_hash, expected_prev) {
       return AuditVerifyResult{ ok: false, checked: checked, broken_id: r.id, last_id: last_id, error: strings.format(arena, "chain broken at id {}: a row before it was removed or changed", r.id) }
     }
-    want := sha256_hex(arena, audit_preimage(arena, r.id, r.prev_hash, r.created_at, r.subject, r.action, r.target, r.outcome, r.detail))
+    want := audit_entry_mac(arena, store, audit_preimage(arena, r.id, r.prev_hash, r.created_at, r.subject, r.action, r.target, r.outcome, r.detail))
     if !bytes.equal(want, r.entry_hash) {
       return AuditVerifyResult{ ok: false, checked: checked, broken_id: r.id, last_id: last_id, error: strings.format(arena, "entry tampered at id {}", r.id) }
     }
@@ -190,6 +245,9 @@ pub fn verify_audit_chain(arena: *mem.Arena, store: *const Store) AuditVerifyRes
   }
   head: str = ""
   if checked > 0 { head = expected_prev }
+  if ck.forged {
+    return AuditVerifyResult{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: head, error: "audit checkpoint forged: its MAC does not verify under this server's master key" }
+  }
   if ck.present {
     msg: str = ""
     if ck.last_id > last_id {

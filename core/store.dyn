@@ -18,11 +18,12 @@ use sq "vendor/sqlite"
 const Migrations: [_]str = [
   // 1: the initial schema.
   `
-  CREATE TABLE stacks (name TEXT PRIMARY KEY, repo_url TEXT NOT NULL, branch TEXT NOT NULL, path TEXT NOT NULL DEFAULT '', target_kind TEXT NOT NULL, target TEXT NOT NULL, policy_file TEXT NOT NULL DEFAULT '', autodeploy INTEGER NOT NULL DEFAULT 0, required_approvals INTEGER NOT NULL DEFAULT 1, drift_schedule TEXT NOT NULL DEFAULT '', drift_remediate INTEGER NOT NULL DEFAULT 0, worker_pool TEXT NOT NULL DEFAULT 'default', timeout_secs INTEGER NOT NULL DEFAULT 3600, drifted INTEGER NOT NULL DEFAULT 0, drift_checked_at INTEGER NOT NULL DEFAULT 0, last_applied_sha TEXT NOT NULL DEFAULT '', config_version INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-  CREATE TABLE stack_vars (stack TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, secret INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY (stack, name));
-  CREATE TABLE runs (id TEXT PRIMARY KEY, stack TEXT NOT NULL, run_type TEXT NOT NULL, state TEXT NOT NULL, trigger TEXT NOT NULL, triggered_by TEXT NOT NULL, branch TEXT NOT NULL, commit_sha TEXT NOT NULL DEFAULT '', pr_number INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', config_version INTEGER NOT NULL, has_changes INTEGER NOT NULL DEFAULT 0, plan_summary TEXT NOT NULL DEFAULT '', policy_json TEXT NOT NULL DEFAULT '', policy_denies INTEGER NOT NULL DEFAULT 0, policy_warns INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', worker TEXT NOT NULL DEFAULT '', lease_hash TEXT NOT NULL DEFAULT '', lease_expires INTEGER NOT NULL DEFAULT 0, cancel_requested INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER NOT NULL DEFAULT 0, finished_at INTEGER NOT NULL DEFAULT 0);
+  CREATE TABLE stacks (name TEXT PRIMARY KEY, repo_url TEXT NOT NULL, branch TEXT NOT NULL, path TEXT NOT NULL DEFAULT '', target_kind TEXT NOT NULL, target TEXT NOT NULL, policy_file TEXT NOT NULL DEFAULT '', autodeploy INTEGER NOT NULL DEFAULT 0, required_approvals INTEGER NOT NULL DEFAULT 1, drift_schedule TEXT NOT NULL DEFAULT '', drift_remediate INTEGER NOT NULL DEFAULT 0, worker_pool TEXT NOT NULL DEFAULT 'default', proposed_pool TEXT NOT NULL DEFAULT 'proposed', allow_self_approval INTEGER NOT NULL DEFAULT 0, policy TEXT NOT NULL DEFAULT '', timeout_secs INTEGER NOT NULL DEFAULT 3600, drifted INTEGER NOT NULL DEFAULT 0, drift_checked_at INTEGER NOT NULL DEFAULT 0, last_applied_sha TEXT NOT NULL DEFAULT '', config_version INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+  CREATE TABLE stack_vars (stack TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, secret INTEGER NOT NULL DEFAULT 0, plan_safe INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY (stack, name));
+  CREATE TABLE runs (id TEXT PRIMARY KEY, stack TEXT NOT NULL, run_type TEXT NOT NULL, state TEXT NOT NULL, trigger TEXT NOT NULL, triggered_by TEXT NOT NULL, author TEXT NOT NULL DEFAULT '', rollback INTEGER NOT NULL DEFAULT 0, pool TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL, commit_sha TEXT NOT NULL DEFAULT '', pr_number INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '', config_version INTEGER NOT NULL, has_changes INTEGER NOT NULL DEFAULT 0, plan_summary TEXT NOT NULL DEFAULT '', policy_json TEXT NOT NULL DEFAULT '', policy_denies INTEGER NOT NULL DEFAULT 0, policy_warns INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', worker TEXT NOT NULL DEFAULT '', lease_hash TEXT NOT NULL DEFAULT '', lease_expires INTEGER NOT NULL DEFAULT 0, cancel_requested INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER NOT NULL DEFAULT 0, finished_at INTEGER NOT NULL DEFAULT 0);
   CREATE INDEX runs_stack ON runs (stack, created_at);
   CREATE INDEX runs_state ON runs (state, created_at);
+  CREATE INDEX runs_commit ON runs (stack, commit_sha);
   CREATE TABLE run_artifacts (run_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL);
   CREATE TABLE run_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, phase TEXT NOT NULL, data TEXT NOT NULL, created_at INTEGER NOT NULL);
   CREATE INDEX run_logs_run ON run_logs (run_id, id);
@@ -45,6 +46,9 @@ pub struct Store {
   db: sq.Database,
   open: bool,
   master_key: [32]u8,
+  /// When set, the audit checkpoint is also written to this file after every audit row, so a
+  /// database restored from an older copy is caught by `deck audit --verify --anchor`.
+  audit_anchor: str,
 }
 
 pub struct StackRecord {
@@ -59,7 +63,14 @@ pub struct StackRecord {
   required_approvals: i64,
   drift_schedule: str,
   drift_remediate: bool,
+  /// The pool that runs tracked, drift and destroy jobs (trusted workers).
   worker_pool: str,
+  /// The pool that plans proposed runs (untrusted workers: pull request code).
+  proposed_pool: str,
+  /// Whether a run's author may count toward its approvals.
+  allow_self_approval: bool,
+  /// Policy DCF set by an admin through deck; nobody with only git push access can change it.
+  policy: str,
   timeout_secs: i64,
   drifted: bool,
   drift_checked_at: i64,
@@ -74,6 +85,8 @@ pub struct StackVar {
   name: str,
   value: str,
   secret: bool,
+  /// A secret proposed (pull request) runs also get; false for every other secret.
+  plan_safe: bool,
 }
 
 pub struct RunRecord {
@@ -83,6 +96,14 @@ pub struct RunRecord {
   state: str,
   trigger: str,
   triggered_by: str,
+  /// The subject (or github:login) behind the trigger; it cannot approve the run unless the
+  /// stack allows self-approval.
+  author: str,
+  /// An admin asked for this tracked run although its commit may not descend from the last
+  /// applied one.
+  rollback: bool,
+  /// The worker pool the run was handed to.
+  pool: str,
   branch: str,
   commit_sha: str,
   pr_number: i64,
@@ -204,7 +225,7 @@ pub fn migrate(store: *const Store) !io.IoErr {
 
 // --- Stacks ---
 
-const StackCols: str = "name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, drifted, drift_checked_at, last_applied_sha, config_version, created_at, updated_at"
+const StackCols: str = "name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, drifted, drift_checked_at, last_applied_sha, config_version, created_at, updated_at, proposed_pool, allow_self_approval, policy"
 
 fn read_stack_row(arena: *mem.Arena, st: *const sq.Statement) StackRecord {
   return StackRecord{
@@ -227,22 +248,25 @@ fn read_stack_row(arena: *mem.Arena, st: *const sq.Statement) StackRecord {
     config_version: sq.integer(st, 16),
     created_at: sq.integer(st, 17),
     updated_at: sq.integer(st, 18),
+    proposed_pool: sq.text(arena, st, 19),
+    allow_self_approval: sq.integer(st, 20) != 0,
+    policy: sq.text(arena, st, 21),
   }
 }
 
 pub fn insert_stack(store: *const Store, s: *const StackRecord) !io.IoErr {
   now := now_unix_secs()
-  p := try sq.prepare(store.db, "INSERT INTO stacks (name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, config_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)")
+  p := try sq.prepare(store.db, "INSERT INTO stacks (name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, proposed_pool, allow_self_approval, policy, timeout_secs, config_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)")
   defer sq.finalize(&p.statement)
-  try sq.run(&p.statement, s.name, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.timeout_secs, now, now)
+  try sq.run(&p.statement, s.name, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.allow_self_approval, s.policy, s.timeout_secs, now, now)
 }
 
 /// Saves a stack's settings and bumps its config_version, so runs planned before the change
 /// are refused at apply.
 pub fn update_stack(store: *const Store, s: *const StackRecord) !io.IoErr {
-  p := try sq.prepare(store.db, "UPDATE stacks SET repo_url = ?, branch = ?, path = ?, target_kind = ?, target = ?, policy_file = ?, autodeploy = ?, required_approvals = ?, drift_schedule = ?, drift_remediate = ?, worker_pool = ?, timeout_secs = ?, config_version = config_version + 1, updated_at = ? WHERE name = ?")
+  p := try sq.prepare(store.db, "UPDATE stacks SET repo_url = ?, branch = ?, path = ?, target_kind = ?, target = ?, policy_file = ?, autodeploy = ?, required_approvals = ?, drift_schedule = ?, drift_remediate = ?, worker_pool = ?, proposed_pool = ?, allow_self_approval = ?, policy = ?, timeout_secs = ?, config_version = config_version + 1, updated_at = ? WHERE name = ?")
   defer sq.finalize(&p.statement)
-  try sq.run(&p.statement, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.timeout_secs, now_unix_secs(), s.name)
+  try sq.run(&p.statement, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.allow_self_approval, s.policy, s.timeout_secs, now_unix_secs(), s.name)
   if sq.changes(store.db) == 0 { fail .NotFound }
 }
 
@@ -314,9 +338,9 @@ pub fn set_stack_applied(store: *const Store, name: str, sha: str) !io.IoErr {
 // --- Stack variables ---
 
 pub fn set_stack_var(store: *const Store, stack: str, v: *const StackVar) !io.IoErr {
-  p := try sq.prepare(store.db, "INSERT INTO stack_vars (stack, name, value, secret, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(stack, name) DO UPDATE SET value = excluded.value, secret = excluded.secret, updated_at = excluded.updated_at")
+  p := try sq.prepare(store.db, "INSERT INTO stack_vars (stack, name, value, secret, plan_safe, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(stack, name) DO UPDATE SET value = excluded.value, secret = excluded.secret, plan_safe = excluded.plan_safe, updated_at = excluded.updated_at")
   defer sq.finalize(&p.statement)
-  try sq.run(&p.statement, stack, v.name, v.value, v.secret, now_unix_secs())
+  try sq.run(&p.statement, stack, v.name, v.value, v.secret, v.plan_safe, now_unix_secs())
 }
 
 pub fn unset_stack_var(store: *const Store, stack: str, name: str) bool!io.IoErr {
@@ -327,19 +351,19 @@ pub fn unset_stack_var(store: *const Store, stack: str, name: str) bool!io.IoErr
 }
 
 pub fn list_stack_vars(arena: *mem.Arena, store: *const Store, stack: str) []StackVar!io.IoErr {
-  q := try sq.prepare(store.db, "SELECT name, value, secret FROM stack_vars WHERE stack = ? ORDER BY name")
+  q := try sq.prepare(store.db, "SELECT name, value, secret, plan_safe FROM stack_vars WHERE stack = ? ORDER BY name")
   defer sq.finalize(&q.statement)
   try sq.query(&q.statement, stack)
   rows := array.make_borrowing<StackVar>(arena)
   for try sq.next(&q.statement) {
-    array.push(&rows, StackVar{ name: sq.text(arena, &q.statement, 0), value: sq.text(arena, &q.statement, 1), secret: sq.integer(&q.statement, 2) != 0 })
+    array.push(&rows, StackVar{ name: sq.text(arena, &q.statement, 0), value: sq.text(arena, &q.statement, 1), secret: sq.integer(&q.statement, 2) != 0, plan_safe: sq.integer(&q.statement, 3) != 0 })
   }
   return rows.items
 }
 
 // --- Runs ---
 
-const RunCols: str = "id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at"
+const RunCols: str = "id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool"
 
 fn read_run_row(arena: *mem.Arena, st: *const sq.Statement) RunRecord {
   return RunRecord{
@@ -368,13 +392,16 @@ fn read_run_row(arena: *mem.Arena, st: *const sq.Statement) RunRecord {
     updated_at: sq.integer(st, 22),
     started_at: sq.integer(st, 23),
     finished_at: sq.integer(st, 24),
+    author: sq.text(arena, st, 25),
+    rollback: sq.integer(st, 26) != 0,
+    pool: sq.text(arena, st, 27),
   }
 }
 
 pub fn insert_run(store: *const Store, r: *const RunRecord) !io.IoErr {
-  p := try sq.prepare(store.db, "INSERT INTO runs (id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+  p := try sq.prepare(store.db, "INSERT INTO runs (id, stack, run_type, state, trigger, triggered_by, author, rollback, branch, commit_sha, pr_number, message, config_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
   defer sq.finalize(&p.statement)
-  try sq.run(&p.statement, r.id, r.stack, r.run_type, r.state, r.trigger, r.triggered_by, r.branch, r.commit_sha, r.pr_number, r.message, r.config_version, r.created_at, r.created_at)
+  try sq.run(&p.statement, r.id, r.stack, r.run_type, r.state, r.trigger, r.triggered_by, r.author, r.rollback, r.branch, r.commit_sha, r.pr_number, r.message, r.config_version, r.created_at, r.created_at)
 }
 
 pub fn get_run(arena: *mem.Arena, store: *const Store, id: str) RunRecord!io.IoErr {
@@ -407,6 +434,13 @@ pub fn list_runs_in_states(arena: *mem.Arena, store: *const Store, states: str) 
   return rows.items
 }
 
+/// Whether a run of `stack` of type `run_type` was ever queued for commit `sha`.
+pub fn run_exists_for_commit(store: *const Store, stack: str, run_type: str, sha: str) bool!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT 1 FROM runs WHERE stack = ? AND run_type = ? AND commit_sha = ? LIMIT 1")
+  defer sq.finalize(&q.statement)
+  return try sq.first(&q.statement, stack, run_type, sha)
+}
+
 /// Moves run `id` from state `from` to state `to`; false (changing nothing) when the run is no
 /// longer in `from` or the state machine forbids the move.
 pub fn transition_run(store: *const Store, r: *const RunRecord, to: str, err_text: str) bool!io.IoErr {
@@ -421,12 +455,12 @@ pub fn transition_run(store: *const Store, r: *const RunRecord, to: str, err_tex
 }
 
 /// Hands run `id` (in state `from`) to a worker: moves it to `to` with a fresh lease.
-pub fn claim_run(store: *const Store, r: *const RunRecord, to: str, worker: str, lease_hash: str, lease_expires: i64) bool!io.IoErr {
+pub fn claim_run(store: *const Store, r: *const RunRecord, to: str, worker: str, pool: str, lease_hash: str, lease_expires: i64) bool!io.IoErr {
   if !transition_allowed(r.run_type, r.state, to) { return false }
   now := now_unix_secs()
-  p := try sq.prepare(store.db, "UPDATE runs SET state = ?, worker = ?, lease_hash = ?, lease_expires = ?, updated_at = ?, started_at = CASE WHEN started_at = 0 THEN ? ELSE started_at END WHERE id = ? AND state = ?")
+  p := try sq.prepare(store.db, "UPDATE runs SET state = ?, worker = ?, pool = ?, lease_hash = ?, lease_expires = ?, updated_at = ?, started_at = CASE WHEN started_at = 0 THEN ? ELSE started_at END WHERE id = ? AND state = ?")
   defer sq.finalize(&p.statement)
-  try sq.run(&p.statement, to, worker, lease_hash, lease_expires, now, now, r.id, r.state)
+  try sq.run(&p.statement, to, worker, pool, lease_hash, lease_expires, now, now, r.id, r.state)
   return sq.changes(store.db) > 0
 }
 

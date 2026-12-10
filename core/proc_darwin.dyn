@@ -1,0 +1,90 @@
+#target(kernel: darwin)
+// Process handling for the worker on macOS.
+//
+// Killing a job's process tree: the tree is read from `ps` (pid and parent of each process)
+// and each descendant, and the process group it may lead, is killed by pid. macOS has no
+// pidfd, so a descendant that exits and whose pid is reused by an unrelated process between
+// the `ps` snapshot and the kill would get the signal. The window is short (one `ps` run) and
+// pids are allocated sequentially, but it is not closed; SECURITY.md says so. Run production
+// workers on Linux.
+
+use "core/io"
+use "heap/container/array"
+use "heap/mem"
+use "std/process"
+use "std/time"
+use unix "std/os/unix"
+
+struct Two {
+  ok: bool,
+  a: isize,
+  b: isize,
+}
+
+fn fields2(line: []const u8) Two {
+  r := Two{}
+  n: usize = 0
+  i: usize = 0
+  for n < 2 {
+    for i < line.len && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    if i >= line.len { return r }
+    v: isize = 0
+    digits: usize = 0
+    for i < line.len && line[i] >= '0' && line[i] <= '9' {
+      v = v * 10 + (line[i] - '0')
+      i += 1
+      digits += 1
+    }
+    if digits == 0 { return r }
+    if n == 0 { r.a = v } else { r.b = v }
+    n += 1
+  }
+  r.ok = true
+  return r
+}
+
+/// Kills every descendant of `root` (a child the caller has not reaped), and the process groups
+/// they lead, from a `ps` snapshot.
+pub fn kill_process_tree(root: isize, ps: str) {
+  if ps.len == 0 { return }
+  for round in 0..2 {
+    a := mem.arena_alloc(0)
+    argv: [4][]const u8 = [ps, "-A", "-o", "pid=,ppid="]
+    cap := process.capture(a, ps, argv[..], process.Options{}, process.CaptureOptions{ timeout: 5 * time.Second }) catch process.Captured{}
+    pids := array.make_borrowing<isize>(a)
+    parents := array.make_borrowing<isize>(a)
+    line_start: usize = 0
+    out := cap.output
+    for i in 0..out.len + 1 {
+      if i < out.len && out[i] != '\n' { continue }
+      f := fields2(out[line_start..i])
+      line_start = i + 1
+      if f.ok {
+        array.push(&pids, f.a)
+        array.push(&parents, f.b)
+      }
+    }
+    tree := array.make_borrowing<isize>(a)
+    array.push(&tree, root)
+    k: usize = 0
+    for k < tree.items.len {
+      parent := tree.items[k]
+      for j in 0..pids.items.len {
+        if parents.items[j] == parent { array.push(&tree, pids.items[j]) }
+      }
+      k += 1
+    }
+    for t in 1..tree.items.len {
+      d := tree.items[t]
+      unix.send_signal(0 - d, 9) catch {}
+      unix.send_signal(d, 9) catch {}
+    }
+    mem.arena_release(a)
+  }
+}
+
+/// macOS has no equivalent of Linux's non-dumpable flag that keeps a same-user process from
+/// reading the worker's environment; run jobs as a separate user (SECURITY.md).
+pub fn harden_process() bool {
+  return false
+}
