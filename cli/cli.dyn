@@ -123,6 +123,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "pipeline") { return cmd_stack(arena, rest) }
   if bytes.equal(cmd, "token") { return cmd_token(arena, rest) }
   if bytes.equal(cmd, "identity") { return cmd_identity(arena, rest) }
+  if bytes.equal(cmd, "notify") { return cmd_notify(arena, rest) }
   if bytes.equal(cmd, "audit") { return cmd_audit(arena, rest) }
   console.eprintln("deck: unknown command '{}'", cmd)
   print_usage()
@@ -142,7 +143,7 @@ fn print_usage() {
   console.println("Server:")
   console.println("  deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--tls-cert C --tls-key K]")
   console.println("              [--github-secret-file F] [--webhook-secret-file F] [--lease-secs 60] [--poll-wait-secs 25]")
-  console.println("              [--secure-cookies] [--port-file F] [--audit-anchor F]")
+  console.println("              [--secure-cookies] [--port-file F] [--audit-anchor F] [--public-url URL] [--outbound-ca F]")
   console.println("  deck worker --server URL [--token-file F] [--name N] [--work-dir DIR] [--dam PATH] [--git PATH]")
   console.println("              [--inherit-env A,B] [--ca FILE] [--once] [--keep-workspaces] [--no-cgroup]")
   console.println("  deck stack (or pipeline) list | show NAME | delete NAME")
@@ -162,6 +163,9 @@ fn print_usage() {
   console.println("  deck token create --subject S --role admin|writer|reader|worker [--stacks GLOBS|'*'] [--pool P] [--ttl SECS]")
   console.println("  deck token list | revoke ID")
   console.println("  deck identity list | map github:LOGIN|email:ADDRESS SUBJECT | unmap IDENTITY")
+  console.println("  deck notify list | deliveries [--run ID] [--limit N] | delete NAME | test NAME")
+  console.println("  deck notify set NAME --kind webhook|slack|email --url URL|--url-file F|--url-env VAR --events E,...")
+  console.println("              [--stacks GLOBS] [--secret-file F | --secret-env VAR] [--from ADDR --to ADDR,...]")
   console.println("  deck audit [--limit N] | --verify [--data-dir DIR [--anchor F]]")
   console.println("  deck self-update [VERSION] [--check] [--force]")
   console.println("  deck --version")
@@ -208,7 +212,17 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     return 2
   }
   d := mem.push<core.Deck>(arena)
-  d.* = core.Deck{ store: store, lock: sync.mutex(), lease_secs: lease }
+  public_url := find_flag(args, "--public-url", env_or(arena, "DECK_PUBLIC_URL", ""))
+  for public_url.len > 0 && public_url[public_url.len - 1] == '/' { public_url = public_url[..public_url.len - 1] }
+  if public_url.len > 0 && (!core.valid_out_url(public_url) || bytes.contains(public_url, "?") || bytes.contains(public_url, "#")) {
+    console.eprintln("deck: --public-url must be the http(s) URL people open deck at, without credentials, query or fragment")
+    return 2
+  }
+  outbound := core.new_outbound(arena, find_flag(args, "--outbound-ca", env_or(arena, "DECK_OUTBOUND_CA", "")), 15) catch {
+    console.eprintln("deck: --outbound-ca must be a readable PEM bundle of CA certificates")
+    return 2
+  }
+  d.* = core.Deck{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: public_url, outbound: outbound }
   admin := secret_input(arena, args, "--admin-token", "DECK_ADMIN_TOKEN")
   if admin.len > 0 {
     if admin.len < 24 {
@@ -1125,4 +1139,82 @@ fn print_verify(r: *const core.AuditVerifyResult) i32 {
   }
   console.eprintln("audit chain BROKEN at entry {}: {}", r.broken_id, r.error)
   return 1
+}
+
+// --- notify ---
+
+struct ChannelList {
+  channels: []core.ChannelView,
+}
+
+struct DeliveryList {
+  deliveries: []core.DeliveryView,
+}
+
+fn cmd_notify(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len == 0 {
+    console.eprintln("usage: deck notify list | set NAME ... | delete NAME | test NAME | deliveries")
+    return 2
+  }
+  sub := args[0]
+  rest := args[1..]
+  c := client_for(arena, rest)
+  if c == nil { return 2 }
+  defer core.close_client(c)
+  if bytes.equal(sub, "list") {
+    r := request(arena, c, "GET", "/v1/channels", "")
+    if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
+    empty_l := ChannelList{}
+    l := json.unmarshal<ChannelList>(arena, r.body) catch empty_l
+    if l.channels.len == 0 {
+      console.println("no notification channels")
+      return 0
+    }
+    console.println("{:<20} {:<8} {:<40} {:<40} {}", "NAME", "KIND", "TARGET", "EVENTS", "PIPELINES")
+    for *x in l.channels { console.println("{:<20} {:<8} {:<40} {:<40} {}", x.name, x.kind, x.target, strings.join(arena, x.events, ","), x.stacks) }
+    return 0
+  }
+  if bytes.equal(sub, "deliveries") {
+    limit := find_flag(rest, "--limit", "50")
+    r := request(arena, c, "GET", strings.format(arena, "/v1/deliveries?limit={}&run={}", url_part(arena, limit), url_part(arena, find_flag(rest, "--run", ""))), "")
+    if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
+    empty_l := DeliveryList{}
+    l := json.unmarshal<DeliveryList>(arena, r.body) catch empty_l
+    console.println("{:<6} {:<14} {:<16} {:<14} {:<18} {:<10} {:<4} {}", "ID", "KIND", "CHANNEL", "EVENT", "RUN", "STATE", "TRY", "LAST ERROR")
+    for *x in l.deliveries { console.println("{:<6} {:<14} {:<16} {:<14} {:<18} {:<10} {:<4} {}", x.id, x.kind, x.channel, x.event, x.run_id, x.state, x.attempts, x.last_error) }
+    return 0
+  }
+  if rest.len == 0 || bytes.starts_with(rest[0], "--") {
+    console.eprintln("usage: deck notify {} NAME", sub)
+    return 2
+  }
+  name := rest[0]
+  if bytes.equal(sub, "delete") || bytes.equal(sub, "test") {
+    path := "delete"
+    if bytes.equal(sub, "test") { path = "test" }
+    r := request(arena, c, "POST", strings.format(arena, "/v1/channels/{}/{}", url_part(arena, name), path), "{}")
+    if ok_reply(&r) {
+      if bytes.equal(sub, "test") { console.println("queued a test notification on {} (deck notify deliveries shows how it went)", name) } else { console.println("deleted {}", name) }
+    }
+    return exit_for(&r)
+  }
+  if !bytes.equal(sub, "set") {
+    console.eprintln("deck: unknown notify command '{}'", sub)
+    return 2
+  }
+  url := secret_input(arena, rest, "--url", "")
+  if url.len == 0 { url = env_or(arena, find_flag(rest, "--url-env", ""), "") }
+  secret := secret_input(arena, rest, "--secret", "")
+  if find_flag(rest, "--secret", "").len > 0 {
+    console.eprintln("deck: give the secret with --secret-file or --secret-env, not on the command line")
+    return 2
+  }
+  if secret.len == 0 && find_flag(rest, "--secret-env", "").len > 0 { secret = env_or(arena, find_flag(rest, "--secret-env", ""), "") }
+  body := strings.format(arena, "{{\"name\":{},\"kind\":{},\"url\":{},\"secret\":{},\"events\":{},\"stacks\":{},\"from\":{},\"to\":{}}}",
+    core.json_str(arena, name), core.json_str(arena, find_flag(rest, "--kind", "")), core.json_str(arena, url), core.json_str(arena, secret),
+    core.json_str(arena, find_flag(rest, "--events", "")), core.json_str(arena, find_flag(rest, "--stacks", "*")),
+    core.json_str(arena, find_flag(rest, "--from", "")), core.json_str(arena, find_flag(rest, "--to", "")))
+  r := request(arena, c, "POST", "/v1/channels", body)
+  if ok_reply(&r) { console.println("saved channel {}", name) }
+  return exit_for(&r)
 }

@@ -54,6 +54,7 @@ jobs:
           ./scripts/smoke_local.sh ./build/deck
           ./scripts/smoke.sh ./build/deck
           ./scripts/smoke_basic.sh ./build/deck
+          ./scripts/smoke_integrations.sh ./build/deck
 
       - name: Documentation site (HTML, links, anchors, deck.dcf reference against the schema)
         run: python3 tests/site.py
@@ -105,6 +106,7 @@ jobs:
           ./scripts/smoke_local.sh ./build/deck
           ./scripts/smoke.sh ./build/deck
           ./scripts/smoke_basic.sh ./build/deck
+          ./scripts/smoke_integrations.sh ./build/deck
 
   lint:
     runs-on: ubuntu-24.04

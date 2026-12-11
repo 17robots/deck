@@ -77,6 +77,11 @@ server_routes: [_]http.Route<ServerState> = [
   http.get("/v1/identities", h_identities_list),
   http.post("/v1/identities", h_identity_map),
   http.post("/v1/identities/delete", h_identity_unmap),
+  http.get("/v1/channels", h_channels_list),
+  http.post("/v1/channels", h_channel_save),
+  http.post("/v1/channels/:name/delete", h_channel_delete),
+  http.post("/v1/channels/:name/test", h_channel_test),
+  http.get("/v1/deliveries", h_deliveries_list),
   http.get("/v1/audit", h_audit_list),
   http.get("/v1/audit/verify", h_audit_verify),
   http.post("/v1/webhooks/github", h_github_webhook),
@@ -700,6 +705,75 @@ fn h_audit_list(res: *http.Response, req: *const http.Request, st: *ServerState)
   try send_json(res, 200, strings.format(arena, "{{\"audit\":{}}}", marshal_or<[]AuditRecord>(arena, rows)))
 }
 
+fn h_channels_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  if !is_admin(&p) {
+    try send_err(arena, res, 403, "admin role required")
+    return
+  }
+  sync.lock(&st.deck.lock)
+  rows := list_channels(arena, st.deck.store) catch []
+  sync.unlock(&st.deck.lock)
+  views := array.make_borrowing<ChannelView>(arena)
+  for *c in rows { array.push(&views, channel_view(arena, c)) }
+  try send_json(res, 200, strings.format(arena, "{{\"channels\":{}}}", marshal_or<[]ChannelView>(arena, views.items)))
+}
+
+fn h_channel_save(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  v := try parse_object(arena, res, req)
+  if v == nil { return }
+  sync.lock(&st.deck.lock)
+  o := save_channel(arena, st.deck, &p, v)
+  sync.unlock(&st.deck.lock)
+  try send_outcome(arena, res, &o, "channel")
+}
+
+fn h_channel_delete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  name := http.param(req, "name") catch ""
+  sync.lock(&st.deck.lock)
+  o := remove_channel(arena, st.deck, &p, name)
+  sync.unlock(&st.deck.lock)
+  try send_outcome(arena, res, &o, "channel")
+}
+
+fn h_channel_test(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  name := http.param(req, "name") catch ""
+  sync.lock(&st.deck.lock)
+  o := queue_test_notification(arena, st.deck, &p, name)
+  sync.unlock(&st.deck.lock)
+  try send_outcome(arena, res, &o, "channel")
+}
+
+fn h_deliveries_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  if !is_admin(&p) {
+    try send_err(arena, res, 403, "admin role required")
+    return
+  }
+  limit := parse.value<i64>(query_param(arena, req, "limit")) catch 100
+  if limit < 1 || limit > 1000 { limit = 100 }
+  run := query_param(arena, req, "run")
+  sync.lock(&st.deck.lock)
+  rows := list_outbox(arena, st.deck.store, run, limit) catch []
+  sync.unlock(&st.deck.lock)
+  views := array.make_borrowing<DeliveryView>(arena)
+  for *o in rows { array.push(&views, delivery_view(o)) }
+  try send_json(res, 200, strings.format(arena, "{{\"deliveries\":{}}}", marshal_or<[]DeliveryView>(arena, views.items)))
+}
+
 fn h_audit_verify(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -841,7 +915,7 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
   if failed {
     empty_r := RunRecord{}
     r := get_run(arena, st.deck.store, run_id) catch empty_r
-    if r.id.len > 0 { _ = transition_run(st.deck.store, &r, StateFailed, "cannot prepare the job (a secret could not be opened with this server's master key?)") catch false }
+    if r.id.len > 0 { _ = move_run(arena, st.deck, &r, StateFailed, "cannot prepare the job (a secret could not be opened with this server's master key?)") catch false }
   }
   sync.unlock(&st.deck.lock)
   if failed {
@@ -922,6 +996,54 @@ fn ticker_loop(t: *Ticker) {
     mem.arena_release(a)
     time.sleep(time.Second)
   }
+}
+
+/// The outbox dispatcher: sends due notifications (and GitHub requests) outside the lock,
+/// then records each result. One delivery at a time; a slow receiver only delays the queue.
+struct Dispatcher {
+  st: *ServerState,
+  stop: bool,
+  lock: sync.Mutex,
+}
+
+fn dispatcher_stopping(t: *Dispatcher) bool {
+  sync.lock(&t.lock)
+  stop := t.stop
+  sync.unlock(&t.lock)
+  return stop
+}
+
+fn dispatcher_loop(t: *Dispatcher) {
+  last_prune: i64 = 0
+  for {
+    if dispatcher_stopping(t) { return }
+    a := mem.arena_alloc(0)
+    now := now_unix_secs()
+    d := t.st.deck
+    preps := array.make_borrowing<Prepared>(a)
+    sync.lock(&d.lock)
+    rows := claim_outbox(a, d.store, now, 20, 300) catch []
+    for *r in rows { array.push(&preps, prepare_delivery(a, d, r)) }
+    if now - last_prune > 3600 {
+      prune_outbox(d.store, now - 30 * 86400) catch {}
+      last_prune = now
+    }
+    sync.unlock(&d.lock)
+    for *p in preps.items {
+      if dispatcher_stopping(t) { break }
+      res := deliver(a, d, p)
+      sync.lock(&d.lock)
+      record_delivery_result(a, d, &p.row, &res, now_unix_secs())
+      sync.unlock(&d.lock)
+    }
+    mem.arena_release(a)
+    if rows.len == 0 { time.sleep(time.Second) }
+  }
+}
+
+/// Sends one outbox row (outside the lock).
+fn deliver(arena: *mem.Arena, d: *Deck, p: *const Prepared) Delivered {
+  return deliver_notification(arena, &d.outbound, p)
 }
 
 // --- Serving ---
@@ -1009,6 +1131,15 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
   try evented.start(srv_arena, workers[..], &listener, ecfg, dispatch, &router)
   port := evented.local_port(workers[..])
 
+  disp := mem.push<Dispatcher>(arena)
+  disp.* = Dispatcher{ st: st, lock: sync.mutex() }
+  dt := posix.spawn<Dispatcher>(arena, dispatcher_loop, disp, thread.SpawnOptions{ stack_size: 1024 * mem.KiB }) catch {
+    evented.stop(workers[..])
+    evented.join(workers[..]) catch {}
+    console.eprintln("deck: cannot start the dispatcher thread")
+    fail .Unsupported
+  }
+
   ticker := mem.push<Ticker>(arena)
   ticker.* = Ticker{ st: st, lock: sync.mutex() }
   tt := posix.spawn<Ticker>(arena, ticker_loop, ticker, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch {
@@ -1043,4 +1174,8 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
   ticker.stop = true
   sync.unlock(&ticker.lock)
   posix.join(tt) catch {}
+  sync.lock(&disp.lock)
+  disp.stop = true
+  sync.unlock(&disp.lock)
+  posix.join(dt) catch {}
 }

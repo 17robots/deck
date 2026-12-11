@@ -37,6 +37,7 @@ smoke: release
     ./scripts/smoke_local.sh ./build/deck
     ./scripts/smoke.sh ./build/deck
     ./scripts/smoke_basic.sh ./build/deck
+    ./scripts/smoke_integrations.sh ./build/deck
 
 # The example desk manifests against desk's workload schema (DESK_SCHEMAS: a desk checkout's schemas/)
 example:

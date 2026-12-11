@@ -1,0 +1,386 @@
+// What the server sends out: HTTP requests (notification webhooks, Slack, the GitHub API,
+// OpenID Connect) and mail over SMTP. Every connection has a timeout, redirects are never
+// followed, and errors never carry a URL's path or query (where webhook credentials live).
+
+use "core/bytes"
+use "core/io"
+use "core/parse"
+use "heap/container/array"
+use "heap/encoding/base64"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net"
+use dns "std/net/dns"
+use "std/net/http"
+use "std/net/socket"
+use "std/net/tls13"
+use "std/time"
+
+/// How the server reaches other services.
+pub struct Outbound {
+  /// PEM roots that replace the system's (--outbound-ca), for private CAs and tests.
+  anchors: []const []const u8,
+  timeout_secs: i64,
+}
+
+pub fn new_outbound(arena: *mem.Arena, ca_file: str, timeout_secs: i64) Outbound!io.IoErr {
+  ob := Outbound{ timeout_secs: timeout_secs }
+  if ca_file.len > 0 {
+    pem := try fs.read_all(arena, ca_file, 4 * mem.MiB)
+    roots := try tls13.load_pem_roots(arena, pem)
+    if roots.len == 0 { fail .InvalidInput }
+    ob.anchors = roots
+  }
+  return ob
+}
+
+pub struct OutReply {
+  ok: bool,
+  status: u16,
+  body: []const u8,
+  /// Why the request did not get an answer ("" when it did).
+  error: str,
+}
+
+/// A URL as people may see it: scheme, host and port, never the path, query or user
+/// information (a Slack webhook's path is its credential).
+pub fn url_display(arena: *mem.Arena, url: str) str {
+  i := bytes.find(url, "://") catch { return "(invalid URL)" }
+  rest := url[i + 3..]
+  end := rest.len
+  for j in 0..rest.len {
+    if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
+      end = j
+      break
+    }
+  }
+  host := rest[..end]
+  at := bytes.find_last_byte(host, '@') catch host.len
+  if at < host.len { host = host[at + 1..] }
+  suffix: str = ""
+  if end < rest.len { suffix = "/..." }
+  return strings.format(arena, "{}://{}{}", url[..i], host, suffix)
+}
+
+/// Whether `url` is an http(s) URL deck will send to: no user information, no spaces or
+/// control characters.
+pub fn valid_out_url(url: str) bool {
+  if !bytes.starts_with(url, "https://") && !bytes.starts_with(url, "http://") { return false }
+  if url.len > 2048 { return false }
+  for c in url {
+    if c <= ' ' || c == 0x7f { return false }
+  }
+  return url_userinfo(url).len == 0
+}
+
+/// One HTTP request with `headers`; the answer, or why there was none.
+pub fn out_request(arena: *mem.Arena, ob: *const Outbound, method: str, url: str, headers: []const http.Header, body: []const u8) OutReply {
+  pool := mem.push<http.ClientPool>(arena)
+  pool.timeout_ns = ob.timeout_secs * time.Second
+  if ob.anchors.len > 0 { pool.tls_anchors = ob.anchors }
+  defer http.pool_close(pool)
+  r := http.client_fetch(arena, pool, url, strings.clone(arena, method), headers, body, 0) catch err {
+    return OutReply{ error: strings.format(arena, "{} {}: {}", method, url_display(arena, url), err) }
+  }
+  return OutReply{ ok: true, status: r.status, body: r.body }
+}
+
+// --- SMTP ---
+
+/// Where mail goes: smtps://[user@]host[:465] (TLS from the start), smtp://[user@]host[:587]
+/// (STARTTLS, required) or smtp+insecure://host[:25] (no TLS, only to a loopback address).
+pub struct SmtpUrl {
+  ok: bool,
+  error: str,
+  implicit_tls: bool,
+  insecure: bool,
+  user: str,
+  host: str,
+  port: u16,
+}
+
+pub fn parse_smtp_url(arena: *mem.Arena, url: str) SmtpUrl {
+  out := SmtpUrl{}
+  rest: str = ""
+  if bytes.starts_with(url, "smtps://") {
+    out.implicit_tls = true
+    out.port = 465
+    rest = url[8..]
+  } else if bytes.starts_with(url, "smtp://") {
+    out.port = 587
+    rest = url[7..]
+  } else if bytes.starts_with(url, "smtp+insecure://") {
+    out.insecure = true
+    out.port = 25
+    rest = url[16..]
+  } else {
+    out.error = "an email channel's URL is smtps://, smtp:// (STARTTLS) or smtp+insecure:// (loopback only)"
+    return out
+  }
+  if rest.len > 0 && rest[rest.len - 1] == '/' { rest = rest[..rest.len - 1] }
+  at := bytes.find_last_byte(rest, '@') catch rest.len
+  if at < rest.len {
+    out.user = strings.clone(arena, rest[..at])
+    rest = rest[at + 1..]
+  }
+  colon := bytes.find_last_byte(rest, ':') catch rest.len
+  host := rest
+  if colon < rest.len {
+    host = rest[..colon]
+    out.port = parse.value<u16>(rest[colon + 1..]) catch 0
+    if out.port == 0 {
+      out.error = "the SMTP URL's port is not a number"
+      return out
+    }
+  }
+  if host.len == 0 || host.len > 253 {
+    out.error = "the SMTP URL has no host"
+    return out
+  }
+  for c in host {
+    if !(bytes.ascii_is_alpha(c) || bytes.ascii_is_digit(c) || c == '.' || c == '-') {
+      out.error = "the SMTP URL's host is not a host name or IPv4 address"
+      return out
+    }
+  }
+  for c in out.user {
+    if c <= ' ' || c == 0x7f || c == '/' {
+      out.error = "the SMTP URL's user name has spaces or control characters"
+      return out
+    }
+  }
+  out.host = strings.clone(arena, host)
+  if out.insecure && !is_loopback_host(out.host) {
+    out.error = "smtp+insecure:// sends mail (and any password) in clear text, so only to a loopback address; use smtps:// or smtp://"
+    return out
+  }
+  out.ok = true
+  return out
+}
+
+/// Whether host `h` is this machine: "localhost", an IPv4 literal 127.x.y.z or [::1]. A name
+/// that merely starts with "127." (127.example.com) is a DNS name like any other.
+pub fn is_loopback_host(h: str) bool {
+  if bytes.equal(h, "localhost") || bytes.equal(h, "[::1]") { return true }
+  if !bytes.starts_with(h, "127.") { return false }
+  dots := 0
+  run := 0
+  for c in h {
+    if c == '.' {
+      if run == 0 { return false }
+      dots += 1
+      run = 0
+    } else if bytes.ascii_is_digit(c) {
+      run += 1
+      if run > 3 { return false }
+    } else {
+      return false
+    }
+  }
+  return dots == 3 && run > 0
+}
+
+/// The host of an http(s) URL, without user information or port ("" if there is none).
+pub fn url_host(url: str) str {
+  i := bytes.find(url, "://") catch { return "" }
+  rest := url[i + 3..]
+  end := rest.len
+  for j in 0..rest.len {
+    if rest[j] == '/' || rest[j] == '?' || rest[j] == '#' {
+      end = j
+      break
+    }
+  }
+  host := rest[..end]
+  at := bytes.find_last_byte(host, '@') catch host.len
+  if at < host.len { host = host[at + 1..] }
+  if host.len > 0 && host[0] == '[' {
+    close := bytes.find_byte(host, ']') catch { return "" }
+    return host[..close + 1]
+  }
+  colon := bytes.find_last_byte(host, ':') catch host.len
+  return host[..colon]
+}
+
+/// An address deck will put in a mail header: no spaces, controls, angle brackets or commas.
+pub fn valid_mail_address(a: str) bool {
+  if a.len < 3 || a.len > 254 { return false }
+  at := 0
+  for c in a {
+    if c <= ' ' || c == 0x7f || c == '<' || c == '>' || c == ',' || c == '"' || c == '(' || c == ')' || c == ';' || c == ':' || c == '\\' { return false }
+    if c == '@' { at += 1 }
+  }
+  return at == 1 && a[0] != '@' && a[a.len - 1] != '@'
+}
+
+struct Smtp {
+  arena: *mem.Arena,
+  conn: net.Connection,
+  tls: *tls13.Session,
+  buf: [8192]u8,
+  have: usize,
+}
+
+fn smtp_write(s: *Smtp, data: []const u8) !io.IoErr {
+  if s.tls != nil {
+    off: usize = 0
+    for off < data.len { off += try tls13.write(s.tls, data[off..]) }
+    return
+  }
+  try net.connection_write(&s.conn, data)
+}
+
+fn smtp_read_some(s: *Smtp) !io.IoErr {
+  if s.have >= s.buf.len { fail .Capacity }
+  n: usize = 0
+  if s.tls != nil {
+    n = try tls13.read(s.tls, s.buf[s.have..])
+  } else {
+    n = try net.connection_read(&s.conn, s.buf[s.have..])
+  }
+  if n == 0 { fail .InvalidInput }
+  s.have += n
+}
+
+/// Reads one reply (all its lines) and returns its code.
+fn smtp_reply(s: *Smtp, text: *str) u16!io.IoErr {
+  for {
+    // A complete reply ends with a line "NNN text\r\n" (a space after the code).
+    start: usize = 0
+    for i in 0..s.have {
+      if s.buf[i] != '\n' { continue }
+      line := s.buf[start..i]
+      if line.len >= 4 && line[3] == ' ' {
+        code := parse.value<u16>(line[..3]) catch { fail .InvalidInput }
+        text.* = strings.clone(s.arena, trim_ascii(line))
+        rest := s.have - (i + 1)
+        for k in 0..rest { s.buf[k] = s.buf[i + 1 + k] }
+        s.have = rest
+        return code
+      }
+      if line.len < 4 || line[3] != '-' { fail .InvalidInput }
+      start = i + 1
+    }
+    try smtp_read_some(s)
+  }
+}
+
+fn smtp_cmd(s: *Smtp, line: str, want: u16, what: str, err: *str) bool {
+  if line.len > 0 {
+    smtp_write(s, line) catch {
+      err.* = strings.format(s.arena, "the connection broke sending {}", what)
+      return false
+    }
+  }
+  text: str = ""
+  code := smtp_reply(s, &text) catch {
+    err.* = strings.format(s.arena, "no reply to {}", what)
+    return false
+  }
+  if code / 100 != want / 100 {
+    err.* = strings.format(s.arena, "{}: {}", what, clip(text, 200))
+    return false
+  }
+  return true
+}
+
+fn tcp_connect(arena: *mem.Arena, host: str, port: u16, timeout_secs: i64) net.Connection!io.IoErr {
+  ips := try dns.lookup_ipv4(arena, host, timeout_secs * time.Second)
+  last: io.IoErr = .NotFound
+  for ip in ips {
+    addr := socket.ipv4(ip.a, ip.b, ip.c, ip.d, port)
+    c := net.connect_tcp_ipv4(&addr) catch err {
+      last = err
+      continue
+    }
+    return c
+  }
+  fail last
+}
+
+fn start_tls(s: *Smtp, ob: *const Outbound, host: str) !io.IoErr {
+  cfg := tls13.ClientConfig{ hostname: host, now_unix: now_unix_secs() }
+  if ob.anchors.len > 0 {
+    cfg.anchors = ob.anchors
+  } else {
+    cfg.anchors = try tls13.load_system_roots(s.arena)
+  }
+  s.tls = try tls13.client_handshake(s.arena, net.connection_reader(&s.conn), net.connection_writer(&s.conn), cfg)
+}
+
+/// The text of a mail: headers (from, to, subject, date) and a plain-text body with lines
+/// ending in CRLF and leading dots doubled.
+pub fn mail_text(arena: *mem.Arena, from: str, to: []const str, subject: str, body: str) str {
+  b := strings.make_builder(arena, body.len + 512)
+  strings.push(&b, strings.format(arena, "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n", from, strings.join(arena, to, ", "), header_text(arena, subject), http.format_date(mem.push_bytes(arena, 64), now_unix_secs())))
+  lines := bytes.splitter(body, "\n")
+  for bytes.next(&lines) {
+    line := lines.item
+    if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+    if line.len > 0 && line[0] == '.' { strings.push(&b, ".") }
+    strings.push(&b, line)
+    strings.push(&b, "\r\n")
+  }
+  return strings.bytes(&b)
+}
+
+/// Header text on one line: control characters become spaces (no header injection).
+fn header_text(arena: *mem.Arena, s: str) str {
+  out := mem.push_bytes(arena, s.len)
+  for i in 0..s.len {
+    c := s[i]
+    if c < ' ' || c == 0x7f { c = ' ' }
+    out[i] = c
+  }
+  return clip(out, 200)
+}
+
+/// Sends one mail; "" when the server took it, else why not (never the password).
+pub fn smtp_send(arena: *mem.Arena, ob: *const Outbound, url: str, password: str, from: str, to: []const str, subject: str, body: str) str {
+  u := parse_smtp_url(arena, url)
+  if !u.ok { return u.error }
+  if !valid_mail_address(from) { return "the sender address is not valid" }
+  if to.len == 0 { return "no recipients" }
+  for a in to {
+    if !valid_mail_address(a) { return "a recipient address is not valid" }
+  }
+  s := mem.push<Smtp>(arena)
+  s.arena = arena
+  s.conn = tcp_connect(arena, u.host, u.port, ob.timeout_secs) catch err {
+    return strings.format(arena, "cannot connect to {}:{}: {}", u.host, u.port, err)
+  }
+  defer net.connection_close(&s.conn)
+  socket.receive_timeout(s.conn.descriptor, ob.timeout_secs * time.Second) catch {}
+  socket.send_timeout(s.conn.descriptor, ob.timeout_secs * time.Second) catch {}
+  if u.implicit_tls {
+    start_tls(s, ob, u.host) catch err { return strings.format(arena, "TLS with {}: {}", u.host, err) }
+  }
+  err: str = ""
+  if !smtp_cmd(s, "", 220, "the greeting", &err) { return err }
+  if !smtp_cmd(s, "EHLO deck\r\n", 250, "EHLO", &err) { return err }
+  if !u.implicit_tls && !u.insecure {
+    // STARTTLS is required: a server that does not offer it (or a man in the middle that
+    // strips it) gets no mail and no password.
+    if !smtp_cmd(s, "STARTTLS\r\n", 220, "STARTTLS (the server must offer it; use smtps:// for TLS from the start)", &err) { return err }
+    // Anything already read past the STARTTLS reply was sent in clear text, by whoever sits
+    // in the middle: it must not be taken for answers from inside TLS.
+    if s.have > 0 { return "the server sent data after its STARTTLS reply, before TLS (refused)" }
+    start_tls(s, ob, u.host) catch e { return strings.format(arena, "TLS with {}: {}", u.host, e) }
+    if !smtp_cmd(s, "EHLO deck\r\n", 250, "EHLO after STARTTLS", &err) { return err }
+  }
+  if u.user.len > 0 {
+    plain := strings.format(arena, "\x00{}\x00{}", u.user, password)
+    if !smtp_cmd(s, strings.format(arena, "AUTH PLAIN {}\r\n", base64.encode(arena, plain)), 235, "AUTH", &err) { return err }
+  }
+  if !smtp_cmd(s, strings.format(arena, "MAIL FROM:<{}>\r\n", from), 250, "MAIL FROM", &err) { return err }
+  for a in to {
+    if !smtp_cmd(s, strings.format(arena, "RCPT TO:<{}>\r\n", a), 250, "RCPT TO", &err) { return err }
+  }
+  if !smtp_cmd(s, "DATA\r\n", 354, "DATA", &err) { return err }
+  msg := mail_text(arena, from, to, subject, body)
+  if !smtp_cmd(s, strings.format(arena, "{}.\r\n", msg), 250, "the message", &err) { return err }
+  _ = smtp_cmd(s, "QUIT\r\n", 221, "QUIT", &err)
+  if s.tls != nil { tls13.close_notify(s.tls) catch {} }
+  return ""
+}

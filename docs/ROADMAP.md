@@ -19,8 +19,8 @@ repositories keep using just until a pilot conversion.
   than share code with it. Until then the UI logs in with API tokens.
 - **GitHub pull request comments and check runs.** Post the plan summary and policy result
   on the pull request and report proposed runs as checks, via a GitHub App.
-- **Notifications.** Slack and outgoing webhooks for runs waiting on approval, failures,
-  policy denies and drift.
+- **Notifications** (done). Signed webhooks, Slack-compatible webhooks and email over SMTP
+  for runs waiting on approval, applied, failed and drift, retried from an outbox and audited.
 - **Postgres and high availability.** Several servers sharing one Postgres database, with the
   same leases and audit chain, as desk does.
 - **Dependencies between pipelines.** Trigger downstream pipelines after an upstream run, with

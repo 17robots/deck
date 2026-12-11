@@ -43,7 +43,7 @@ killed it), 1 for an approval answered no, and 2 for a usage error or an invalid
 ```
 deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--tls-cert C --tls-key K]
             [--github-secret-file F] [--webhook-secret-file F] [--lease-secs 60] [--poll-wait-secs 25]
-            [--secure-cookies] [--port-file F] [--audit-anchor F]
+            [--secure-cookies] [--port-file F] [--audit-anchor F] [--public-url URL] [--outbound-ca F]
 ```
 
 | Flag | Environment | Meaning |
@@ -60,6 +60,8 @@ deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--t
 | `--secure-cookies` | | mark UI cookies `Secure` behind a TLS proxy |
 | `--port-file` | | write the port the server listens on to this file |
 | `--audit-anchor` | `DECK_AUDIT_ANCHOR` | mirror the audit chain's signed head to this file and check it at start ([Operations](operations.md#the-audit-log-and-its-anchor)) |
+| `--public-url` | `DECK_PUBLIC_URL` | the address people open deck at, for links in notifications |
+| `--outbound-ca` | `DECK_OUTBOUND_CA` | a PEM bundle of CAs that replaces the system's for outgoing connections (notifications) |
 
 ## Worker
 
@@ -145,6 +147,19 @@ A writer token needs `--stacks` (`'*'` for every pipeline); a worker token belon
 token once. [Server and workers](server.md#roles-and-tokens) describes the roles, and
 [Pipelines, gates and approvals](pipelines.md#nobody-approves-their-own-change) the identity
 map.
+
+## Notifications
+
+```
+deck notify set NAME --kind webhook|slack|email --url URL|--url-file F|--url-env VAR --events E,...|'*'
+                [--stacks GLOBS] [--secret-file F|--secret-env VAR] [--from ADDR --to ADDR,...]
+deck notify list | delete NAME | test NAME
+deck notify deliveries [--run ID] [--limit N]
+```
+
+Admin only. `set` creates or replaces a channel; `test` queues a `test` event on it;
+`deliveries` lists recent deliveries with their state and last error.
+[Notifications](notifications.md) describes the kinds, events and retries.
 
 ## Self-update
 

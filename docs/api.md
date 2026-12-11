@@ -20,6 +20,8 @@ takes `Authorization: Bearer <token>`; bodies and answers are JSON, and errors a
 | `GET /v1/identities` | reader |
 | `POST /v1/identities` (`identity`, `subject`), `POST /v1/identities/delete` (`identity`) | admin |
 | `GET /v1/audit?limit=`, `GET /v1/audit/verify` | admin |
+| `GET /v1/channels`, `POST /v1/channels`, `POST /v1/channels/:name/delete`, `POST /v1/channels/:name/test` | admin |
+| `GET /v1/deliveries?run=&limit=` | admin |
 | `POST /v1/webhooks/github`, `POST /v1/webhooks/generic/:name` | signature |
 | `POST /v1/worker/poll`, `POST /v1/worker/runs/:id/progress`, `/complete` | worker |
 
@@ -62,6 +64,16 @@ and, for admins only, `rollback`. It answers the new run.
 curl -H "Authorization: Bearer $DECK_TOKEN" -X POST "$DECK_SERVER/v1/stacks/app/runs" \
   --data '{"type": "tracked", "args": ["prod"], "message": "release 1.4"}'
 ```
+
+## Notification channels
+
+`POST /v1/channels` creates or replaces a channel: `name`, `kind` (`webhook`, `slack` or
+`email`), `url`, `secret` (a webhook's signing key, or the SMTP password), `events []`,
+`stacks` (globs, default `*`) and, for email, `from` and `to []`. `GET /v1/channels` shows
+each channel's target as scheme, host and port only; the URL and secret are sealed and never
+returned. `GET /v1/deliveries` lists the outbox: `id`, `kind`, `channel`, `event`,
+`pipeline`, `run_id`, `state` (`pending`, `delivered` or `failed`), `attempts`,
+`last_error`. [Notifications](notifications.md) has the event body and its signature.
 
 ## Webhooks
 

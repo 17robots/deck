@@ -3,6 +3,7 @@ Guide
   docs/getting-started.md  Getting started
   docs/server.md  Server and workers
   docs/pipelines.md  Pipelines, gates and approvals
+  docs/notifications.md  Notifications
   docs/migrating-from-just.md  Migrating from just
   docs/operations.md  Operations
 Reference

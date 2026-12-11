@@ -272,6 +272,32 @@ branch, so a pull request's recipe is never what a tracked run executes.
   copy, dropped rows).
 - Someone holding the master key can rewrite everything; keep it apart from database backups.
 
+## Outgoing connections and notifications
+
+- Only admins create, change, list or test notification channels. A channel's URL (a Slack
+  webhook URL is itself a credential) and its secret (a webhook signing key or an SMTP
+  password) are sealed like stack secrets, bound to the channel's name; the API, the UI, the
+  audit log and delivery errors show only the scheme, host and port. The CLI takes them from a
+  file or the environment and refuses a secret on the command line.
+- Webhook bodies are signed: `X-Deck-Signature` is HMAC-SHA256 under the channel's secret of
+  `<X-Deck-Timestamp>.<body>`. Plain `http://` is accepted only to a loopback address
+  (`localhost`, a 127.x.y.z literal or `[::1]`, not a name that merely starts with `127.`),
+  and so is `smtp+insecure://`.
+- SMTP uses TLS: `smtps://` from the first byte, or `smtp://` with STARTTLS required (a server
+  that does not offer it, or a man in the middle that strips it, gets neither mail nor
+  password). Anything the server sent after its STARTTLS reply and before the handshake is
+  refused rather than read as coming from inside TLS. AUTH PLAIN is sent only inside TLS, or
+  to a loopback relay. Header fields have control characters removed and body lines starting
+  with a dot are doubled, so event text cannot inject headers or end the message early.
+- Certificates are checked against the system's roots, or only against `--outbound-ca`.
+  Redirects are never followed (a redirect could move a signed request elsewhere), and every
+  connection times out after 15 seconds. Sending happens on the dispatcher thread, outside
+  the store's lock, so a slow or hostile receiver delays only notifications.
+- deck does not block private addresses: a channel can point at an internal service. Only an
+  admin can set one up; deck only POSTs to it (or speaks SMTP), and shows at most a 200-byte
+  excerpt of an answer that failed.
+- Every delivery attempt is audited (`delivery`: `ok`, `retry` or `failed`).
+
 ## Web UI
 
 - Login takes an API token and opens a server-side session: the cookie is random, stored
@@ -286,6 +312,8 @@ branch, so a pull request's recipe is never what a tracked run executes.
 ## Known limits (0.2.0)
 
 - No OIDC login yet; UI users log in with API tokens.
+- SMTP logs in with AUTH PLAIN only (inside TLS); servers that want other mechanisms need a
+  local relay.
 - SQLite on one server; no high availability.
 - Approval rules are per stack, not per path or resource.
 - A recipe run has one gate; separately approved stages need separate pipelines.

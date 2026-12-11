@@ -49,6 +49,13 @@ const Migrations: [_]str = [
   `
   ALTER TABLE stacks ADD COLUMN recipe_params TEXT NOT NULL DEFAULT '';
   `,
+  // 4: notification channels and the outbox of deliveries (notifications, GitHub statuses
+  // and comments), sent with retries by the dispatcher.
+  `
+  CREATE TABLE channels (name TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL, secret TEXT NOT NULL DEFAULT '', display TEXT NOT NULL, events TEXT NOT NULL, stacks TEXT NOT NULL, email_from TEXT NOT NULL DEFAULT '', email_to TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+  CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, channel TEXT NOT NULL, event TEXT NOT NULL, stack TEXT NOT NULL, run_id TEXT NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending', last_error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+  CREATE INDEX outbox_due ON outbox (state, next_at);
+  `,
 ]
 
 /// Largest plan artifact a run may store.
@@ -853,4 +860,147 @@ pub fn get_run_range(arena: *mem.Arena, store: *const Store, run_id: str) RunRan
   }
   out.commits = rows.items
   return out
+}
+
+// --- Notification channels ---
+
+/// A notification channel. `target` (the URL) and `secret` are sealed: a webhook or Slack URL
+/// often carries its credential in its path.
+pub struct ChannelRecord {
+  name: str,
+  /// webhook, slack or email.
+  kind: str,
+  target: str,
+  secret: str,
+  /// The target without credentials or path, for people to see.
+  display: str,
+  /// Comma-separated events, or "*".
+  events: str,
+  /// Comma-separated pipeline globs.
+  stacks: str,
+  email_from: str,
+  /// Comma-separated addresses.
+  email_to: str,
+  created_by: str,
+  created_at: i64,
+  updated_at: i64,
+}
+
+const ChannelCols: str = "name, kind, target, secret, display, events, stacks, email_from, email_to, created_by, created_at, updated_at"
+
+fn read_channel_row(arena: *mem.Arena, st: *const sq.Statement) ChannelRecord {
+  return ChannelRecord{
+    name: sq.text(arena, st, 0), kind: sq.text(arena, st, 1), target: sq.text(arena, st, 2), secret: sq.text(arena, st, 3),
+    display: sq.text(arena, st, 4), events: sq.text(arena, st, 5), stacks: sq.text(arena, st, 6), email_from: sq.text(arena, st, 7),
+    email_to: sq.text(arena, st, 8), created_by: sq.text(arena, st, 9), created_at: sq.integer(st, 10), updated_at: sq.integer(st, 11),
+  }
+}
+
+pub fn put_channel(store: *const Store, c: *const ChannelRecord) !io.IoErr {
+  now := now_unix_secs()
+  p := try sq.prepare(store.db, "INSERT INTO channels (name, kind, target, secret, display, events, stacks, email_from, email_to, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET kind = excluded.kind, target = excluded.target, secret = excluded.secret, display = excluded.display, events = excluded.events, stacks = excluded.stacks, email_from = excluded.email_from, email_to = excluded.email_to, updated_at = excluded.updated_at")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, c.name, c.kind, c.target, c.secret, c.display, c.events, c.stacks, c.email_from, c.email_to, c.created_by, now, now)
+}
+
+pub fn get_channel(arena: *mem.Arena, store: *const Store, name: str) ChannelRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM channels WHERE name = ?", ChannelCols))
+  defer sq.finalize(&q.statement)
+  if !(try sq.first(&q.statement, name)) { fail .NotFound }
+  return read_channel_row(arena, &q.statement)
+}
+
+pub fn list_channels(arena: *mem.Arena, store: *const Store) []ChannelRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM channels ORDER BY name", ChannelCols))
+  defer sq.finalize(&q.statement)
+  rows := array.make_borrowing<ChannelRecord>(arena)
+  for try sq.next(&q.statement) { array.push(&rows, read_channel_row(arena, &q.statement)) }
+  return rows.items
+}
+
+pub fn delete_channel(store: *const Store, name: str) bool!io.IoErr {
+  p := try sq.prepare(store.db, "DELETE FROM channels WHERE name = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, name)
+  return sq.changes(store.db) > 0
+}
+
+// --- The outbox ---
+
+pub struct OutboxRecord {
+  id: i64,
+  /// webhook, slack, email, github_status or github_comment.
+  kind: str,
+  /// The channel's name ("github" for GitHub).
+  channel: str,
+  event: str,
+  stack: str,
+  run_id: str,
+  /// What to send: the event (JSON) for notifications, the API request for GitHub.
+  payload: str,
+  attempts: i64,
+  next_at: i64,
+  /// pending, delivered or failed.
+  state: str,
+  last_error: str,
+  created_at: i64,
+  updated_at: i64,
+}
+
+const OutboxCols: str = "id, kind, channel, event, stack, run_id, payload, attempts, next_at, state, last_error, created_at, updated_at"
+
+fn read_outbox_row(arena: *mem.Arena, st: *const sq.Statement) OutboxRecord {
+  return OutboxRecord{
+    id: sq.integer(st, 0), kind: sq.text(arena, st, 1), channel: sq.text(arena, st, 2), event: sq.text(arena, st, 3),
+    stack: sq.text(arena, st, 4), run_id: sq.text(arena, st, 5), payload: sq.text(arena, st, 6), attempts: sq.integer(st, 7),
+    next_at: sq.integer(st, 8), state: sq.text(arena, st, 9), last_error: sq.text(arena, st, 10), created_at: sq.integer(st, 11),
+    updated_at: sq.integer(st, 12),
+  }
+}
+
+pub fn enqueue_outbox(store: *const Store, o: *const OutboxRecord) !io.IoErr {
+  now := now_unix_secs()
+  p := try sq.prepare(store.db, "INSERT INTO outbox (kind, channel, event, stack, run_id, payload, attempts, next_at, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'pending', ?, ?)")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, o.kind, o.channel, o.event, o.stack, o.run_id, o.payload, now, now, now)
+}
+
+/// Pending deliveries that are due, oldest first, each claimed for `hold_secs` (a dispatcher
+/// that dies mid-delivery leaves it to be retried then).
+pub fn claim_outbox(arena: *mem.Arena, store: *const Store, now: i64, limit: i64, hold_secs: i64) []OutboxRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM outbox WHERE state = 'pending' AND next_at <= ? ORDER BY next_at, id LIMIT ?", OutboxCols))
+  defer sq.finalize(&q.statement)
+  try sq.query(&q.statement, now, limit)
+  rows := array.make_borrowing<OutboxRecord>(arena)
+  for try sq.next(&q.statement) { array.push(&rows, read_outbox_row(arena, &q.statement)) }
+  for *r in rows.items {
+    u := try sq.prepare(store.db, "UPDATE outbox SET next_at = ?, updated_at = ? WHERE id = ?")
+    defer sq.finalize(&u.statement)
+    try sq.run(&u.statement, now + hold_secs, now, r.id)
+  }
+  return rows.items
+}
+
+/// Records the result of one delivery attempt.
+pub fn finish_outbox(store: *const Store, id: i64, state: str, attempts: i64, next_at: i64, last_error: str) !io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE outbox SET state = ?, attempts = ?, next_at = ?, last_error = ?, updated_at = ? WHERE id = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, state, attempts, next_at, last_error, now_unix_secs(), id)
+}
+
+/// Deliveries, newest first, optionally of one run.
+pub fn list_outbox(arena: *mem.Arena, store: *const Store, run_id: str, limit: i64) []OutboxRecord!io.IoErr {
+  q := try sq.prepare(store.db, strings.format(arena, "SELECT {} FROM outbox WHERE (? = '' OR run_id = ?) ORDER BY id DESC LIMIT ?", OutboxCols))
+  defer sq.finalize(&q.statement)
+  try sq.query(&q.statement, run_id, run_id, limit)
+  rows := array.make_borrowing<OutboxRecord>(arena)
+  for try sq.next(&q.statement) { array.push(&rows, read_outbox_row(arena, &q.statement)) }
+  return rows.items
+}
+
+/// Drops finished deliveries older than `before`.
+pub fn prune_outbox(store: *const Store, before: i64) !io.IoErr {
+  p := try sq.prepare(store.db, "DELETE FROM outbox WHERE state != 'pending' AND updated_at < ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, before)
 }

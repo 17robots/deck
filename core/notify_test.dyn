@@ -1,0 +1,150 @@
+// Notification channels, the events they get, and the outbox's retries.
+
+use "core/bytes"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+
+fn channel(arena: *mem.Arena, d: *Deck, text: str) Outcome {
+  p := admin_p()
+  return save_channel(arena, d, &p, body(arena, text))
+}
+
+fn test_channels_are_checked_and_sealed() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  w := writer_p("alice", "*")
+  denied := save_channel(arena, d, &w, body(arena, "{\"name\":\"ops\",\"kind\":\"slack\",\"url\":\"https://hooks.example/T0/B0/xyz\",\"events\":[\"run.failed\"]}"))
+  testing.expect(!denied.ok && denied.status == 403, "only admins set up channels")
+  plain := channel(arena, d, "{\"name\":\"ops\",\"kind\":\"webhook\",\"url\":\"http://hooks.example/x\",\"events\":[\"run.failed\"]}")
+  testing.expect(!plain.ok && bytes.contains(plain.error, "https://"), plain.error)
+  fake_lo := channel(arena, d, "{\"name\":\"ops\",\"kind\":\"webhook\",\"url\":\"http://127.0.0.1.evil.example/x\",\"events\":[\"run.failed\"]}")
+  testing.expect(!fake_lo.ok && bytes.contains(fake_lo.error, "https://"), "a host that only starts like a loopback address gets no plain HTTP")
+  creds := channel(arena, d, "{\"name\":\"ops\",\"kind\":\"webhook\",\"url\":\"https://u:p@hooks.example/x\",\"events\":[\"run.failed\"]}")
+  testing.expect(!creds.ok && bytes.contains(creds.error, "credentials"), creds.error)
+  slack_secret := channel(arena, d, "{\"name\":\"ops\",\"kind\":\"slack\",\"url\":\"https://hooks.example/x\",\"secret\":\"s\",\"events\":[\"run.failed\"]}")
+  testing.expect(!slack_secret.ok, "a Slack channel has no secret")
+  unknown := channel(arena, d, "{\"name\":\"ops\",\"kind\":\"slack\",\"url\":\"https://hooks.example/x\",\"events\":[\"run.exploded\"]}")
+  testing.expect(!unknown.ok && bytes.contains(unknown.error, "run.exploded"), unknown.error)
+  clear := channel(arena, d, "{\"name\":\"mail\",\"kind\":\"email\",\"url\":\"smtp+insecure://mail.example:25\",\"from\":\"deck@example.com\",\"to\":[\"ops@example.com\"],\"events\":\"*\"}")
+  testing.expect(!clear.ok && bytes.contains(clear.error, "loopback"), clear.error)
+  inject := channel(arena, d, "{\"name\":\"mail\",\"kind\":\"email\",\"url\":\"smtps://mail.example\",\"from\":\"deck@example.com\",\"to\":[\"ops@example.com\\r\\nBcc: x@evil.example\"],\"events\":\"*\"}")
+  testing.expect(!inject.ok && bytes.contains(inject.error, "not an email address"), inject.error)
+  nopass := channel(arena, d, "{\"name\":\"mail\",\"kind\":\"email\",\"url\":\"smtps://deck@mail.example\",\"from\":\"deck@example.com\",\"to\":\"ops@example.com\",\"events\":\"*\"}")
+  testing.expect(!nopass.ok && bytes.contains(nopass.error, "password"), nopass.error)
+
+  url := "https://hooks.example/T000/B000/very-secret-path"
+  ok := channel(arena, d, strings.format(arena, "{{\"name\":\"ops\",\"kind\":\"slack\",\"url\":\"{}\",\"events\":[\"run.failed\",\"run.waiting\"],\"stacks\":\"app*\"}}", url))
+  testing.expect(ok.ok, ok.error)
+  empty_c := ChannelRecord{}
+  c := get_channel(arena, d.store, "ops") catch empty_c
+  testing.expect(!bytes.contains(c.target, "very-secret-path") && bytes.equal(c.display, "https://hooks.example/..."), "the URL is sealed; only its host is shown")
+  v := channel_view(arena, &c)
+  empty_e: []u8
+  enc := json.marshal<ChannelView>(arena, v) catch empty_e
+  testing.expect(!bytes.contains(enc, "very-secret-path"), enc)
+  mail := channel(arena, d, "{\"name\":\"mail\",\"kind\":\"email\",\"url\":\"smtps://deck@mail.example\",\"secret\":\"hunter22\",\"from\":\"deck@example.com\",\"to\":\"ops@example.com,dev@example.com\",\"events\":\"*\"}")
+  testing.expect(mail.ok, mail.error)
+  m := get_channel(arena, d.store, "mail") catch empty_c
+  testing.expect(!bytes.contains(m.secret, "hunter22") && bytes.equal(m.display, "smtps://mail.example:465"), m.display)
+  pr := prepare_delivery(arena, d, &OutboxRecord{ kind: "email", channel: "mail" })
+  testing.expect(pr.error.len == 0 && bytes.equal(pr.secret, "hunter22") && pr.to.len == 2, "the dispatcher opens the secrets")
+  gone := prepare_delivery(arena, d, &OutboxRecord{ kind: "slack", channel: "nope" })
+  testing.expect(bytes.contains(gone.error, "removed"), gone.error)
+  a := admin_p()
+  testing.expect(remove_channel(arena, d, &a, "mail").ok, "remove")
+  testing.expect(remove_channel(arena, d, &a, "mail").status == 404, "removed once")
+}
+
+fn test_run_events_reach_the_channels_that_want_them() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  d.public_url = "https://deck.example"
+  make_stack(arena, d, "app", "")
+  make_stack(arena, d, "infra", "")
+  testing.expect(channel(arena, d, "{\"name\":\"ops\",\"kind\":\"webhook\",\"url\":\"https://hooks.example/x\",\"secret\":\"k\",\"events\":[\"run.waiting\",\"run.applied\",\"run.failed\"],\"stacks\":\"app\"}").ok, "channel")
+  id := trigger(arena, d, "app", TypeTracked, ShaA)
+  lease := claim_expect(arena, d, id)
+  testing.expect(complete_plan(arena, d, id, lease, true, "").ok, "plan")
+  rows := list_outbox(arena, d.store, id, 10) catch []
+  testing.expect(rows.len == 1 && bytes.equal(rows[0].event, EventWaiting) && bytes.equal(rows[0].kind, "webhook"), "a run that waits is announced")
+  empty_doc := EventDoc{}
+  doc := json.unmarshal<EventDoc>(arena, rows[0].payload) catch empty_doc
+  testing.expect(bytes.equal(doc.run.url, strings.format(arena, "https://deck.example/ui/runs/{}", id)) && doc.run.approvals_needed == 1 && bytes.equal(doc.pipeline, "app"), rows[0].payload)
+  a1 := writer_p("alice", "app")
+  _ = decide_run(arena, d, &a1, id, "approve", "")
+  al := claim_expect(arena, d, id)
+  _ = worker_complete(arena, d, id, pool_of(arena, d, id), &CompleteIn{ lease: al, outcome: "ok" })
+  rows2 := list_outbox(arena, d.store, id, 10) catch []
+  testing.expect(rows2.len == 2 && bytes.equal(rows2[0].event, EventApplied), "an apply is announced")
+  other := trigger(arena, d, "infra", TypeTracked, ShaA)
+  ol := claim_expect(arena, d, other)
+  _ = worker_complete(arena, d, other, pool_of(arena, d, other), &CompleteIn{ lease: ol, outcome: "failed", error: "boom" })
+  testing.expect((list_outbox(arena, d.store, other, 10) catch []).len == 0, "a channel gets only its pipelines")
+}
+
+fn test_deliveries_retry_with_backoff_then_give_up() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  testing.expect(backoff_secs(1) == 30 && backoff_secs(2) == 60 && backoff_secs(20) == 3600, "backoff doubles to an hour")
+  testing.expect(channel(arena, d, "{\"name\":\"ops\",\"kind\":\"slack\",\"url\":\"https://hooks.example/x\",\"events\":\"*\"}").ok, "channel")
+  a := admin_p()
+  testing.expect(queue_test_notification(arena, d, &a, "ops").ok, "a test notification")
+  now := now_unix_secs()
+  rows := claim_outbox(arena, d.store, now, 10, 300) catch []
+  testing.expect(rows.len == 1, "it is due")
+  again := claim_outbox(arena, d.store, now, 10, 300) catch []
+  testing.expect(again.len == 0, "a claimed delivery is not handed out twice")
+  fail1 := Delivered{ error: "answered 503: busy" }
+  record_delivery_result(arena, d, &rows[0], &fail1, now)
+  r1 := (list_outbox(arena, d.store, "", 10) catch [])[0]
+  testing.expect(bytes.equal(r1.state, "pending") && r1.attempts == 1 && r1.next_at == now + 30 && bytes.contains(r1.last_error, "503"), "retried later")
+  r1.attempts = MaxDeliveryAttempts - 1
+  record_delivery_result(arena, d, &r1, &fail1, now)
+  r2 := (list_outbox(arena, d.store, "", 10) catch [])[0]
+  testing.expect(bytes.equal(r2.state, "failed"), "given up after the last attempt")
+  audit := list_audit(arena, d.store, 5) catch []
+  testing.expect(audit.len > 0 && bytes.equal(audit[0].action, "delivery") && bytes.equal(audit[0].outcome, "failed"), "a delivery given up is audited")
+  testing.expect(queue_test_notification(arena, d, &a, "ops").ok, "another")
+  rows3 := claim_outbox(arena, d.store, now, 10, 300) catch []
+  perm := Delivered{ permanent: true, error: "answered 404: no_service" }
+  record_delivery_result(arena, d, &rows3[0], &perm, now)
+  testing.expect(bytes.equal((list_outbox(arena, d.store, "", 10) catch [])[0].state, "failed"), "a refused request is not retried")
+  okd := Delivered{ ok: true }
+  testing.expect(queue_test_notification(arena, d, &a, "ops").ok, "and another")
+  rows4 := claim_outbox(arena, d.store, now, 10, 300) catch []
+  record_delivery_result(arena, d, &rows4[0], &okd, now)
+  testing.expect(bytes.equal((list_outbox(arena, d.store, "", 10) catch [])[0].state, "delivered"), "delivered")
+  audit2 := list_audit(arena, d.store, 1) catch []
+  testing.expect(bytes.equal(audit2[0].outcome, "ok") && bytes.equal(audit2[0].target, "ops"), "a delivery is audited")
+}
+
+fn test_webhook_signatures_and_mail_text() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  sig := webhook_signature(arena, "k", 1700000000, "{\"a\":1}")
+  testing.expect(verify_hmac_signature(arena, "k", "1700000000.{\"a\":1}", sig), "a receiver verifies the signature as deck's own webhook does")
+  to: [1]str = ["ops@example.com"]
+  msg := mail_text(arena, "deck@example.com", to[..], "run\r\nBcc: x@evil.example", "line\n.dot\n")
+  testing.expect(!bytes.contains(msg, "\r\nBcc:"), "no header injection through the subject")
+  testing.expect(bytes.contains(msg, "\r\n..dot\r\n"), "a leading dot is doubled")
+  testing.expect(bytes.equal(url_display(arena, "https://hooks.slack.com/services/T/B/secret?x=1"), "https://hooks.slack.com/..."), "a URL's path is never shown")
+  testing.expect(bytes.equal(url_display(arena, "https://user:pw@host:8443/p"), "https://host:8443/..."), "nor its user information")
+  u := parse_smtp_url(arena, "smtp://deck@mail.example:2525")
+  testing.expect(u.ok && !u.implicit_tls && !u.insecure && u.port == 2525 && bytes.equal(u.user, "deck"), "smtp:// is STARTTLS")
+  testing.expect(!parse_smtp_url(arena, "smtp://mail.example:x").ok, "a bad port")
+  testing.expect(!parse_smtp_url(arena, "http://mail.example").ok, "not SMTP")
+  testing.expect(parse_smtp_url(arena, "smtp+insecure://127.0.0.1:2525").ok, "plain SMTP to loopback")
+  testing.expect(!parse_smtp_url(arena, "smtp+insecure://127.0.0.1.evil.example:25").ok, "a DNS name that starts with 127. is not loopback")
+  testing.expect(!parse_smtp_url(arena, "smtp+insecure://mail.example:25").ok, "plain SMTP elsewhere")
+  testing.expect(is_loopback_host("127.0.0.1") && is_loopback_host("localhost") && is_loopback_host("[::1]"), "loopback hosts")
+  testing.expect(!is_loopback_host("127.example.com") && !is_loopback_host("127.0.0.1.nip.io") && !is_loopback_host("127.0.0") && !is_loopback_host("127.0.0.1234"), "names that only look like loopback")
+  testing.expect(bytes.equal(url_host("http://u:p@127.0.0.1:8080/x"), "127.0.0.1") && bytes.equal(url_host("http://[::1]:80/"), "[::1]"), "url_host")
+}
