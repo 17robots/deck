@@ -9,8 +9,11 @@ form still takes a token.
 A person's access is two admin decisions, both audited:
 
 1. **The identity map** says which deck subject the provider's `sub` is:
-   `deck identity map oidc:<sub> alice`. This is the same map that matches commit authors
-   and GitHub pushers, so deck knows that `alice` the approver is also `alice` the author.
+   `deck identity map oidc:<sub> alice`. A `sub` is unique only at its provider, so deck
+   stores the mapping as `oidc:<issuer>#<sub>` under the configured issuer, and refuses a
+   mapping that names another issuer. If the server moves to another issuer, the old
+   mappings no longer let anyone in. This is the same map that matches commit authors and
+   GitHub pushers, so deck knows that `alice` the approver is also `alice` the author.
 2. **A grant** gives that subject a role: `deck user grant alice --role writer --stacks 'app-*'`.
 
 Without both, deck refuses the sign-in. Its message names the `sub` and the commands an
@@ -39,7 +42,8 @@ deck server --public-url https://deck.example.com \
 `--public-url` is required, because the provider sends people back to it. deck fetches
 `<issuer>/.well-known/openid-configuration` once an hour and the keys once every five
 minutes. It fetches the keys sooner when a token names a key deck has not seen, but at most
-once every ten seconds. The connections are made like every other outgoing connection
+once every ten seconds. Only one fetch runs at a time, and a failed one is remembered for
+ten seconds, so a provider that is down does not slow every page. The connections are made like every other outgoing connection
 ([Notifications](notifications.md)): certificates are checked against the system's roots or
 `--outbound-ca`, and redirects are not followed.
 
@@ -69,6 +73,10 @@ deck user revoke alice               # takes the role away
 deck identity unmap oidc:248289761001
 ```
 
+`deck identity list` shows the full key, `oidc:https://accounts.example.com#248289761001`;
+`map` and `unmap` take either form. Mappings made before deck 0.3.0 (`oidc:<sub>`) move
+to the configured issuer when the server starts, and their people sign in again.
+
 Either one ends the person's sessions at once. deck checks the mapping and the grant on
 every request, not only at sign-in. Removing the person at the provider stops new
 sign-ins, but an open deck session lasts its 12 hours unless you also revoke it here.
@@ -85,8 +93,10 @@ Without the flag, the API takes only deck tokens.
 ## What deck checks
 
 The sign-in uses the authorization code flow with PKCE (S256). Its state is a random value,
-kept in a short-lived cookie (`deck_oidc`, `Path=/ui/oidc`, HttpOnly, SameSite=Lax) and,
-hashed, on the server for ten minutes. The state can be used once. deck trades the code for
+sealed with the nonce and the PKCE verifier into a cookie that lasts ten minutes
+(`deck_oidc`, HttpOnly, SameSite=Lax; under TLS `__Host-deck_oidc` with `Path=/`, otherwise
+`Path=/ui/oidc`). Starting a sign-in stores nothing on the server. The state can be used
+once: deck remembers the states of callbacks it took until their cookies expire. deck trades the code for
 tokens with the client secret (HTTP Basic). Then it verifies the ID token:
 
 - a signature by one of the provider's published keys, RS256 (at least 2048 bits) or

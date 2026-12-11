@@ -77,6 +77,12 @@ const Migrations: [_]str = [
   CREATE TABLE user_grants (subject TEXT PRIMARY KEY, role TEXT NOT NULL, stacks TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
   CREATE TABLE oidc_logins (state_hash TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL, expires_at INTEGER NOT NULL);
   `,
+  // 8: a sign-in under way lives in a sealed cookie, not on the server; only the states of
+  // callbacks already taken are kept (until they expire), so each works once.
+  `
+  DROP TABLE oidc_logins;
+  CREATE TABLE oidc_used (state_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+  `,
 ]
 
 /// Largest plan artifact a run may store.
@@ -817,7 +823,8 @@ pub fn create_session(arena: *mem.Arena, store: *const Store, raw_id: str, token
 
 pub struct SessionRecord {
   token_id: str,
-  /// A person's session (OpenID Connect): their identity, `oidc:<sub>`; token_id is then "".
+  /// A person's session (OpenID Connect): their identity, `oidc:<issuer>#<sub>`; token_id is
+  /// then "".
   subject: str,
   csrf: str,
   expires_at: i64,
@@ -854,7 +861,8 @@ pub fn record_delivery(store: *const Store, id: str, source: str) bool!io.IoErr 
 
 // --- Identities and commit authorship ---
 
-/// An external identity (`github:<login>`, `email:<address>`) an admin mapped to a deck subject.
+/// An external identity (`github:<login>`, `email:<address>`, `oidc:<issuer>#<sub>`) an admin
+/// mapped to a deck subject.
 pub struct IdentityRecord {
   external: str,
   subject: str,
@@ -878,6 +886,22 @@ pub fn delete_identity(store: *const Store, external: str) bool!io.IoErr {
   defer db.finalize(&s.statement)
   try db.run(&s.statement, external)
   return found
+}
+
+/// Moves a mapping to another key (a mapping already under `to` wins); false when `from`
+/// had none.
+pub fn rename_identity(store: *const Store, from: str, to: str) bool!io.IoErr {
+  p := try db.prepare(store.db, "INSERT INTO identities (external, subject, created_by, created_at) SELECT ?, subject, created_by, created_at FROM identities WHERE external = ? ON CONFLICT (external) DO NOTHING")
+  defer db.finalize(&p.statement)
+  try db.run(&p.statement, to, from)
+  return try delete_identity(store, from)
+}
+
+/// Ends people's sessions whose identity does not name its issuer (`oidc:<sub>`).
+pub fn end_unscoped_oidc_sessions(store: *const Store) !io.IoErr {
+  p := try db.prepare(store.db, "DELETE FROM sessions WHERE token_id = '' AND subject LIKE 'oidc:%' AND subject NOT LIKE 'oidc:https://%#%' AND subject NOT LIKE 'oidc:http://%#%'")
+  defer db.finalize(&p.statement)
+  try db.run(&p.statement)
 }
 
 pub fn list_identities(arena: *mem.Arena, store: *const Store) []IdentityRecord!io.IoErr {
@@ -1184,41 +1208,14 @@ pub fn delete_grant(store: *const Store, subject: str) bool!io.IoErr {
   return found
 }
 
-/// A sign-in under way: what the callback must find again.
-pub struct OidcLogin {
-  nonce: str,
-  verifier: str,
-  expires_at: i64,
-}
-
-/// Sign-ins under way at once, at most (anyone may start one: this bounds the table).
-pub const MaxPendingOidcLogins: i64 = 10000
-
-/// Saves a sign-in under way; false when too many are.
-pub fn put_oidc_login(arena: *mem.Arena, store: *const Store, state: str, l: *const OidcLogin) bool!io.IoErr {
-  old := try db.prepare(store.db, "DELETE FROM oidc_logins WHERE expires_at < ?")
+/// Marks a sign-in's state used, until `expires_at` (when its cookie stops opening anyway);
+/// false when it already was, so a callback works once. Rows past their time are dropped.
+pub fn use_oidc_state(arena: *mem.Arena, store: *const Store, state: str, expires_at: i64) bool!io.IoErr {
+  old := try db.prepare(store.db, "DELETE FROM oidc_used WHERE expires_at < ?")
   defer db.finalize(&old.statement)
   try db.run(&old.statement, now_unix_secs())
-  c := try db.prepare(store.db, "SELECT COUNT(*) FROM oidc_logins")
-  defer db.finalize(&c.statement)
-  if (try db.first(&c.statement)) && db.integer(&c.statement, 0) >= MaxPendingOidcLogins { return false }
-  p := try db.prepare(store.db, "INSERT INTO oidc_logins (state_hash, nonce, verifier, expires_at) VALUES (?, ?, ?, ?)")
+  p := try db.prepare(store.db, "INSERT INTO oidc_used (state_hash, expires_at) VALUES (?, ?) ON CONFLICT (state_hash) DO NOTHING")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, sha256_hex(arena, state), l.nonce, l.verifier, l.expires_at)
-  return true
-}
-
-/// Takes the sign-in for `state` (once: it is deleted); NotFound when there is none or it
-/// expired.
-pub fn take_oidc_login(arena: *mem.Arena, store: *const Store, state: str) OidcLogin!io.IoErr {
-  h := sha256_hex(arena, state)
-  q := try db.prepare(store.db, "SELECT nonce, verifier, expires_at FROM oidc_logins WHERE state_hash = ?")
-  defer db.finalize(&q.statement)
-  if !(try db.first(&q.statement, h)) { fail .NotFound }
-  l := OidcLogin{ nonce: db.text(arena, &q.statement, 0), verifier: db.text(arena, &q.statement, 1), expires_at: db.integer(&q.statement, 2) }
-  d := try db.prepare(store.db, "DELETE FROM oidc_logins WHERE state_hash = ?")
-  defer db.finalize(&d.statement)
-  try db.run(&d.statement, h)
-  if now_unix_secs() >= l.expires_at { fail .NotFound }
-  return l
+  try db.run(&p.statement, sha256_hex(arena, state), expires_at)
+  return db.changes(store.db) > 0
 }

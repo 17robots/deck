@@ -318,6 +318,16 @@ pub fn mail_text(arena: *mem.Arena, from: str, to: []const str, subject: str, bo
   for bytes.next(&lines) {
     line := lines.item
     if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+    // A CR left inside a line would be a bare CR on the wire: lenient relays take
+    // "\n\r.\r\n" as the end of the data (SMTP smuggling). It becomes a space.
+    if bytes.contains(line, "\r") {
+      clean := mem.push_bytes(arena, line.len)
+      for i in 0..line.len {
+        clean[i] = line[i]
+        if line[i] == '\r' { clean[i] = ' ' }
+      }
+      line = clean
+    }
     if line.len > 0 && line[0] == '.' { strings.push(&b, ".") }
     strings.push(&b, line)
     strings.push(&b, "\r\n")

@@ -297,8 +297,13 @@ branch, so a pull request's recipe is never what a tracked run executes.
   that does not offer it, or a man in the middle that strips it, gets neither mail nor
   password). Anything the server sent after its STARTTLS reply and before the handshake is
   refused rather than read as coming from inside TLS. AUTH PLAIN is sent only inside TLS, or
-  to a loopback relay. Header fields have control characters removed and body lines starting
-  with a dot are doubled, so event text cannot inject headers or end the message early.
+  to a loopback relay. Header fields have control characters removed. In the body every line
+  ends in CRLF, a CR anywhere else becomes a space (so no bare CR or LF reaches the wire, and
+  text such as `\n\r.\r\n` in a run's error cannot end the data early on a lenient relay:
+  SMTP smuggling), and lines starting with a dot are doubled.
+- Event text is untrusted: a run's error and plan summary come from the code being run. Slack
+  text has `&`, `<` and `>` escaped, so it cannot mention `<!channel>` or a user, or show a
+  link under a misleading label; webhook bodies are JSON; mail is plain text.
 - Certificates are checked against the system's roots, or only against `--outbound-ca`.
   Redirects are never followed (a redirect could move a signed request elsewhere), and every
   connection times out after 15 seconds. Sending happens on the dispatcher thread, outside
@@ -320,7 +325,11 @@ branch, so a pull request's recipe is never what a tracked run executes.
   cloning (each pipeline's `git_token`).
 - What deck posts comes from runs, and a proposed run's plan is pull request code's output:
   in comments, plan and error text is HTML-escaped inside a `<pre>` block (no markup, links
-  or @-mentions), and status descriptions are one line of at most 140 characters. deck
+  or @-mentions), and status descriptions are one line of at most 140 characters. A failed
+  run's status says only "failed; see deck for details" and links to the run: statuses are
+  public on a public repository, and an error can quote anything the run saw (a tracked
+  run sees the pipeline's secrets). `--github-status-details` puts the error there instead,
+  for private repositories. deck
   comments only on pull requests that triggered a run of a pipeline reporting to that
   repository, and only edits comments it posted (their ids are kept per pipeline and pull
   request).
@@ -355,18 +364,29 @@ branch, so a pull request's recipe is never what a tracked run executes.
 ## Sign-in (OpenID Connect)
 
 - The provider authenticates; deck authorizes. A person gets in only when an admin mapped
-  their `sub` (`oidc:<sub>`) to a deck subject and granted that subject a role (admin,
+  their identity (`oidc:<issuer>#<sub>`: a `sub` is unique only at its issuer) to a deck
+  subject and granted that subject a role (admin,
   writer with its pipelines, or reader; never worker). deck reads no groups, roles or
   email addresses from the token to decide access. An email address can be reused, and a
   provider that lets anyone create an account would otherwise let anyone in. The mapping
   and the grant are checked on every request, so revoking either ends the person's
   sessions at once.
-- The flow is the authorization code flow with PKCE (S256). The `state` is 256 random bits,
-  bound to the browser by a cookie (`deck_oidc`: HttpOnly, SameSite=Lax, `Path=/ui/oidc`,
-  ten minutes) and compared in constant time. The server keeps it, hashed, for ten minutes
-  and takes it once, so a callback cannot be replayed or carried to another browser. At
-  most 10,000 sign-ins can be under way at a time, which bounds what anonymous visitors
-  can store.
+- Mappings are keyed by issuer. `oidc:<sub>` given to `deck identity map` takes the
+  configured issuer, and a mapping naming another issuer is refused, so changing
+  `--oidc-issuer` never lets the new provider's holder of an old `sub` in. Sessions carry
+  the full key and end when it no longer matches. Mappings from before keys named their
+  issuer move to the configured issuer at startup (audited as `identity_rescope`), and
+  their sessions end.
+- The flow is the authorization code flow with PKCE (S256). The `state` (256 random bits),
+  the nonce and the PKCE verifier live only in a cookie, sealed with ChaCha20-Poly1305 under
+  a key of their own derived from the master key and bound to the issuer and client
+  (`deck_oidc`, or `__Host-deck_oidc` under TLS: HttpOnly, SameSite=Lax, ten minutes; the
+  expiry is inside the sealed value). The callback's `state` must equal the sealed one
+  (constant time), so a callback cannot be carried to another browser, and a forged,
+  changed or expired cookie is refused. Starting a sign-in stores nothing on the server,
+  so no visitor can use up an allowance others need. Each state is taken once: before the
+  code goes to the provider, its hash is recorded until the cookie expires, and a second
+  callback with it is refused.
 - The ID token comes straight from the token endpoint, which deck reaches with the client
   secret over a checked TLS connection. deck still verifies everything:
   - the signature: RS256 with a key of at least 2048 bits, or ES256 on P-256, by a published
@@ -377,7 +397,10 @@ branch, so a pull request's recipe is never what a tracked run executes.
   - the encoding: strict base64url. A header or claims with a key twice is refused,
     because parsers disagree about which copy counts.
 - Discovery must name the configured issuer exactly, and its endpoints must be https (or
-  http to a loopback address). The keys are cached for five minutes. A token signed with an
+  http to a loopback address). The keys are cached for five minutes. No lock is held while
+  fetching, one fetch runs at a time (others wait for it, at most 20 seconds), and a failed
+  fetch is remembered for ten seconds, so a slow or failing provider cannot stall the
+  server or be hammered. A token signed with an
   unknown key id refetches them at most once every ten seconds, so forged tokens cannot make
   deck hammer the provider.
 - With `--oidc-api-tokens`, the API accepts ID tokens for deck's client as bearer tokens
@@ -390,9 +413,11 @@ branch, so a pull request's recipe is never what a tracked run executes.
 ## Web UI
 
 - Login takes an API token, or a sign-in through OpenID Connect (above), and opens a
-  server-side session: the cookie is random, stored
-  hashed, HttpOnly, `SameSite=Strict`, `Path=/ui`, and `Secure` under TLS or
-  `--secure-cookies` (set it behind a TLS proxy). Sessions last 12 hours.
+  server-side session: the cookie is random, stored hashed, HttpOnly and
+  `SameSite=Strict`. Under TLS or `--secure-cookies` (set it behind a TLS proxy) every UI
+  cookie is a `__Host-` cookie (`__Host-deck_session`: `Secure`, `Path=/`, no `Domain`), so
+  a sibling subdomain or a plain-HTTP page cannot plant or overwrite it; without TLS the
+  session cookie is `deck_session` with `Path=/ui`. Sessions last 12 hours.
 - Every form POST carries the session's CSRF token (compared in constant time); the login form
   uses a double-submit token. The API ignores the session cookie entirely.
 - Pages use no JavaScript and send `Content-Security-Policy: default-src 'none'; style-src

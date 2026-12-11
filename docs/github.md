@@ -7,7 +7,9 @@ deck takes GitHub's `push` and `pull_request` webhooks to trigger runs
   `deck/<pipeline>`: `pending` while the run is queued, planning, waiting for approval or
   applying; `success` when the plan (proposed) or the apply (tracked) finished; `failure`
   when it failed; `error` when it was discarded or canceled. The description holds the plan
-  summary or the error, and, with `--public-url`, the status links to the run. Require the
+  summary; a failure says only "failed; see deck for details" unless the server runs with
+  `--github-status-details` (statuses are public on a public repository, and an error can
+  quote what the run saw). With `--public-url`, the status links to the run. Require the
   status in branch protection to make merging wait for a clean plan.
 - a **comment** on the pull request with the proposed run's plan, its policy result and a
   link. deck keeps one comment per pull request and pipeline and edits it on every new push,
@@ -25,6 +27,7 @@ deck server --github-secret-file webhook.secret --github-token-file github.token
 | `--github-token-file F` | `DECK_GITHUB_TOKEN_FILE` | a file holding the token, read before every request |
 | | `DECK_GITHUB_TOKEN` | the token itself, when there is no file |
 | `--github-api URL` | `DECK_GITHUB_API` | the API's base URL (default `https://api.github.com`; GitHub Enterprise Server: `https://HOST/api/v3`) |
+| `--github-status-details` | `DECK_GITHUB_STATUS_DETAILS=1` | put a failed run's error in its commit status (off: "failed; see deck for details") |
 
 The token needs, on the repositories deck reports to:
 

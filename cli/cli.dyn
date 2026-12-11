@@ -146,7 +146,7 @@ fn print_usage() {
   console.println("  deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--tls-cert C --tls-key K]")
   console.println("              [--github-secret-file F] [--webhook-secret-file F] [--lease-secs 60] [--poll-wait-secs 25]")
   console.println("              [--secure-cookies] [--port-file F] [--audit-anchor F] [--public-url URL] [--outbound-ca F]")
-  console.println("              [--github-token-file F] [--github-api URL]")
+  console.println("              [--github-token-file F] [--github-api URL] [--github-status-details]")
   console.println("              [--oidc-issuer URL --oidc-client-id ID --oidc-client-secret-file F] [--oidc-scopes S]")
   console.println("              [--oidc-label TEXT] [--oidc-api-tokens]")
   console.println("              [--pg-url-file F] [--pg-ca F] [--server-name NAME]")
@@ -263,6 +263,7 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     api: find_flag(args, "--github-api", env_or(arena, "DECK_GITHUB_API", core.GitHubApi)),
     token_file: find_flag(args, "--github-token-file", env_or(arena, "DECK_GITHUB_TOKEN_FILE", "")),
     token: env_or(arena, "DECK_GITHUB_TOKEN", ""),
+    status_details: has_flag(args, "--github-status-details") || bytes.equal(env_or(arena, "DECK_GITHUB_STATUS_DETAILS", ""), "1"),
   }
   for gh.api.len > 0 && gh.api[gh.api.len - 1] == '/' { gh.api = gh.api[..gh.api.len - 1] }
   if !core.valid_out_url(gh.api) || (!bytes.starts_with(gh.api, "https://") && !core.is_loopback_host(core.url_host(gh.api))) {
@@ -308,6 +309,12 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     oidc = core.new_oidc(arena, ocfg)
   }
   d.* = core.Deck{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: public_url, outbound: outbound, github: gh, oidc: oidc, ha: ha }
+  if oidc != nil {
+    core.lock_deck(d)
+    moved := core.rescope_oidc_identities(arena, d)
+    core.unlock_deck(d)
+    if moved > 0 { console.eprintln("deck: {} oidc:<sub> identity mappings now name the issuer {}", moved, oidc.cfg.issuer) }
+  }
   admin := secret_input(arena, args, "--admin-token", "DECK_ADMIN_TOKEN")
   if admin.len > 0 {
     if admin.len < 24 {

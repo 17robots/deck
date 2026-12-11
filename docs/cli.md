@@ -44,7 +44,7 @@ killed it), 1 for an approval answered no, and 2 for a usage error or an invalid
 deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--tls-cert C --tls-key K]
             [--github-secret-file F] [--webhook-secret-file F] [--lease-secs 60] [--poll-wait-secs 25]
             [--secure-cookies] [--port-file F] [--audit-anchor F] [--public-url URL] [--outbound-ca F]
-            [--github-token-file F] [--github-api URL]
+            [--github-token-file F] [--github-api URL] [--github-status-details]
             [--oidc-issuer URL --oidc-client-id ID --oidc-client-secret-file F] [--oidc-scopes S]
             [--oidc-label TEXT] [--oidc-api-tokens]
             [--pg-url-file F] [--pg-ca F] [--server-name NAME]
@@ -68,6 +68,7 @@ deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--t
 | `--outbound-ca` | `DECK_OUTBOUND_CA` | a PEM bundle of CAs that replaces the system's for outgoing connections (notifications, GitHub) |
 | `--github-token-file` | `DECK_GITHUB_TOKEN_FILE`, `DECK_GITHUB_TOKEN` | a GitHub token for commit statuses and pull request comments ([GitHub](github.md)) |
 | `--github-api` | `DECK_GITHUB_API` | the GitHub API's base URL (default `https://api.github.com`) |
+| `--github-status-details` | `DECK_GITHUB_STATUS_DETAILS=1` | a failed run's commit status shows its error (off: a generic text and the link) |
 | `--oidc-issuer` | `DECK_OIDC_ISSUER` | turns on sign-in through this OpenID Connect provider ([Sign-in](sign-in.md)); needs `--public-url` |
 | `--oidc-client-id` | `DECK_OIDC_CLIENT_ID` | deck's client id at the provider |
 | `--oidc-client-secret-file` | `DECK_OIDC_CLIENT_SECRET` | the client secret |

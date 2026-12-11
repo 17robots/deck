@@ -438,6 +438,10 @@ elif attack == "no_cookie":
 elif attack == "swap_state":
     callback = re.sub(r"state=[0-9a-f]+", "state=" + "1" * 64, callback)
     cookie = "deck_oidc=" + "1" * 64
+elif attack == "tamper":
+    v = state_cookie[0]
+    i = len(v) - 3
+    cookie = "deck_oidc=" + v[:i] + ("0" if v[i] != "0" else "1") + v[i + 1:]
 s, _, ck, body = get(callback, cookie)
 out["callback"] = s
 out["error_text"] = " ".join(re.findall(r'<p class="error">(.*?)</p>', body))
@@ -469,6 +473,8 @@ case "$(jget "$L" error_text)" in *"deck user grant carol"*) ;; *) fail "the ref
 if DECK_TOKEN="$WRITER_TOKEN" "$DECK" user grant carol --role admin >/dev/null 2>&1; then fail "a writer granted a role"; fi
 "$DECK" user grant carol --role writer --stacks 'ok' >/dev/null
 "$DECK" user list | grep -q "^carol .*writer .*ok" || fail "user list: $("$DECK" user list)"
+"$DECK" identity list | grep -q "^oidc:$MOCK#sub-carol " || fail "the mapping does not name its issuer: $("$DECK" identity list)"
+if "$DECK" identity map "oidc:https://other-idp.example#sub-carol" carol >/dev/null 2>&1; then fail "a mapping for another issuer was taken"; fi
 L=$(oidc_login carol replay)
 if ! { [ "$(jget "$L" callback)" = 200 ] && [ "$(jget "$L" session)" = true ]; }; then fail "a granted person cannot sign in: $L"; fi
 if ! { [ "$(jget "$L" ui)" = 200 ] && [ "$(jget "$L" who)" = "carol (writer)" ]; }; then fail "the session's page: $L"; fi
@@ -478,16 +484,18 @@ ui_status() { curl -s -o /dev/null -w '%{http_code}' -H "Cookie: deck_session=$1
 [ "$(ui_status "$CAROL_SID")" = 200 ] || fail "carol's session"
 pass "sign-in: unmapped and ungranted people refused with what to do; a granted person signs in once per code"
 
-for attack in other_state no_cookie swap_state; do
-  L=$(oidc_login carol "$attack")
-  if ! { [ "$(jget "$L" callback)" = 400 ] && [ "$(jget "$L" session)" = false ]; }; then fail "sign-in with $attack: $L"; fi
-done
 denied_for() { # denied_for TEXT: the newest refused sign-in's audited reason holds TEXT
   "$DECK" audit --json --limit 5 | python3 -c '
 import json, sys
 d = [a for a in json.load(sys.stdin)["audit"] if a["action"] == "ui_login" and a["outcome"] == "denied"]
 sys.exit(0 if d and sys.argv[1] in max(d, key=lambda a: a["id"])["detail"] else 1)' "$1"
 }
+denied_for "already used" || fail "the replayed callback was refused for another reason: $("$DECK" audit --json --limit 2)"
+for attack in other_state no_cookie swap_state tamper; do
+  L=$(oidc_login carol "$attack")
+  if ! { [ "$(jget "$L" callback)" = 400 ] && [ "$(jget "$L" session)" = false ]; }; then fail "sign-in with $attack: $L"; fi
+  denied_for "does not match" || fail "sign-in with $attack was refused for another reason"
+done
 for case_ in "wrong_aud:another client" "expired:expired" "wrong_nonce:nonce does not match" "wrong_iss:another issuer" \
   "alg_none:algorithm 'none'" "bad_sig:signature does not verify" "no_id_token:no ID token"; do
   mode=${case_%%:*}
@@ -497,7 +505,7 @@ for case_ in "wrong_aud:another client" "expired:expired" "wrong_nonce:nonce doe
   denied_for "${case_#*:}" || fail "a token with $mode was refused for another reason: $("$DECK" audit --json --limit 1)"
 done
 [ "$(events "e['kind'] == 'oidc_token_refused'")" = 0 ] || fail "deck sent the provider a bad client, code or PKCE verifier"
-pass "sign-in: a state from another browser, and tokens for another client, expired, replayed across sign-ins, from another issuer, unsigned or forged, all refused"
+pass "sign-in: a state from another browser, a forged or changed state cookie, and tokens for another client, expired, replayed across sign-ins, from another issuer, unsigned or forged, all refused"
 
 mint() { jget "$(curl -sf "$MOCK/mint?user=$1&mode=${2:-}")" id_token; }
 api_status() { curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $1" "$URL/v1/stacks"; }
@@ -524,7 +532,7 @@ if { "$DECK" audit --json --limit 1000; "$DECK" user list --json; } | grep -q "$
 [ "$(events "e['kind'] == 'oidc_token'")" -ge 8 ] || fail "the mock saw too few code exchanges"
 "$DECK" audit --json --limit 1000 | python3 -c '
 import json, sys
-sys.exit(0 if any(a["action"] == "ui_login" and a["target"] == "oidc:sub-carol" and a["outcome"] == "denied" for a in json.load(sys.stdin)["audit"]) else 1)' || fail "refused sign-ins are not audited"
+sys.exit(0 if any(a["action"] == "ui_login" and a["target"] == "oidc:" + sys.argv[1] + "#sub-carol" and a["outcome"] == "denied" for a in json.load(sys.stdin)["audit"]) else 1)' "$MOCK" || fail "refused sign-ins are not audited"
 pass "sign-in: revoking the grant or unmapping the identity ends sessions at once; the client secret is never shown"
 
 # --- 7. the audit chain still verifies ---

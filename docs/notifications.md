@@ -57,7 +57,8 @@ few minutes old.
 
 **slack** POSTs `{"text": "..."}` to a Slack (or Mattermost, Rocket.Chat, Discord's
 `/slack` endpoint) incoming-webhook URL. The URL is the credential, so a Slack channel has no
-secret.
+secret. `&`, `<` and `>` in the text are escaped, so a run's error cannot mention a channel
+or disguise a link.
 
 **email** sends a plain-text mail through an SMTP server:
 

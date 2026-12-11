@@ -15,7 +15,13 @@ pub struct GitHub {
   api: str,
   token: str,
   token_file: str,
+  /// Put a failed run's error in its commit status (--github-status-details). Off by default:
+  /// a status is public on a public repository, and an error can quote anything the run saw.
+  status_details: bool,
 }
+
+/// A failed run's commit status without --github-status-details.
+pub const FailedStatusText: str = "failed; see deck for details"
 
 pub const GitHubApi: str = "https://api.github.com"
 pub const KindGitHubStatus: str = "github_status"
@@ -77,7 +83,7 @@ pub struct CommentRequest {
   body: str,
 }
 
-fn status_of(arena: *mem.Arena, r: *const RunRecord, needed: i64) StatusRequest {
+fn status_of(arena: *mem.Arena, r: *const RunRecord, needed: i64, details: bool) StatusRequest {
   st := StatusRequest{ state: "pending" }
   proposed := bytes.equal(r.run_type, TypeProposed)
   if bytes.equal(r.state, StateQueued) || bytes.equal(r.state, StatePreparing) || bytes.equal(r.state, StatePlanning) {
@@ -99,7 +105,8 @@ fn status_of(arena: *mem.Arena, r: *const RunRecord, needed: i64) StatusRequest 
     if r.policy_warns > 0 { st.description = strings.format(arena, "{} ({} policy warning(s))", st.description, r.policy_warns) }
   } else if bytes.equal(r.state, StateFailed) {
     st.state = "failure"
-    st.description = strings.format(arena, "failed: {}", r.error)
+    st.description = FailedStatusText
+    if details && r.error.len > 0 { st.description = strings.format(arena, "failed: {}", r.error) }
   } else {
     // discarded, canceled
     st.state = "error"
@@ -132,7 +139,7 @@ pub fn github_run_status(arena: *mem.Arena, d: *Deck, run_id: str) {
   if repo.len == 0 { return }
   needed := r.gate_approvals
   if needed == 0 { needed = s.required_approvals }
-  st := status_of(arena, &r, needed)
+  st := status_of(arena, &r, needed, d.github.status_details)
   st.repo = repo
   st.sha = r.commit_sha
   st.context = strings.format(arena, "deck/{}", s.name)

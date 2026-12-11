@@ -228,6 +228,30 @@ fn event_text(arena: *mem.Arena, ev: str, r: *const RunRecord, needed: i64) str 
   return strings.format(arena, "deck: {} {}", ev, r.id)
 }
 
+/// Text for Slack's `text` field: `&`, `<` and `>` escaped as Slack asks, so nothing a run
+/// reports (an error a pull request's author controls) becomes a mention (`<!channel>`), a
+/// disguised link (`<https://evil|label>`) or other markup. Plain URLs are still linked.
+pub fn slack_text(arena: *mem.Arena, s: str) str {
+  b := strings.make_builder(arena, s.len + 16)
+  for c in s {
+    if c == '&' {
+      strings.push(&b, "&amp;")
+    } else if c == '<' {
+      strings.push(&b, "&lt;")
+    } else if c == '>' {
+      strings.push(&b, "&gt;")
+    } else {
+      strings.push_byte(&b, c)
+    }
+  }
+  return strings.bytes(&b)
+}
+
+/// The JSON a Slack incoming webhook gets.
+pub fn slack_body(arena: *mem.Arena, text: str) str {
+  return strings.format(arena, "{{\"text\":{}}}", json_str(arena, slack_text(arena, text)))
+}
+
 fn wants(c: *const ChannelRecord, ev: str, stack: str) bool {
   if !csv_glob_match(c.stacks, stack) { return false }
   parts := bytes.splitter(c.events, ",")
@@ -372,7 +396,7 @@ pub fn deliver_notification(arena: *mem.Arena, ob: *const Outbound, p: *const Pr
   if doc.run.url.len > 0 { text = strings.format(arena, "{}\n{}", text, doc.run.url) }
   if bytes.equal(p.kind, "slack") {
     hdrs: [2]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }, http.Header{ name: "User-Agent", value: agent }]
-    body := strings.format(arena, "{{\"text\":{}}}", json_str(arena, text))
+    body := slack_body(arena, text)
     r := out_request(arena, ob, "POST", p.url, hdrs[..], body)
     return http_result(arena, &r)
   }

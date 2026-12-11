@@ -41,9 +41,16 @@ pub struct Jwk {
   y: []u8,
 }
 
+/// The provider's discovery document and keys, cached. The lock guards only the cache: no
+/// network I/O happens under it. One fetch is in flight at a time (others wait for it), and
+/// a failed fetch is remembered for a few seconds, so a provider that is down or slow costs
+/// one request per FailureCacheSecs, not one per visitor.
 pub struct Oidc {
   cfg: OidcConfig,
   lock: sync.Mutex,
+  /// Signalled when a fetch ends.
+  fetched: sync.Condition,
+  fetching: bool,
   /// Holds the discovery document (replaced, under the lock, on every refetch).
   cache: *mem.Arena,
   /// Holds the keys (replaced, under the lock, on every refetch).
@@ -55,20 +62,64 @@ pub struct Oidc {
   keys: []Jwk,
   keys_at: i64,
   forced_at: i64,
+  failed_at: i64,
+  failed_why: [240]u8,
+  failed_len: usize,
+  /// Fetches started (for tests).
+  fetches: i64,
 }
 
 const DiscoveryTtlSecs: i64 = 3600
 const KeysTtlSecs: i64 = 300
 const ForcedRefetchSecs: i64 = 10
+/// How long a failed fetch is remembered (requests in that time fail at once).
+pub const FailureCacheSecs: i64 = 10
+/// How long a request waits for another's fetch (longer than an outgoing connection's
+/// timeout).
+const FetchWaitNs: i64 = 20 * 1000000000
 /// Clock skew allowed on exp, iat and nbf.
 pub const OidcSkewSecs: i64 = 60
 const MaxTokenBytes: usize = 16 * 1024
 /// A sign-in must come back within this.
 pub const OidcLoginTtlSecs: i64 = 600
 
+/// A sign-in under way. It lives only in the browser's cookie, sealed (ChaCha20-Poly1305
+/// under a key of its own from the master key, bound to the issuer and client), so starting
+/// a sign-in stores nothing on the server and no visitor can use up a shared allowance.
+pub struct OidcLogin {
+  state: str,
+  nonce: str,
+  verifier: str,
+  expires_at: i64,
+}
+
+fn oidc_login_aad(arena: *mem.Arena, cfg: *const OidcConfig) str {
+  return strings.format(arena, "deck-oidc-login-v1\n{}\n{}", cfg.issuer, cfg.client_id)
+}
+
+/// The cookie value for `l`.
+pub fn seal_oidc_login(arena: *mem.Arena, master: *const [32]u8, cfg: *const OidcConfig, l: *const OidcLogin) str!io.IoErr {
+  key := purpose_key(master, "deck-oidc-login-key-v1")
+  plain := json.marshal<OidcLogin>(arena, l.*) catch { fail .InvalidInput }
+  return try seal_with(arena, &key, oidc_login_aad(arena, cfg), plain)
+}
+
+/// The sign-in in a cookie value; empty (no verifier) when the value was not sealed by this
+/// server for this issuer and client, was changed, or expired at `now`.
+pub fn open_oidc_login(arena: *mem.Arena, master: *const [32]u8, cfg: *const OidcConfig, sealed: str, now: i64) OidcLogin {
+  if sealed.len == 0 || sealed.len > 2048 { return OidcLogin{} }
+  key := purpose_key(master, "deck-oidc-login-key-v1")
+  plain := open_with(arena, &key, oidc_login_aad(arena, cfg), sealed) catch ""
+  if plain.len == 0 { return OidcLogin{} }
+  empty_l := OidcLogin{}
+  l := json.unmarshal<OidcLogin>(arena, plain) catch empty_l
+  if l.state.len == 0 || l.nonce.len == 0 || l.verifier.len == 0 || now >= l.expires_at || l.expires_at > now + OidcLoginTtlSecs + OidcSkewSecs { return OidcLogin{} }
+  return l
+}
+
 pub fn new_oidc(arena: *mem.Arena, cfg: OidcConfig) *Oidc {
   o := mem.push<Oidc>(arena)
-  o.* = Oidc{ cfg: cfg, lock: sync.mutex() }
+  o.* = Oidc{ cfg: cfg, lock: sync.mutex(), fetched: sync.condition() }
   return o
 }
 
@@ -174,44 +225,29 @@ fn json_text(v: *const json.Value, key: str) str {
   return x.text
 }
 
-/// Fetches the discovery document when it is stale (under o.lock). "" or why not (in `out`).
-fn discover_locked(out: *mem.Arena, o: *Oidc, ob: *const Outbound, now: i64) str {
-  if o.discovered_at > 0 && now - o.discovered_at < DiscoveryTtlSecs { return "" }
-  a := mem.arena_alloc(0)
-  base := o.cfg.issuer
+/// A discovery document's endpoints (in the fetch's arena), or why not.
+struct Discovery {
+  ok: bool,
+  error: str,
+  authorization: str,
+  token: str,
+  jwks_uri: str,
+}
+
+/// Fetches and checks the discovery document (no lock held).
+fn fetch_discovery(a: *mem.Arena, ob: *const Outbound, issuer: str) Discovery {
+  base := issuer
   for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
   f := fetch_json(a, ob, strings.format(a, "{}/.well-known/openid-configuration", base))
-  if !f.ok {
-    why := strings.format(out, "discovery: {}", f.error)
-    mem.arena_release(a)
-    return why
-  }
-  doc := json.parse(a, f.body) catch {
-    mem.arena_release(a)
-    return "discovery: the document is not JSON"
-  }
+  if !f.ok { return Discovery{ error: strings.format(a, "discovery: {}", f.error) } }
+  doc := json.parse(a, f.body) catch { return Discovery{ error: "discovery: the document is not JSON" } }
   // The provider must name itself exactly as configured (OpenID Connect Discovery 4.3).
-  if !bytes.equal(json_text(doc, "issuer"), o.cfg.issuer) {
-    mem.arena_release(a)
-    return "discovery: the document names another issuer"
-  }
+  if !bytes.equal(json_text(doc, "issuer"), issuer) { return Discovery{ error: "discovery: the document names another issuer" } }
   ae := json_text(doc, "authorization_endpoint")
   te := json_text(doc, "token_endpoint")
   ju := json_text(doc, "jwks_uri")
-  if !oidc_url_ok(ae) || !oidc_url_ok(te) || !oidc_url_ok(ju) {
-    mem.arena_release(a)
-    return "discovery: the endpoints must be https:// URLs"
-  }
-  old := o.cache
-  o.cache = a
-  o.authorization_endpoint = ae
-  o.token_endpoint = te
-  o.jwks_uri = ju
-  o.discovered_at = now
-  // Fetch the keys again from the (maybe new) jwks_uri.
-  o.keys_at = 0
-  if old != nil { mem.arena_release(old) }
-  return ""
+  if !oidc_url_ok(ae) || !oidc_url_ok(te) || !oidc_url_ok(ju) { return Discovery{ error: "discovery: the endpoints must be https:// URLs" } }
+  return Discovery{ ok: true, authorization: ae, token: te, jwks_uri: ju }
 }
 
 pub fn parse_jwks(arena: *mem.Arena, body: []const u8) []Jwk {
@@ -236,35 +272,6 @@ pub fn parse_jwks(arena: *mem.Arena, body: []const u8) []Jwk {
   return out.items
 }
 
-/// Fetches the keys when stale, or when `force` (an unknown key id) and not done in the last
-/// few seconds (under o.lock).
-fn keys_locked(out: *mem.Arena, o: *Oidc, ob: *const Outbound, now: i64, force: bool) str {
-  why := discover_locked(out, o, ob, now)
-  if why.len > 0 { return why }
-  fresh := o.keys.len > 0 && now - o.keys_at < KeysTtlSecs
-  if fresh && !force { return "" }
-  if force && now - o.forced_at < ForcedRefetchSecs { return "" }
-  if force { o.forced_at = now }
-  ka := mem.arena_alloc(0)
-  f := fetch_json(ka, ob, o.jwks_uri)
-  if !f.ok {
-    why2 := strings.format(out, "keys: {}", f.error)
-    mem.arena_release(ka)
-    return why2
-  }
-  keys := parse_jwks(ka, f.body)
-  if keys.len == 0 {
-    mem.arena_release(ka)
-    return "keys: the provider published no usable key"
-  }
-  old := o.keys_arena
-  o.keys_arena = ka
-  o.keys = keys
-  o.keys_at = now
-  if old != nil { mem.arena_release(old) }
-  return ""
-}
-
 /// The provider's endpoints (copied into `arena`), or why they cannot be had.
 pub struct Endpoints {
   ok: bool,
@@ -273,12 +280,120 @@ pub struct Endpoints {
   token: str,
 }
 
-pub fn oidc_endpoints(arena: *mem.Arena, o: *Oidc, ob: *const Outbound) Endpoints {
+/// What a request takes from the cache: copies in its own arena, used without the lock.
+struct OidcView {
+  ok: bool,
+  error: str,
+  authorization: str,
+  token: str,
+  keys: []Jwk,
+}
+
+fn copy_jwk(arena: *mem.Arena, k: *const Jwk) Jwk {
+  return Jwk{ kid: strings.clone(arena, k.kid), kty: strings.clone(arena, k.kty), alg: strings.clone(arena, k.alg), usage: strings.clone(arena, k.usage),
+    n: strings.clone(arena, k.n), e: strings.clone(arena, k.e), x: strings.clone(arena, k.x), y: strings.clone(arena, k.y) }
+}
+
+/// The cached endpoints (and keys, with `want_keys`), fetching what is missing or stale;
+/// `force` refetches the keys (an unknown key id), at most every ForcedRefetchSecs.
+fn oidc_view(arena: *mem.Arena, o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool) OidcView {
   sync.lock(&o.lock)
-  defer sync.unlock(&o.lock)
-  why := discover_locked(arena, o, ob, now_unix_secs())
-  if why.len > 0 { return Endpoints{ error: why } }
-  return Endpoints{ ok: true, authorization: strings.clone(arena, o.authorization_endpoint), token: strings.clone(arena, o.token_endpoint) }
+  for {
+    now := now_unix_secs()
+    need_disc := o.discovered_at == 0 || now - o.discovered_at >= DiscoveryTtlSecs
+    need_keys := want_keys && (o.keys.len == 0 || now - o.keys_at >= KeysTtlSecs || (force && now - o.forced_at >= ForcedRefetchSecs))
+    if !need_disc && !need_keys {
+      v := OidcView{ ok: true, authorization: strings.clone(arena, o.authorization_endpoint), token: strings.clone(arena, o.token_endpoint) }
+      if want_keys {
+        keys := mem.push_array<Jwk>(arena, o.keys.len)
+        for i in 0..o.keys.len { keys[i] = copy_jwk(arena, &o.keys[i]) }
+        v.keys = keys
+      }
+      sync.unlock(&o.lock)
+      return v
+    }
+    if o.failed_at > 0 && now - o.failed_at < FailureCacheSecs {
+      why := strings.clone(arena, o.failed_why[..o.failed_len])
+      sync.unlock(&o.lock)
+      return OidcView{ error: why }
+    }
+    if o.fetching {
+      // Another request is fetching: wait for it, then look again.
+      w := sync.condition_wait_timeout(&o.fetched, &o.lock, FetchWaitNs) catch sync.Wait.TimedOut
+      if w == .TimedOut && o.fetching {
+        sync.unlock(&o.lock)
+        return OidcView{ error: "the identity provider is slow to answer" }
+      }
+      continue
+    }
+    o.fetching = true
+    o.fetches += 1
+    if force && need_keys { o.forced_at = now }
+    jwks_uri := strings.clone(arena, o.jwks_uri)
+    sync.unlock(&o.lock)
+
+    // The network, without the lock.
+    da: *mem.Arena = nil
+    disc := Discovery{ ok: true, jwks_uri: jwks_uri }
+    why: str = ""
+    if need_disc {
+      da = mem.arena_alloc(0)
+      disc = fetch_discovery(da, ob, o.cfg.issuer)
+      if !disc.ok { why = strings.clone(arena, disc.error) }
+    }
+    ka: *mem.Arena = nil
+    keys: []Jwk
+    fetch_keys := why.len == 0 && (need_keys || (need_disc && !bytes.equal(disc.jwks_uri, jwks_uri)))
+    if fetch_keys {
+      ka = mem.arena_alloc(0)
+      f := fetch_json(ka, ob, disc.jwks_uri)
+      if !f.ok {
+        why = strings.format(arena, "keys: {}", f.error)
+      } else {
+        keys = parse_jwks(ka, f.body)
+        if keys.len == 0 { why = "keys: the provider published no usable key" }
+      }
+    }
+
+    sync.lock(&o.lock)
+    done := now_unix_secs()
+    if why.len > 0 {
+      if da != nil { mem.arena_release(da) }
+      if ka != nil { mem.arena_release(ka) }
+      o.failed_at = done
+      n := why.len
+      if n > o.failed_why.len { n = o.failed_why.len }
+      for i in 0..n { o.failed_why[i] = why[i] }
+      o.failed_len = n
+    } else {
+      o.failed_at = 0
+      if need_disc {
+        old := o.cache
+        o.cache = da
+        o.authorization_endpoint = disc.authorization
+        o.token_endpoint = disc.token
+        o.jwks_uri = disc.jwks_uri
+        o.discovered_at = done
+        if old != nil { mem.arena_release(old) }
+      }
+      if fetch_keys {
+        old := o.keys_arena
+        o.keys_arena = ka
+        o.keys = keys
+        o.keys_at = done
+        if old != nil { mem.arena_release(old) }
+      }
+    }
+    o.fetching = false
+    sync.condition_broadcast(&o.fetched)
+  }
+  return OidcView{}
+}
+
+pub fn oidc_endpoints(arena: *mem.Arena, o: *Oidc, ob: *const Outbound) Endpoints {
+  v := oidc_view(arena, o, ob, false, false)
+  if !v.ok { return Endpoints{ error: v.error } }
+  return Endpoints{ ok: true, authorization: v.authorization, token: v.token }
 }
 
 // --- ID tokens ---
@@ -423,16 +538,13 @@ pub fn verify_id_token(arena: *mem.Arena, cfg: *const OidcConfig, keys: []const 
 /// Verifies an ID token with the provider's current keys, refetching them once when the
 /// token names a key deck has not seen.
 pub fn oidc_verify(arena: *mem.Arena, o: *Oidc, ob: *const Outbound, token: str, nonce: str) IdToken {
-  sync.lock(&o.lock)
-  defer sync.unlock(&o.lock)
-  now := now_unix_secs()
-  why := keys_locked(arena, o, ob, now, false)
-  if why.len > 0 { return bad(arena, why) }
-  r := verify_id_token(arena, &o.cfg, o.keys, token, nonce, now)
+  v := oidc_view(arena, o, ob, true, false)
+  if !v.ok { return bad(arena, v.error) }
+  r := verify_id_token(arena, &o.cfg, v.keys, token, nonce, now_unix_secs())
   if !r.ok && r.unknown_key {
-    why2 := keys_locked(arena, o, ob, now, true)
-    if why2.len > 0 { return bad(arena, why2) }
-    r = verify_id_token(arena, &o.cfg, o.keys, token, nonce, now)
+    v2 := oidc_view(arena, o, ob, true, true)
+    if !v2.ok { return bad(arena, v2.error) }
+    r = verify_id_token(arena, &o.cfg, v2.keys, token, nonce, now_unix_secs())
   }
   return r
 }

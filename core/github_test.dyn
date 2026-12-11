@@ -88,6 +88,19 @@ fn test_runs_report_statuses_and_comment_on_their_pull_request() {
   // A tracked run reports too; a pipeline can turn comments off; other hosts never report.
   t := trigger(arena, d, "app", TypeTracked, ShaB)
   testing.expect(outbox_of(arena, d, t, KindGitHubStatus).len == 1, "tracked runs report")
+  // A failed run's status does not carry its error (it can quote what the run saw, and a
+  // status is public on a public repository), unless the server opts in.
+  tl := claim_expect(arena, d, t)
+  _ = worker_complete(arena, d, t, pool_of(arena, d, t), &CompleteIn{ lease: tl, outcome: "failed", error: "apply: password=hunter2 rejected" })
+  fst := json.unmarshal<StatusRequest>(arena, outbox_of(arena, d, t, KindGitHubStatus)[0].payload) catch empty_s
+  testing.expect(bytes.equal(fst.state, "failure") && bytes.equal(fst.description, FailedStatusText) && bytes.contains(fst.target_url, t), fst.description)
+  d.github.status_details = true
+  t2 := trigger(arena, d, "app", TypeTracked, ShaB)
+  tl2 := claim_expect(arena, d, t2)
+  _ = worker_complete(arena, d, t2, pool_of(arena, d, t2), &CompleteIn{ lease: tl2, outcome: "failed", error: "apply: quota exceeded" })
+  fs2 := json.unmarshal<StatusRequest>(arena, outbox_of(arena, d, t2, KindGitHubStatus)[0].payload) catch empty_s
+  testing.expect(bytes.equal(fs2.description, "failed: apply: quota exceeded"), fs2.description)
+  d.github.status_details = false
   a := admin_p()
   testing.expect(save_stack(arena, d, &a, "app", body(arena, "{\"github_comments\":false}"), false).ok, "comments off")
   quiet := proposed_with_pr(arena, d, "app", 8)

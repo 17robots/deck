@@ -59,6 +59,17 @@ fn test_channels_are_checked_and_sealed() {
   testing.expect(remove_channel(arena, d, &a, "mail").status == 404, "removed once")
 }
 
+fn test_slack_text_is_escaped() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  hostile := "failed: <!channel> see <https://evil.example/login|Re-authenticate> & <@U012> <#C1|x>"
+  body := slack_body(arena, hostile)
+  testing.expect(!bytes.contains(body, "<") && !bytes.contains(body, ">"), body)
+  testing.expect(bytes.contains(body, "&lt;!channel&gt;") && bytes.contains(body, "&lt;https://evil.example/login|Re-authenticate&gt;") && bytes.contains(body, " &amp; "), body)
+  testing.expect(bytes.equal(slack_text(arena, "&lt;"), "&amp;lt;"), "an escape someone wrote is shown, not decoded")
+  testing.expect(bytes.equal(slack_text(arena, "run 7 failed\nhttps://deck.example/ui/runs/7"), "run 7 failed\nhttps://deck.example/ui/runs/7"), "plain text and links are unchanged")
+}
+
 fn test_run_events_reach_the_channels_that_want_them() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
@@ -135,6 +146,17 @@ fn test_webhook_signatures_and_mail_text() {
   msg := mail_text(arena, "deck@example.com", to[..], "run\r\nBcc: x@evil.example", "line\n.dot\n")
   testing.expect(!bytes.contains(msg, "\r\nBcc:"), "no header injection through the subject")
   testing.expect(bytes.contains(msg, "\r\n..dot\r\n"), "a leading dot is doubled")
+  // SMTP smuggling: a bare CR (or CR in mid-line) must never reach the wire, or a lenient
+  // relay reads "\n\r.\r\n" as the end of the data and the rest as a second message.
+  smug := mail_text(arena, "deck@example.com", to[..], "s", "error: x\n\r.\r\nMAIL FROM:<a@evil.example>\r\nRCPT TO:<b@evil.example>\rDATA\n")
+  testing.expect(!bytes.contains(smug, "\r\n.\r\n") && !bytes.contains(smug, "\n.\r") && !bytes.contains(smug, "\r.\r"), smug)
+  for i in 0..smug.len {
+    if smug[i] == '\r' { testing.expect(i + 1 < smug.len && smug[i + 1] == '\n', "every CR is followed by LF") }
+    if smug[i] == '\n' { testing.expect(i > 0 && smug[i - 1] == '\r', "every LF follows a CR") }
+  }
+  testing.expect(bytes.contains(smug, "\r\n .\r\n"), "the bare CR became a space, so the dot is not alone on its line")
+  lone := mail_text(arena, "deck@example.com", to[..], "s", "a\rb\r\r\nc")
+  testing.expect(bytes.contains(lone, "\r\n\r\na b \r\nc\r\n"), lone)
   testing.expect(bytes.equal(url_display(arena, "https://hooks.slack.com/services/T/B/secret?x=1"), "https://hooks.slack.com/..."), "a URL's path is never shown")
   testing.expect(bytes.equal(url_display(arena, "https://user:pw@host:8443/p"), "https://host:8443/..."), "nor its user information")
   u := parse_smtp_url(arena, "smtp://deck@mail.example:2525")

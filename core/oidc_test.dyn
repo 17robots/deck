@@ -2,11 +2,13 @@
 // strict encodings, and people's access through the identity map and grants.
 
 use "core/bytes"
+use db "../db"
 use "core/crypto/p256"
 use "core/crypto/rsa"
 use "core/crypto/sha256"
 use "heap/mem"
 use "heap/strings"
+use "std/sync"
 use "std/testing"
 
 // Throwaway test keys (generated for these tests; they guard nothing).
@@ -230,10 +232,16 @@ fn test_jwks_keep_only_usable_keys() {
   testing.expect(verify_id_token(arena, &cfg, keys, t, "n1", TestNow).ok, "a parsed key verifies")
 }
 
+fn oidc_deck(arena: *mem.Arena, issuer: str) *Deck {
+  d := new_deck(arena)
+  d.oidc = new_oidc(arena, OidcConfig{ issuer: issuer, client_id: "deck" })
+  return d
+}
+
 fn test_people_need_a_mapping_and_a_grant() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  d := new_deck(arena)
+  d := oidc_deck(arena, "https://id.example")
   defer close_store(d.store)
   admin := admin_p()
   a := person_access(arena, d, "u-123")
@@ -267,34 +275,162 @@ fn test_people_need_a_mapping_and_a_grant() {
 fn test_person_sessions_end_with_their_grant_or_mapping() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  d := new_deck(arena)
+  d := oidc_deck(arena, "https://id.example")
   defer close_store(d.store)
   admin := admin_p()
   _ = map_identity(arena, d, &admin, "oidc:u-1", "bob")
   _ = grant_user(arena, d, &admin, "bob", RoleReader, "")
-  create_session(arena, d.store, "sid-1", "", "oidc:u-1", "c", now_unix_secs() + 600) catch { testing.expect(false, "session") }
+  key := "oidc:https://id.example#u-1"
+  create_session(arena, d.store, "sid-1", "", key, "c", now_unix_secs() + 600) catch { testing.expect(false, "session") }
   empty_s := SessionRecord{}
-  testing.expect(bytes.equal((get_session(arena, d.store, "sid-1") catch empty_s).subject, "oidc:u-1"), "a person's session")
+  testing.expect(bytes.equal((get_session(arena, d.store, "sid-1") catch empty_s).subject, key), "a person's session")
   _ = revoke_user(arena, d, &admin, "bob")
   testing.expect((get_session(arena, d.store, "sid-1") catch empty_s).subject.len == 0, "revoking ends the session")
   _ = grant_user(arena, d, &admin, "bob", RoleReader, "")
-  create_session(arena, d.store, "sid-2", "", "oidc:u-1", "c", now_unix_secs() + 600) catch {}
+  create_session(arena, d.store, "sid-2", "", key, "c", now_unix_secs() + 600) catch {}
   testing.expect(unmap_identity(arena, d, &admin, "oidc:u-1").ok, "unmap")
   testing.expect((get_session(arena, d.store, "sid-2") catch empty_s).subject.len == 0, "unmapping ends the session")
 }
 
-fn test_sign_ins_under_way_are_single_use_and_expire() {
+fn test_identities_are_scoped_to_their_issuer() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := oidc_deck(arena, "https://id.example")
+  defer close_store(d.store)
+  admin := admin_p()
+  m := map_identity(arena, d, &admin, "oidc:u-1", "alice")
+  testing.expect(m.ok && bytes.equal(m.id, "oidc:https://id.example#u-1"), "oidc:<sub> takes this server's issuer")
+  testing.expect(map_identity(arena, d, &admin, "oidc:https://id.example#u-2", "bob").ok, "the full form, for this issuer")
+  other := map_identity(arena, d, &admin, "oidc:https://other.example#u-3", "carol")
+  testing.expect(!other.ok && other.status == 400 && bytes.contains(other.error, "https://other.example"), other.error)
+  testing.expect(!map_identity(arena, d, &admin, "oidc:https://id.example/#u-3", "carol").ok, "the issuer must match exactly")
+  testing.expect(!map_identity(arena, d, &admin, "oidc:https://id.example#", "carol").ok, "no sub")
+  testing.expect(!map_identity(arena, d, &admin, "oidc:https://evil example#x", "carol").ok, "a bad issuer")
+  _ = grant_user(arena, d, &admin, "alice", RoleReader, "")
+  testing.expect(person_access(arena, d, "u-1").principal.ok, "this issuer's u-1 gets in")
+  testing.expect(person_access_key(arena, d, "oidc:https://id.example#u-1").principal.ok, "by key")
+  testing.expect(!person_access_key(arena, d, "oidc:https://other.example#u-1").principal.ok, "another issuer's u-1 does not")
+  testing.expect(!person_access_key(arena, d, "oidc:u-1").principal.ok, "nor an identity that names no issuer")
+
+  // The server moves to another issuer: the same sub there is someone else.
+  d.oidc = new_oidc(arena, OidcConfig{ issuer: "https://other.example", client_id: "deck" })
+  testing.expect(!person_access(arena, d, "u-1").principal.ok, "a mapping does not follow a sub to another issuer")
+  testing.expect(unmap_identity(arena, d, &admin, "oidc:https://id.example#u-1").ok, "a mapping for another issuer can be removed")
+  d.oidc = nil
+  testing.expect(map_identity(arena, d, &admin, "oidc:u-9", "zed").status == 400, "no issuer, no oidc:<sub> mapping")
+  testing.expect(map_identity(arena, d, &admin, "oidc:https://id.example#u-9", "zed").status == 400, "nor any oidc mapping")
+  testing.expect(!person_access(arena, d, "u-2").principal.ok, "no OpenID Connect, nobody signs in")
+}
+
+fn test_old_identities_move_to_the_issuer() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := oidc_deck(arena, "https://id.example")
+  defer close_store(d.store)
+  set_identity(d.store, "oidc:u-1", "alice", "root") catch {}
+  set_identity(d.store, "oidc:u-2", "bob", "root") catch {}
+  set_identity(d.store, "oidc:https://id.example#u-2", "bob2", "root") catch {}
+  set_identity(d.store, "github:alice", "alice", "root") catch {}
+  create_session(arena, d.store, "old", "", "oidc:u-1", "c", now_unix_secs() + 600) catch {}
+  create_session(arena, d.store, "new", "", "oidc:https://id.example#u-2", "c", now_unix_secs() + 600) catch {}
+  create_session(arena, d.store, "tok", "tok-1", "", "c", now_unix_secs() + 600) catch {}
+  testing.expect(rescope_oidc_identities(arena, d) == 2, "two old mappings")
+  testing.expect(bytes.equal(identity_subject(arena, d.store, "oidc:https://id.example#u-1") catch "", "alice"), "moved")
+  testing.expect(bytes.equal(identity_subject(arena, d.store, "oidc:https://id.example#u-2") catch "", "bob2"), "a scoped mapping already there wins")
+  testing.expect((identity_subject(arena, d.store, "oidc:u-1") catch "x").len == 0 && (identity_subject(arena, d.store, "oidc:u-2") catch "x").len == 0, "no old keys left")
+  testing.expect(bytes.equal(identity_subject(arena, d.store, "github:alice") catch "", "alice"), "other identities untouched")
+  empty_s := SessionRecord{}
+  testing.expect((get_session(arena, d.store, "old") catch empty_s).subject.len == 0, "a session under an old key ends")
+  testing.expect(bytes.equal((get_session(arena, d.store, "new") catch empty_s).subject, "oidc:https://id.example#u-2"), "a scoped session stays")
+  testing.expect(bytes.equal((get_session(arena, d.store, "tok") catch empty_s).token_id, "tok-1"), "token sessions stay")
+  testing.expect(rescope_oidc_identities(arena, d) == 0, "once")
+}
+
+fn test_sign_ins_under_way_are_sealed_single_use_and_expire() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   d := new_deck(arena)
   defer close_store(d.store)
-  l := OidcLogin{ nonce: "n", verifier: "v", expires_at: now_unix_secs() + 60 }
-  testing.expect(put_oidc_login(arena, d.store, "state-1", &l) catch false, "saved")
-  empty_l := OidcLogin{}
-  testing.expect(bytes.equal((take_oidc_login(arena, d.store, "state-1") catch empty_l).verifier, "v"), "taken")
-  testing.expect((take_oidc_login(arena, d.store, "state-1") catch empty_l).verifier.len == 0, "not twice")
-  testing.expect((take_oidc_login(arena, d.store, "state-2") catch empty_l).verifier.len == 0, "unknown state")
-  old := OidcLogin{ nonce: "n", verifier: "v", expires_at: now_unix_secs() - 1 }
-  _ = put_oidc_login(arena, d.store, "state-3", &old) catch false
-  testing.expect((take_oidc_login(arena, d.store, "state-3") catch empty_l).verifier.len == 0, "expired")
+  cfg := OidcConfig{ issuer: "https://id.example", client_id: "deck" }
+  now := now_unix_secs()
+  l := OidcLogin{ state: "s1", nonce: "n1", verifier: "v1", expires_at: now + OidcLoginTtlSecs }
+  sealed := seal_oidc_login(arena, &d.store.master_key, &cfg, &l) catch ""
+  testing.expect(sealed.len > 0 && !bytes.contains(sealed, "v1\"") && !bytes.contains(sealed, "n1"), "the cookie hides the verifier and nonce")
+  for c in sealed { testing.expect(c > ' ' && c != ';' && c != ',' && c != '"' && c != '\\', "a valid cookie value") }
+  back := open_oidc_login(arena, &d.store.master_key, &cfg, sealed, now)
+  testing.expect(bytes.equal(back.state, "s1") && bytes.equal(back.nonce, "n1") && bytes.equal(back.verifier, "v1"), "it opens")
+  testing.expect(open_oidc_login(arena, &d.store.master_key, &cfg, sealed, now + OidcLoginTtlSecs).verifier.len == 0, "not once expired")
+  // Every byte changed in turn: none opens.
+  for i in 0..sealed.len {
+    t := mem.push_bytes(arena, sealed.len)
+    for j in 0..sealed.len { t[j] = sealed[j] }
+    if t[i] == '0' { t[i] = '1' } else if t[i] == ':' { t[i] = ';' } else { t[i] = '0' }
+    testing.expect(open_oidc_login(arena, &d.store.master_key, &cfg, t, now).verifier.len == 0, "a changed cookie")
+  }
+  testing.expect(open_oidc_login(arena, &d.store.master_key, &cfg, "0000000000000000000000000000000000000000000000000000000000000000", now).verifier.len == 0, "a bare state")
+  testing.expect(open_oidc_login(arena, &d.store.master_key, &cfg, "", now).verifier.len == 0, "no cookie")
+  other_key: [32]u8
+  for i in 0..32 { other_key[i] = 7 }
+  testing.expect(open_oidc_login(arena, &other_key, &cfg, sealed, now).verifier.len == 0, "another server's key")
+  other_cfg := OidcConfig{ issuer: "https://other.example", client_id: "deck" }
+  testing.expect(open_oidc_login(arena, &d.store.master_key, &other_cfg, sealed, now).verifier.len == 0, "another issuer")
+  other_client := OidcConfig{ issuer: "https://id.example", client_id: "other" }
+  testing.expect(open_oidc_login(arena, &d.store.master_key, &other_client, sealed, now).verifier.len == 0, "another client")
+  // A stack secret sealed under the same master key is not a sign-in (keys of their own).
+  stack_sealed := seal_secret(arena, &d.store.master_key, "s", "n", "{\"state\":\"s\",\"nonce\":\"n\",\"verifier\":\"v\",\"expires_at\":9999999999}") catch ""
+  testing.expect(open_oidc_login(arena, &d.store.master_key, &cfg, stack_sealed, now).verifier.len == 0, "a stack secret")
+  far := OidcLogin{ state: "s2", nonce: "n", verifier: "v", expires_at: now + 86400 }
+  testing.expect(open_oidc_login(arena, &d.store.master_key, &cfg, seal_oidc_login(arena, &d.store.master_key, &cfg, &far) catch "", now).verifier.len == 0, "a sign-in that claims to last a day")
+
+  testing.expect(use_oidc_state(arena, d.store, "s1", now + 60) catch false, "first use")
+  testing.expect(!(use_oidc_state(arena, d.store, "s1", now + 60) catch true), "not twice")
+  testing.expect(use_oidc_state(arena, d.store, "s3", now + 60) catch false, "another state")
+  _ = use_oidc_state(arena, d.store, "old", now - 1) catch false
+  testing.expect(use_oidc_state(arena, d.store, "s4", now + 60) catch false, "another")
+  stale: i64 = -1
+  q := db.prepare(d.store.db, "SELECT COUNT(*) FROM oidc_used WHERE expires_at < ?") catch { return }
+  defer db.finalize(&q.statement)
+  if db.first(&q.statement, now) catch false { stale = db.integer(&q.statement, 0) }
+  testing.expect(stale == 0, "used states are dropped once their cookies have expired")
+}
+
+fn test_a_provider_that_is_down_is_asked_once_per_failure_window() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // Nothing listens on port 1: every fetch fails at once.
+  o := new_oidc(arena, OidcConfig{ issuer: "http://127.0.0.1:1", client_id: "deck" })
+  ob := Outbound{ timeout_secs: 1 }
+  e := oidc_endpoints(arena, o, &ob)
+  testing.expect(!e.ok && bytes.contains(e.error, "discovery"), e.error)
+  testing.expect(o.fetches == 1 && !o.fetching, "one fetch, finished")
+  for _ in 0..50 {
+    again := oidc_endpoints(arena, o, &ob)
+    testing.expect(!again.ok && bytes.equal(again.error, e.error), "the same failure, remembered")
+    testing.expect(!oidc_verify(arena, o, &ob, "eyJx.eyJ4.x", "").ok, "a token cannot be checked either")
+  }
+  testing.expect(o.fetches == 1, "no more fetches within the failure window")
+  // Once the window is over, deck asks again.
+  o.failed_at = now_unix_secs() - FailureCacheSecs
+  _ = oidc_endpoints(arena, o, &ob)
+  testing.expect(o.fetches == 2, "asked again after the window")
+  // The lock is free between requests (nothing is held across a fetch).
+  testing.expect(sync.try_lock(&o.lock), "the cache's lock is free")
+  sync.unlock(&o.lock)
+}
+
+fn test_cookies_under_tls_are_host_cookies() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  tls_st := ServerState{ deck: d, secure_cookies: true }
+  for name in [SessionCookie, LoginCsrfCookie, OidcCookie] {
+    c := ui_cookie(&tls_st, name, "v", "/ui", 60, .Strict)
+    testing.expect(bytes.starts_with(c.name, "__Host-") && bytes.equal(cookie_name(&tls_st, name), c.name), c.name)
+    testing.expect(c.secure && c.http_only && bytes.equal(c.path, "/") && c.domain.len == 0, "Secure, Path=/, no Domain")
+  }
+  testing.expect(!bytes.equal(cookie_name(&tls_st, SessionCookie), cookie_name(&tls_st, OidcCookie)), "distinct names")
+  plain := ServerState{ deck: d }
+  c := ui_cookie(&plain, OidcCookie, "v", OidcCookiePath, 60, .Lax)
+  testing.expect(bytes.equal(c.name, "deck_oidc") && bytes.equal(c.path, "/ui/oidc") && !c.secure, "without TLS: the narrow path")
 }

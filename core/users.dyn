@@ -1,6 +1,7 @@
 // People who sign in through OpenID Connect. Their identity provider's subject maps to a deck
-// subject through the identity map (`oidc:<sub>`), and an admin grants that subject a role
-// (admin, writer with its pipelines, or reader). No mapping or no grant: no access.
+// subject through the identity map (`oidc:<issuer>#<sub>`: a `sub` is unique only within its
+// issuer), and an admin grants that subject a role (admin, writer with its pipelines, or
+// reader). No mapping or no grant: no access.
 
 use "core/bytes"
 use "heap/mem"
@@ -16,6 +17,46 @@ pub fn valid_oidc_sub(sub: str) bool {
     if c <= ' ' || c >= 0x7f || c == ',' { return false }
   }
   return true
+}
+
+/// A person's key in the identity map and on their sessions: `oidc:<issuer>#<sub>`. An
+/// issuer has no fragment, so the first `#` ends it.
+pub fn oidc_identity(arena: *mem.Arena, issuer: str, sub: str) str {
+  return strings.format(arena, "oidc:{}#{}", issuer, sub)
+}
+
+/// An `oidc:` identity taken apart: `oidc:<issuer>#<sub>` (scoped) or `oidc:<sub>`.
+pub struct OidcIdentity {
+  issuer: str,
+  sub: str,
+  scoped: bool,
+}
+
+pub fn split_oidc_identity(ext: str) OidcIdentity {
+  if !bytes.starts_with(ext, "oidc:") { return OidcIdentity{} }
+  rest := ext["oidc:".len..]
+  if bytes.starts_with(rest, "https://") || bytes.starts_with(rest, "http://") {
+    h := find_byte(rest, '#')
+    if h < rest.len { return OidcIdentity{ issuer: rest[..h], sub: rest[h + 1..], scoped: true } }
+  }
+  return OidcIdentity{ sub: rest }
+}
+
+/// An `oidc:` identity an admin typed, as the identity map keys it. `oidc:<sub>` takes this
+/// server's issuer. `oidc:<issuer>#<sub>` must name this server's issuer to be mapped (a
+/// mapping for another issuer would let whoever holds that `sub` there in, should the
+/// issuer change); any may be unmapped.
+pub fn scope_oidc_identity(arena: *mem.Arena, d: *const Deck, ext: str, mapping: bool) Outcome {
+  if !bytes.starts_with(ext, "oidc:") { return outcome_ok(ext) }
+  id := split_oidc_identity(ext)
+  if id.scoped {
+    if !mapping { return outcome_ok(ext) }
+    if d.oidc == nil { return outcome_err(400, "OpenID Connect is not set up on this server (--oidc-issuer)") }
+    if !bytes.equal(id.issuer, d.oidc.cfg.issuer) { return outcome_err(400, strings.format(arena, "that identity is for the issuer {}, but this server signs people in with {}", id.issuer, d.oidc.cfg.issuer)) }
+    return outcome_ok(ext)
+  }
+  if d.oidc == nil { return outcome_err(400, "OpenID Connect is not set up on this server, so oidc:<sub> has no issuer; give oidc:<issuer>#<sub>") }
+  return outcome_ok(oidc_identity(arena, d.oidc.cfg.issuer, id.sub))
 }
 
 /// Who may hold a grant: the same rules as a token's subject.
@@ -55,19 +96,49 @@ pub fn revoke_user(arena: *mem.Arena, d: *Deck, p: *const Principal, subject: st
 /// Why a person who signed in has no access ("" when they have).
 pub struct PersonAccess {
   principal: Principal,
-  /// The deck subject `oidc:<sub>` maps to ("" when unmapped).
+  /// The deck subject the person's identity maps to ("" when unmapped).
   subject: str,
   why: str,
 }
 
-/// The principal of a person whose identity provider vouched for `sub` (under the lock).
+/// The principal of a person whose identity provider (this server's issuer) vouched for
+/// `sub` (under the lock).
 pub fn person_access(arena: *mem.Arena, d: *Deck, sub: str) PersonAccess {
-  if !valid_oidc_sub(sub) { return PersonAccess{ why: "the identity provider's subject is not usable" } }
-  ext := strings.format(arena, "oidc:{}", sub)
+  if d.oidc == nil { return PersonAccess{ why: "OpenID Connect is not set up on this server" } }
+  return person_access_key(arena, d, oidc_identity(arena, d.oidc.cfg.issuer, sub))
+}
+
+/// The principal of a person's identity `oidc:<issuer>#<sub>` (a session's subject), under the
+/// lock: none unless the issuer is this server's, and the identity is mapped and granted.
+pub fn person_access_key(arena: *mem.Arena, d: *Deck, ext: str) PersonAccess {
+  if d.oidc == nil { return PersonAccess{ why: "OpenID Connect is not set up on this server" } }
+  id := split_oidc_identity(ext)
+  if !id.scoped || !bytes.equal(id.issuer, d.oidc.cfg.issuer) { return PersonAccess{ why: "the identity is not from this server's identity provider" } }
+  if !valid_oidc_sub(id.sub) { return PersonAccess{ why: "the identity provider's subject is not usable" } }
   subject := identity_subject(arena, d.store, ext) catch ""
   if subject.len == 0 { return PersonAccess{ why: strings.format(arena, "{} is not mapped to a deck subject", ext) } }
   g := get_grant(arena, d.store, subject) catch { return PersonAccess{ subject: subject, why: strings.format(arena, "{} has no role in deck", subject) } }
   return PersonAccess{ subject: subject, principal: person_principal(&g) }
+}
+
+/// Moves the identity map to issuer-scoped keys: every `oidc:<sub>` mapping (from before
+/// keys named their issuer) becomes `oidc:<issuer>#<sub>` for this server's issuer, and
+/// sessions under the old keys end. Runs at startup when OpenID Connect is set up; returns
+/// how many mappings moved.
+pub fn rescope_oidc_identities(arena: *mem.Arena, d: *Deck) i64 {
+  if d.oidc == nil { return 0 }
+  ids := list_identities(arena, d.store) catch []
+  moved: i64 = 0
+  for *r in ids {
+    id := split_oidc_identity(r.external)
+    if !bytes.starts_with(r.external, "oidc:") || id.scoped { continue }
+    to := oidc_identity(arena, d.oidc.cfg.issuer, id.sub)
+    if !(rename_identity(d.store, r.external, to) catch false) { continue }
+    record_audit(d.store, "deck", "identity_rescope", to, "ok", strings.format(arena, "from={} subject={}", r.external, r.subject)) catch {}
+    moved += 1
+  }
+  end_unscoped_oidc_sessions(d.store) catch {}
+  return moved
 }
 
 /// The principal of a person's grant (audited as "<subject> (oidc)").
