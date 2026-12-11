@@ -8,7 +8,7 @@ approvals](pipelines.md#recipe-pipelines)).
 The schema is `schemas/deck.schema.dcf`, also built into the binary: `deck schemas` installs
 it under `~/.deck/schemas` and registers the `$deck` prefix with dcf, so a file starting with
 `//@schema $deck/deck.schema.dcf` gets completion and checks from `dcf lsp`. The field
-tables on this page are checked against that schema (`just site-check`), so they list every
+tables on this page are checked against that schema (`deck run site-check`), so they list every
 field it has.
 
 ## The file

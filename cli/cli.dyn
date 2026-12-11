@@ -865,43 +865,10 @@ fn cmd_init(arena: *mem.Arena, args: [][]const u8) i32 {
 }
 
 fn cmd_schemas(arena: *mem.Arena, args: [][]const u8) i32 {
-  dir := ""
-  if args.len > 0 {
-    dir = args[0]
-  } else {
-    home := env_or(arena, "HOME", "")
-    if home.len == 0 {
-      console.eprintln("usage: deck schemas DIR (HOME is not set)")
-      return 2
-    }
-    dir = strings.format(arena, "{}/.deck/schemas", home)
-  }
-  fs.make_directory_all(dir) catch {
-    console.eprintln("deck: cannot create {}", dir)
-    return 1
-  }
-  path := strings.format(arena, "{}/deck.schema.dcf", dir)
-  fs.write_all(path, core.recipe_schema_source()) catch {
-    console.eprintln("deck: cannot write {}", path)
-    return 1
-  }
-  console.println("installed {}", path)
-  dcf := process.find_executable(arena, "dcf") catch {
-    console.println("register it for dcf lsp with: dcf prefixes set deck {}", dir)
-    console.println("then start deck.dcf with: //@schema $deck/deck.schema.dcf")
-    return 0
-  }
-  argv: [5][]const u8 = [dcf, "prefixes", "set", "deck", dir]
-  got := process.capture(arena, dcf, argv[..], process.Options{}, process.CaptureOptions{ timeout: 30 * time.Second }) catch {
-    console.println("register it for dcf lsp with: dcf prefixes set deck {}", dir)
-    return 0
-  }
-  if got.exit.code != 0 {
-    console.println("register it for dcf lsp with: dcf prefixes set deck {}", dir)
-    return 0
-  }
-  console.println("registered the $deck schema prefix with dcf; start deck.dcf with: //@schema $deck/deck.schema.dcf")
-  return 0
+  files: [1]kit.SchemaFile = [
+    kit.SchemaFile{ rel_path: "deck.schema.dcf", content: core.recipe_schema_source() },
+  ]
+  return kit.run_schemas_cmd(arena, "deck", core.deck_version(), "deck", "deck.schema.dcf", files[..], args)
 }
 
 fn cmd_run(arena: *mem.Arena, args: [][]const u8) i32 {

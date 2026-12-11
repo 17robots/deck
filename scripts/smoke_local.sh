@@ -237,4 +237,13 @@ grep -q '^dam plan .*--out .*\.deck/plans/.*\.plan.*--detailed-exitcode' "$DAM_L
 grep -q '^dam apply .*\.deck/plans/.*\.plan' "$DAM_LOG" || fail "dam apply takes the saved plan: $(cat "$DAM_LOG")"
 pass "dam steps: plan saves a plan, apply applies it"
 
+d schemas --help || fail "deck schemas --help"
+[ ! -e "$P/sub/--help" ] || fail "deck schemas --help created ./--help"
+d schemas --bogus && fail "deck schemas rejects unknown flag"
+[ ! -e "$P/sub/--bogus" ] || fail "deck schemas --bogus created ./--bogus"
+HOME="$ROOT/home" XDG_CONFIG_HOME="$ROOT/xdg" "$DECK" schemas "$ROOT/schemas" < /dev/null > "$ROOT/out" 2>&1 || fail "deck schemas DIR"
+[ -f "$ROOT/schemas/deck.schema.dcf" ] || fail "deck schemas wrote deck.schema.dcf"
+grep -q "deck = \"$ROOT/schemas\"" "$ROOT/xdg/dcf/prefixes.dcf" || fail "deck schemas registered \$deck prefix"
+pass "schemas: --help safe, unknown flags rejected, installs schema and registers prefix"
+
 echo "smoke_local: all checks passed"

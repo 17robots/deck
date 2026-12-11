@@ -1,0 +1,120 @@
+//@schema $deck/deck.schema.dcf
+shell = [bash, "-euo", pipefail, "-c"]
+
+vars {
+  dyn { env = DYN, default = "mise exec -- dyn" }
+  dcf { env = DCF, default = "mise exec -- dcf" }
+}
+
+recipes {
+  deps {
+    doc = "Fetch pinned Dyn dependencies"
+    sh = "{{dyn}} get"
+  }
+
+  check {
+    doc = "Type-check deck for the host and aarch64-macos"
+    sh = """
+      {{dyn}} check .
+      {{dyn}} check . --target aarch64-macos
+      """
+  }
+
+  vet {
+    doc = "Run dyn vet"
+    sh = "{{dyn}} vet ."
+  }
+
+  test {
+    doc = "Run core unit tests (plain, race, and memory/overflow sanitizers)"
+    sh = """
+      {{dyn}} test core
+      {{dyn}} test core --race
+      {{dyn}} test core --check-memory --check-overflow
+      """
+  }
+
+  "test-pg" {
+    doc = "Run unit tests with every store on PostgreSQL (needs podman or docker)"
+    cmd = ["./scripts/test_pg.sh"]
+  }
+
+  build {
+    doc = "Build debug binary at build/deck"
+    sh = """
+      mkdir -p build
+      {{dyn}} build . --output build/deck
+      """
+  }
+
+  release {
+    doc = "Build release binary at build/deck"
+    sh = """
+      mkdir -p build
+      {{dyn}} build . --release --output build/deck
+      """
+  }
+
+  fmt {
+    doc = "Format Dyn sources"
+    sh = "{{dyn}} fmt ."
+  }
+
+  schema {
+    doc = "Validate schemas/deck.schema.dcf"
+    sh = "{{dcf}} schema schemas/deck.schema.dcf"
+  }
+
+  smoke {
+    doc = "Run live end-to-end smoke suites (needs dam, git, curl, python3)"
+    deps = [release]
+    sh = """
+      ./scripts/smoke_local.sh ./build/deck
+      ./scripts/smoke.sh ./build/deck
+      ./scripts/smoke_basic.sh ./build/deck
+      ./scripts/smoke_integrations.sh ./build/deck
+      """
+  }
+
+  "smoke-ha" {
+    doc = "Run multi-server PostgreSQL HA smoke suite (needs podman or docker)"
+    deps = [release]
+    cmd = ["./scripts/smoke_ha.sh", "./build/deck"]
+  }
+
+  example {
+    doc = "Check example desk manifests against desk's workload schema"
+    sh = """
+      for f in examples/*.desk.dcf; do {{dcf}} check "$f" --schema "${DESK_SCHEMAS:-../desk/schemas}/workload.schema.dcf"; done
+      """
+  }
+
+  site {
+    doc = "Build the documentation site into build/site"
+    sh = """
+      mkdir -p build
+      {{dyn}} build site --release --output build/deck-site
+      ./build/deck-site . build/site
+      """
+  }
+
+  "site-check" {
+    doc = "Build and validate the documentation site and deck.dcf reference"
+    cmd = [mise, exec, "--", python3, "tests/site.py"]
+  }
+
+  lint {
+    doc = "Run actionlint and shellcheck"
+    sh = """
+      mise x actionlint@1.7.12 aqua:koalaman/shellcheck@0.11.0 -- actionlint
+      mise x actionlint@1.7.12 aqua:koalaman/shellcheck@0.11.0 -- shellcheck scripts/*.sh
+      # CI's lint job uses ubuntu-24.04's shellcheck 0.9.0, which reports notes 0.11.0 does not.
+      mise x aqua:koalaman/shellcheck@0.9.0 -- shellcheck scripts/*.sh
+      """
+  }
+
+  verify {
+    doc = "Run check, vet, test, schema, smoke, lint and site-check"
+    deps = [check, vet, test, schema, smoke, lint, "site-check"]
+  }
+}

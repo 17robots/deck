@@ -21,6 +21,7 @@ use dns "std/net/dns"
 use "std/net/socket"
 use "std/time"
 use sq "vendor/sqlite"
+use kitpg "../deps/kit/pg"
 
 pub enum Kind { Sqlite, Postgres }
 
@@ -41,10 +42,8 @@ pub struct PgUrl {
 struct PgSession {
   connected: bool,
   conn: net.Connection,
-  tls: *PgTls,
+  tls: *kitpg.TlsSession,
   client: pgdb.Client,
-  /// Holds the TLS session (released on disconnect).
-  arena: *mem.Arena,
 }
 
 pub struct Conn {
@@ -160,41 +159,7 @@ pub fn last_error(d: Database) str {
 
 // --- PostgreSQL URLs ---
 
-fn url_unescape(arena: *mem.Arena, s: str) str {
-  if !bytes.contains(s, "%") { return s }
-  out := strings.make_builder(arena, s.len)
-  i: usize = 0
-  for i < s.len {
-    if s[i] == '%' && i + 2 < s.len {
-      hi := hex_val(s[i + 1])
-      lo := hex_val(s[i + 2])
-      if hi >= 0 && lo >= 0 {
-        strings.push_byte(&out, #cast(u8, hi * 16 + lo))
-        i += 3
-        continue
-      }
-    }
-    strings.push_byte(&out, s[i])
-    i += 1
-  }
-  return strings.bytes(&out)
-}
-
-fn query_param(q: str, key: str) str {
-  parts := bytes.splitter(q, "&")
-  for bytes.next(&parts) {
-    p := parts.item
-    eq := bytes.find(p, "=") catch { continue }
-    if bytes.equal(p[..eq], key) { return p[eq + 1..] }
-  }
-  return ""
-}
-
-/// Whether host is `localhost`, `::1` (`[::1]`) or a loopback IPv4 literal: exactly four
-/// decimal octets of 0-255 without leading zeros, the first 127. Nothing that a resolver or
-/// a lenient parser could take for another address (127..0.1, 127.999.0.1, 0177.0.0.1).
-pub fn loopback_host(h: str) bool {
-  if bytes.equal(h, "localhost") || bytes.equal(h, "::1") || bytes.equal(h, "[::1]") { return true }
+fn strict_loopback_ipv4(h: str) bool {
   octets: [4]i64 = [0, 0, 0, 0]
   n: usize = 0
   digits: usize = 0
@@ -223,62 +188,60 @@ pub fn loopback_host(h: str) bool {
   return octets[0] == 127
 }
 
-/// Parses postgres://USER:PASSWORD@HOST:PORT/DATABASE?sslmode=verify-full|disable.
-pub fn parse_pg_url(arena: *mem.Arena, url: str) PgUrl {
+/// Whether host is `localhost`, `::1` (`[::1]`) or a loopback IPv4 literal: exactly four
+/// decimal octets of 0-255 without leading zeros, the first 127. Nothing that a resolver or
+/// a lenient parser could take for another address (127..0.1, 127.999.0.1, 0177.0.0.1).
+pub fn loopback_host(h: str) bool {
+  if bytes.equal(h, "[::1]") { return true }
+  if !kitpg.loopback_host(h) { return false }
+  if bytes.equal(h, "localhost") || bytes.equal(h, "::1") { return true }
+  return strict_loopback_ipv4(h)
+}
+
+fn pg_url_has_host(url: str) bool {
   rest: str = ""
   if bytes.starts_with(url, "postgres://") {
     rest = url["postgres://".len..]
   } else if bytes.starts_with(url, "postgresql://") {
     rest = url["postgresql://".len..]
   } else {
-    return PgUrl{ error: "the database URL must start with postgres://" }
+    return false
   }
-  query: str = ""
-  qi := bytes.find(rest, "?") catch rest.len
-  if qi < rest.len {
-    query = rest[qi + 1..]
-    rest = rest[..qi]
-  }
-  user: str = "postgres"
-  password: str = ""
-  at := bytes.find_last_byte(rest, '@') catch rest.len
-  if at < rest.len {
-    info := rest[..at]
-    rest = rest[at + 1..]
-    colon := bytes.find(info, ":") catch info.len
-    user = url_unescape(arena, info[..colon])
-    if colon < info.len { password = url_unescape(arena, info[colon + 1..]) }
-  }
-  database: str = "postgres"
-  slash := bytes.find(rest, "/") catch rest.len
-  if slash < rest.len {
-    if slash + 1 < rest.len { database = url_unescape(arena, rest[slash + 1..]) }
-    rest = rest[..slash]
-  }
-  host := rest
-  port: u16 = 5432
-  colon := bytes.find_last_byte(rest, ':') catch rest.len
-  if colon < rest.len && !bytes.ends_with(rest, "]") {
-    host = rest[..colon]
-    port = parse.value<u16>(rest[colon + 1..]) catch 0
-    if port == 0 { return PgUrl{ error: "the database URL's port is not a number from 1 to 65535" } }
-  }
-  if host.len == 0 { return PgUrl{ error: "the database URL names no host" } }
+  qi := bytes.find_byte(rest, '?') catch rest.len
+  rest = rest[..qi]
+  slash := bytes.find_byte(rest, '/') catch rest.len
+  auth := rest[..slash]
+  at := bytes.find_last_byte(auth, '@') catch auth.len
+  if at < auth.len { auth = auth[at + 1..] }
+  if auth.len == 0 { return false }
+  if auth[0] == '[' { return true }
+  col := bytes.find_byte(auth, ':') catch auth.len
+  return col > 0
+}
+
+/// Parses postgres://USER:PASSWORD@HOST:PORT/DATABASE?sslmode=verify-full|disable.
+pub fn parse_pg_url(arena: *mem.Arena, url: str) PgUrl {
+  parsed := kitpg.parse_url(arena, url)
+  if !parsed.ok { return PgUrl{ error: parsed.why } }
+  if !pg_url_has_host(url) { return PgUrl{ error: "the database URL names no host" } }
+  if parsed.port == 0 { return PgUrl{ error: "the database URL's port is not a number from 1 to 65535" } }
+  host := parsed.sni_host
   for ch in host {
-    if !(bytes.ascii_is_alpha(ch) || bytes.ascii_is_digit(ch) || ch == '.' || ch == '-' || ch == '_') { return PgUrl{ error: "the database host must be a DNS name or an IPv4 address" } }
+    if !(bytes.ascii_is_alpha(ch) || bytes.ascii_is_digit(ch) || ch == '.' || ch == '-' || ch == '_') {
+      return PgUrl{ error: "the database host must be a DNS name or an IPv4 address" }
+    }
   }
-  if user.len == 0 || database.len == 0 { return PgUrl{ error: "the database URL needs a user and a database" } }
-  mode := query_param(query, "sslmode")
+  if parsed.user.len == 0 || parsed.database.len == 0 { return PgUrl{ error: "the database URL needs a user and a database" } }
   use_tls := true
-  if mode.len == 0 || bytes.equal(mode, "verify-full") {
+  if parsed.sslmode.len == 0 || bytes.equal(parsed.sslmode, "verify-full") {
     use_tls = true
-  } else if bytes.equal(mode, "disable") {
+  } else if bytes.equal(parsed.sslmode, "disable") {
     if !loopback_host(host) { return PgUrl{ error: "sslmode=disable sends the password and every secret in clear text: only to a loopback address" } }
     use_tls = false
   } else {
     return PgUrl{ error: "deck checks the database's certificate: use sslmode=verify-full (the default), or sslmode=disable to a loopback address" }
   }
-  return PgUrl{ ok: true, user: user, password: password, host: host, port: port, database: database, tls: use_tls }
+  return PgUrl{ ok: true, user: parsed.user, password: parsed.password, host: host, port: parsed.port, database: parsed.database, tls: use_tls }
 }
 
 // --- PostgreSQL sessions ---
@@ -308,9 +271,8 @@ fn set_error(c: *Conn, msg: str) {
 fn pg_drop(c: *Conn) {
   if !c.pg.connected { return }
   pgdb.terminate(&c.pg.client) catch {}
-  if c.pg.tls != nil { pg_tls_close(c.pg.tls) }
+  if c.pg.tls != nil { kitpg.tls_close(c.pg.tls) }
   net.connection_close(&c.pg.conn)
-  if c.pg.arena != nil { mem.arena_release(c.pg.arena) }
   c.pg = PgSession{}
   c.in_tx = false
   c.depth = 0
@@ -320,9 +282,9 @@ fn pg_dial(c: *Conn) bool {
   pg_drop(c)
   c.last_dial = time.monotonic_ns()
   a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
   ips := dns.lookup_ipv4(a, c.url.host, 10 * time.Second) catch {
     set_error(c, strings.format(a, "cannot resolve the database host {}", c.url.host))
-    mem.arena_release(a)
     return false
   }
   dialed := false
@@ -334,31 +296,34 @@ fn pg_dial(c: *Conn) bool {
   }
   if !dialed {
     set_error(c, strings.format(a, "cannot connect to the database at {}:{}", c.url.host, c.url.port))
-    mem.arena_release(a)
     return false
   }
   c.pg.connected = true
-  c.pg.arena = a
   socket.receive_timeout(c.pg.conn.descriptor, PgReplyTimeout) catch {}
   socket.send_timeout(c.pg.conn.descriptor, PgReplyTimeout) catch {}
   if c.url.tls {
-    c.pg.tls = pg_tls_open(a, &c.pg.conn, c.url.host, c.ca_file) catch {
+    verify: kitpg.TlsVerify = .ChainAndHost
+    why := kitpg.tls_verify_mode("verify-full", c.ca_file, &verify)
+    if why.len > 0 {
+      set_error(c, why)
+      pg_drop(c)
+      return false
+    }
+    c.pg.tls = kitpg.tls_connect(&c.pg.conn, c.url.host, verify, c.ca_file) catch {
       set_error(c, strings.format(a, "TLS to the database at {} failed: it refused TLS, or its certificate is not valid for {} under the trusted authorities", c.url.host, c.url.host))
       pg_drop(c)
       return false
     }
-    c.pg.client = pgdb.client(pg_tls_reader(c.pg.tls), pg_tls_writer(c.pg.tls))
+    c.pg.client = pgdb.client(kitpg.tls_reader(c.pg.tls), kitpg.tls_writer(c.pg.tls))
   } else {
     c.pg.client = pgdb.client(net.connection_reader(&c.pg.conn), net.connection_writer(&c.pg.conn))
   }
-  t := mem.arena_alloc(0)
-  defer mem.arena_release(t)
-  pgdb.startup(&c.pg.client, t, c.url.user, c.url.database, c.url.password) catch {
-    set_error(c, strings.format(t, "the database at {} refused deck's login as {}", c.url.host, c.url.user))
+  pgdb.startup(&c.pg.client, a, c.url.user, c.url.database, c.url.password) catch {
+    set_error(c, strings.format(a, "the database at {} refused deck's login as {}", c.url.host, c.url.user))
     pg_drop(c)
     return false
   }
-  r := pgdb.query(&c.pg.client, t, pg_session_sql(t, c)) catch {
+  r := pgdb.query(&c.pg.client, a, pg_session_sql(a, c)) catch {
     set_error(c, "the database closed the session")
     pg_drop(c)
     return false

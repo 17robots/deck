@@ -1,194 +1,110 @@
-// Pure-Dyn static documentation site generator for deck.
+// Pure-Dyn static documentation site generator for deck, built on kit/site.
 // Usage: deck-site ROOT OUTPUT
 
 use "core/bytes"
-use "core/io"
-use "heap/container/array"
-use "heap/mem"
-use "heap/path"
-use "heap/strings"
-use "std/console"
-use "std/fs"
-use "std/process"
+use kitsite "../deps/kit/site"
 
-const MaxPageBytes: usize = 4 << 20
-const Assets: [3][]const u8 = ["site.css", "site.js", "favicon.svg"]
+const Tagline: []const u8 = "Recipes in typed DCF that run like just on your machine and become gated pipelines on a server: approve steps a commit cannot remove, artifacts bound to the approval, dial-out workers and a tamper-evident audit log."
 
-fn make_dirs(scratch: *mem.Arena, base: []const u8, rel: []const u8) !io.IoErr {
-  dir := path.dirname(rel)
-  if dir.len == 0 || bytes.equal(dir, ".") { return }
-  current := base
-  parts := bytes.splitter(dir, "/")
-  for bytes.next(&parts) {
-    part := parts.item
-    if part.len == 0 { continue }
-    current = path.join(scratch, current, part)
-    try fs.make_directory(current)
-  }
-}
+const Logo: []const u8 = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"6\"/><path d=\"M7 11h18M7 16h18M7 21h11M21 19l3 2.5-3 2.5\"/></svg>"
 
-fn first_line(text: []const u8) []const u8 {
-  line := bytes.trim(text[..(bytes.find_byte(text, '\n') catch text.len)])
-  if bytes.starts_with(line, "# ") { line = line[2..] }
-  return line
-}
+const HeroRecipeSample: []const u8 = "//@schema $deck/deck.schema.dcf\nshell = [bash, \"-euo\", pipefail, \"-c\"]\nvars { version { sh = \"git describe --tags --always\" } }\n\nrecipes {\n  test {\n    doc = \"Run the tests\"\n    args = [\"*pkgs\"]\n    cmd = [go, test, \"{{pkgs}}\"]\n  }\n  release {\n    args = [target]\n    steps {\n      package { cmd = [tar, czf, \"app.tgz\", \"build/app\"], artifacts = [\"app.tgz\"] }\n      ok      { approve = \"Ship app.tgz to {{target}}?\", approvals = 2 }\n      ship    { sh = \"scp app.tgz \\\"$1\\\":/srv/app/\" }\n    }\n  }\n}\n"
 
-fn load_version(keep: *mem.Arena, scratch: *mem.Arena, root: []const u8) []const u8 {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  text := fs.read_all(scratch, path.join(scratch, root, "core/VERSION"), MaxPageBytes) catch {
-    return "0.1.0"
-  }
-  ver := bytes.trim(text)
-  if ver.len > 0 && ver[0] == 'v' { ver = ver[1..] }
-  if ver.len == 0 { return "0.1.0" }
-  return strings.clone(keep, ver)
-}
+const HeroServerSample: []const u8 = "# The same recipe as a pipeline: deck queues it on every push,\n# runs the steps before the gate, then waits for two people.\ndeck pipeline create app --repo https://github.com/acme/app.git \\\n  --recipe release --protect release/ship --approvals 2\n\n# Workers dial out to the server, so they run anywhere.\nDECK_WORKER_TOKEN=deck_... deck worker --server https://deck.acme.example\n\ndeck runs trigger app --arg prod\ndeck runs approve run-0123abcd --note \"reviewed\"\n"
 
-fn read_pages(keep: *mem.Arena, scratch: *mem.Arena, root: []const u8) []Page!io.IoErr {
-  pages := array.make_borrowing<Page>(keep)
-  listing := try fs.read_all(keep, path.join(keep, root, "site/nav.txt"), MaxPageBytes)
-  group: []const u8 = ""
-  lines := bytes.splitter(listing, "\n")
-  for bytes.next(&lines) {
-    line := lines.item
-    if bytes.trim(line).len == 0 || bytes.starts_with(line, "//") { continue }
-    if line[0] != ' ' {
-      group = bytes.trim(line)
-      continue
-    }
-    entry := bytes.trim(line)
-    gap := bytes.find(entry, "  ") catch entry.len
-    source := entry[..gap]
-    label := bytes.trim(entry[gap..])
+fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
+  kitsite.head(o, "", "deck — recipes on your machine, gated pipelines on a server", Tagline)
+  kitsite.raw(o, "<body class=\"home\">\n")
+  kitsite.top_bar(o, site.cfg, "", "", false)
+  kitsite.raw(o, "<main id=\"dcf-content\">\n")
 
-    mark := mem.arena_mark(scratch)
-    text := try fs.read_all(scratch, path.join(scratch, root, source), MaxPageBytes)
-    title := strings.clone(keep, first_line(text))
-    mem.arena_rewind(scratch, mark)
+  kitsite.raw(o, "<section class=\"band band-hero\">\n<div class=\"band-inner hero\">\n<div class=\"pitch\">\n<a class=\"release-pill\" href=\"docs/getting-started.html\"><span class=\"dot\" aria-hidden=\"true\"></span><span>v")
+  kitsite.text(o, site.version)
+  kitsite.raw(o, "</span><span class=\"sep\" aria-hidden=\"true\">&#183;</span><span>One deck.dcf for your laptop and your pipelines &#8594;</span></a>\n<h1>deck</h1>\n<p class=\"lead\">")
+  kitsite.text(o, Tagline)
+  kitsite.raw(o, "</p>\n<p class=\"actions\"><a class=\"button primary\" href=\"docs/getting-started.html\">Get Started</a><a class=\"button\" href=\"docs/recipes.html\">deck.dcf Reference</a><a class=\"button\" href=\"docs/pipelines.html\">Gates &amp; Approvals</a></p>\n")
+  kitsite.raw(o, "<div class=\"hero-install\">\n<div class=\"install-box\"><span class=\"prompt\" aria-hidden=\"true\">$</span><code id=\"deck-install-cmd\">mise use -g github:17robots/deck@")
+  kitsite.text(o, site.version)
+  kitsite.raw(o, "</code><button type=\"button\" class=\"install-copy\" data-copy-target=\"deck-install-cmd\" aria-label=\"Copy install command\">Copy</button></div>\n<p class=\"install-meta\">One native binary &#183; runner, server, worker and web UI &#183; SQLite, no runtime</p>\n</div>\n</div>\n")
 
-    if label.len == 0 { label = title }
-    array.push(&pages, Page{
-      source: source,
-      output: output_path(keep, source),
-      section: page_section(group),
-      group: group,
-      label: label,
-      title: title,
-    })
-  }
-  return pages.items
-}
+  kitsite.raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><span class=\"dots\" aria-hidden=\"true\"><i></i><i></i><i></i></span><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"deck examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"recipe\">deck.dcf</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"server\">on a server</button></div><span class=\"chrome-tag\">Recipes</span></div>\n")
+  kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"recipe\"><div class=\"code\" data-lang=\"dcf\"><pre><code>")
+  kitsite.highlight_dcf(o, bytes.trim_right(HeroRecipeSample))
+  kitsite.raw(o, "</code></pre></div></div>\n")
+  kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"server\" hidden><div class=\"code\" data-lang=\"sh\"><pre><code>")
+  kitsite.highlight(o, "sh", bytes.trim_right(HeroServerSample))
+  kitsite.raw(o, "</code></pre></div></div>\n")
+  kitsite.raw(o, "<div class=\"hero-term\"><span class=\"t-prompt\">$</span> <span class=\"t-cmd\">deck run release prod</span><span class=\"t-out\">deck: release/ok  Ship app.tgz to prod? [y/N]</span></div>\n</div>\n</div>\n</div>\n")
 
-fn build_page(site: *Site, keep: *mem.Arena, scratch: *mem.Arena, index: usize) !io.IoErr {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  page := site.pages[index]
-  source := try fs.read_all(scratch, path.join(scratch, site.root, page.source), MaxPageBytes)
-  r := Render{
-    site: site,
-    page: index,
-    keep: keep,
-    scratch: scratch,
-    headings: array.make_borrowing<Heading>(scratch),
-    ids: array.make_in<[]const u8>(scratch),
-  }
-  add_entry(&r, "", page.title)
-  body := out(scratch)
-  markdown(&r, &body, source)
-  html := out(scratch)
-  page_frame(&r, &html, written(&body))
-  try make_dirs(scratch, site.output, page.output)
-  try fs.write_all(path.join(scratch, site.output, page.output), written(&html))
-}
+  kitsite.raw(o, "<div class=\"band-inner\">\n<div class=\"stats-bar\">\n")
+  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">argv</span><span class=\"stat-l\">Arguments Are Data, Never Shell Code</span></div>\n")
+  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">GATE</span><span class=\"stat-l\">Approve Steps a Commit Cannot Remove</span></div>\n")
+  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">SHA-256</span><span class=\"stat-l\">Artifacts Bound to the Approval</span></div>\n")
+  kitsite.raw(o, "<div class=\"stat\"><span class=\"stat-n\">HMAC</span><span class=\"stat-l\">Keyed, Anchored Audit Chain</span></div>\n")
+  kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-fn build_home(site: *Site, scratch: *mem.Arena) !io.IoErr {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  html := out(scratch)
-  home(&html, site)
-  try fs.write_all(path.join(scratch, site.output, "index.html"), written(&html))
-}
+  kitsite.raw(o, "<section class=\"band band-why\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Why deck?</h2>\n<div class=\"why-grid\">\n")
+  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">01</span><h3>A Task Runner First</h3><p><code>deck run</code> reads recipes from <code>deck.dcf</code>: arguments, dependencies, variables, dotenv, <code>cmd</code> steps without a shell and <code>sh</code> steps with one. No server, no network, live output and real exit codes.</p></div>\n")
+  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">02</span><h3>The Same Recipe, Gated</h3><p>On a server, a recipe becomes a pipeline. Steps before its <code>approve</code> step run first, their artifacts are hashed and stored, and the rest waits for people. A commit can add a gate but never remove or move one.</p></div>\n")
+  kitsite.raw(o, "<div class=\"why-card\"><span class=\"why-num\">03</span><h3>Secrets Stay Secret</h3><p>Secrets are sealed with the server's master key, handed to steps only as environment variables, and redacted from logs, also base64-, JSON- or URL-encoded. Pull request runs get only <code>plan_safe</code> secrets on their own pool.</p></div>\n")
+  kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-fn build_search(site: *Site, scratch: *mem.Arena) !io.IoErr {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  o := out(scratch)
-  raw(&o, "{\"pages\":[")
-  for index in 0..site.pages.len {
-    page := site.pages[index]
-    if index != 0 { raw(&o, ",\n") }
-    raw(&o, "[")
-    json_string(&o, page.label)
-    raw(&o, ",")
-    json_string(&o, page.output)
-    raw(&o, ",")
-    json_string(&o, page.group)
-    raw(&o, "]")
-  }
-  raw(&o, "],\n\"entries\":[")
-  for index in 0..site.entries.items.len {
-    entry := site.entries.items[index]
-    if index != 0 { raw(&o, ",\n") }
-    raw(&o, "[")
-    number(&o, entry.page)
-    raw(&o, ",")
-    json_string(&o, entry.anchor)
-    raw(&o, ",")
-    json_string(&o, entry.title)
-    raw(&o, ",")
-    json_string(&o, entry.excerpt)
-    raw(&o, "]")
-  }
-  raw(&o, "]}\n")
-  try fs.write_all(path.join(scratch, site.output, "search.json"), written(&o))
-}
+  kitsite.raw(o, "<section class=\"band band-build\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">From a Laptop to a Change-Managed Pipeline</h2>\n<p class=\"band-sub\">One pure-Dyn binary: a just-style runner, a run service with webhooks and approvals, and the workers that run its jobs.</p>\n<div class=\"domain-grid\">\n")
+  kitsite.feature_card(o, "docs/recipes.html", "deck.dcf Recipes", "Typed recipes with args, deps, vars, env, secrets, dam steps, artifacts and approve gates, checked by dcf lsp against deck's schema.", "deck.dcf reference")
+  kitsite.feature_card(o, "docs/pipelines.html", "Pipelines, Gates & Approvals", "Tracked, proposed, drift and destroy runs; approvals from distinct people through an identity map; policy gates and exact-plan applies.", "Pipelines")
+  kitsite.feature_card(o, "docs/server.html", "Server & Workers", "Signed GitHub and generic webhooks, dial-out workers in separate pools, leases, process-tree containment and a web UI.", "Server & workers")
+  kitsite.feature_card(o, "security.html", "Security Model", "Who can make a change happen, what exactly runs after approval, which code sees which secret, and the keyed audit chain.", "Security model")
+  kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-fn copy_assets(site: *const Site, scratch: *mem.Arena) !io.IoErr {
-  mark := mem.arena_mark(scratch)
-  defer mem.arena_rewind(scratch, mark)
-  buffer := mem.push_bytes(scratch, 64 * mem.KiB)
-  for name in Assets {
-    from := path.join(scratch, site.root, path.join(scratch, "site/assets", name))
-    _ = try fs.copy_file(from, path.join(scratch, site.output, name), buffer)
-  }
-}
+  kitsite.raw(o, "<section class=\"band band-ecosystem\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">The 17robots Stack</h2>\n<p class=\"band-sub\">Single-binary pure-Dyn tools sharing one typed config language — zero YAML, zero HCL, zero runtimes.</p>\n<div class=\"eco-grid\">\n")
+  kitsite.eco_card(o, "https://17robots.github.io/dcf/", "Config", "DCF", "Typed configuration language with schemas, units, use/extend composition, and a built-in LSP.", "dcf check · dcf lsp")
+  kitsite.eco_card(o, "https://17robots.github.io/dam/", "IaC", "Dam", "Declarative infrastructure as code; deck's built-in pipeline kind, with exact-plan applies and policy checks.", "dam plan · dam apply")
+  kitsite.eco_card(o, "https://17robots.github.io/desk/", "Orchestrator", "Desk", "Multi-node container and workload orchestrator; deck workers run well as desk workloads.", "desk apply · desk ui")
+  kitsite.eco_card(o, "https://17robots.github.io/dial/", "Secrets", "Dial", "Secrets manager, transit KMS and internal PKI; dial run feeds recipe secrets.", "dial run · dial pki")
+  kitsite.eco_card(o, "https://17robots.github.io/door/", "Access", "Door", "Zero-trust access gateway for SSH, PostgreSQL, Redis, HTTP and TCP with JIT approvals.", "door connect")
+  kitsite.eco_card(o, "https://17robots.github.io/draw/", "Images", "Draw", "Declarative OCI container and VM image baker with content-addressed caching.", "draw build")
+  kitsite.raw(o, "</div>\n</div>\n</section>\n")
 
-fn report(where: []const u8, err: io.IoErr) i32 {
-  console.eprintln("deck-site: {}: {}", where, err)
-  return 1
+  kitsite.raw(o, "</main>\n<div class=\"band-foot\"><div class=\"band-inner\">\n<div class=\"foot-grid\">\n")
+  kitsite.raw(o, "<div class=\"foot-brand\"><div class=\"brand\">")
+  kitsite.raw(o, Logo)
+  kitsite.raw(o, "<span>deck</span></div><p>Recipes and gated pipelines (v")
+  kitsite.text(o, site.version)
+  kitsite.raw(o, "). Built in Dyn with zero runtime dependencies.</p></div>\n")
+  kitsite.raw(o, "<div class=\"foot-col\"><h4>Guide</h4><ul><li><a href=\"docs/getting-started.html\">Getting started</a></li><li><a href=\"docs/server.html\">Server and workers</a></li><li><a href=\"docs/pipelines.html\">Pipelines, gates and approvals</a></li><li><a href=\"docs/migrating-from-just.html\">Migrating from just</a></li><li><a href=\"docs/operations.html\">Operations</a></li></ul></div>\n")
+  kitsite.raw(o, "<div class=\"foot-col\"><h4>Reference</h4><ul><li><a href=\"docs/recipes.html\">deck.dcf reference</a></li><li><a href=\"docs/cli.html\">CLI reference</a></li><li><a href=\"docs/api.html\">HTTP API</a></li><li><a href=\"security.html\">Security model</a></li></ul></div>\n")
+  kitsite.raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li><li><a href=\"https://17robots.github.io/dial/\">Dial Secrets</a></li><li><a href=\"https://17robots.github.io/door/\">Door Access</a></li></ul></div>\n")
+  kitsite.raw(o, "</div>\n</div></div>\n</body>\n</html>\n")
 }
 
 fn main() i32 {
-  program := process.start()
-  if program.args.len != 3 {
-    console.eprintln("usage: deck-site ROOT OUTPUT")
-    return 2
+  tabs: [4]kitsite.NavLink = [
+    kitsite.NavLink{ href: "docs/getting-started.html#install", label: "Install" },
+    kitsite.NavLink{ href: "docs/getting-started.html", label: "Guide", section: "guide" },
+    kitsite.NavLink{ href: "docs/pipelines.html", label: "Pipelines" },
+    kitsite.NavLink{ href: "docs/recipes.html", label: "Reference", section: "reference" },
+  ]
+  side: [5]kitsite.NavLink = [
+    kitsite.NavLink{ href: "https://17robots.github.io/dcf/", label: "DCF Config" },
+    kitsite.NavLink{ href: "https://17robots.github.io/dam/", label: "Dam IaC" },
+    kitsite.NavLink{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator" },
+    kitsite.NavLink{ href: "https://17robots.github.io/dial/", label: "Dial Secrets" },
+    kitsite.NavLink{ href: "https://17robots.github.io/door/", label: "Door Access" },
+  ]
+  overrides: [1]kitsite.PathRule = [
+    kitsite.PathRule{ source: "SECURITY.md", output: "security.html" },
+  ]
+  cfg := kitsite.Config{
+    tool: "deck",
+    brand: "deck",
+    repository: "https://github.com/17robots/deck",
+    tagline: Tagline,
+    logo_svg: Logo,
+    search_placeholder: "Search deck docs...",
+    default_version: "0.1.0",
+    top_tabs: tabs[..],
+    side_links: side[..],
+    path_overrides: overrides[..],
   }
-  root := program.args[1]
-  output := program.args[2]
-  keep := program.arena
-  scratch := mem.arena_alloc(0)
-  defer mem.arena_release(scratch)
-
-  version := load_version(keep, scratch, root)
-  pages := read_pages(keep, scratch, root) catch err { return report("site/nav.txt", err) }
-  site := Site{
-    root: root,
-    output: output,
-    version: version,
-    pages: pages,
-    entries: array.make_borrowing<Entry>(keep),
-  }
-  fs.make_directory(output) catch err { return report(output, err) }
-  docs_dir := path.join(keep, output, "docs")
-  fs.make_directory(docs_dir) catch err { return report(docs_dir, err) }
-  for index in 0..pages.len {
-    build_page(&site, keep, scratch, index) catch err { return report(pages[index].source, err) }
-  }
-  build_home(&site, scratch) catch err { return report("index.html", err) }
-  build_search(&site, scratch) catch err { return report("search.json", err) }
-  copy_assets(&site, scratch) catch err { return report("site/assets", err) }
-  console.println("deck v{}: {} pages, {} search entries -> {}", version, pages.len + 1, site.entries.items.len, output)
-  return 0
+  return kitsite.run(&cfg, render_home)
 }

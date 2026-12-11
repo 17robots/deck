@@ -137,9 +137,6 @@ def main():
     dyn = os.environ.get("DYN") or shutil.which("dyn") or "dyn"
     version = current_version()
 
-    if shutil.which("node"):
-        subprocess.run(["node", "--check", str(ROOT / "site/assets/site.js")], check=True)
-
     with tempfile.TemporaryDirectory(prefix="deck-site-test-") as tmp:
         tmp_path = Path(tmp)
         binary = tmp_path / "deck-site"
@@ -151,6 +148,9 @@ def main():
             cwd=ROOT,
         )
         subprocess.run([str(binary), str(ROOT), str(out_dir)], check=True, cwd=ROOT)
+
+        if shutil.which("node"):
+            subprocess.run(["node", "--check", str(out_dir / "site.js")], check=True)
 
         html_files = sorted(out_dir.rglob("*.html"))
         if len(html_files) < 7:

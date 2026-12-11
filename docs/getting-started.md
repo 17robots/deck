@@ -22,7 +22,8 @@ To build from source you need the pinned Dyn SDK (`mise install` in a checkout i
 
 ```sh
 mise install
-just deps release      # build/deck
+deck run deps
+deck run release       # build/deck
 ```
 
 ## The local runner
