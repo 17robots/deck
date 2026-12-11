@@ -219,6 +219,10 @@ pub struct StackView {
   recipe_params: []RecipeParam,
   /// The pipelines whose applied tracked runs queue a tracked run of this one.
   after: []str,
+  /// GitHub: "owner/name" set for the pipeline ("" : its repository's, on github.com), and
+  /// whether proposed runs comment on their pull request.
+  github_repo: str,
+  github_comments: bool,
 }
 
 pub fn stack_view(arena: *mem.Arena, s: *const StackRecord, vars: []const StackVar) StackView {
@@ -246,6 +250,8 @@ pub fn stack_view(arena: *mem.Arena, s: *const StackRecord, vars: []const StackV
     protected_steps: protected_list(arena, s.protected_steps),
     recipe_params: stack_params(arena, s),
     after: upstream_list(arena, s.upstreams),
+    github_repo: s.github_repo,
+    github_comments: s.github_comments,
   }
 }
 
@@ -1050,6 +1056,7 @@ fn dispatcher_loop(t: *Dispatcher) {
 
 /// Sends one outbox row (outside the lock).
 fn deliver(arena: *mem.Arena, d: *Deck, p: *const Prepared) Delivered {
+  if bytes.starts_with(p.kind, "github_") { return deliver_github(arena, &d.outbound, &d.github, p) }
   return deliver_notification(arena, &d.outbound, p)
 }
 

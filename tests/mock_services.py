@@ -181,6 +181,8 @@ class Http(BaseHTTPRequestHandler):
                 return self.reply(401, {"message": "Bad credentials"})
             body = json.loads(raw or b"{}")
             record("github", method=self.command, path=u.path, body=body, accept=hdrs.get("accept", ""), version=hdrs.get("x-github-api-version", ""))
+            if self.command == "PATCH" and "/issues/comments/" in u.path:
+                return self.reply(200, {"id": int(u.path.rsplit("/", 1)[1])})
             if "/comments" in u.path:
                 with LOCK:
                     STATE["comments"] += 1

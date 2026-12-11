@@ -144,12 +144,14 @@ fn print_usage() {
   console.println("  deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--tls-cert C --tls-key K]")
   console.println("              [--github-secret-file F] [--webhook-secret-file F] [--lease-secs 60] [--poll-wait-secs 25]")
   console.println("              [--secure-cookies] [--port-file F] [--audit-anchor F] [--public-url URL] [--outbound-ca F]")
+  console.println("              [--github-token-file F] [--github-api URL]")
   console.println("  deck worker --server URL [--token-file F] [--name N] [--work-dir DIR] [--dam PATH] [--git PATH]")
   console.println("              [--inherit-env A,B] [--ca FILE] [--once] [--keep-workspaces] [--no-cgroup]")
   console.println("  deck stack (or pipeline) list | show NAME | delete NAME")
   console.println("  deck stack create|update NAME [--repo URL] [--branch B] [--path P] [--stack-file F | --project-file F | --recipe R]")
   console.println("              [--protect STEP,...] (recipe pipelines: steps that always need approval; '*' for all)")
   console.println("              [--after PIPELINE,...] (queue a tracked run when one of these applies a change; '' for none)")
+  console.println("              [--github-repo OWNER/NAME] [--github-comments true|false]")
   console.println("              [--policy-file F] [--autodeploy true|false] [--approvals N] [--drift-schedule CRON]")
   console.println("              [--drift-remediate true|false] [--pool P] [--proposed-pool P] [--timeout SECS]")
   console.println("              [--allow-self-approval true|false] [--allow-unmapped-authors true|false]")
@@ -223,7 +225,26 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("deck: --outbound-ca must be a readable PEM bundle of CA certificates")
     return 2
   }
-  d.* = core.Deck{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: public_url, outbound: outbound }
+  gh := core.GitHub{
+    api: find_flag(args, "--github-api", env_or(arena, "DECK_GITHUB_API", core.GitHubApi)),
+    token_file: find_flag(args, "--github-token-file", env_or(arena, "DECK_GITHUB_TOKEN_FILE", "")),
+    token: env_or(arena, "DECK_GITHUB_TOKEN", ""),
+  }
+  for gh.api.len > 0 && gh.api[gh.api.len - 1] == '/' { gh.api = gh.api[..gh.api.len - 1] }
+  if !core.valid_out_url(gh.api) || (!bytes.starts_with(gh.api, "https://") && !core.is_loopback_host(core.url_host(gh.api))) {
+    console.eprintln("deck: --github-api must be an https:// URL (http:// only to a loopback address)")
+    return 2
+  }
+  if gh.token_file.len > 0 {
+    gh.token = ""
+    empty_t: []u8
+    first := fs.read_all(arena, gh.token_file, 64 * 1024) catch empty_t
+    if core.trim_ascii(first).len == 0 {
+      console.eprintln("deck: --github-token-file {} is empty or unreadable", gh.token_file)
+      return 2
+    }
+  }
+  d.* = core.Deck{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: public_url, outbound: outbound, github: gh }
   admin := secret_input(arena, args, "--admin-token", "DECK_ADMIN_TOKEN")
   if admin.len > 0 {
     if admin.len < 24 {
@@ -438,6 +459,7 @@ fn print_stack(arena: *mem.Arena, s: *const core.StackView) {
   console.println("target:             {} {}", s.target_kind, s.target)
   if s.protected_steps.len > 0 { console.println("protected steps:    {}", strings.join(arena, s.protected_steps, ", ")) }
   if s.after.len > 0 { console.println("runs after:         {}", strings.join(arena, s.after, ", ")) }
+  if s.github_repo.len > 0 { console.println("github repo:        {} (comments: {})", s.github_repo, s.github_comments) }
   console.println("policy file:        {} (read from the head of {})", s.policy_file, s.branch)
   pol := "-"
   if s.policy_sha256.len > 0 { pol = strings.format(arena, "set in deck, sha256 {}", s.policy_sha256) }
@@ -479,10 +501,10 @@ fn stack_body(arena: *mem.Arena, args: [][]const u8, name: str, create: bool) st
     strings.push(&b, strings.format(arena, "\"name\":{}", core.json_str(arena, name)))
     first = false
   }
-  str_flags: [10][2]str = [
+  str_flags: [11][2]str = [
     ["--repo", "repo"], ["--branch", "branch"], ["--path", "path"], ["--stack-file", "stack_file"],
     ["--project-file", "project_file"], ["--policy-file", "policy_file"], ["--drift-schedule", "drift_schedule"], ["--pool", "worker_pool"],
-    ["--proposed-pool", "proposed_pool"], ["--recipe", "recipe"],
+    ["--proposed-pool", "proposed_pool"], ["--recipe", "recipe"], ["--github-repo", "github_repo"],
   ]
   for f in str_flags {
     if !has_flag(args, f[0]) { continue }
@@ -490,7 +512,7 @@ fn stack_body(arena: *mem.Arena, args: [][]const u8, name: str, create: bool) st
     first = false
     strings.push(&b, strings.format(arena, "{}:{}", core.json_str(arena, f[1]), core.json_str(arena, find_flag(args, f[0], ""))))
   }
-  bool_flags: [4][2]str = [["--autodeploy", "autodeploy"], ["--drift-remediate", "drift_remediate"], ["--allow-self-approval", "allow_self_approval"], ["--allow-unmapped-authors", "allow_unmapped_authors"]]
+  bool_flags: [5][2]str = [["--autodeploy", "autodeploy"], ["--drift-remediate", "drift_remediate"], ["--allow-self-approval", "allow_self_approval"], ["--allow-unmapped-authors", "allow_unmapped_authors"], ["--github-comments", "github_comments"]]
   for f in bool_flags {
     if !has_flag(args, f[0]) { continue }
     v := find_flag(args, f[0], "")

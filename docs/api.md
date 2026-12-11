@@ -36,6 +36,7 @@ A writer may act only on the pipelines its token's `stacks` globs match.
 | `repo`, `branch`, `path` | where the pipeline's code is |
 | `stack_file`, `project_file` or `recipe` | what runs there |
 | `protected_steps` | recipe pipelines: `["*"]`, `"recipe"` or `"recipe/step"` entries |
+| `github_repo`, `github_comments` | where GitHub statuses and comments go ([GitHub](github.md)) |
 | `after` | pipelines this one runs after (no cycles; [Dependencies](pipelines.md#dependencies)) |
 | `policy_file`, `policy` | the repository's policy file and the policy kept in deck |
 | `autodeploy`, `required_approvals`, `allow_self_approval`, `allow_unmapped_authors` | approvals |

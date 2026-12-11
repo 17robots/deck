@@ -280,6 +280,8 @@ pub struct Prepared {
   to: []str,
   /// Why it cannot be sent at all (a deleted channel, a secret that does not open).
   error: str,
+  /// GitHub: the pull request comment to update (0: post a new one).
+  comment_id: i64,
 }
 
 pub struct Delivered {
@@ -287,11 +289,19 @@ pub struct Delivered {
   /// No point retrying (the receiver refused the request as such).
   permanent: bool,
   error: str,
+  /// GitHub: the comment that was posted or updated.
+  comment_id: i64,
 }
 
 /// Opens what the dispatcher needs to send `row` (under the lock).
 pub fn prepare_delivery(arena: *mem.Arena, d: *Deck, row: *const OutboxRecord) Prepared {
   p := Prepared{ row: row.*, kind: row.kind }
+  if bytes.equal(row.kind, KindGitHubComment) {
+    empty_c := CommentRequest{}
+    c := json.unmarshal<CommentRequest>(arena, row.payload) catch empty_c
+    p.comment_id = get_github_comment(d.store, c.stack, c.repo, c.pr) catch 0
+    return p
+  }
   if bytes.starts_with(row.kind, "github_") { return p }
   c := get_channel(arena, d.store, row.channel) catch {
     p.error = "the channel was removed"
@@ -380,6 +390,11 @@ pub fn record_delivery_result(arena: *mem.Arena, d: *Deck, row: *const OutboxRec
   attempts := row.attempts + 1
   what := strings.format(arena, "id={} kind={} event={} run={} attempts={}", row.id, row.kind, row.event, row.run_id, attempts)
   if res.ok {
+    if bytes.equal(row.kind, KindGitHubComment) && res.comment_id > 0 {
+      empty_c := CommentRequest{}
+      c := json.unmarshal<CommentRequest>(arena, row.payload) catch empty_c
+      set_github_comment(d.store, c.stack, c.repo, c.pr, res.comment_id) catch {}
+    }
     finish_outbox(d.store, row.id, "delivered", attempts, now, "") catch {}
     record_audit(d.store, "deck:notify", "delivery", row.channel, "ok", what) catch {}
     return

@@ -1,0 +1,288 @@
+// GitHub: commit statuses for proposed and tracked runs, and a comment on the pull request
+// with a proposed run's plan, kept up to date. Requests go through the outbox like
+// notifications; the token is read when a request is sent and never logged or stored.
+
+use "core/bytes"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/fs"
+use "std/net/http"
+
+/// How deck reaches GitHub: the API's base URL and the token, given directly or as a file
+/// read before every request (so something else can keep a short-lived token fresh in it).
+pub struct GitHub {
+  api: str,
+  token: str,
+  token_file: str,
+}
+
+pub const GitHubApi: str = "https://api.github.com"
+pub const KindGitHubStatus: str = "github_status"
+pub const KindGitHubComment: str = "github_comment"
+
+pub fn github_enabled(d: *const Deck) bool {
+  return d.github.token.len > 0 || d.github.token_file.len > 0
+}
+
+fn repo_part_ok(s: str) bool {
+  if s.len == 0 || s.len > 100 || bytes.equal(s, ".") || bytes.equal(s, "..") { return false }
+  for c in s {
+    if !(bytes.ascii_is_alpha(c) || bytes.ascii_is_digit(c) || c == '-' || c == '_' || c == '.') { return false }
+  }
+  return true
+}
+
+/// "owner/name", checked.
+pub fn valid_github_repo(s: str) bool {
+  slash := bytes.find(s, "/") catch { return false }
+  return repo_part_ok(s[..slash]) && repo_part_ok(s[slash + 1..])
+}
+
+/// The GitHub repository of a repo URL on github.com ("" for any other host).
+pub fn github_repo_of_url(arena: *mem.Arena, url: str) str {
+  prefixes: [4]str = ["https://github.com/", "ssh://git@github.com/", "git@github.com:", "http://github.com/"]
+  for pre in prefixes {
+    if !bytes.starts_with(url, pre) { continue }
+    rest := url[pre.len..]
+    if bytes.ends_with(rest, "/") { rest = rest[..rest.len - 1] }
+    if bytes.ends_with(rest, ".git") { rest = rest[..rest.len - 4] }
+    if valid_github_repo(rest) { return strings.clone(arena, rest) }
+    return ""
+  }
+  return ""
+}
+
+/// Where a pipeline reports: its github_repo, or its repository's when that is on github.com.
+pub fn pipeline_github_repo(arena: *mem.Arena, s: *const StackRecord) str {
+  if s.github_repo.len > 0 { return s.github_repo }
+  return github_repo_of_url(arena, s.repo_url)
+}
+
+/// A commit status, as the API takes it (plus where it goes).
+pub struct StatusRequest {
+  repo: str,
+  sha: str,
+  state: str,
+  description: str,
+  context: str,
+  target_url: str,
+}
+
+/// A pull request comment, as the dispatcher sends it.
+pub struct CommentRequest {
+  repo: str,
+  pr: i64,
+  stack: str,
+  body: str,
+}
+
+fn status_of(arena: *mem.Arena, r: *const RunRecord, needed: i64) StatusRequest {
+  st := StatusRequest{ state: "pending" }
+  proposed := bytes.equal(r.run_type, TypeProposed)
+  if bytes.equal(r.state, StateQueued) || bytes.equal(r.state, StatePreparing) || bytes.equal(r.state, StatePlanning) {
+    st.description = "planning"
+    if bytes.equal(r.state, StateQueued) { st.description = "queued" }
+  } else if bytes.equal(r.state, StateUnconfirmed) {
+    st.description = strings.format(arena, "waiting for {} approval(s): {}", needed, r.plan_summary)
+  } else if bytes.equal(r.state, StateConfirmed) || bytes.equal(r.state, StateApplying) {
+    st.description = "approved; applying"
+  } else if bytes.equal(r.state, StateFinished) {
+    st.state = "success"
+    if proposed {
+      st.description = strings.format(arena, "plan: {}", r.plan_summary)
+    } else if r.has_changes {
+      st.description = strings.format(arena, "applied: {}", r.plan_summary)
+    } else {
+      st.description = "nothing to apply"
+    }
+    if r.policy_warns > 0 { st.description = strings.format(arena, "{} ({} policy warning(s))", st.description, r.policy_warns) }
+  } else if bytes.equal(r.state, StateFailed) {
+    st.state = "failure"
+    st.description = strings.format(arena, "failed: {}", r.error)
+  } else {
+    // discarded, canceled
+    st.state = "error"
+    st.description = r.state
+  }
+  st.description = flat_line(arena, st.description, 140)
+  return st
+}
+
+/// Text on one line, at most `max` bytes (a status description; a comment's title).
+fn flat_line(arena: *mem.Arena, s: str, max: usize) str {
+  out := mem.push_bytes(arena, s.len)
+  for i in 0..s.len {
+    c := s[i]
+    if c < ' ' || c == 0x7f { c = ' ' }
+    out[i] = c
+  }
+  return clip(out, max)
+}
+
+/// Queues the commit status of run `run_id` (proposed and tracked runs of pipelines that
+/// report to GitHub, once the run's commit is known). Under the caller's critical section.
+pub fn github_run_status(arena: *mem.Arena, d: *Deck, run_id: str) {
+  if !github_enabled(d) { return }
+  r := get_run(arena, d.store, run_id) catch { return }
+  if !bytes.equal(r.run_type, TypeProposed) && !bytes.equal(r.run_type, TypeTracked) { return }
+  if !valid_commit_sha(r.commit_sha) { return }
+  s := get_stack(arena, d.store, r.stack) catch { return }
+  repo := pipeline_github_repo(arena, &s)
+  if repo.len == 0 { return }
+  needed := r.gate_approvals
+  if needed == 0 { needed = s.required_approvals }
+  st := status_of(arena, &r, needed)
+  st.repo = repo
+  st.sha = r.commit_sha
+  st.context = strings.format(arena, "deck/{}", s.name)
+  if d.public_url.len > 0 { st.target_url = strings.format(arena, "{}/ui/runs/{}", d.public_url, r.id) }
+  payload := json.marshal<StatusRequest>(arena, st) catch { return }
+  supersede_github_statuses(d.store, r.id) catch {}
+  o := OutboxRecord{ kind: KindGitHubStatus, channel: "github", event: strings.format(arena, "status.{}", st.state), stack: r.stack, run_id: r.id, payload: payload }
+  enqueue_outbox(d.store, &o) catch {
+    record_audit(d.store, "deck", "github_queue", r.stack, "failed", strings.format(arena, "run={} status", r.id)) catch {}
+  }
+  if bytes.equal(r.run_type, TypeProposed) && r.pr_number > 0 && s.github_comments && terminal_state(r.state) {
+    github_pr_comment(arena, d, &r, &s, repo)
+  }
+}
+
+/// Text from a run (its plan, its error) inside a <pre> block: HTML-escaped, so it cannot
+/// close the block, add markup, mention people or link anywhere.
+fn pre_block(arena: *mem.Arena, text: str) str {
+  b := strings.make_builder(arena, text.len + 32)
+  strings.push(&b, "<pre>")
+  for c in text {
+    if c == '&' {
+      strings.push(&b, "&amp;")
+    } else if c == '<' {
+      strings.push(&b, "&lt;")
+    } else if c == '>' {
+      strings.push(&b, "&gt;")
+    } else if c == '@' {
+      strings.push(&b, "&#64;")
+    } else if c < ' ' && c != '\n' {
+      strings.push(&b, " ")
+    } else {
+      strings.push_byte(&b, c)
+    }
+  }
+  strings.push(&b, "</pre>")
+  return strings.bytes(&b)
+}
+
+/// The comment deck keeps on a pull request for one pipeline.
+pub fn comment_body(arena: *mem.Arena, d: *const Deck, r: *const RunRecord, s: *const StackRecord) str {
+  b := strings.make_builder(arena, 2048)
+  sha := r.commit_sha
+  if sha.len > 12 { sha = sha[..12] }
+  strings.push(&b, strings.format(arena, "<!-- deck:{} -->\n", s.name))
+  run_ref := strings.format(arena, "`{}`", r.id)
+  if d.public_url.len > 0 { run_ref = strings.format(arena, "[`{}`]({}/ui/runs/{})", r.id, d.public_url, r.id) }
+  verdict := "planned"
+  if bytes.equal(r.state, StateFailed) { verdict = "failed" }
+  if bytes.equal(r.state, StateCanceled) || bytes.equal(r.state, StateDiscarded) { verdict = r.state }
+  strings.push(&b, strings.format(arena, "**deck** pipeline `{}`: run {} {} commit `{}`\n\n", s.name, run_ref, verdict, sha))
+  if r.plan_summary.len > 0 {
+    strings.push(&b, "**Plan**\n\n")
+    strings.push(&b, pre_block(arena, clip(r.plan_summary, 4000)))
+    strings.push(&b, "\n\n")
+  }
+  if r.policy_denies > 0 || r.policy_warns > 0 {
+    strings.push(&b, strings.format(arena, "**Policy:** {} deny, {} warn\n\n", r.policy_denies, r.policy_warns))
+  } else if bytes.equal(r.state, StateFinished) {
+    strings.push(&b, "**Policy:** passed\n\n")
+  }
+  if r.error.len > 0 {
+    strings.push(&b, "**Error**\n\n")
+    strings.push(&b, pre_block(arena, clip(r.error, 2000)))
+    strings.push(&b, "\n\n")
+  }
+  strings.push(&b, "<sub>A plan of the pull request's code; applying waits for the merge and its approvals.</sub>\n")
+  return strings.bytes(&b)
+}
+
+fn github_pr_comment(arena: *mem.Arena, d: *Deck, r: *const RunRecord, s: *const StackRecord, repo: str) {
+  c := CommentRequest{ repo: repo, pr: r.pr_number, stack: s.name, body: comment_body(arena, d, r, s) }
+  payload := json.marshal<CommentRequest>(arena, c) catch { return }
+  o := OutboxRecord{ kind: KindGitHubComment, channel: "github", event: "comment", stack: r.stack, run_id: r.id, payload: payload }
+  enqueue_outbox(d.store, &o) catch {
+    record_audit(d.store, "deck", "github_queue", r.stack, "failed", strings.format(arena, "run={} comment", r.id)) catch {}
+  }
+}
+
+// --- Sending ---
+
+/// The token for a request: the file's first line when a file is configured.
+fn github_token(arena: *mem.Arena, gh: *const GitHub) str {
+  if gh.token_file.len == 0 { return gh.token }
+  empty_t: []u8
+  raw := fs.read_all(arena, gh.token_file, 64 * 1024) catch empty_t
+  line := raw
+  nl := bytes.find(raw, "\n") catch raw.len
+  line = raw[..nl]
+  return trim_ascii(line)
+}
+
+fn github_headers(arena: *mem.Arena, token: str) []http.Header {
+  h := mem.push_array<http.Header>(arena, 5)
+  h[0] = http.Header{ name: "Authorization", value: strings.format(arena, "Bearer {}", token) }
+  h[1] = http.Header{ name: "Accept", value: "application/vnd.github+json" }
+  h[2] = http.Header{ name: "X-GitHub-Api-Version", value: "2022-11-28" }
+  h[3] = http.Header{ name: "User-Agent", value: strings.format(arena, "deck/{}", deck_version()) }
+  h[4] = http.Header{ name: "Content-Type", value: "application/json" }
+  return h
+}
+
+/// GitHub answers rate limits with 403 or 429: those are retried, other 4xx are final.
+fn github_result(arena: *mem.Arena, r: *const OutReply) Delivered {
+  if !r.ok { return Delivered{ error: r.error } }
+  if r.status >= 200 && r.status < 300 { return Delivered{ ok: true } }
+  permanent := r.status >= 400 && r.status < 500 && r.status != 403 && r.status != 408 && r.status != 429
+  return Delivered{ permanent: permanent, error: strings.format(arena, "GitHub answered {}: {}", r.status, reply_excerpt(arena, r.body)) }
+}
+
+struct CreatedId {
+  id: i64,
+}
+
+/// Sends a GitHub request (outside the lock).
+pub fn deliver_github(arena: *mem.Arena, ob: *const Outbound, gh: *const GitHub, p: *const Prepared) Delivered {
+  token := github_token(arena, gh)
+  if token.len == 0 { return Delivered{ error: "no GitHub token (the token file is empty or unreadable)" } }
+  hdrs := github_headers(arena, token)
+  if bytes.equal(p.kind, KindGitHubStatus) {
+    empty_s := StatusRequest{}
+    st := json.unmarshal<StatusRequest>(arena, p.row.payload) catch empty_s
+    if !valid_github_repo(st.repo) || !valid_commit_sha(st.sha) { return Delivered{ permanent: true, error: "a malformed status request" } }
+    body := strings.format(arena, "{{\"state\":{},\"description\":{},\"context\":{},\"target_url\":{}}}", json_str(arena, st.state), json_str(arena, st.description), json_str(arena, st.context), json_str(arena, st.target_url))
+    if st.target_url.len == 0 { body = strings.format(arena, "{{\"state\":{},\"description\":{},\"context\":{}}}", json_str(arena, st.state), json_str(arena, st.description), json_str(arena, st.context)) }
+    r := out_request(arena, ob, "POST", strings.format(arena, "{}/repos/{}/statuses/{}", gh.api, st.repo, st.sha), hdrs, body)
+    return github_result(arena, &r)
+  }
+  if bytes.equal(p.kind, KindGitHubComment) {
+    empty_c := CommentRequest{}
+    c := json.unmarshal<CommentRequest>(arena, p.row.payload) catch empty_c
+    if !valid_github_repo(c.repo) || c.pr <= 0 { return Delivered{ permanent: true, error: "a malformed comment request" } }
+    body := strings.format(arena, "{{\"body\":{}}}", json_str(arena, c.body))
+    if p.comment_id > 0 {
+      r := out_request(arena, ob, "PATCH", strings.format(arena, "{}/repos/{}/issues/comments/{}", gh.api, c.repo, p.comment_id), hdrs, body)
+      if r.ok && r.status != 404 {
+        res := github_result(arena, &r)
+        res.comment_id = p.comment_id
+        return res
+      }
+      // The comment was deleted: post a new one.
+    }
+    r := out_request(arena, ob, "POST", strings.format(arena, "{}/repos/{}/issues/{}/comments", gh.api, c.repo, c.pr), hdrs, body)
+    res := github_result(arena, &r)
+    if res.ok {
+      empty_id := CreatedId{}
+      created := json.unmarshal<CreatedId>(arena, r.body) catch empty_id
+      res.comment_id = created.id
+    }
+    return res
+  }
+  return Delivered{ permanent: true, error: "unknown GitHub request" }
+}

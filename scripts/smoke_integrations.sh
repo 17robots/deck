@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Integration smoke test: a real `deck server` and `deck worker` talking to mock services
-# (tests/mock_services.py) for notifications (webhook, Slack, SMTP with and without TLS).
+# (tests/mock_services.py): notifications (webhook, Slack, SMTP with and without TLS),
+# pipeline dependencies, and GitHub commit statuses and pull request comments.
 # Nothing here reaches the internet: every service is a mock on the loopback interface.
 #
 #   scripts/smoke_integrations.sh [path/to/deck]
@@ -20,15 +21,16 @@ ROOT=$(mktemp -d "${TMPDIR:-/tmp}/deck-smoke-int.XXXXXX")
 ROOT=$(cd "$ROOT" && pwd -P)
 SERVER_PID=""
 WORKER_PID=""
+PWORKER_PID=""
 MOCK_PID=""
 FAILED=0
 
 cleanup() {
   status=$?
-  for p in "$WORKER_PID" "$SERVER_PID" "$MOCK_PID"; do
+  for p in "$WORKER_PID" "$PWORKER_PID" "$SERVER_PID" "$MOCK_PID"; do
     if [ -n "$p" ]; then kill -TERM "$p" 2>/dev/null || true; fi
   done
-  for p in "$WORKER_PID" "$SERVER_PID" "$MOCK_PID"; do
+  for p in "$WORKER_PID" "$PWORKER_PID" "$SERVER_PID" "$MOCK_PID"; do
     if [ -n "$p" ]; then wait "$p" 2>/dev/null || true; fi
   done
   if [ "$status" -ne 0 ] || [ "$FAILED" -ne 0 ]; then
@@ -100,14 +102,18 @@ mkdir -p "$ROOT/data" "$ROOT/work" "$ROOT/mock" "$ROOT/out"
 ADMIN_TOKEN="int-admin-$(rand)"
 HOOK_SECRET="hook-$(rand)"
 SMTP_PASSWORD="smtp-$(rand)"
+GH_TOKEN="ghp_$(rand)"
+GH_SECRET="gh-$(rand)"
 printf '%s\n' "$ADMIN_TOKEN" > "$ROOT/admin.tok"
 printf '%s\n' "$HOOK_SECRET" > "$ROOT/hook.secret"
 printf '%s\n' "$SMTP_PASSWORD" > "$ROOT/smtp.pw"
 printf 'wrong-password\n' > "$ROOT/smtp.badpw"
-chmod 600 "$ROOT/admin.tok" "$ROOT/hook.secret" "$ROOT/smtp.pw" "$ROOT/smtp.badpw"
+printf '%s\n' "$GH_TOKEN" > "$ROOT/gh.token"
+printf '%s\n' "$GH_SECRET" > "$ROOT/gh.secret"
+chmod 600 "$ROOT/admin.tok" "$ROOT/hook.secret" "$ROOT/smtp.pw" "$ROOT/smtp.badpw" "$ROOT/gh.token" "$ROOT/gh.secret"
 
 # --- mock services ---
-MOCK_HOOK_SECRET="$HOOK_SECRET" MOCK_SMTP_USER=deck MOCK_SMTP_PASSWORD="$SMTP_PASSWORD" \
+MOCK_HOOK_SECRET="$HOOK_SECRET" MOCK_SMTP_USER=deck MOCK_SMTP_PASSWORD="$SMTP_PASSWORD" MOCK_GITHUB_TOKEN="$GH_TOKEN" \
   python3 "$HERE/tests/mock_services.py" "$ROOT/mock" > "$ROOT/mock.log" 2>&1 &
 MOCK_PID=$!
 for _ in $(seq 1 150); do [ -s "$ROOT/mock/ports.json" ] && break; sleep 0.1; done
@@ -153,6 +159,7 @@ git -C "$ROOT/pipe" -c user.name=smoke -c user.email=smoke@example.invalid -c co
 # --- server and worker ---
 "$DECK" server --addr 127.0.0.1:0 --data-dir "$ROOT/data" --admin-token-file "$ROOT/admin.tok" \
   --public-url https://deck.example.invalid --outbound-ca "$ROOT/mock/ca.pem" \
+  --github-secret-file "$ROOT/gh.secret" --github-token-file "$ROOT/gh.token" --github-api "$MOCK" \
   --poll-wait-secs 2 --port-file "$ROOT/port" > "$ROOT/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 100); do [ -s "$ROOT/port" ] && break; sleep 0.1; done
@@ -165,6 +172,10 @@ read -r -a WORKER_FLAGS <<< "${DECK_SMOKE_WORKER_FLAGS:-}"
 DECK_WORKER_TOKEN="$WORKER_TOKEN" "$DECK" worker --server "$URL" --name int --work-dir "$ROOT/work" \
   --poll-wait-secs 2 ${WORKER_FLAGS[@]+"${WORKER_FLAGS[@]}"} >> "$ROOT/worker.log" 2>&1 &
 WORKER_PID=$!
+PWORKER_TOKEN=$(jget "$("$DECK" token create --subject int-proposed --role worker --pool proposed --json)" token)
+DECK_WORKER_TOKEN="$PWORKER_TOKEN" "$DECK" worker --server "$URL" --name int-proposed --work-dir "$ROOT/pwork" \
+  --poll-wait-secs 2 >> "$ROOT/pworker.log" 2>&1 &
+PWORKER_PID=$!
 for p in ok gated boom; do "$DECK" pipeline create "$p" --repo "$ROOT/pipe" --recipe "$p" >/dev/null; done
 pass "server, worker and three recipe pipelines"
 
@@ -292,9 +303,97 @@ if [ "$(jget "$SHOWC" run.trigger)" != upstream ] || [ "$(jget "$SHOWC" inputs.u
 "$DECK" run show "$P_RUN" --json | grep -q d3ploy && fail "a secret in an output was stored"
 pass "a pipeline runs after its upstream applies, with its outputs (secrets redacted); cycles refused"
 
-# --- 5. the audit chain still verifies ---
+# --- 5. GitHub: commit statuses, and one comment per pull request kept up to date ---
+git_c() { git -C "$ROOT/gh" -c user.name=smoke -c user.email=smoke@example.invalid -c commit.gpgsign=false "$@"; }
+mkdir -p "$ROOT/gh"
+git -C "$ROOT/gh" init -q
+git -C "$ROOT/gh" symbolic-ref HEAD refs/heads/main
+cat > "$ROOT/gh/deck.dcf" <<'EOF'
+shell = [sh, "-c"]
+recipes {
+  deploy {
+    steps {
+      build { sh = "echo 'built <b>@everyone</b>'" }
+      ship { approve = "Ship it?" }
+      done { sh = "echo shipped" }
+    }
+  }
+}
+EOF
+git_c add -A
+git_c commit -qm "deploy"
+GH_MAIN=$(git -C "$ROOT/gh" rev-parse HEAD)
+git_c checkout -qb feature
+echo "// v2" >> "$ROOT/gh/deck.dcf"
+git_c commit -qam "v2"
+GH_PR1=$(git -C "$ROOT/gh" rev-parse HEAD)
+git_c checkout -q main
+"$DECK" pipeline create ghp --repo "$ROOT/gh" --recipe deploy --github-repo acme/app >/dev/null
+github_pr() { # github_pr ACTION SHA: a signed pull_request delivery for PR 7
+  cat > "$ROOT/pr.json" <<EOF
+{"action":"$1","number":7,
+ "pull_request":{"number":7,"title":"try v2","user":{"login":"dev"},
+   "head":{"ref":"feature","sha":"$2","repo":{"full_name":"acme/app"}},
+   "base":{"ref":"main","sha":"$GH_MAIN","repo":{"full_name":"acme/app"}}},
+ "repository":{"full_name":"acme/app","clone_url":"$ROOT/gh"}}
+EOF
+  sig=$(python3 -c 'import hashlib, hmac, sys; print(hmac.new(sys.argv[1].encode(), open(sys.argv[2], "rb").read(), hashlib.sha256).hexdigest())' "$GH_SECRET" "$ROOT/pr.json")
+  curl -sS -o "$ROOT/hook.out" -w '%{http_code}' -X POST "$URL/v1/webhooks/github" -H 'X-GitHub-Event: pull_request' \
+    -H "X-GitHub-Delivery: $(rand)" -H "X-Hub-Signature-256: sha256=$sig" -H 'Content-Type: application/json' --data-binary "@$ROOT/pr.json"
+}
+code=$(github_pr opened "$GH_PR1")
+[ "$code" = 202 ] || fail "pull_request webhook answered $code: $(cat "$ROOT/hook.out")"
+PR1_RUN=$(jget "$(cat "$ROOT/hook.out")" runs.0)
+wait_state "$PR1_RUN" finished
+wait_event "e['kind'] == 'github' and e['path'] == '/repos/acme/app/statuses/$GH_PR1' and e['body']['state'] == 'success' and e['body']['context'] == 'deck/ghp'" "a success status for the pull request's head"
+[ "$(events "e['kind'] == 'github' and e['body'].get('target_url') == 'https://deck.example.invalid/ui/runs/$PR1_RUN' and e['version'] == '2022-11-28' and e['accept'] == 'application/vnd.github+json'")" -ge 1 ] || fail "the status links the run"
+wait_event "e['kind'] == 'github' and e['method'] == 'POST' and e['path'] == '/repos/acme/app/issues/7/comments' and '<!-- deck:ghp -->' in e['body']['body'] and '$PR1_RUN' in e['body']['body']" "a comment on the pull request"
+git_c checkout -q feature
+echo "// v3" >> "$ROOT/gh/deck.dcf"
+git_c commit -qam "v3"
+GH_PR2=$(git -C "$ROOT/gh" rev-parse HEAD)
+git_c checkout -q main
+code=$(github_pr synchronize "$GH_PR2")
+[ "$code" = 202 ] || fail "synchronize answered $code"
+PR2_RUN=$(jget "$(cat "$ROOT/hook.out")" runs.0)
+wait_state "$PR2_RUN" finished
+wait_event "e['kind'] == 'github' and e['method'] == 'PATCH' and e['path'] == '/repos/acme/app/issues/comments/1001' and '$PR2_RUN' in e['body']['body']" "the comment updated in place"
+[ "$(events "e['kind'] == 'github' and e['method'] == 'POST' and e['path'].endswith('/comments')")" = 1 ] || fail "a second comment was posted"
+[ "$(events "e['kind'] == 'github_unauthorized'")" = 0 ] || fail "a GitHub request without the token"
+pass "GitHub: statuses for a pull request's runs, one comment kept up to date"
+
+T_GH=$("$DECK" run trigger ghp)
+wait_state "$T_GH" unconfirmed
+wait_event "e['kind'] == 'github' and e['path'] == '/repos/acme/app/statuses/$GH_MAIN' and e['body']['state'] == 'pending' and 'waiting for 1 approval' in e['body']['description']" "a status for the tracked run waiting for approval"
+# A token that stops working: the request fails (401 is final), and the file is read again
+# for the next one.
+printf 'ghp_revoked\n' > "$ROOT/gh.token"
+"$DECK" run discard "$T_GH" >/dev/null
+wait_event "e['kind'] == 'github_unauthorized'" "the revoked token reaching the mock"
+gh_failed() {
+  "$DECK" notify deliveries --json | python3 -c '
+import json, sys
+d = [x for x in json.load(sys.stdin)["deliveries"] if x["kind"] == "github_status" and x["run_id"] == sys.argv[1]]
+sys.exit(0 if d and d[0]["state"] == "failed" and "401" in d[0]["last_error"] else 1)' "$1"
+}
+i=0
+while [ "$i" -lt 100 ] && ! gh_failed "$T_GH"; do sleep 0.2; i=$((i + 1)); done
+[ "$i" -lt 100 ] || fail "a refused GitHub request is not recorded as failed"
+printf '%s\n' "$GH_TOKEN" > "$ROOT/gh.token"
+T_GH2=$("$DECK" run trigger ghp)
+wait_state "$T_GH2" unconfirmed
+wait_event "e['kind'] == 'github' and e['body'].get('target_url', '').endswith('$T_GH2')" "a status after the token file was fixed"
+"$DECK" run discard "$T_GH2" >/dev/null
+for f in "$ROOT/server.log" "$ROOT/worker.log" "$ROOT/pworker.log"; do
+  if grep -q "$GH_TOKEN" "$f"; then fail "the GitHub token is in $f"; fi
+done
+if { "$DECK" notify deliveries --json; "$DECK" audit --json --limit 1000; "$DECK" run logs "$PR1_RUN"; } | grep -q "$GH_TOKEN"; then fail "the GitHub token was shown"; fi
+pass "GitHub: a revoked token fails the request, the token file is read again, the token is never shown"
+
+# --- 6. the audit chain still verifies ---
 "$DECK" audit --verify >/dev/null || fail "audit chain"
 kill -TERM "$WORKER_PID"; wait "$WORKER_PID" 2>/dev/null || true; WORKER_PID=""
+kill -TERM "$PWORKER_PID"; wait "$PWORKER_PID" 2>/dev/null || true; PWORKER_PID=""
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null || true; SERVER_PID=""
 pass "audit chain verifies; server stops with deliveries outstanding"
 echo "smoke_integrations: all checks passed"

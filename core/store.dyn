@@ -63,6 +63,13 @@ const Migrations: [_]str = [
   ALTER TABLE runs ADD COLUMN inputs TEXT NOT NULL DEFAULT '';
   ALTER TABLE runs ADD COLUMN outputs TEXT NOT NULL DEFAULT '';
   `,
+  // 6: GitHub: the repository a pipeline reports to, whether it comments on pull requests,
+  // and the comment it keeps up to date on each.
+  `
+  ALTER TABLE stacks ADD COLUMN github_repo TEXT NOT NULL DEFAULT '';
+  ALTER TABLE stacks ADD COLUMN github_comments INTEGER NOT NULL DEFAULT 1;
+  CREATE TABLE github_comments (stack TEXT NOT NULL, repo TEXT NOT NULL, pr INTEGER NOT NULL, comment_id INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (stack, repo, pr));
+  `,
 ]
 
 /// Largest plan artifact a run may store.
@@ -112,6 +119,10 @@ pub struct StackRecord {
   /// The pipelines (comma-separated) whose applied tracked runs queue a tracked run of this
   /// one; set by an admin, never in a cycle.
   upstreams: str,
+  /// GitHub: "owner/name" to report to ("" : the repo URL's, when it is on github.com), and
+  /// whether proposed runs comment on their pull request.
+  github_repo: str,
+  github_comments: bool,
   timeout_secs: i64,
   drifted: bool,
   drift_checked_at: i64,
@@ -274,7 +285,7 @@ pub fn migrate(store: *const Store) !io.IoErr {
 
 // --- Stacks ---
 
-const StackCols: str = "name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, drifted, drift_checked_at, last_applied_sha, config_version, created_at, updated_at, proposed_pool, allow_self_approval, policy, allow_unmapped_authors, protected_steps, recipe_params, upstreams"
+const StackCols: str = "name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, drifted, drift_checked_at, last_applied_sha, config_version, created_at, updated_at, proposed_pool, allow_self_approval, policy, allow_unmapped_authors, protected_steps, recipe_params, upstreams, github_repo, github_comments"
 
 fn read_stack_row(arena: *mem.Arena, st: *const sq.Statement) StackRecord {
   return StackRecord{
@@ -304,22 +315,24 @@ fn read_stack_row(arena: *mem.Arena, st: *const sq.Statement) StackRecord {
     protected_steps: sq.text(arena, st, 23),
     recipe_params: sq.text(arena, st, 24),
     upstreams: sq.text(arena, st, 25),
+    github_repo: sq.text(arena, st, 26),
+    github_comments: sq.integer(st, 27) != 0,
   }
 }
 
 pub fn insert_stack(store: *const Store, s: *const StackRecord) !io.IoErr {
   now := now_unix_secs()
-  p := try sq.prepare(store.db, "INSERT INTO stacks (name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, proposed_pool, allow_self_approval, allow_unmapped_authors, policy, timeout_secs, protected_steps, upstreams, config_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)")
+  p := try sq.prepare(store.db, "INSERT INTO stacks (name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, proposed_pool, allow_self_approval, allow_unmapped_authors, policy, timeout_secs, protected_steps, upstreams, github_repo, github_comments, config_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)")
   defer sq.finalize(&p.statement)
-  try sq.run(&p.statement, s.name, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.allow_self_approval, s.allow_unmapped_authors, s.policy, s.timeout_secs, s.protected_steps, s.upstreams, now, now)
+  try sq.run(&p.statement, s.name, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.allow_self_approval, s.allow_unmapped_authors, s.policy, s.timeout_secs, s.protected_steps, s.upstreams, s.github_repo, s.github_comments, now, now)
 }
 
 /// Saves a stack's settings and bumps its config_version, so runs planned before the change
 /// are refused at apply.
 pub fn update_stack(store: *const Store, s: *const StackRecord) !io.IoErr {
-  p := try sq.prepare(store.db, "UPDATE stacks SET repo_url = ?, branch = ?, path = ?, target_kind = ?, target = ?, policy_file = ?, autodeploy = ?, required_approvals = ?, drift_schedule = ?, drift_remediate = ?, worker_pool = ?, proposed_pool = ?, allow_self_approval = ?, allow_unmapped_authors = ?, policy = ?, timeout_secs = ?, protected_steps = ?, upstreams = ?, config_version = config_version + 1, updated_at = ? WHERE name = ?")
+  p := try sq.prepare(store.db, "UPDATE stacks SET repo_url = ?, branch = ?, path = ?, target_kind = ?, target = ?, policy_file = ?, autodeploy = ?, required_approvals = ?, drift_schedule = ?, drift_remediate = ?, worker_pool = ?, proposed_pool = ?, allow_self_approval = ?, allow_unmapped_authors = ?, policy = ?, timeout_secs = ?, protected_steps = ?, upstreams = ?, github_repo = ?, github_comments = ?, config_version = config_version + 1, updated_at = ? WHERE name = ?")
   defer sq.finalize(&p.statement)
-  try sq.run(&p.statement, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.allow_self_approval, s.allow_unmapped_authors, s.policy, s.timeout_secs, s.protected_steps, s.upstreams, now_unix_secs(), s.name)
+  try sq.run(&p.statement, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.allow_self_approval, s.allow_unmapped_authors, s.policy, s.timeout_secs, s.protected_steps, s.upstreams, s.github_repo, s.github_comments, now_unix_secs(), s.name)
   if sq.changes(store.db) == 0 { fail .NotFound }
 }
 
@@ -358,7 +371,8 @@ pub fn list_stacks(arena: *mem.Arena, store: *const Store) []StackRecord!io.IoEr
 pub fn delete_stack(store: *const Store, name: str) bool!io.IoErr {
   try sq.begin(store.db, sq.TransactionMode.Immediate)
   errdefer sq.rollback(store.db) catch {}
-  sqls: [5]str = [
+  sqls: [6]str = [
+    "DELETE FROM github_comments WHERE stack = ?",
     "DELETE FROM run_logs WHERE run_id IN (SELECT id FROM runs WHERE stack = ?)",
     "DELETE FROM run_artifacts WHERE run_id IN (SELECT id FROM runs WHERE stack = ?)",
     "DELETE FROM approvals WHERE run_id IN (SELECT id FROM runs WHERE stack = ?)",
@@ -1027,4 +1041,28 @@ pub fn prune_outbox(store: *const Store, before: i64) !io.IoErr {
   p := try sq.prepare(store.db, "DELETE FROM outbox WHERE state != 'pending' AND updated_at < ?")
   defer sq.finalize(&p.statement)
   try sq.run(&p.statement, before)
+}
+
+// --- GitHub ---
+
+/// Marks the GitHub status updates of run `run_id` not yet sent as superseded: a newer one
+/// is queued, and an older one sent after it would put the commit's status back.
+pub fn supersede_github_statuses(store: *const Store, run_id: str) !io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE outbox SET state = 'superseded', updated_at = ? WHERE kind = 'github_status' AND run_id = ? AND state = 'pending'")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, now_unix_secs(), run_id)
+}
+
+/// The id of deck's comment on a pull request (0 when there is none yet).
+pub fn get_github_comment(store: *const Store, stack: str, repo: str, pr: i64) i64!io.IoErr {
+  q := try sq.prepare(store.db, "SELECT comment_id FROM github_comments WHERE stack = ? AND repo = ? AND pr = ?")
+  defer sq.finalize(&q.statement)
+  if !(try sq.first(&q.statement, stack, repo, pr)) { return 0 }
+  return sq.integer(&q.statement, 0)
+}
+
+pub fn set_github_comment(store: *const Store, stack: str, repo: str, pr: i64, id: i64) !io.IoErr {
+  p := try sq.prepare(store.db, "INSERT INTO github_comments (stack, repo, pr, comment_id, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (stack, repo, pr) DO UPDATE SET comment_id = excluded.comment_id, updated_at = excluded.updated_at")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, stack, repo, pr, id, now_unix_secs())
 }

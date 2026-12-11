@@ -17,8 +17,9 @@ repositories keep using just until a pilot conversion.
   model; deck will take the same approach (authorization code flow with PKCE, ID token
   verification against the issuer's keys, group claims mapped to deck roles per stack) rather
   than share code with it. Until then the UI logs in with API tokens.
-- **GitHub pull request comments and check runs.** Post the plan summary and policy result
-  on the pull request and report proposed runs as checks, via a GitHub App.
+- **GitHub statuses and pull request comments** (done). Commit statuses for proposed and
+  tracked runs, and one comment per pull request with the plan, kept up to date; a token
+  file that something else can refresh. Check runs (which need a GitHub App) are next.
 - **Notifications** (done). Signed webhooks, Slack-compatible webhooks and email over SMTP
   for runs waiting on approval, applied, failed and drift, retried from an outbox and audited.
 - **Postgres and high availability.** Several servers sharing one Postgres database, with the

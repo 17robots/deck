@@ -44,6 +44,7 @@ killed it), 1 for an approval answered no, and 2 for a usage error or an invalid
 deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--tls-cert C --tls-key K]
             [--github-secret-file F] [--webhook-secret-file F] [--lease-secs 60] [--poll-wait-secs 25]
             [--secure-cookies] [--port-file F] [--audit-anchor F] [--public-url URL] [--outbound-ca F]
+            [--github-token-file F] [--github-api URL]
 ```
 
 | Flag | Environment | Meaning |
@@ -61,7 +62,9 @@ deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--t
 | `--port-file` | | write the port the server listens on to this file |
 | `--audit-anchor` | `DECK_AUDIT_ANCHOR` | mirror the audit chain's signed head to this file and check it at start ([Operations](operations.md#the-audit-log-and-its-anchor)) |
 | `--public-url` | `DECK_PUBLIC_URL` | the address people open deck at, for links in notifications |
-| `--outbound-ca` | `DECK_OUTBOUND_CA` | a PEM bundle of CAs that replaces the system's for outgoing connections (notifications) |
+| `--outbound-ca` | `DECK_OUTBOUND_CA` | a PEM bundle of CAs that replaces the system's for outgoing connections (notifications, GitHub) |
+| `--github-token-file` | `DECK_GITHUB_TOKEN_FILE`, `DECK_GITHUB_TOKEN` | a GitHub token for commit statuses and pull request comments ([GitHub](github.md)) |
+| `--github-api` | `DECK_GITHUB_API` | the GitHub API's base URL (default `https://api.github.com`) |
 
 ## Worker
 
@@ -99,6 +102,7 @@ deck stack create|update NAME [flags]
 | `--path P` | the directory inside the repository |
 | `--stack-file F`, `--project-file F`, `--recipe R` | what runs: a dam stack (default `stack.dcf`), a dam project, or a recipe of `deck.dcf` |
 | `--protect STEP,...` | recipe pipelines: steps that always need approval: `*`, `recipe` or `recipe/step` |
+| `--github-repo OWNER/NAME`, `--github-comments true\|false` | where statuses and pull request comments go, and whether to comment ([GitHub](github.md)) |
 | `--after PIPELINE,...` | queue a tracked run when a tracked run of one of these applies a change (`''` for none; [Dependencies](pipelines.md#dependencies)) |
 | `--policy-file F` | a policy file in the repository, read at the head of the tracked branch |
 | `--policy-local FILE`, `--clear-policy-local` | a policy kept in deck (admin), or remove it |

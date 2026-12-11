@@ -22,6 +22,8 @@ pub struct Deck {
   public_url: str,
   /// How the server reaches other services (notifications, GitHub, OIDC).
   outbound: Outbound,
+  /// Commit statuses and pull request comments (off without a token).
+  github: GitHub,
 }
 
 /// The result of an operation: `status` is the HTTP status to answer with.
@@ -68,6 +70,7 @@ pub fn default_stack(name: str) StackRecord {
     worker_pool: "default",
     proposed_pool: "proposed",
     timeout_secs: 3600,
+    github_comments: true,
   }
 }
 
@@ -99,6 +102,7 @@ pub fn validate_stack(arena: *mem.Arena, s: *const StackRecord) str {
   if !valid_name(s.proposed_pool) { return "proposed_pool must be a valid name" }
   if bytes.equal(s.proposed_pool, s.worker_pool) { return "proposed_pool must differ from worker_pool: pull request code must not run on the workers that apply" }
   if s.timeout_secs < 1 || s.timeout_secs > 86400 { return "timeout_secs must be between 1 and 86400" }
+  if s.github_repo.len > 0 && !valid_github_repo(s.github_repo) { return "github_repo must be owner/name" }
   return ""
 }
 
@@ -219,6 +223,8 @@ pub fn apply_stack_json(c: *BodyCheck, s: *StackRecord, obj: *const json.Value) 
   s.allow_unmapped_authors = bc_bool(c, obj, "allow_unmapped_authors", s.allow_unmapped_authors)
   s.policy = bc_str(c, obj, "policy", s.policy)
   s.timeout_secs = bc_i64(c, obj, "timeout_secs", s.timeout_secs)
+  s.github_repo = bc_str(c, obj, "github_repo", s.github_repo)
+  s.github_comments = bc_bool(c, obj, "github_comments", s.github_comments)
   af := json.object_get(obj, "after")
   if json.kind(af) == .Array {
     names := array.make_borrowing<str>(c.arena)
@@ -361,7 +367,7 @@ pub fn save_stack(arena: *mem.Arena, d: *Deck, p: *const Principal, name: str, o
   }
   action: str = "stack_update"
   if create { action = "stack_create" }
-  detail := strings.format(arena, "repo={} branch={} path={} {}={} policy_file={} policy_sha256={} autodeploy={} approvals={} self_approval={} unmapped_authors={} drift='{}' remediate={} pool={} proposed_pool={} timeout={} after=[{}] vars=[{}]", display_url(arena, s.repo_url), s.branch, s.path, s.target_kind, s.target, s.policy_file, policy_digest(arena, s.policy), s.autodeploy, s.required_approvals, s.allow_self_approval, s.allow_unmapped_authors, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.timeout_secs, s.upstreams, strings.join(arena, names.items, ","))
+  detail := strings.format(arena, "repo={} branch={} path={} {}={} policy_file={} policy_sha256={} autodeploy={} approvals={} self_approval={} unmapped_authors={} drift='{}' remediate={} pool={} proposed_pool={} timeout={} after=[{}] github={} comments={} vars=[{}]", display_url(arena, s.repo_url), s.branch, s.path, s.target_kind, s.target, s.policy_file, policy_digest(arena, s.policy), s.autodeploy, s.required_approvals, s.allow_self_approval, s.allow_unmapped_authors, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.timeout_secs, s.upstreams, s.github_repo, s.github_comments, strings.join(arena, names.items, ","))
   record_audit(d.store, actor_name(arena, p), action, name, "ok", detail) catch {}
   return outcome_ok(name)
 }
@@ -496,6 +502,7 @@ pub fn create_run(arena: *mem.Arena, d: *Deck, req: *const RunRequest) Outcome {
     inputs: req.inputs,
   }
   insert_run(d.store, &r) catch { return outcome_err(500, "cannot queue the run") }
+  github_run_status(arena, d, r.id)
   detail := strings.format(arena, "run={} type={} trigger={} branch={} sha={} pr={} rollback={} args={}", r.id, r.run_type, r.trigger, r.branch, r.commit_sha, r.pr_number, r.rollback, clip(r.args, 300))
   record_audit(d.store, r.triggered_by, "run_trigger", s.name, "ok", detail) catch {}
   if r.rollback {
@@ -1347,6 +1354,7 @@ pub fn authenticate_token(arena: *mem.Arena, d: *Deck, raw: str) Principal {
 pub fn move_run(arena: *mem.Arena, d: *Deck, r: *const RunRecord, to: str, err_text: str) bool!io.IoErr {
   moved := try transition_run(d.store, r, to, err_text)
   if !moved { return false }
+  github_run_status(arena, d, r.id)
   if bytes.equal(to, StateUnconfirmed) { notify_run(arena, d, EventWaiting, r.id) }
   if bytes.equal(to, StateFailed) { notify_run(arena, d, EventFailed, r.id) }
   return true

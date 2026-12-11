@@ -306,6 +306,23 @@ branch, so a pull request's recipe is never what a tracked run executes.
   excerpt of an answer that failed.
 - Every delivery attempt is audited (`delivery`: `ok`, `retry` or `failed`).
 
+## GitHub
+
+- The GitHub token (`--github-token-file` or `DECK_GITHUB_TOKEN`) is sent only in the
+  `Authorization` header of requests to `--github-api` (https, or http to a loopback
+  address), never logged, stored, audited or shown; delivery errors show the API's host
+  and a short excerpt of its answer. The token file is read before each request, so a
+  revoked or rotated token takes effect without a restart.
+- Give the token the least it needs: commit statuses and pull requests (write) on the
+  repositories deck reports to. It is not used for webhooks (their own secret) or for
+  cloning (each pipeline's `git_token`).
+- What deck posts comes from runs, and a proposed run's plan is pull request code's output:
+  in comments, plan and error text is HTML-escaped inside a `<pre>` block (no markup, links
+  or @-mentions), and status descriptions are one line of at most 140 characters. deck
+  comments only on pull requests that triggered a run of a pipeline reporting to that
+  repository, and only edits comments it posted (their ids are kept per pipeline and pull
+  request).
+
 ## Web UI
 
 - Login takes an API token and opens a server-side session: the cookie is random, stored

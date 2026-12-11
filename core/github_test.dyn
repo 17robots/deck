@@ -1,0 +1,129 @@
+// GitHub: which runs report, what the statuses and the comment say, and how the outbox sends
+// and keeps the comment up to date.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+
+fn proposed_with_pr(arena: *mem.Arena, d: *Deck, stack: str, pr: i64) str {
+  req := RunRequest{ stack: stack, run_type: TypeProposed, trigger: "github_pull_request", actor: "github:dev", author: "github:dev", branch: "feature", commit_sha: ShaA, pr_number: pr, message: "try" }
+  o := create_run(arena, d, &req)
+  testing.expect(o.ok, o.error)
+  return o.id
+}
+
+fn outbox_of(arena: *mem.Arena, d: *Deck, id: str, kind: str) []OutboxRecord {
+  rows := list_outbox(arena, d.store, id, 50) catch []
+  out := array.make_borrowing<OutboxRecord>(arena)
+  for *r in rows {
+    if bytes.equal(r.kind, kind) { array.push(&out, r.*) }
+  }
+  return out.items
+}
+
+fn test_github_repositories_are_parsed_strictly() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(bytes.equal(github_repo_of_url(arena, "https://github.com/acme/infra.git"), "acme/infra"), "https")
+  testing.expect(bytes.equal(github_repo_of_url(arena, "git@github.com:acme/infra.git"), "acme/infra"), "scp-like ssh")
+  testing.expect(bytes.equal(github_repo_of_url(arena, "ssh://git@github.com/acme/infra"), "acme/infra"), "ssh")
+  testing.expect(github_repo_of_url(arena, "https://github.com.evil.example/acme/infra").len == 0, "another host")
+  testing.expect(github_repo_of_url(arena, "https://gitlab.com/acme/infra").len == 0, "not GitHub")
+  testing.expect(github_repo_of_url(arena, "https://github.com/acme/infra/tree/main").len == 0, "a path below the repository")
+  testing.expect(!valid_github_repo("../etc") && !valid_github_repo("acme/..") && !valid_github_repo("acme/in fra") && !valid_github_repo("acme"), "owner/name only")
+  d := new_deck(arena)
+  defer close_store(d.store)
+  p := admin_p()
+  bad := save_stack(arena, d, &p, "x", body(arena, "{\"repo\":\"https://git.example/x.git\",\"github_repo\":\"acme/infra/../../x\"}"), true)
+  testing.expect(!bad.ok && bytes.contains(bad.error, "owner/name"), bad.error)
+}
+
+fn test_runs_report_statuses_and_comment_on_their_pull_request() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", "")
+  // Off without a token.
+  off := proposed_with_pr(arena, d, "app", 7)
+  testing.expect(outbox_of(arena, d, off, KindGitHubStatus).len == 0, "nothing without a token")
+  root := admin_p()
+  testing.expect(decide_run(arena, d, &root, off, "cancel", "").ok, "cancel")
+  d.github = GitHub{ api: "https://api.github.example", token: "ghp_test" }
+  d.public_url = "https://deck.example"
+  id := proposed_with_pr(arena, d, "app", 7)
+  q := outbox_of(arena, d, id, KindGitHubStatus)
+  testing.expect(q.len == 1 && bytes.equal(q[0].state, "pending"), "a queued status")
+  empty_s := StatusRequest{}
+  st := json.unmarshal<StatusRequest>(arena, q[0].payload) catch empty_s
+  testing.expect(bytes.equal(st.repo, "acme/infra") && bytes.equal(st.sha, ShaA) && bytes.equal(st.state, "pending") && bytes.equal(st.context, "deck/app") && bytes.equal(st.target_url, strings.format(arena, "https://deck.example/ui/runs/{}", id)), q[0].payload)
+  lease := claim_expect(arena, d, id)
+  inp := plan_ok(arena, lease, true, "")
+  testing.expect(worker_complete(arena, d, id, pool_of(arena, d, id), &inp).ok, "plan")
+  all := outbox_of(arena, d, id, KindGitHubStatus)
+  testing.expect(all.len >= 2 && bytes.equal(all[0].event, "status.success") && bytes.equal(all[0].state, "pending"), "the run's final status is queued")
+  for *x in all[1..] { testing.expect(bytes.equal(x.state, "superseded"), "a newer status supersedes the ones not yet sent") }
+  done := json.unmarshal<StatusRequest>(arena, all[0].payload) catch empty_s
+  testing.expect(bytes.starts_with(done.description, "plan: ") && done.description.len <= 140, done.description)
+  cm := outbox_of(arena, d, id, KindGitHubComment)
+  testing.expect(cm.len == 1, "a comment on the pull request")
+  empty_c := CommentRequest{}
+  c := json.unmarshal<CommentRequest>(arena, cm[0].payload) catch empty_c
+  testing.expect(c.pr == 7 && bytes.equal(c.repo, "acme/infra") && bytes.contains(c.body, "<!-- deck:app -->") && bytes.contains(c.body, strings.format(arena, "(https://deck.example/ui/runs/{})", id)), c.body)
+
+  // The dispatcher updates the comment it posted before.
+  p := prepare_delivery(arena, d, &cm[0])
+  testing.expect(p.comment_id == 0 && p.error.len == 0, "no comment yet")
+  record_delivery_result(arena, d, &cm[0], &Delivered{ ok: true, comment_id: 4242 }, now_unix_secs())
+  again := proposed_with_pr(arena, d, "app", 7)
+  al := claim_expect(arena, d, again)
+  ainp := plan_ok(arena, al, true, "")
+  _ = worker_complete(arena, d, again, pool_of(arena, d, again), &ainp)
+  cm2 := outbox_of(arena, d, again, KindGitHubComment)
+  testing.expect(cm2.len == 1 && prepare_delivery(arena, d, &cm2[0]).comment_id == 4242, "the next run edits the same comment")
+
+  // A tracked run reports too; a pipeline can turn comments off; other hosts never report.
+  t := trigger(arena, d, "app", TypeTracked, ShaB)
+  testing.expect(outbox_of(arena, d, t, KindGitHubStatus).len == 1, "tracked runs report")
+  a := admin_p()
+  testing.expect(save_stack(arena, d, &a, "app", body(arena, "{\"github_comments\":false}"), false).ok, "comments off")
+  quiet := proposed_with_pr(arena, d, "app", 8)
+  ql := claim_expect(arena, d, quiet)
+  qinp := plan_ok(arena, ql, true, "")
+  _ = worker_complete(arena, d, quiet, pool_of(arena, d, quiet), &qinp)
+  testing.expect(outbox_of(arena, d, quiet, KindGitHubComment).len == 0 && outbox_of(arena, d, quiet, KindGitHubStatus).len >= 2, "statuses without comments")
+  testing.expect(save_stack(arena, d, &a, "elsewhere", body(arena, "{\"repo\":\"https://git.example/x.git\"}"), true).ok, "elsewhere")
+  e := proposed_with_pr(arena, d, "elsewhere", 7)
+  testing.expect(outbox_of(arena, d, e, KindGitHubStatus).len == 0, "a repository not on GitHub reports nowhere")
+}
+
+fn test_comment_text_cannot_escape_its_block() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  s := StackRecord{ name: "app" }
+  r := RunRecord{ id: "run-1", stack: "app", run_type: TypeProposed, state: StateFailed, commit_sha: ShaA, plan_summary: "</pre><img src=x> @everyone ```\n[click](https://evil.example)", error: "boom <b>" }
+  b := comment_body(arena, d, &r, &s)
+  testing.expect(!bytes.contains(b, "</pre><img") && !bytes.contains(b, "<img") && !bytes.contains(b, "<b>"), b)
+  testing.expect(!bytes.contains(b, "@everyone") && bytes.contains(b, "&#64;everyone"), "no mentions from run text")
+  testing.expect(bytes.contains(b, "&lt;/pre&gt;"), "escaped")
+}
+
+fn test_github_answers_are_classified() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  limited := github_result(arena, &OutReply{ ok: true, status: 403, body: "rate limit" })
+  testing.expect(!limited.ok && !limited.permanent, "403 (rate limit) is retried")
+  gone := github_result(arena, &OutReply{ ok: true, status: 422, body: "{\"message\":\"No commit found\"}" })
+  testing.expect(!gone.ok && gone.permanent, "422 is final")
+  testing.expect(github_result(arena, &OutReply{ ok: true, status: 201 }).ok, "created")
+  // The token is read from its file when a request is sent; an empty file sends nothing.
+  gh := GitHub{ api: "https://api.github.example", token_file: "/nonexistent/deck-token" }
+  pr := Prepared{ kind: KindGitHubStatus }
+  res := deliver_github(arena, &Outbound{ timeout_secs: 1 }, &gh, &pr)
+  testing.expect(!res.ok && bytes.contains(res.error, "no GitHub token"), res.error)
+}
