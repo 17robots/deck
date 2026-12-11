@@ -210,6 +210,8 @@ pub struct StackView {
   plan_safe_secrets: []str,
   /// Recipe pipelines: steps that always need approval.
   protected_steps: []str,
+  /// Recipe pipelines: the recipe's parameters as the last tracked run saw them.
+  recipe_params: []RecipeParam,
 }
 
 pub fn stack_view(arena: *mem.Arena, s: *const StackRecord, vars: []const StackVar) StackView {
@@ -235,6 +237,7 @@ pub fn stack_view(arena: *mem.Arena, s: *const StackRecord, vars: []const StackV
     config_version: s.config_version, created_at: s.created_at, updated_at: s.updated_at,
     env: env.items, secrets: secrets.items, plan_safe_secrets: safe.items,
     protected_steps: protected_list(arena, s.protected_steps),
+    recipe_params: stack_params(arena, s),
   }
 }
 

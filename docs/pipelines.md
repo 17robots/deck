@@ -23,6 +23,13 @@ with the run's arguments (`--arg`, the API's or generic webhook's `args` list: a
 pasted into `sh` code unless the recipe sets `interpolate_args`). The worker flattens the
 recipe and its deps into steps and places the gate.
 
+- Arguments come from `--arg`, the API's `args`, a generic webhook's `args`, or the UI's
+  trigger form. When the recipe types its arguments ([typed
+  arguments](recipes.md#typed-arguments)), the form shows a field of each type, and the server
+  refuses a trigger whose values do not fit. What the server knows of the parameters is
+  what the last tracked run reported (from the recipe at its commit); the worker checks the
+  arguments again against the recipe at each run's own commit and fails the run before any
+  step when they do not fit.
 - Steps before the gate run in the first phase. Their `artifacts`, and the plan files of
   `dam` steps, are bundled with a manifest (the canonical text of every step, hashed) and
   stored with the run under its SHA-256.

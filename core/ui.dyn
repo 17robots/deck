@@ -361,12 +361,77 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
     html.print(&pg.w, "<label>Type<select name=\"type\"><option value=\"tracked\">tracked (plan, then apply)</option><option value=\"proposed\">proposed (plan only)</option><option value=\"drift\">drift check</option><option value=\"destroy\">destroy</option></select></label>")
     html.print(&pg.w, "<label>Branch<input name=\"branch\" value=\"{}\" size=\"14\"></label><label>Commit (empty: branch head)<input name=\"commit_sha\" size=\"20\" pattern=\"[0-9a-f]{{40}}|[0-9a-f]{{64}}\"></label><label>Message<input name=\"message\" size=\"24\" maxlength=\"200\"></label>", s.branch)
     if is_admin(&p) { html.print(&pg.w, "<label><input type=\"checkbox\" name=\"rollback\" value=\"1\"> rollback (tracked: apply an older commit)</label>") }
+    if bytes.equal(s.target_kind, TargetRecipe) { arg_fields(arena, pg, &s) }
     html.print(&pg.w, "<button class=\"primary\">Queue run</button></form></div>")
   }
   html.print(&pg.w, "<h2>Runs</h2>")
   run_rows(arena, pg, runs, false)
   page_end(pg)
   try send_page(res, 200, pg)
+}
+
+/// The trigger form's fields for a recipe's arguments: one per parameter, typed, when a
+/// tracked run has reported them; otherwise one argument per line.
+fn arg_fields(arena: *mem.Arena, pg: *Page, s: *const StackRecord) {
+  params := stack_params(arena, s)
+  html.print(&pg.w, "<fieldset class=\"args\"><legend>Arguments of <code>{}</code></legend>", s.target)
+  if params.len == 0 {
+    html.print(&pg.w, "<label>One per line (no tracked run has reported the recipe's parameters yet)<textarea name=\"args\" rows=\"3\" cols=\"40\"></textarea></label></fieldset>")
+    return
+  }
+  for i in 0..params.len {
+    q := &params[i]
+    field := strings.format(arena, "arg_{}", i)
+    hint: str = ""
+    if q.has_default { hint = strings.format(arena, " (default: {})", clip(q.default, 80)) }
+    if bytes.equal(q.variadic, "+") { hint = " (one or more, one per line)" }
+    if bytes.equal(q.variadic, "*") { hint = " (any number, one per line)" }
+    html.print(&pg.w, "<label><code>{}</code> <span class=\"muted\">{}{}</span>", q.name, q.kind, hint)
+    if q.doc.len > 0 { html.print(&pg.w, " <span class=\"muted\">{}</span>", q.doc) }
+    if q.variadic.len > 0 {
+      html.print(&pg.w, "<textarea name=\"{}\" rows=\"3\" cols=\"40\"></textarea>", field)
+    } else if bytes.equal(q.kind, "choice") || bytes.equal(q.kind, "bool") {
+      html.print(&pg.w, "<select name=\"{}\">", field)
+      if q.has_default {
+        html.print(&pg.w, "<option value=\"\">(default)</option>")
+      }
+      if bytes.equal(q.kind, "bool") {
+        html.print(&pg.w, "<option>true</option><option>false</option>")
+      } else {
+        for c in q.choices { html.print(&pg.w, "<option>{}</option>", c) }
+      }
+      html.print(&pg.w, "</select>")
+    } else if bytes.equal(q.kind, "int") {
+      html.print(&pg.w, "<input name=\"{}\" inputmode=\"numeric\" pattern=\"-?[0-9]{{1,18}}\" size=\"12\">", field)
+    } else {
+      html.print(&pg.w, "<input name=\"{}\" size=\"24\" maxlength=\"4096\">", field)
+    }
+    html.print(&pg.w, "</label>")
+  }
+  html.print(&pg.w, "</fieldset>")
+}
+
+/// The arguments the trigger form posted (see arg_fields).
+fn posted_args(arena: *mem.Arena, req: *const http.Request, s: *const StackRecord) FormArgs {
+  params := stack_params(arena, s)
+  if params.len == 0 {
+    out := array.make_borrowing<str>(arena)
+    raw := form_value(arena, req, "args", MaxRunArgs * (MaxRunArgBytes + 2))
+    lines := bytes.splitter(raw, "\n")
+    for bytes.next(&lines) {
+      line := lines.item
+      if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+      if line.len > 0 { array.push(&out, line) }
+    }
+    return FormArgs{ ok: true, args: out.items }
+  }
+  values := array.make_borrowing<str>(arena)
+  for i in 0..params.len {
+    max := MaxRunArgBytes
+    if params[i].variadic.len > 0 { max = MaxRunArgs * (MaxRunArgBytes + 2) }
+    array.push(&values, strings.replace(arena, form_value(arena, req, strings.format(arena, "arg_{}", i), max), "\r", ""))
+  }
+  return form_args(arena, params, values.items)
 }
 
 fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -376,9 +441,22 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
   if !p.ok { return }
   name := http.param(req, "name") catch ""
   rollback := bytes.equal(form_value(arena, req, "rollback", 8), "1")
-  body := strings.format(arena, "{{\"rollback\":{},\"type\":{},\"branch\":{},\"commit_sha\":{},\"message\":{}}}", bool_text(rollback),
+  sync.lock(&st.deck.lock)
+  empty_s := StackRecord{}
+  s := get_stack(arena, st.deck.store, name) catch empty_s
+  sync.unlock(&st.deck.lock)
+  args_json: str = "[]"
+  if bytes.equal(s.target_kind, TargetRecipe) {
+    fa := posted_args(arena, req, &s)
+    if !fa.ok {
+      try error_page(arena, res, &p, 400, fa.error, strings.format(arena, "/ui/stacks/{}", name))
+      return
+    }
+    args_json = json.marshal<[]str>(arena, fa.args) catch "[]"
+  }
+  body := strings.format(arena, "{{\"rollback\":{},\"type\":{},\"branch\":{},\"commit_sha\":{},\"message\":{},\"args\":{}}}", bool_text(rollback),
     json_str(arena, form_value(arena, req, "type", 32)), json_str(arena, trim_ascii(form_value(arena, req, "branch", 300))),
-    json_str(arena, trim_ascii(form_value(arena, req, "commit_sha", 80))), json_str(arena, form_value(arena, req, "message", 1024)))
+    json_str(arena, trim_ascii(form_value(arena, req, "commit_sha", 80))), json_str(arena, form_value(arena, req, "message", 1024)), args_json)
   empty_obj: *const json.Value = nil
   obj := json.parse(arena, body) catch empty_obj
   o := outcome_err(400, "bad form")

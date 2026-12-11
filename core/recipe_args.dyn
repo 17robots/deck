@@ -1,0 +1,125 @@
+// Typed recipe arguments on the server: the parameters a tracked run's worker reports (kept
+// for the UI's trigger form), and the check of a trigger's arguments against them.
+//
+// The server never reads the repository, so what it knows of a recipe's parameters is what
+// the last tracked run saw. The worker binds the arguments against the recipe at the run's
+// own commit and fails the run when they do not fit: the server's check only catches
+// mistakes before a run is queued.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+
+/// The most parameters, and the longest doc and default, the server keeps for a recipe.
+const MaxParams: usize = 64
+const MaxParamDocBytes: usize = 500
+
+/// The parameters a worker reported, checked and re-encoded; "" when they are not a sane
+/// parameter list (the server then keeps what it had).
+pub fn clean_recipe_params(arena: *mem.Arena, raw: str) str {
+  if raw.len == 0 || raw.len > 256 * 1024 { return "" }
+  ps := json.unmarshal<[]RecipeParam>(arena, raw) catch { return "" }
+  if ps.len > MaxParams { return "" }
+  for i in 0..ps.len {
+    p := &ps[i]
+    if !valid_arg_name(p.name) { return "" }
+    if !(bytes.equal(p.kind, "string") || bytes.equal(p.kind, "int") || bytes.equal(p.kind, "bool") || bytes.equal(p.kind, "choice")) { return "" }
+    if !(p.variadic.len == 0 || bytes.equal(p.variadic, "+") || bytes.equal(p.variadic, "*")) { return "" }
+    if p.variadic.len > 0 && i + 1 != ps.len { return "" }
+    if p.default.len > MaxRunArgBytes || p.choices.len > MaxArgChoices { return "" }
+    for c in p.choices {
+      if c.len == 0 || c.len > 200 { return "" }
+    }
+    if bytes.equal(p.kind, "choice") != (p.choices.len > 0) { return "" }
+    p.doc = clip(p.doc, MaxParamDocBytes)
+  }
+  return json.marshal<[]RecipeParam>(arena, ps) catch ""
+}
+
+/// The stored parameters of a stack (none when unknown or unreadable).
+pub fn stack_params(arena: *mem.Arena, s: *const StackRecord) []RecipeParam {
+  empty: []RecipeParam
+  if s.recipe_params.len == 0 { return empty }
+  return json.unmarshal<[]RecipeParam>(arena, s.recipe_params) catch empty
+}
+
+fn param_def(p: *const RecipeParam) ArgDef {
+  v: u8 = 0
+  if bytes.equal(p.variadic, "+") { v = '+' }
+  if bytes.equal(p.variadic, "*") { v = '*' }
+  k := p.kind
+  if bytes.equal(k, "string") { k = "" }
+  return ArgDef{ name: p.name, has_default: p.has_default, default: p.default, variadic: v, kind: k, choices: p.choices, doc: p.doc }
+}
+
+/// Checks `args` against the recipe's known parameters: their number and each value's type.
+/// "" when they fit (or the parameters are not known yet), else why not.
+pub fn check_run_args(arena: *mem.Arena, recipe: str, params: []const RecipeParam, args: []const str) str {
+  if params.len == 0 && args.len == 0 { return "" }
+  if params.len == 0 { return "" }
+  i: usize = 0
+  for *p in params {
+    def := param_def(p)
+    if def.variadic != 0 {
+      if def.variadic == '+' && i >= args.len { return strings.format(arena, "recipe '{}' needs at least one value for '{}'", recipe, p.name) }
+      for i < args.len {
+        why := check_arg_value(arena, &def, args[i])
+        if why.len > 0 { return why }
+        i += 1
+      }
+      return ""
+    }
+    if i >= args.len {
+      if p.has_default { continue }
+      return strings.format(arena, "recipe '{}' needs a value for '{}'", recipe, p.name)
+    }
+    why := check_arg_value(arena, &def, args[i])
+    if why.len > 0 { return why }
+    i += 1
+  }
+  if i < args.len { return strings.format(arena, "recipe '{}' takes {} argument(s); got {}", recipe, params.len, args.len) }
+  return ""
+}
+
+/// The arguments a trigger form posted, in the parameters' order: field `arg_<n>` for a
+/// parameter, and one value per line of the variadic field. An empty field takes the
+/// parameter's default; a later argument needs every earlier one, so an empty field before
+/// a filled one gets its default's text, and fails when that default holds {{...}} (only the
+/// worker can fill those in).
+pub struct FormArgs {
+  ok: bool,
+  error: str,
+  args: []str,
+}
+
+pub fn form_args(arena: *mem.Arena, params: []const RecipeParam, values: []const str) FormArgs {
+  out := array.make_borrowing<str>(arena)
+  // The last parameter with a value: everything before it must be given.
+  last: usize = 0
+  for i in 0..params.len {
+    if i < values.len && values[i].len > 0 { last = i + 1 }
+  }
+  for i in 0..params.len {
+    p := &params[i]
+    v: str = ""
+    if i < values.len { v = values[i] }
+    if p.variadic.len > 0 {
+      lines := bytes.splitter(v, "\n")
+      for bytes.next(&lines) {
+        line := trim_ascii(lines.item)
+        if line.len > 0 { array.push(&out, strings.clone(arena, line)) }
+      }
+      continue
+    }
+    if i >= last { break }
+    if v.len == 0 {
+      if !p.has_default { return FormArgs{ error: strings.format(arena, "give a value for '{}'", p.name) } }
+      if template_names(arena, p.default).len > 0 { return FormArgs{ error: strings.format(arena, "give a value for '{}' too: its default is computed by the recipe, and a later argument is set", p.name) } }
+      v = p.default
+    }
+    array.push(&out, v)
+  }
+  return FormArgs{ ok: true, args: out.items }
+}

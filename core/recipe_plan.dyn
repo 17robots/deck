@@ -255,6 +255,10 @@ pub fn bind_args(ctx: *RecipeCtx, r: *const RecipeDef, args: []const str) Bindin
         i += 1
       }
       if p.variadic == '+' && rest.items.len == 0 { return bind_err(arity_error(a, r, args.len)) }
+      for v in rest.items {
+        why := check_arg_value(a, p, v)
+        if why.len > 0 { return bind_err(strings.format(a, "recipe '{}': {}", r.name, why)) }
+      }
       array.push(&out, Bound{ name: p.name, values: rest.items, variadic: true })
       continue
     }
@@ -269,6 +273,8 @@ pub fn bind_args(ctx: *RecipeCtx, r: *const RecipeDef, args: []const str) Bindin
     } else {
       return bind_err(arity_error(a, r, args.len))
     }
+    why := check_arg_value(a, p, one.items[0])
+    if why.len > 0 { return bind_err(strings.format(a, "recipe '{}': {}", r.name, why)) }
     array.push(&out, Bound{ name: p.name, values: one.items })
   }
   if i < args.len { return bind_err(arity_error(a, r, args.len)) }
@@ -291,12 +297,14 @@ pub fn usage_of(arena: *mem.Arena, r: *const RecipeDef) str {
   if r.args.len == 0 { return "no arguments" }
   parts := array.make_borrowing<str>(arena)
   for *p in r.args {
+    t := arg_type_text(arena, p)
+    if t.len > 0 { t = strings.format(arena, ":{}", t) }
     if p.variadic != 0 {
-      array.push(&parts, strings.format(arena, "{}{}", variadic_mark(p.variadic), p.name))
+      array.push(&parts, strings.format(arena, "{}{}{}", variadic_mark(p.variadic), p.name, t))
     } else if p.has_default {
-      array.push(&parts, strings.format(arena, "{}=\"{}\"", p.name, p.default))
+      array.push(&parts, strings.format(arena, "{}{}=\"{}\"", p.name, t, p.default))
     } else {
-      array.push(&parts, p.name)
+      array.push(&parts, strings.format(arena, "{}{}", p.name, t))
     }
   }
   return strings.join(arena, parts.items, " ")

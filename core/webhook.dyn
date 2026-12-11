@@ -215,6 +215,7 @@ pub fn generic_webhook(arena: *mem.Arena, d: *Deck, secret: str, stack: str, tim
     branch: bc_str(&c, v, "branch", ""),
     commit_sha: bc_str(&c, v, "commit_sha", ""),
     message: bc_str(&c, v, "message", ""),
+    check_args: true,
   }
   req.args = bc_args(&c, v)
   if c.error.len > 0 { return hook(arena, 400, c.error) }

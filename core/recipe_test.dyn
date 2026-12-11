@@ -398,3 +398,72 @@ fn test_artifacts_are_filled_in() {
   r := resolve_step(&ctx, &p.steps[0])
   testing.expect(r.ok && r.artifacts.len == 1 && bytes.equal(r.artifacts[0], "dist/app.tgz"), r.error)
 }
+
+const TypedSample: str = `recipes {
+  deploy {
+    args = [
+      { name = target, type = choice, choices = [prod, staging], doc = "where to" },
+      { name = replicas, type = int, default = "2" },
+      { name = dry, type = bool, default = "false" },
+      "*extra",
+    ]
+    cmd = [echo, "{{target}}", "{{replicas}}", "{{dry}}", "{{extra}}"]
+  }
+  plain { args = [who], cmd = [echo, "{{who}}"] }
+}
+`
+
+fn test_typed_arguments_are_checked() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  l := load(arena, TypedSample)
+  testing.expect(l.ok, l.error)
+  f := &l.file
+  d := find_recipe(f, "deploy")
+  testing.expect(d.args.len == 4 && bytes.equal(d.args[0].kind, "choice") && d.args[0].choices.len == 2 && bytes.equal(d.args[0].doc, "where to"), "a typed argument")
+  testing.expect(bytes.equal(d.args[1].kind, "int") && d.args[1].has_default && bytes.equal(d.args[1].default, "2"), "an int with a default")
+  testing.expect(d.args[3].variadic == '*' && d.args[3].kind.len == 0, "strings and tables mix")
+  ctx := ctx_of(arena, f, no_kv(), no_kv())
+  good: [4]str = ["prod", "3", "true", "x"]
+  testing.expect(flatten(&ctx, "deploy", good[..]).ok, "values of their types bind")
+  defaults: [1]str = ["staging"]
+  testing.expect(flatten(&ctx, "deploy", defaults[..]).ok, "defaults are of their types")
+  bad_choice: [1]str = ["qa"]
+  p1 := flatten(&ctx, "deploy", bad_choice[..])
+  testing.expect(!p1.ok && bytes.contains(p1.error, "must be one of prod, staging"), p1.error)
+  bad_int: [2]str = ["prod", "2; rm -rf /"]
+  p2 := flatten(&ctx, "deploy", bad_int[..])
+  testing.expect(!p2.ok && bytes.contains(p2.error, "must be an integer"), p2.error)
+  bad_bool: [3]str = ["prod", "1", "yes"]
+  p3 := flatten(&ctx, "deploy", bad_bool[..])
+  testing.expect(!p3.ok && bytes.contains(p3.error, "true or false"), p3.error)
+  testing.expect(bytes.contains(usage_of(arena, d), "target:choice(prod|staging) replicas:int=\"2\""), usage_of(arena, d))
+  ps := recipe_params(arena, f, "deploy")
+  testing.expect(ps.len == 4 && bytes.equal(ps[0].kind, "choice") && bytes.equal(ps[3].variadic, "*") && bytes.equal(ps[3].kind, "string"), "parameters for the server")
+
+  expect_load_error(arena, "recipes { a { args = [{ name = n, type = choice }], cmd = [x] } }", "needs choices")
+  expect_load_error(arena, "recipes { a { args = [{ name = n, choices = [a] }], cmd = [x] } }", "set type = choice")
+  expect_load_error(arena, "recipes { a { args = [{ name = n, type = int, default = \"many\" }], cmd = [x] } }", "must be an integer")
+  expect_load_error(arena, "recipes { a { args = [{ name = \"n=1\" }], cmd = [x] } }", "as `default`")
+  expect_load_error(arena, "recipes { a { args = [{ name = \"*n\", default = \"1\" }], cmd = [x] } }", "cannot have a default")
+}
+
+fn test_plain_arguments_keep_their_canonical_text() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  // A table without a type is the same parameter as the string form, so the gate's
+  // comparison of a trusted recipe with the commit's does not see a change.
+  a := load(arena, "recipes { r { args = [\"who=x\"], cmd = [echo, \"{{who}}\"] } }")
+  b := load(arena, "recipes { r { args = [{ name = who, default = x, doc = \"someone\" }], cmd = [echo, \"{{who}}\"] } }")
+  c := load(arena, "recipes { r { args = [{ name = who, default = x, type = choice, choices = [x, y] }], cmd = [echo, \"{{who}}\"] } }")
+  testing.expect(a.ok && b.ok && c.ok, "all load")
+  ra := find_recipe(&a.file, "r")
+  rb := find_recipe(&b.file, "r")
+  rc := find_recipe(&c.file, "r")
+  none := no_args()
+  ca := step_canon(arena, &a.file, ra, &ra.steps[0], none)
+  cb := step_canon(arena, &b.file, rb, &rb.steps[0], none)
+  cc := step_canon(arena, &c.file, rc, &rc.steps[0], none)
+  testing.expect(bytes.equal(ca, cb), "a doc is not part of what a step does")
+  testing.expect(!bytes.equal(ca, cc), "a type is")
+}

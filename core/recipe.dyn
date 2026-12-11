@@ -33,13 +33,83 @@ pub struct VarDef {
   path: bool,
 }
 
-/// A recipe parameter: "name", "name=default", "+name" or "*name".
+/// A recipe parameter: "name", "name=default", "+name" or "*name", or a table with a type.
 pub struct ArgDef {
   name: str,
   has_default: bool,
   default: str,
   /// 0, '+' (one or more) or '*' (zero or more).
   variadic: u8,
+  /// string, int, bool or choice ("" is string).
+  kind: str,
+  /// The values a choice accepts.
+  choices: []str,
+  doc: str,
+}
+
+/// A recipe's parameter as a worker reports it to the server, for the UI's trigger form and
+/// the server's check of a trigger's arguments.
+pub struct RecipeParam {
+  name: str,
+  /// string, int, bool or choice.
+  kind: str,
+  doc: str,
+  has_default: bool,
+  default: str,
+  /// "", "+" or "*".
+  variadic: str,
+  choices: []str,
+}
+
+/// The parameters of recipe `name` in `f` (none when it has no such recipe).
+pub fn recipe_params(arena: *mem.Arena, f: *const RecipeFile, name: str) []RecipeParam {
+  out := array.make_borrowing<RecipeParam>(arena)
+  r := find_recipe(f, name)
+  if r == nil { return out.items }
+  for *a in r.args {
+    k := a.kind
+    if k.len == 0 { k = "string" }
+    v: str = ""
+    if a.variadic == '+' { v = "+" }
+    if a.variadic == '*' { v = "*" }
+    array.push(&out, RecipeParam{ name: a.name, kind: k, doc: a.doc, has_default: a.has_default, default: a.default, variadic: v, choices: a.choices })
+  }
+  return out.items
+}
+
+/// The most choices a choice argument may list.
+pub const MaxArgChoices: usize = 64
+
+/// Whether `v` is a value of parameter `p`'s type; "" when it is, else why not.
+pub fn check_arg_value(arena: *mem.Arena, p: *const ArgDef, v: str) str {
+  if bytes.equal(p.kind, "int") {
+    s := v
+    if s.len > 0 && s[0] == '-' { s = s[1..] }
+    if s.len == 0 || s.len > 18 { return strings.format(arena, "argument '{}' must be an integer; got '{}'", p.name, clip(v, 60)) }
+    for c in s {
+      if c < '0' || c > '9' { return strings.format(arena, "argument '{}' must be an integer; got '{}'", p.name, clip(v, 60)) }
+    }
+    return ""
+  }
+  if bytes.equal(p.kind, "bool") {
+    if bytes.equal(v, "true") || bytes.equal(v, "false") { return "" }
+    return strings.format(arena, "argument '{}' must be true or false; got '{}'", p.name, clip(v, 60))
+  }
+  if bytes.equal(p.kind, "choice") {
+    for c in p.choices {
+      if bytes.equal(c, v) { return "" }
+    }
+    return strings.format(arena, "argument '{}' must be one of {}; got '{}'", p.name, strings.join(arena, p.choices, ", "), clip(v, 60))
+  }
+  return ""
+}
+
+/// The parameter's type as the canonical text and `deck show` write it: "" for a plain
+/// string, else "int", "bool" or "choice(a|b)".
+pub fn arg_type_text(arena: *mem.Arena, p: *const ArgDef) str {
+  if p.kind.len == 0 || bytes.equal(p.kind, "string") { return "" }
+  if bytes.equal(p.kind, "choice") { return strings.format(arena, "choice({})", strings.join(arena, p.choices, "|")) }
+  return p.kind
 }
 
 pub struct DamDef {
@@ -347,11 +417,42 @@ pub fn parse_recipe_file(arena: *mem.Arena, src: []const u8, dir: str) RecipeLoa
     r.interpolate_args = dcf.boolean(dcf.get(c, "interpolate_args"))
     args := array.make_borrowing<ArgDef>(arena)
     seen_default := false
-    specs := str_list(arena, dcf.get(c, "args"))
-    for i in 0..specs.len {
-      a := parse_arg_spec(arena, specs[i])
-      if !valid_arg_name(a.name) { return load_err(strings.format(arena, "recipe '{}': argument '{}': names are a-z, 0-9 and '_', starting with a letter or '_'", r.name, specs[i])) }
-      if a.variadic != 0 && i + 1 != specs.len { return load_err(strings.format(arena, "recipe '{}': the variadic argument '{}' must be the last", r.name, a.name)) }
+    specs := array.make_borrowing<ArgDef>(arena)
+    {
+      av := dcf.get(c, "args")
+      e := av.first
+      if dcf.kind(av) != .List { e = nil }
+      for e != nil {
+        if dcf.kind(e) == .Table {
+          a := parse_arg_spec(arena, text_of(e, "name"))
+          if find_byte(text_of(e, "name"), '=') < text_of(e, "name").len { return load_err(strings.format(arena, "recipe '{}': argument '{}': give a typed argument's default as `default`", r.name, text_of(e, "name"))) }
+          a.doc = text_of(e, "doc")
+          a.kind = text_of(e, "type")
+          if bytes.equal(a.kind, "string") { a.kind = "" }
+          a.choices = str_list(arena, dcf.get(e, "choices"))
+          if has_key(e, "default") {
+            a.has_default = true
+            a.default = text_of(e, "default")
+          }
+          if bytes.equal(a.kind, "choice") && a.choices.len == 0 { return load_err(strings.format(arena, "recipe '{}': argument '{}' is a choice and needs choices", r.name, a.name)) }
+          if !bytes.equal(a.kind, "choice") && a.choices.len > 0 { return load_err(strings.format(arena, "recipe '{}': argument '{}' has choices; set type = choice", r.name, a.name)) }
+          if a.choices.len > MaxArgChoices { return load_err(strings.format(arena, "recipe '{}': argument '{}' has more than {} choices", r.name, a.name, MaxArgChoices)) }
+          if a.has_default && a.variadic != 0 { return load_err(strings.format(arena, "recipe '{}': the variadic argument '{}' cannot have a default", r.name, a.name)) }
+          if a.has_default && template_names(arena, a.default).len == 0 {
+            why := check_arg_value(arena, &a, a.default)
+            if why.len > 0 { return load_err(strings.format(arena, "recipe '{}': the default: {}", r.name, why)) }
+          }
+          array.push(&specs, a)
+        } else {
+          array.push(&specs, parse_arg_spec(arena, dcf.text(e)))
+        }
+        e = e.next
+      }
+    }
+    for i in 0..specs.items.len {
+      a := specs.items[i]
+      if !valid_arg_name(a.name) { return load_err(strings.format(arena, "recipe '{}': argument '{}': names are a-z, 0-9 and '_', starting with a letter or '_'", r.name, a.name)) }
+      if a.variadic != 0 && i + 1 != specs.items.len { return load_err(strings.format(arena, "recipe '{}': the variadic argument '{}' must be the last", r.name, a.name)) }
       if a.variadic == 0 {
         if seen_default && !a.has_default { return load_err(strings.format(arena, "recipe '{}': argument '{}' needs a default: it follows one that has one", r.name, a.name)) }
         if a.has_default { seen_default = true }
@@ -527,7 +628,13 @@ pub fn step_canon(arena: *mem.Arena, f: *const RecipeFile, r: *const RecipeDef, 
   canon_list(&b, "recipe_secrets", r.secrets)
   canon_push(&b, "interpolate_args", bool_text(r.interpolate_args))
   arg_specs := array.make_borrowing<str>(arena)
-  for *a in r.args { array.push(&arg_specs, strings.format(arena, "{}{}={}:{}", variadic_mark(a.variadic), a.name, bool_text(a.has_default), a.default)) }
+  for *a in r.args {
+    spec := strings.format(arena, "{}{}={}:{}", variadic_mark(a.variadic), a.name, bool_text(a.has_default), a.default)
+    // A plain string argument keeps the text it had before arguments had types.
+    t := arg_type_text(arena, a)
+    if t.len > 0 { spec = strings.format(arena, "{} type={}", spec, t) }
+    array.push(&arg_specs, spec)
+  }
   canon_list(&b, "arg_specs", arg_specs.items)
   canon_push(&b, "step", s.name)
   canon_push(&b, "kind", step_kind_name(s.kind))

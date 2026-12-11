@@ -45,6 +45,10 @@ const Migrations: [_]str = [
   ALTER TABLE runs ADD COLUMN args TEXT NOT NULL DEFAULT '';
   ALTER TABLE runs ADD COLUMN gate_approvals INTEGER NOT NULL DEFAULT 0;
   `,
+  // 3: typed recipe arguments (0.3.0): the recipe's parameters as the last tracked run saw them.
+  `
+  ALTER TABLE stacks ADD COLUMN recipe_params TEXT NOT NULL DEFAULT '';
+  `,
 ]
 
 /// Largest plan artifact a run may store.
@@ -88,6 +92,9 @@ pub struct StackRecord {
   protected_steps: str,
   /// Policy DCF set by an admin through deck; nobody with only git push access can change it.
   policy: str,
+  /// Recipe pipelines: the recipe's parameters (a JSON list of RecipeParam) as the last
+  /// tracked run's worker reported them; "" until a run has.
+  recipe_params: str,
   timeout_secs: i64,
   drifted: bool,
   drift_checked_at: i64,
@@ -246,7 +253,7 @@ pub fn migrate(store: *const Store) !io.IoErr {
 
 // --- Stacks ---
 
-const StackCols: str = "name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, drifted, drift_checked_at, last_applied_sha, config_version, created_at, updated_at, proposed_pool, allow_self_approval, policy, allow_unmapped_authors, protected_steps"
+const StackCols: str = "name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, drifted, drift_checked_at, last_applied_sha, config_version, created_at, updated_at, proposed_pool, allow_self_approval, policy, allow_unmapped_authors, protected_steps, recipe_params"
 
 fn read_stack_row(arena: *mem.Arena, st: *const sq.Statement) StackRecord {
   return StackRecord{
@@ -274,6 +281,7 @@ fn read_stack_row(arena: *mem.Arena, st: *const sq.Statement) StackRecord {
     policy: sq.text(arena, st, 21),
     allow_unmapped_authors: sq.integer(st, 22) != 0,
     protected_steps: sq.text(arena, st, 23),
+    recipe_params: sq.text(arena, st, 24),
   }
 }
 
@@ -291,6 +299,14 @@ pub fn update_stack(store: *const Store, s: *const StackRecord) !io.IoErr {
   defer sq.finalize(&p.statement)
   try sq.run(&p.statement, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.allow_self_approval, s.allow_unmapped_authors, s.policy, s.timeout_secs, s.protected_steps, now_unix_secs(), s.name)
   if sq.changes(store.db) == 0 { fail .NotFound }
+}
+
+/// Records the recipe's parameters a tracked run reported (not a settings change: runs
+/// planned before stay valid).
+pub fn set_stack_params(store: *const Store, name: str, params: str) !io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE stacks SET recipe_params = ? WHERE name = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, params, name)
 }
 
 pub fn bump_stack_config(store: *const Store, name: str) !io.IoErr {

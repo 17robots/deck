@@ -724,6 +724,12 @@ recipes {
     steps { ok { approve = "go?" } }
   }
   _note { args = [v], cmd = [echo, "{{v}}"] }
+  typed {
+    args = [{ name = target, type = choice, choices = [prod, staging] }, { name = n, type = int, default = "1" }]
+    sh = """
+      printf '%s %s\n' "$1" "$2" > "$OUTDIR/typed.txt"
+      """
+  }
   pack {
     steps {
       tar { cmd = ["true"], artifacts = [dist] }
@@ -848,6 +854,29 @@ wait_state "$K_RUN" failed
 run_field "$K_RUN" error | grep -q "'dist/e' is a symbolic link" || fail "symlink artifact: $(run_field "$K_RUN" error)"
 "$DECK" runs plan "$K_RUN" --out "$ROOT/pack.bundle" >/dev/null 2>&1 && grep -q "$WORKER_TOKEN" "$ROOT/pack.bundle" && fail "the worker token reached an artifact"
 pass "an artifact that is or holds a symbolic link is refused; nothing is read through it"
+
+# --- 13. typed recipe arguments: checked by the server, a typed form in the UI ---
+"$DECK" pipeline create typed --repo "$ROOT/pipe" --recipe typed --env "OUTDIR=$ROOT/out" >/dev/null
+Y_RUN=$("$DECK" runs trigger typed --arg staging --arg 3)
+wait_state "$Y_RUN" finished
+[ "$(cat "$ROOT/out/typed.txt")" = "staging 3" ] || fail "typed arguments: $(cat "$ROOT/out/typed.txt" 2>/dev/null)"
+if "$DECK" runs trigger typed --arg qa >"$ROOT/typed.err" 2>&1; then fail "a value outside a choice's list was queued"; fi
+grep -q "one of prod, staging" "$ROOT/typed.err" || fail "typed trigger error: $(cat "$ROOT/typed.err")"
+AJAR="$ROOT/admin-cookies"
+curl -fsS -c "$AJAR" -b "$AJAR" "$URL/ui/login" -o "$ROOT/alogin.html"
+ACSRF=$(sed -n 's/.*name="csrf" value="\([0-9a-f]*\)".*/\1/p' "$ROOT/alogin.html" | head -n 1)
+curl -sS -o /dev/null -c "$AJAR" -b "$AJAR" --data-urlencode "csrf=$ACSRF" --data-urlencode "token=$ADMIN_TOKEN" "$URL/ui/login"
+curl -fsS -b "$AJAR" "$URL/ui/stacks/typed" -o "$ROOT/typed.html"
+for want in 'name="arg_0"' '<option>staging</option>' 'name="arg_1"'; do
+  grep -q "$want" "$ROOT/typed.html" || fail "the trigger form has no typed field: $want"
+done
+TCSRF=$(sed -n 's/.*name="csrf" value="\([0-9a-f]*\)".*/\1/p' "$ROOT/typed.html" | head -n 1)
+loc=$(curl -sS -o /dev/null -w '%{redirect_url}' -b "$AJAR" --data-urlencode "csrf=$TCSRF" --data "type=tracked&branch=main&arg_0=prod&arg_1=" "$URL/ui/stacks/typed/trigger")
+UY_RUN=${loc##*/}
+case "$UY_RUN" in run-*) ;; *) fail "the UI trigger did not queue a run: $loc" ;; esac
+wait_state "$UY_RUN" finished
+[ "$(cat "$ROOT/out/typed.txt")" = "prod 1" ] || fail "UI typed arguments: $(cat "$ROOT/out/typed.txt")"
+pass "typed recipe arguments: the server refuses a wrong value, the UI offers typed fields"
 
 # --- 11. audit chain ---
 "$DECK" audit --verify >/dev/null || fail "audit chain (API)"

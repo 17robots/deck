@@ -114,7 +114,11 @@ strings of 4 KiB without NUL bytes, recorded in the audit log, and reach steps a
 elements, `"$1"`... and environment variables. They are never pasted into `sh` code: a recipe
 that uses `{{arg}}` inside `sh` is refused when loaded, unless it sets `interpolate_args`,
 which lets anyone who can trigger a run with arguments run commands. dam stacks take no
-arguments.
+arguments. Typed arguments (`int`, `bool`, `choice`) are checked by the worker against the
+recipe at the run's commit before any step runs; the server's check of a trigger against the
+parameters the last tracked run reported is a convenience, not the enforcement. Only tracked
+runs' reports, from the apply pool, update what the server shows: a pull request's recipe
+does not change the trigger form.
 
 **Pull requests.** Proposed runs run only the steps before the gate (placed by the same
 rule, against the tracked branch's head and the last applied commit), in the proposed pool

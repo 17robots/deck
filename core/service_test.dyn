@@ -941,3 +941,71 @@ fn test_recipe_that_stops_before_a_trusted_gate_still_waits() {
   refused := complete_bundle(arena, d, o2.id, l2, nowait)
   testing.expect(!refused.ok && refused.status == 400, refused.error)
 }
+
+fn test_recipe_parameters_come_from_tracked_runs_and_check_triggers() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_recipe_stack(arena, d, "app", "")
+  params := "[{\"name\":\"target\",\"kind\":\"choice\",\"doc\":\"\",\"has_default\":false,\"default\":\"\",\"variadic\":\"\",\"choices\":[\"prod\",\"staging\"]},{\"name\":\"n\",\"kind\":\"int\",\"doc\":\"\",\"has_default\":true,\"default\":\"1\",\"variadic\":\"\",\"choices\":[]}]"
+  // Unknown parameters: anything goes (the worker checks).
+  p := admin_p()
+  o := trigger_run(arena, d, &p, "app", body(arena, "{\"args\":[\"qa\"]}"))
+  testing.expect(o.ok, o.error)
+  // A proposed run's report is ignored: pull request code does not decide the form.
+  pr := trigger_args(arena, d, "app", TypeProposed, [])
+  please := claim_expect(arena, d, pr.id)
+  pin := plan_in(arena, please, bundle_doc(arena, "[]", 3, 0, false), "")
+  pin.recipe_params = params
+  _ = worker_complete(arena, d, pr.id, pool_of(arena, d, pr.id), &pin)
+  testing.expect(stack_of(arena, d, "app").recipe_params.len == 0, "proposed runs do not set the parameters")
+  // A tracked run's report is kept, also when the run fails.
+  tl := claim_expect(arena, d, o.id)
+  fin := CompleteIn{ lease: tl, outcome: "failed", error: "recipe 'deploy': argument 'target' must be one of prod, staging; got 'qa'", recipe_params: params }
+  _ = worker_complete(arena, d, o.id, pool_of(arena, d, o.id), &fin)
+  s := stack_of(arena, d, "app")
+  testing.expect(stack_params(arena, &s).len == 2, s.recipe_params)
+  bad := trigger_run(arena, d, &p, "app", body(arena, "{\"args\":[\"qa\"]}"))
+  testing.expect(!bad.ok && bad.status == 400 && bytes.contains(bad.error, "one of prod, staging"), bad.error)
+  badn := trigger_run(arena, d, &p, "app", body(arena, "{\"args\":[\"prod\",\"x\"]}"))
+  testing.expect(!badn.ok && bytes.contains(badn.error, "integer"), badn.error)
+  many := trigger_run(arena, d, &p, "app", body(arena, "{\"args\":[\"prod\",\"1\",\"2\"]}"))
+  testing.expect(!many.ok && bytes.contains(many.error, "takes 2"), many.error)
+  none := trigger_run(arena, d, &p, "app", body(arena, "{}"))
+  testing.expect(!none.ok && bytes.contains(none.error, "needs a value for 'target'"), none.error)
+  good := trigger_run(arena, d, &p, "app", body(arena, "{\"args\":[\"staging\"]}"))
+  testing.expect(good.ok, good.error)
+  // A report that is not a sane parameter list leaves the stored one alone.
+  testing.expect(clean_recipe_params(arena, "[{\"name\":\"x y\",\"kind\":\"string\"}]").len == 0, "names are checked")
+  testing.expect(clean_recipe_params(arena, "[{\"name\":\"x\",\"kind\":\"shell\"}]").len == 0, "kinds are checked")
+  testing.expect(clean_recipe_params(arena, "[{\"name\":\"x\",\"kind\":\"string\",\"variadic\":\"*\"},{\"name\":\"y\",\"kind\":\"string\"}]").len == 0, "a variadic parameter is last")
+  testing.expect(clean_recipe_params(arena, "not json").len == 0, "garbage is dropped")
+}
+
+fn test_trigger_form_arguments() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ch: [2]str = ["prod", "staging"]
+  ps: [3]RecipeParam = [
+    RecipeParam{ name: "target", kind: "choice", choices: ch[..] },
+    RecipeParam{ name: "n", kind: "int", has_default: true, default: "2" },
+    RecipeParam{ name: "rest", kind: "string", variadic: "*" },
+  ]
+  v1: [3]str = ["prod", "", ""]
+  f1 := form_args(arena, ps[..], v1[..])
+  testing.expect(f1.ok && f1.args.len == 1, "an empty optional field is left to its default")
+  v2: [3]str = ["prod", "", "a\n\nb\n"]
+  f2 := form_args(arena, ps[..], v2[..])
+  testing.expect(f2.ok && f2.args.len == 4 && bytes.equal(f2.args[1], "2") && bytes.equal(f2.args[3], "b"), "an earlier default is filled in when a later value is set")
+  v3: [3]str = ["", "3", ""]
+  f3 := form_args(arena, ps[..], v3[..])
+  testing.expect(!f3.ok && bytes.contains(f3.error, "'target'"), f3.error)
+  tps: [2]RecipeParam = [
+    RecipeParam{ name: "a", kind: "string", has_default: true, default: "{{env.HOME}}" },
+    RecipeParam{ name: "b", kind: "string" },
+  ]
+  v4: [2]str = ["", "x"]
+  f4 := form_args(arena, tps[..], v4[..])
+  testing.expect(!f4.ok && bytes.contains(f4.error, "computed by the recipe"), f4.error)
+}

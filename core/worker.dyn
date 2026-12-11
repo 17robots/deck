@@ -184,6 +184,9 @@ struct Job {
   branch_head: str,
   /// The job's cgroup, when the worker has cgroup delegation.
   cg: JobCgroup,
+  /// Recipe pipelines: the recipe's parameters at the run's commit (JSON), for the server's
+  /// trigger form.
+  recipe_params: str,
 }
 
 fn log_line(job: *Job, text: str) {
@@ -585,6 +588,7 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
     commits: job.commits,
     commits_truncated: job.commits_truncated,
     branch_head: job.branch_head,
+    recipe_params: job.recipe_params,
   }
   body := json.marshal<CompleteIn>(arena, inp) catch no_body()
   for attempt in 0..10 {

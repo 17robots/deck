@@ -383,6 +383,9 @@ pub struct RunRequest {
   /// Recipe pipelines: the recipe's arguments, passed to it as argv (never pasted into shell
   /// code unless the recipe opts in).
   args: []str,
+  /// Check `args` against the recipe's known parameters before queueing (people's triggers;
+  /// the worker checks every run against the recipe at its commit anyway).
+  check_args: bool,
 }
 
 /// Reads an optional "args" list of strings from a run trigger body.
@@ -436,6 +439,10 @@ pub fn create_run(arena: *mem.Arena, d: *Deck, req: *const RunRequest) Outcome {
   recipe := bytes.equal(s.target_kind, TargetRecipe)
   if recipe && bytes.equal(req.run_type, TypeDestroy) { return outcome_err(400, "a recipe pipeline has no destroy runs; write a recipe that tears down, and run it") }
   if !recipe && req.args.len > 0 { return outcome_err(400, "args are for recipe pipelines") }
+  if recipe && req.check_args {
+    why := check_run_args(arena, s.target, stack_params(arena, &s), req.args)
+    if why.len > 0 { return outcome_err(400, why) }
+  }
   args_json: str = ""
   if req.args.len > 0 { args_json = json.marshal<[]str>(arena, req.args) catch "" }
   if req.rollback {
@@ -481,6 +488,7 @@ pub fn trigger_run(arena: *mem.Arena, d: *Deck, p: *const Principal, stack: str,
     branch: bc_str(&c, obj, "branch", ""),
     commit_sha: bc_str(&c, obj, "commit_sha", ""),
     message: bc_str(&c, obj, "message", ""),
+    check_args: true,
   }
   req.args = bc_args(&c, obj)
   if c.error.len > 0 { return outcome_err(400, c.error) }
@@ -758,6 +766,9 @@ pub struct CompleteIn {
   /// Drift runs: the head of the stack's branch when the worker fetched it, which a drift
   /// remediation run is pinned to.
   branch_head: str,
+  /// Recipe pipelines: the recipe's parameters at the run's commit (a JSON list of
+  /// RecipeParam), whatever the outcome; kept from tracked runs for the UI's trigger form.
+  recipe_params: str,
 }
 
 /// The most commits of a run's range a worker reports.
@@ -769,6 +780,12 @@ pub fn worker_complete(arena: *mem.Arena, d: *Deck, run_id: str, pool: str, inp:
   if !lr.ok { return lr.outcome }
   r := lr.run
   append_run_log(arena, d, &r, inp.log)
+  if inp.recipe_params.len > 0 && bytes.equal(r.run_type, TypeTracked) {
+    // Only the apply pool's tracked runs, which run commits of the tracked branch, say what
+    // the UI's form offers; a pull request's recipe does not.
+    clean := clean_recipe_params(arena, inp.recipe_params)
+    if clean.len > 0 { set_stack_params(d.store, r.stack, clean) catch {} }
+  }
   worker_actor := strings.format(arena, "worker:{}", r.worker)
   applying := bytes.equal(r.state, StateApplying)
   if bytes.equal(inp.outcome, "canceled") {

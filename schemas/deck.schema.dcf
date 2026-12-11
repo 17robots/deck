@@ -60,13 +60,28 @@ type Step = {
   shell?: [string min 1] min 1
 }
 
+/// A typed parameter. On a server the UI shows a field of its type, and deck checks values
+/// before anything runs.
+type Arg = {
+  /// The name as in the short form: "name", or "+name" / "*name" for a variadic one.
+  name: string min 1 max 64
+  /// What the argument is for, for `deck show` and the UI.
+  doc?: string
+  /// The value when the argument is not given (may hold {{...}}).
+  default?: string
+  /// string (anything), int, bool (true or false) or choice (one of choices).
+  type: "string" | "int" | "bool" | "choice" = "string"
+  /// The values a choice accepts.
+  choices?: [string min 1]
+}
+
 /// A recipe.
 type Recipe = {
   /// One line about the recipe, for `deck list`.
   doc?: string
   /// Parameters, in order: "name", "name=default", "+name" (one or more) or "*name" (zero or
-  /// more, variadic last).
-  args?: [string min 1]
+  /// more, variadic last), or a typed Arg table.
+  args?: [string min 1 | Arg]
   /// Recipes to run first, each at most once per invocation: "name" or "name arg ...".
   deps?: [string min 1]
   /// Variables for every step of this recipe (over the file's `env`).

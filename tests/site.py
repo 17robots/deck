@@ -79,6 +79,7 @@ SCHEMA_SECTIONS = {
     "The file": None,
     "Vars": "VarDecl",
     "Recipes": "Recipe",
+    "Typed arguments": "Arg",
     "Steps": "Step",
     "dam steps": "DamStep",
 }

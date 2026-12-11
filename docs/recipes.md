@@ -125,6 +125,40 @@ Add `.deck/` to `.gitignore`.
 `deck run greet ada "!"` binds `ada` and `!` to the recipe's parameters in order. Too few or
 too many arguments is an error that prints the recipe's parameters.
 
+### Typed arguments
+
+An argument can also be a table with a type. deck checks every value against it before
+any step runs, locally and on a server, and the server's web UI shows a field of that type
+in its trigger form:
+
+```dcf
+recipes {
+  deploy {
+    args = [
+      { name = target, type = choice, choices = [prod, staging], doc = "where to deploy" },
+      { name = replicas, type = int, default = "2" },
+      { name = canary, type = bool, default = "false" },
+      "*extra",
+    ]
+    cmd = [./deploy.sh, "{{target}}", "{{replicas}}", "{{canary}}", "{{extra}}"]
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `name` | the name as in the short form: `name`, or `+name`/`*name` for a variadic argument |
+| `doc` | what the argument is for, for `deck show` and the UI |
+| `default` | the value when the argument is not given (may hold `{{...}}`; a variadic argument has none) |
+| `type` | `string` (the default: anything), `int` (an optional `-` and up to 18 digits), `bool` (`true` or `false`) or `choice` |
+| `choices` | the values a `choice` accepts |
+
+A wrong value fails before anything runs: `argument 'target' must be one of prod, staging;
+got 'qa'`. A type is part of what a step is (its canonical text), so changing an argument's
+type in a pipeline's recipe moves the approval gate like any other change; a `doc` is not.
+
+### Arguments are data
+
 Arguments are data. In `cmd`, `"{{name}}"` puts an argument in one argv element; it is never
 split or parsed by a shell. In `sh`, use `"$1"` or `"$name"`. `{{name}}` of an argument inside
 `sh` is refused when the file is loaded, because it would paste the argument's text into

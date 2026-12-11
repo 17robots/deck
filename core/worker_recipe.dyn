@@ -222,6 +222,9 @@ fn recipe_job(job: *Job, ws: str, src: str, dir: str, policies: []const []const 
   if !l.ok { return job_failed(job, strings.format(a, "{}: {}", RecipeFileName, clip(l.error, 1000))) }
   f := mem.push<RecipeFile>(a)
   f.* = l.file
+  if find_recipe(f, spec.target) != nil {
+    job.recipe_params = json.marshal<[]RecipeParam>(a, recipe_params(a, f, spec.target)) catch ""
+  }
   env := env_kvs(a, job.env)
   shell := VarShell{ run: worker_var_shell, user: #cast(rawptr, job) }
   // No command of the commit's runs before the gate is placed: the steps are resolved
