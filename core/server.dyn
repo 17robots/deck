@@ -1107,7 +1107,16 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
     if r.id.len > 0 { _ = move_run(arena, st.deck, &r, StateFailed, "cannot prepare the job (a secret could not be opened with this server's master key?)") catch false }
   } else {
     // From here the worker may be running the job: a lost lease is then a lost worker.
-    _ = mark_run_handed(st.deck.store, run_id, sha256_hex(arena, lease)) catch false
+    // The job is sent only once handed_at is recorded, or a run the reaper takes for
+    // never handed out could run twice. If the mark did not land, give the claim back
+    // (if that fails as well, the reaper queues the run again: it was never sent).
+    handed := mark_run_handed(st.deck.store, run_id, sha256_hex(arena, lease)) catch false
+    if !handed {
+      _ = release_unhanded_claim(arena, st.deck, run_id, lease, "the job could not be marked as handed to the worker")
+      _ = unlock_deck(st.deck)
+      try send_err(arena, res, 503, "the database did not take the change; poll again")
+      return
+    }
   }
   if !unlock_deck(st.deck) {
     // Nothing committed, so the job was not handed out: give the claim back now, in a
