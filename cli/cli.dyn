@@ -149,6 +149,7 @@ fn print_usage() {
   console.println("  deck stack (or pipeline) list | show NAME | delete NAME")
   console.println("  deck stack create|update NAME [--repo URL] [--branch B] [--path P] [--stack-file F | --project-file F | --recipe R]")
   console.println("              [--protect STEP,...] (recipe pipelines: steps that always need approval; '*' for all)")
+  console.println("              [--after PIPELINE,...] (queue a tracked run when one of these applies a change; '' for none)")
   console.println("              [--policy-file F] [--autodeploy true|false] [--approvals N] [--drift-schedule CRON]")
   console.println("              [--drift-remediate true|false] [--pool P] [--proposed-pool P] [--timeout SECS]")
   console.println("              [--allow-self-approval true|false] [--allow-unmapped-authors true|false]")
@@ -436,6 +437,7 @@ fn print_stack(arena: *mem.Arena, s: *const core.StackView) {
   console.println("path:               {}", s.path)
   console.println("target:             {} {}", s.target_kind, s.target)
   if s.protected_steps.len > 0 { console.println("protected steps:    {}", strings.join(arena, s.protected_steps, ", ")) }
+  if s.after.len > 0 { console.println("runs after:         {}", strings.join(arena, s.after, ", ")) }
   console.println("policy file:        {} (read from the head of {})", s.policy_file, s.branch)
   pol := "-"
   if s.policy_sha256.len > 0 { pol = strings.format(arena, "set in deck, sha256 {}", s.policy_sha256) }
@@ -516,6 +518,17 @@ fn stack_body(arena: *mem.Arena, args: [][]const u8, name: str, create: bool) st
     if !first { strings.push(&b, ",") }
     first = false
     strings.push(&b, "\"protected_steps\":[")
+    for i in 0..names.len {
+      if i > 0 { strings.push(&b, ",") }
+      strings.push(&b, core.json_str(arena, names[i]))
+    }
+    strings.push(&b, "]")
+  }
+  if has_flag(args, "--after") {
+    names := core.upstream_list(arena, find_flag(args, "--after", ""))
+    if !first { strings.push(&b, ",") }
+    first = false
+    strings.push(&b, "\"after\":[")
     for i in 0..names.len {
       if i > 0 { strings.push(&b, ",") }
       strings.push(&b, core.json_str(arena, names[i]))
@@ -895,6 +908,11 @@ fn print_run(dt: *const core.RunDetail) {
   if r.pr_number > 0 { console.println("pull request: #{}", r.pr_number) }
   if r.message.len > 0 { console.println("message:      {}", r.message) }
   if r.args.len > 0 { console.println("args:         {}", r.args) }
+  if dt.inputs.upstream.len > 0 {
+    console.println("upstream:     {} run {} ({})", dt.inputs.upstream, dt.inputs.run, dt.inputs.commit_sha)
+    for *v in dt.inputs.outputs { console.println("  input  {}{}={}", core.InputEnvPrefix, v.name, v.value) }
+  }
+  for *v in dt.outputs { console.println("output:       {}={}", v.name, v.value) }
   console.println("plan:         {}", r.plan_summary)
   if dt.plan_sha256.len > 0 { console.println("plan sha256:  {}", dt.plan_sha256) }
   console.println("changes:      {}", r.has_changes)

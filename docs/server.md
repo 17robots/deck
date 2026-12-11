@@ -104,7 +104,8 @@ it is an admin's rollback run.
 
 It then checks the commit out and runs the recipe's steps (or dam) there with a minimal
 environment: `PATH`, `HOME` and `TMPDIR` inside the workspace, the pipeline's variables and
-secrets, `DECK_RUN_ID`, `DECK_STACK`, `DECK_RUN_TYPE`, and any names listed in
+secrets, `DECK_RUN_ID`, `DECK_STACK`, `DECK_RUN_TYPE`, `DECK_OUTPUT` (recipe pipelines) and
+`DECK_IN_*` ([Dependencies](pipelines.md#dependencies)), and any names listed in
 `--inherit-env`. Secret values are passed only as environment variables (dam reads
 `DAM_SECRET_<name>` for `${secret.<name>}`; `DIAL_ADDR`/`DIAL_TOKEN` let dam read secrets
 from dial) and are replaced by `[redacted]` in the logs, also when printed base64-, JSON- or

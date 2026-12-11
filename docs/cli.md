@@ -99,6 +99,7 @@ deck stack create|update NAME [flags]
 | `--path P` | the directory inside the repository |
 | `--stack-file F`, `--project-file F`, `--recipe R` | what runs: a dam stack (default `stack.dcf`), a dam project, or a recipe of `deck.dcf` |
 | `--protect STEP,...` | recipe pipelines: steps that always need approval: `*`, `recipe` or `recipe/step` |
+| `--after PIPELINE,...` | queue a tracked run when a tracked run of one of these applies a change (`''` for none; [Dependencies](pipelines.md#dependencies)) |
 | `--policy-file F` | a policy file in the repository, read at the head of the tracked branch |
 | `--policy-local FILE`, `--clear-policy-local` | a policy kept in deck (admin), or remove it |
 | `--approvals N` | approvals an apply needs (`required_approvals`) |

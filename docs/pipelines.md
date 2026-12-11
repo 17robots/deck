@@ -139,3 +139,43 @@ commit; `deck runs trigger NAME --type drift` queues one by hand. A dam stack dr
 its plan has changes; a recipe pipeline when a step before the gate exits with its
 `changes_exit_code`. The pipeline is then marked drifted in the UI and the audit log and,
 with `drift_remediate`, a tracked run is queued, pinned to the branch head the drift run saw.
+
+## Dependencies
+
+A pipeline can run after others: `deck pipeline update web --after app,db` (or `after` in
+the API) queues a tracked run of `web` whenever a tracked run of `app` or `db` applies a
+change. A run that changed nothing, a proposed run, a drift run and a failed one set
+nothing off. Only admins set `after`; a list that would make a cycle is refused with the
+cycle named (`app -> web -> app`), and a pipeline that others run after cannot be deleted
+until they drop it.
+
+The downstream run is an ordinary tracked run of the head of its own branch: it plans,
+waits for its own approvals and gates, and its trigger is `upstream`. Its author is the
+upstream run's author, so whoever caused the change upstream cannot approve what it sets off
+downstream either (unless the downstream pipeline allows self-approval).
+
+### Outputs
+
+A recipe pipeline's tracked run hands values on by writing `NAME=value` lines to the file
+named by `DECK_OUTPUT`:
+
+```dcf
+recipes {
+  release {
+    sh = """
+      ./build.sh
+      echo "IMAGE=registry.example.com/app:$(git rev-parse --short HEAD)" >> "$DECK_OUTPUT"
+      """
+  }
+}
+```
+
+The run below it gets them as `DECK_IN_<NAME>`, with `DECK_UPSTREAM` (the upstream
+pipeline), `DECK_UPSTREAM_RUN` and `DECK_UPSTREAM_SHA`. Names are letters, digits and `_`
+(not starting with a digit), at most 64 of them, values at most 4 KiB on one line; other
+lines are skipped with a note in the log. A gated recipe can write outputs before and after
+its gate; later values win. `deck runs show` and the UI show a run's outputs and inputs.
+
+Outputs are not secrets: they are stored in the clear and shown to anyone who can read the
+run. The worker replaces any of the job's secret values in them with `[redacted]`, as in
+logs. Pass secrets to the downstream pipeline as its own secrets instead.

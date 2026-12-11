@@ -187,6 +187,8 @@ struct Job {
   /// Recipe pipelines: the recipe's parameters at the run's commit (JSON), for the server's
   /// trigger form.
   recipe_params: str,
+  /// Recipe pipelines, tracked runs: what the recipe wrote to DECK_OUTPUT.
+  outputs: []JobVar,
 }
 
 fn log_line(job: *Job, text: str) {
@@ -545,6 +547,16 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
     patterns: redaction_patterns(arena, job_secrets(arena, spec)),
   }
   job.env = job_env(arena, w, spec, ws)
+  recipe := bytes.equal(spec.target_kind, TargetRecipe)
+  out_file := strings.format(arena, "{}/deck-output", ws)
+  if recipe {
+    // A recipe hands values to the pipelines that run after it by writing NAME=value lines
+    // to this file (outside the checkout, so never an artifact).
+    with_out := array.make_borrowing<[]const u8>(arena)
+    array.push_all(&with_out, job.env)
+    array.push(&with_out, strings.format(arena, "DECK_OUTPUT={}", out_file))
+    job.env = with_out.items
+  }
   log_line(&job, strings.format(arena, "deck worker {} ({}): {} run {}, {} phase", w.cfg.name, deck_version(), spec.run_type, spec.run_id, spec.phase))
   out := JobOutcome{ outcome: "failed", error: "the job did not run" }
   made := true
@@ -562,6 +574,7 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
     } else {
       job.git_env = git_env(arena, w, spec, ws, askpass)
       out = job_steps(&job, ws)
+      if recipe && bytes.equal(out.outcome, "ok") && bytes.equal(spec.run_type, TypeTracked) { collect_outputs(&job, out_file) }
     }
   } else {
     out = JobOutcome{ outcome: "failed", error: strings.format(arena, "cannot create the workspace {}", ws) }
@@ -589,6 +602,7 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
     commits_truncated: job.commits_truncated,
     branch_head: job.branch_head,
     recipe_params: job.recipe_params,
+    outputs: job.outputs,
   }
   body := json.marshal<CompleteIn>(arena, inp) catch no_body()
   for attempt in 0..10 {
@@ -602,6 +616,27 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
     time.sleep(2 * time.Second)
   }
   return "unreported"
+}
+
+/// Reads what the recipe wrote to DECK_OUTPUT (not following a link), redacting secrets
+/// from the values.
+fn collect_outputs(job: *Job, path: str) {
+  a := job.arena
+  if !fs.exists(path) && !is_link(path) { return }
+  rd := read_no_follow(a, path, MaxOutputFileBytes)
+  if !rd.ok {
+    log_line(job, strings.format(a, "deck: DECK_OUTPUT is {}; no outputs", rd.error))
+    return
+  }
+  p := parse_outputs(a, rd.data)
+  for w in p.warnings { log_line(job, strings.format(a, "deck: {}", w)) }
+  for *v in p.vars {
+    clean := redact_all(a, job.patterns, v.value)
+    if !bytes.equal(clean, v.value) { log_line(job, strings.format(a, "deck: output {} holds a secret; it is passed on redacted", v.name)) }
+    v.value = clean
+  }
+  job.outputs = p.vars
+  if p.vars.len > 0 { log_line(job, strings.format(a, "deck: {} output(s) for the pipelines after this one", p.vars.len)) }
 }
 
 /// Local refs the checkout fetches the branches into.

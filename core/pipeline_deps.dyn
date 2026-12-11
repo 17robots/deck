@@ -1,0 +1,277 @@
+// Dependencies between pipelines. A pipeline lists upstreams (admin-set, never in a cycle);
+// when a tracked run of an upstream applies a change, deck queues a tracked run of each
+// pipeline downstream of it, handing on what the upstream's recipe wrote to DECK_OUTPUT.
+
+use "core/bytes"
+use "heap/container/array"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+
+pub const MaxUpstreams: usize = 16
+/// Outputs a run may report, and their sizes.
+pub const MaxOutputs: usize = 64
+pub const MaxOutputValueBytes: usize = 4096
+pub const MaxOutputNameBytes: usize = 64
+/// The most a DECK_OUTPUT file may hold.
+pub const MaxOutputFileBytes: usize = 512 * 1024
+pub const TriggerUpstream: str = "upstream"
+/// The prefix of the variables a downstream run gets its upstream's outputs in.
+pub const InputEnvPrefix: str = "DECK_IN_"
+
+/// What a run queued by an upstream run was given (stored on the run as JSON).
+pub struct RunInputs {
+  upstream: str,
+  run: str,
+  commit_sha: str,
+  outputs: []JobVar,
+}
+
+/// An output's name: a letter or '_', then letters, digits and '_' (it becomes part of an
+/// environment variable's name).
+pub fn valid_output_name(n: str) bool {
+  if n.len == 0 || n.len > MaxOutputNameBytes { return false }
+  for i in 0..n.len {
+    c := n[i]
+    if bytes.ascii_is_alpha(c) || c == '_' { continue }
+    if i > 0 && bytes.ascii_is_digit(c) { continue }
+    return false
+  }
+  return true
+}
+
+fn valid_output_value(v: str) bool {
+  if v.len > MaxOutputValueBytes { return false }
+  for c in v {
+    if c == 0 || c == '\n' || c == '\r' { return false }
+  }
+  return true
+}
+
+fn put_output(list: *array.Array<JobVar>, name: str, value: str) bool {
+  for *v in list.items {
+    if bytes.equal(v.name, name) {
+      v.value = value
+      return true
+    }
+  }
+  if list.items.len >= MaxOutputs { return false }
+  array.push(list, JobVar{ name: name, value: value })
+  return true
+}
+
+pub struct ParsedOutputs {
+  vars: []JobVar,
+  /// Lines that were skipped, and why (at most a few).
+  warnings: []str,
+}
+
+/// Reads a DECK_OUTPUT file: NAME=value lines (blank lines and lines starting with # are
+/// skipped; a later NAME replaces an earlier one). Bad lines are skipped with a warning.
+pub fn parse_outputs(arena: *mem.Arena, data: []const u8) ParsedOutputs {
+  vars := array.make_borrowing<JobVar>(arena)
+  warns := array.make_borrowing<str>(arena)
+  lines := bytes.splitter(data, "\n")
+  n := 0
+  for bytes.next(&lines) {
+    n += 1
+    line := lines.item
+    if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+    if trim_ascii(line).len == 0 || line[0] == '#' { continue }
+    why: str = ""
+    eq := bytes.find(line, "=") catch line.len
+    if eq == line.len {
+      why = "not NAME=value"
+    } else {
+      name := trim_ascii(line[..eq])
+      value := line[eq + 1..]
+      if !valid_output_name(name) {
+        why = strings.format(arena, "'{}' is not a name (letters, digits and _, at most {})", clip(name, 40), MaxOutputNameBytes)
+      } else if !valid_output_value(value) {
+        why = strings.format(arena, "the value of {} is longer than {} bytes or holds a NUL", name, MaxOutputValueBytes)
+      } else if !put_output(&vars, strings.clone(arena, name), strings.clone(arena, value)) {
+        why = strings.format(arena, "more than {} outputs", MaxOutputs)
+      }
+    }
+    if why.len > 0 && warns.items.len < 5 { array.push(&warns, strings.format(arena, "DECK_OUTPUT line {}: {}; skipped", n, why)) }
+  }
+  return ParsedOutputs{ vars: vars.items, warnings: warns.items }
+}
+
+/// The outputs a worker reported, checked again on the server.
+pub fn clean_outputs(arena: *mem.Arena, given: []const JobVar) []JobVar {
+  out := array.make_borrowing<JobVar>(arena)
+  for *v in given {
+    if !valid_output_name(v.name) || !valid_output_value(v.value) { continue }
+    _ = put_output(&out, v.name, v.value)
+  }
+  return out.items
+}
+
+/// A run's stored outputs.
+pub fn run_outputs(arena: *mem.Arena, r: *const RunRecord) []JobVar {
+  if r.outputs.len == 0 { return [] }
+  empty_o: []JobVar
+  return json.unmarshal<[]JobVar>(arena, r.outputs) catch empty_o
+}
+
+/// A run's stored inputs (all empty for a run no upstream queued).
+pub fn run_inputs(arena: *mem.Arena, r: *const RunRecord) RunInputs {
+  empty_i := RunInputs{}
+  if r.inputs.len == 0 { return empty_i }
+  return json.unmarshal<RunInputs>(arena, r.inputs) catch empty_i
+}
+
+/// Adds `more` to the run's outputs (a gated recipe reports some before its gate and the
+/// rest after approval; later values win).
+pub fn record_outputs(arena: *mem.Arena, d: *Deck, r: *const RunRecord, more: []const JobVar) {
+  clean := clean_outputs(arena, more)
+  if clean.len == 0 { return }
+  all := array.make_borrowing<JobVar>(arena)
+  for *v in run_outputs(arena, r) { _ = put_output(&all, v.name, v.value) }
+  for *v in clean { _ = put_output(&all, v.name, v.value) }
+  text := json.marshal<[]JobVar>(arena, all.items) catch { return }
+  set_run_outputs(d.store, r.id, text) catch {}
+}
+
+/// The environment a downstream run gets: who queued it, and the outputs.
+pub fn input_env(arena: *mem.Arena, inp: *const RunInputs) []JobVar {
+  env := array.make_borrowing<JobVar>(arena)
+  if inp.upstream.len == 0 { return env.items }
+  array.push(&env, JobVar{ name: "DECK_UPSTREAM", value: inp.upstream })
+  array.push(&env, JobVar{ name: "DECK_UPSTREAM_RUN", value: inp.run })
+  array.push(&env, JobVar{ name: "DECK_UPSTREAM_SHA", value: inp.commit_sha })
+  for *v in inp.outputs {
+    if !valid_output_name(v.name) { continue }
+    array.push(&env, JobVar{ name: strings.format(arena, "{}{}", InputEnvPrefix, v.name), value: v.value })
+  }
+  return env.items
+}
+
+// --- The graph ---
+
+pub fn upstream_list(arena: *mem.Arena, csv: str) []str {
+  out := array.make_borrowing<str>(arena)
+  parts := bytes.splitter(csv, ",")
+  for bytes.next(&parts) {
+    n := trim_ascii(parts.item)
+    if n.len > 0 { array.push(&out, n) }
+  }
+  return out.items
+}
+
+fn has_name(list: []const str, n: str) bool {
+  for x in list {
+    if bytes.equal(x, n) { return true }
+  }
+  return false
+}
+
+struct Node {
+  name: str,
+  ups: []const str,
+}
+
+fn node_ups(nodes: []const Node, name: str) []const str {
+  for *n in nodes {
+    if bytes.equal(n.name, name) { return n.ups }
+  }
+  return []
+}
+
+/// Follows upstream edges from `at`; true (with `path` holding the way) when it reaches
+/// `target`.
+fn reaches(nodes: []const Node, at: str, target: str, path: *array.Array<str>, seen: *array.Array<str>, depth: usize) bool {
+  if depth > nodes.len + 1 { return false }
+  for u in node_ups(nodes, at) {
+    if bytes.equal(u, target) {
+      array.push(path, u)
+      return true
+    }
+    if has_name(seen.items, u) { continue }
+    array.push(seen, u)
+    array.push(path, u)
+    if reaches(nodes, u, target, path, seen, depth + 1) { return true }
+    array.truncate(path, path.items.len - 1)
+  }
+  return false
+}
+
+/// Why pipeline `name` may not run after `ups` ("" when it may): unknown or repeated names,
+/// itself, too many, or a cycle (named in the message).
+pub fn check_upstreams(arena: *mem.Arena, d: *Deck, name: str, ups: []const str) str {
+  if ups.len > MaxUpstreams { return strings.format(arena, "after: at most {} pipelines", MaxUpstreams) }
+  all := list_stacks(arena, d.store) catch { return "cannot read the pipelines" }
+  nodes := array.make_borrowing<Node>(arena)
+  for *s in all {
+    if bytes.equal(s.name, name) { continue }
+    array.push(&nodes, Node{ name: s.name, ups: upstream_list(arena, s.upstreams) })
+  }
+  for i in 0..ups.len {
+    u := ups[i]
+    if bytes.equal(u, name) { return "after: a pipeline cannot run after itself" }
+    if has_name(ups[..i], u) { return strings.format(arena, "after: '{}' is listed twice", clip(u, 80)) }
+    found := false
+    for *s in all {
+      if bytes.equal(s.name, u) { found = true }
+    }
+    if !found { return strings.format(arena, "after: no pipeline '{}'", clip(u, 80)) }
+  }
+  array.push(&nodes, Node{ name: name, ups: ups })
+  path := array.make_borrowing<str>(arena)
+  seen := array.make_borrowing<str>(arena)
+  array.push(&path, name)
+  if reaches(nodes.items, name, name, &path, &seen, 0) {
+    // path runs name, its upstream, that one's upstream ... back to name; show it in the
+    // order runs would go.
+    rev := array.make_borrowing<str>(arena)
+    k := path.items.len
+    for k > 0 {
+      k -= 1
+      array.push(&rev, path.items[k])
+    }
+    return strings.format(arena, "after: that makes a cycle: {}", strings.join(arena, rev.items, " -> "))
+  }
+  return ""
+}
+
+/// The pipelines that run after `name`.
+pub fn downstream_of(arena: *mem.Arena, d: *Deck, name: str) []str {
+  out := array.make_borrowing<str>(arena)
+  all := list_stacks(arena, d.store) catch []
+  for *s in all {
+    if has_name(upstream_list(arena, s.upstreams), name) { array.push(&out, s.name) }
+  }
+  return out.items
+}
+
+/// Queues a tracked run of every pipeline downstream of run `run_id`'s, which applied a
+/// change, with its outputs. Runs under the caller's critical section; a run that cannot
+/// be queued is recorded in the audit log.
+pub fn trigger_downstream(arena: *mem.Arena, d: *Deck, run_id: str) {
+  r := get_run(arena, d.store, run_id) catch { return }
+  if !bytes.equal(r.run_type, TypeTracked) { return }
+  downs := downstream_of(arena, d, r.stack)
+  if downs.len == 0 { return }
+  inp := RunInputs{ upstream: r.stack, run: r.id, commit_sha: r.commit_sha, outputs: run_outputs(arena, &r) }
+  inputs := json.marshal<RunInputs>(arena, inp) catch { return }
+  sha := r.commit_sha
+  if sha.len > 12 { sha = sha[..12] }
+  for name in downs {
+    req := RunRequest{
+      stack: name,
+      run_type: TypeTracked,
+      trigger: TriggerUpstream,
+      actor: strings.format(arena, "upstream:{}", r.stack),
+      // The upstream's author stays the author: whoever caused the change upstream cannot
+      // approve what it sets off downstream either (unless the pipeline allows it).
+      author: r.author,
+      message: clip(strings.format(arena, "after {} run {} ({})", r.stack, r.id, sha), 500),
+      inputs: inputs,
+    }
+    o := create_run(arena, d, &req)
+    if !o.ok {
+      record_audit(d.store, req.actor, "run_trigger", name, "failed", strings.format(arena, "upstream run={} error={}", r.id, clip(o.error, 300))) catch {}
+    }
+  }
+}

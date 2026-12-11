@@ -133,6 +133,18 @@ recipes {
     }
   }
   boom { sh = "echo going down; exit 3" }
+  produce {
+    sh = """
+      echo "URL=https://app.example/7" >> "$DECK_OUTPUT"
+      echo "TOKEN=$DEPLOY_TOKEN" >> "$DECK_OUTPUT"
+      echo "not a line" >> "$DECK_OUTPUT"
+      """
+  }
+  consume {
+    sh = """
+      printf '%s %s %s %s\n' "$DECK_IN_URL" "$DECK_UPSTREAM" "$DECK_UPSTREAM_RUN" "$DECK_IN_TOKEN" > "$OUTDIR/consumed.txt"
+      """
+  }
 }
 EOF
 git -C "$ROOT/pipe" add -A
@@ -255,7 +267,32 @@ assert any(e["target"] == "badpw" and e["outcome"] == "retry" and "AUTH" in e["d
 ' || fail "deliveries are not in the audit log"
 pass "failed deliveries are retried later and audited; no mail or password without TLS; STARTTLS injection refused"
 
-# --- 4. the audit chain still verifies ---
+# --- 4. pipeline dependencies: a run after an upstream applies, with its outputs ---
+"$DECK" pipeline create produce --repo "$ROOT/pipe" --recipe produce --secret DEPLOY_TOKEN=d3ploy-t0ken-value >/dev/null
+"$DECK" pipeline create consume --repo "$ROOT/pipe" --recipe consume --after produce --env "OUTDIR=$ROOT/out" >/dev/null
+if "$DECK" pipeline update produce --after consume >"$ROOT/cycle.err" 2>&1; then fail "a dependency cycle was accepted"; fi
+grep -q "produce -> consume -> produce" "$ROOT/cycle.err" || fail "the cycle is not named: $(cat "$ROOT/cycle.err")"
+if "$DECK" pipeline delete produce >/dev/null 2>&1; then fail "an upstream was deleted while a pipeline runs after it"; fi
+"$DECK" pipeline show consume | grep -q "runs after: *produce" || fail "pipeline show: runs after"
+P_RUN=$("$DECK" run trigger produce)
+wait_state "$P_RUN" finished
+i=0
+C_RUN=""
+while [ "$i" -lt 100 ] && [ -z "$C_RUN" ]; do
+  C_RUN=$("$DECK" run list --stack consume --json | python3 -c 'import json,sys; r=json.load(sys.stdin).get("runs",[]); print(r[0]["id"] if r else "")')
+  [ -n "$C_RUN" ] || sleep 0.2
+  i=$((i + 1))
+done
+[ -n "$C_RUN" ] || fail "no run of the downstream pipeline"
+wait_state "$C_RUN" finished
+[ "$(cat "$ROOT/out/consumed.txt")" = "https://app.example/7 produce $P_RUN [redacted]" ] || fail "the downstream run's inputs: $(cat "$ROOT/out/consumed.txt")"
+SHOWC=$("$DECK" run show "$C_RUN" --json)
+if [ "$(jget "$SHOWC" run.trigger)" != upstream ] || [ "$(jget "$SHOWC" inputs.upstream)" != produce ]; then fail "the downstream run's record: $SHOWC"; fi
+"$DECK" run logs "$P_RUN" | grep -q "DECK_OUTPUT line 3" || fail "a bad DECK_OUTPUT line is not reported"
+"$DECK" run show "$P_RUN" --json | grep -q d3ploy && fail "a secret in an output was stored"
+pass "a pipeline runs after its upstream applies, with its outputs (secrets redacted); cycles refused"
+
+# --- 5. the audit chain still verifies ---
 "$DECK" audit --verify >/dev/null || fail "audit chain"
 kill -TERM "$WORKER_PID"; wait "$WORKER_PID" 2>/dev/null || true; WORKER_PID=""
 kill -TERM "$SERVER_PID"; wait "$SERVER_PID" 2>/dev/null || true; SERVER_PID=""

@@ -56,6 +56,13 @@ const Migrations: [_]str = [
   CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, channel TEXT NOT NULL, event TEXT NOT NULL, stack TEXT NOT NULL, run_id TEXT NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'pending', last_error TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
   CREATE INDEX outbox_due ON outbox (state, next_at);
   `,
+  // 5: dependencies between pipelines: a pipeline's upstreams, the outputs a run reported
+  // and the inputs a downstream run was queued with.
+  `
+  ALTER TABLE stacks ADD COLUMN upstreams TEXT NOT NULL DEFAULT '';
+  ALTER TABLE runs ADD COLUMN inputs TEXT NOT NULL DEFAULT '';
+  ALTER TABLE runs ADD COLUMN outputs TEXT NOT NULL DEFAULT '';
+  `,
 ]
 
 /// Largest plan artifact a run may store.
@@ -102,6 +109,9 @@ pub struct StackRecord {
   /// Recipe pipelines: the recipe's parameters (a JSON list of RecipeParam) as the last
   /// tracked run's worker reported them; "" until a run has.
   recipe_params: str,
+  /// The pipelines (comma-separated) whose applied tracked runs queue a tracked run of this
+  /// one; set by an admin, never in a cycle.
+  upstreams: str,
   timeout_secs: i64,
   drifted: bool,
   drift_checked_at: i64,
@@ -158,6 +168,10 @@ pub struct RunRecord {
   args: str,
   /// Recipe pipelines: the approvals the run's gate asks for (0: the stack's count).
   gate_approvals: i64,
+  /// A run queued by an upstream run: a JSON RunInputs (the upstream, its run and outputs).
+  inputs: str,
+  /// What a tracked run's recipe wrote to DECK_OUTPUT: a JSON list of JobVar.
+  outputs: str,
 }
 
 pub struct LogEntry {
@@ -260,7 +274,7 @@ pub fn migrate(store: *const Store) !io.IoErr {
 
 // --- Stacks ---
 
-const StackCols: str = "name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, drifted, drift_checked_at, last_applied_sha, config_version, created_at, updated_at, proposed_pool, allow_self_approval, policy, allow_unmapped_authors, protected_steps, recipe_params"
+const StackCols: str = "name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, drifted, drift_checked_at, last_applied_sha, config_version, created_at, updated_at, proposed_pool, allow_self_approval, policy, allow_unmapped_authors, protected_steps, recipe_params, upstreams"
 
 fn read_stack_row(arena: *mem.Arena, st: *const sq.Statement) StackRecord {
   return StackRecord{
@@ -289,22 +303,23 @@ fn read_stack_row(arena: *mem.Arena, st: *const sq.Statement) StackRecord {
     allow_unmapped_authors: sq.integer(st, 22) != 0,
     protected_steps: sq.text(arena, st, 23),
     recipe_params: sq.text(arena, st, 24),
+    upstreams: sq.text(arena, st, 25),
   }
 }
 
 pub fn insert_stack(store: *const Store, s: *const StackRecord) !io.IoErr {
   now := now_unix_secs()
-  p := try sq.prepare(store.db, "INSERT INTO stacks (name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, proposed_pool, allow_self_approval, allow_unmapped_authors, policy, timeout_secs, protected_steps, config_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)")
+  p := try sq.prepare(store.db, "INSERT INTO stacks (name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, proposed_pool, allow_self_approval, allow_unmapped_authors, policy, timeout_secs, protected_steps, upstreams, config_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)")
   defer sq.finalize(&p.statement)
-  try sq.run(&p.statement, s.name, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.allow_self_approval, s.allow_unmapped_authors, s.policy, s.timeout_secs, s.protected_steps, now, now)
+  try sq.run(&p.statement, s.name, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.allow_self_approval, s.allow_unmapped_authors, s.policy, s.timeout_secs, s.protected_steps, s.upstreams, now, now)
 }
 
 /// Saves a stack's settings and bumps its config_version, so runs planned before the change
 /// are refused at apply.
 pub fn update_stack(store: *const Store, s: *const StackRecord) !io.IoErr {
-  p := try sq.prepare(store.db, "UPDATE stacks SET repo_url = ?, branch = ?, path = ?, target_kind = ?, target = ?, policy_file = ?, autodeploy = ?, required_approvals = ?, drift_schedule = ?, drift_remediate = ?, worker_pool = ?, proposed_pool = ?, allow_self_approval = ?, allow_unmapped_authors = ?, policy = ?, timeout_secs = ?, protected_steps = ?, config_version = config_version + 1, updated_at = ? WHERE name = ?")
+  p := try sq.prepare(store.db, "UPDATE stacks SET repo_url = ?, branch = ?, path = ?, target_kind = ?, target = ?, policy_file = ?, autodeploy = ?, required_approvals = ?, drift_schedule = ?, drift_remediate = ?, worker_pool = ?, proposed_pool = ?, allow_self_approval = ?, allow_unmapped_authors = ?, policy = ?, timeout_secs = ?, protected_steps = ?, upstreams = ?, config_version = config_version + 1, updated_at = ? WHERE name = ?")
   defer sq.finalize(&p.statement)
-  try sq.run(&p.statement, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.allow_self_approval, s.allow_unmapped_authors, s.policy, s.timeout_secs, s.protected_steps, now_unix_secs(), s.name)
+  try sq.run(&p.statement, s.repo_url, s.branch, s.path, s.target_kind, s.target, s.policy_file, s.autodeploy, s.required_approvals, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.allow_self_approval, s.allow_unmapped_authors, s.policy, s.timeout_secs, s.protected_steps, s.upstreams, now_unix_secs(), s.name)
   if sq.changes(store.db) == 0 { fail .NotFound }
 }
 
@@ -409,7 +424,7 @@ pub fn list_stack_vars(arena: *mem.Arena, store: *const Store, stack: str) []Sta
 
 // --- Runs ---
 
-const RunCols: str = "id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals"
+const RunCols: str = "id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs"
 
 fn read_run_row(arena: *mem.Arena, st: *const sq.Statement) RunRecord {
   return RunRecord{
@@ -443,13 +458,22 @@ fn read_run_row(arena: *mem.Arena, st: *const sq.Statement) RunRecord {
     pool: sq.text(arena, st, 27),
     args: sq.text(arena, st, 28),
     gate_approvals: sq.integer(st, 29),
+    inputs: sq.text(arena, st, 30),
+    outputs: sq.text(arena, st, 31),
   }
 }
 
 pub fn insert_run(store: *const Store, r: *const RunRecord) !io.IoErr {
-  p := try sq.prepare(store.db, "INSERT INTO runs (id, stack, run_type, state, trigger, triggered_by, author, rollback, branch, commit_sha, pr_number, message, config_version, created_at, updated_at, args) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+  p := try sq.prepare(store.db, "INSERT INTO runs (id, stack, run_type, state, trigger, triggered_by, author, rollback, branch, commit_sha, pr_number, message, config_version, created_at, updated_at, args, inputs) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
   defer sq.finalize(&p.statement)
-  try sq.run(&p.statement, r.id, r.stack, r.run_type, r.state, r.trigger, r.triggered_by, r.author, r.rollback, r.branch, r.commit_sha, r.pr_number, r.message, r.config_version, r.created_at, r.created_at, r.args)
+  try sq.run(&p.statement, r.id, r.stack, r.run_type, r.state, r.trigger, r.triggered_by, r.author, r.rollback, r.branch, r.commit_sha, r.pr_number, r.message, r.config_version, r.created_at, r.created_at, r.args, r.inputs)
+}
+
+/// Records the outputs a run reported (a JSON list of JobVar).
+pub fn set_run_outputs(store: *const Store, id: str, outputs: str) !io.IoErr {
+  p := try sq.prepare(store.db, "UPDATE runs SET outputs = ? WHERE id = ?")
+  defer sq.finalize(&p.statement)
+  try sq.run(&p.statement, outputs, id)
 }
 
 pub fn get_run(arena: *mem.Arena, store: *const Store, id: str) RunRecord!io.IoErr {

@@ -162,6 +162,14 @@ branch, so a pull request's recipe is never what a tracked run executes.
   signed text (so changing the signature's hex case is still a replay, and a delivery for one
   stack fails the signature check on another). Each is off until its secret is set. Pull
   requests from forks are never planned. A generic webhook cannot trigger a destroy.
+- Pipeline dependencies (`after`) are set by admins only, never in a cycle. A downstream run
+  is an ordinary tracked run of the head of its own branch, with its own policy, gates and
+  approvals (or its own autodeploy, which an admin chose), so whoever can make the upstream
+  apply can queue it but not apply it. It keeps the upstream run's author for the
+  self-approval rule. An upstream's outputs reach it only as `DECK_IN_<NAME>` variables
+  (names checked on the worker and again on the server; DECK_ names cannot be set by a
+  pipeline's own variables), never as code; proposed runs neither record nor receive them.
+  Outputs are stored in the clear, with the job's secret values replaced by `[redacted]`.
 - Every trigger, decision, apply, rollback, stack or token change, UI login and rejected
   webhook goes to the audit chain.
 
