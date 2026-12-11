@@ -10,28 +10,46 @@ use "std/crypto/random"
 use "std/time"
 use atomic "core/sync/atomic"
 
-/// The database's clock minus this machine's, in seconds, plus ClockBias (PostgreSQL: several
-/// servers share one clock, the database's, so a server whose clock is off cannot reap live
-/// leases or let holds run out early; SQLite: 0).
-clock_skew: atomic.AtomicU64 = atomic.AtomicU64{ value: 1099511627776 }
-const ClockBias: i64 = 1099511627776
+/// PostgreSQL: the servers share one clock, the database's, carried forward by this machine's
+/// monotonic clock: Unix time in nanoseconds = clock_base + monotonic_ns(). The base comes
+/// from the database (db.clock_base, measured every 30 seconds), so neither a skewed nor a
+/// stepped wall clock here (NTP correcting it by minutes) moves deck's time: live leases are
+/// not reaped and holds do not end early. 0 until measured, and always on SQLite: then this
+/// machine's wall clock.
+clock_base: atomic.AtomicU64 = atomic.AtomicU64{}
+/// Seconds added to the wall clock (tests: a clock step).
+wall_step: atomic.AtomicU64 = atomic.AtomicU64{ value: 1099511627776 }
+const StepBias: i64 = 1099511627776
 
 /// Unix seconds by the database's clock (this machine's own on SQLite).
 pub fn now_unix_secs() i64 {
-  return time.realtime_now().seconds + (#cast(i64, atomic.load_u64(&clock_skew, atomic.Relaxed)) - ClockBias)
+  return clock_now(#cast(i64, atomic.load_u64(&clock_base, atomic.Relaxed)), time.monotonic_ns(), wall_secs())
 }
 
-/// Sets how far the database's clock is ahead of this machine's (seconds; within a day).
-pub fn set_clock_skew(secs: i64) {
-  s := secs
-  if s > 86400 { s = 86400 }
-  if s < -86400 { s = -86400 }
-  atomic.store_u64(&clock_skew, #cast(u64, s + ClockBias), atomic.Relaxed)
+/// The time for a clock base, the monotonic clock and the wall clock (see clock_base).
+pub fn clock_now(base_ns: i64, mono_ns: i64, wall: i64) i64 {
+  if base_ns <= 0 { return wall }
+  return (base_ns + mono_ns) / 1000000000
 }
 
-/// How far the database's clock is ahead of this machine's (seconds).
-pub fn clock_skew_secs() i64 {
-  return #cast(i64, atomic.load_u64(&clock_skew, atomic.Relaxed)) - ClockBias
+fn wall_secs() i64 {
+  return time.realtime_now().seconds + (#cast(i64, atomic.load_u64(&wall_step, atomic.Relaxed)) - StepBias)
+}
+
+/// Anchors deck's time to the database's (see clock_base); 0 goes back to the wall clock.
+pub fn set_clock_base(base_ns: i64) {
+  b := base_ns
+  if b < 0 { b = 0 }
+  atomic.store_u64(&clock_base, #cast(u64, b), atomic.Relaxed)
+}
+
+pub fn clock_base_ns() i64 {
+  return #cast(i64, atomic.load_u64(&clock_base, atomic.Relaxed))
+}
+
+/// Tests only: steps this machine's wall clock by `secs`, as NTP may.
+pub fn step_wall_clock_for_test(secs: i64) {
+  atomic.store_u64(&wall_step, #cast(u64, secs + StepBias), atomic.Relaxed)
 }
 
 pub fn is_space(c: u8) bool {

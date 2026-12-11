@@ -310,9 +310,19 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   d.* = core.Deck{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: public_url, outbound: outbound, github: gh, oidc: oidc, ha: ha }
   if oidc != nil {
+    // Old oidc:<sub> mappings move to the issuer before anyone can sign in; a server that
+    // cannot do that does not start (they would otherwise stay unscoped).
     core.lock_deck(d)
-    moved := core.rescope_oidc_identities(arena, d)
-    if !core.unlock_deck(d) { console.eprintln("deck: could not move oidc:<sub> identity mappings to the issuer now; the next start tries again") }
+    failed := false
+    moved := core.rescope_oidc_identities(arena, d) catch {
+      failed = true
+      break 0
+    }
+    why := db.last_error(d.store.db)
+    if !core.unlock_deck(d) || failed {
+      console.eprintln("deck: cannot move the oidc:<sub> identity mappings to the issuer {} ({}); not starting", oidc.cfg.issuer, why)
+      return 1
+    }
     if moved > 0 { console.eprintln("deck: {} oidc:<sub> identity mappings now name the issuer {}", moved, oidc.cfg.issuer) }
   }
   admin := secret_input(arena, args, "--admin-token", "DECK_ADMIN_TOKEN")

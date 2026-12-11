@@ -321,9 +321,39 @@ fn ui_oidc_start(res: *http.Response, req: *const http.Request, st: *ServerState
   try http.redirect(res, url, cookies[..])
 }
 
+/// Refused sign-in callbacks audited one by one per minute; the rest are counted.
+pub const RefusalsAuditedPerMinute: i64 = 20
+
+pub struct RefusalWindow {
+  started: i64,
+  audited: i64,
+  dropped: i64,
+}
+
+/// Under the lock: closes a minute's window, auditing how many refusals were only counted.
+pub fn flush_refusals(arena: *mem.Arena, store: *const Store, w: *RefusalWindow, now: i64) {
+  if now - w.started < 60 { return }
+  if w.dropped > 0 {
+    record_audit(store, "anonymous", "ui_login", "oidc", "denied", strings.format(arena, "{} more refused sign-in callbacks in the minute from {} (counted, not audited one by one)", w.dropped, w.started)) catch {}
+  }
+  w.* = RefusalWindow{ started: now }
+}
+
+/// Under the lock: audits a refused callback, or counts it past the minute's allowance, so
+/// anonymous junk cannot grow the audit log faster than about 21 rows a minute.
+pub fn audit_refusal(arena: *mem.Arena, store: *const Store, w: *RefusalWindow, now: i64, detail: str) {
+  flush_refusals(arena, store, w, now)
+  if w.audited >= RefusalsAuditedPerMinute {
+    w.dropped += 1
+    return
+  }
+  w.audited += 1
+  record_audit(store, "anonymous", "ui_login", "oidc", "denied", clip(detail, 400)) catch {}
+}
+
 fn oidc_refused(arena: *mem.Arena, res: *http.Response, st: *ServerState, code: u16, audit: str, message: str) !io.IoErr {
   lock_deck(st.deck)
-  record_audit(st.deck.store, "anonymous", "ui_login", "oidc", "denied", clip(audit, 400)) catch {}
+  audit_refusal(arena, st.deck.store, &st.refusals, now_unix_secs(), audit)
   if !(try ui_end_section(arena, res, st)) { return }
   try login_form(arena, res, st, code, message)
 }

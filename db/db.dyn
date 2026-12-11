@@ -65,8 +65,9 @@ pub struct Conn {
   in_tx: bool,
   depth: i64,
   /// The database's clock minus this machine's (seconds), measured at most every
-  /// ClockCheckNs; `clock_at` is when (monotonic), 0 before the first.
-  clock_offset: i64,
+  /// ClockCheckNs: Unix nanoseconds by the database minus the monotonic clock then (0 before
+  /// the first). `clock_at` is when (monotonic).
+  clock_base: i64,
   clock_at: i64,
   /// The critical section did not get its lock, or its transaction aborted: every statement
   /// fails until lock_end, which reports that nothing committed. A section never runs
@@ -908,8 +909,8 @@ fn pg_measure_clock(c: *Conn) {
   if c.clock_at != 0 && mono - c.clock_at < ClockCheckNs { return }
   a := mem.arena_alloc(0)
   defer mem.arena_release(a)
-  before := time.realtime_now().seconds
-  r := pgdb.query(&c.pg.client, a, "SELECT floor(extract(epoch from clock_timestamp()))::bigint") catch {
+  before := time.monotonic_ns()
+  r := pgdb.query(&c.pg.client, a, "SELECT floor(extract(epoch from clock_timestamp()) * 1000000)::bigint") catch {
     set_error(c, "the database connection failed")
     c.broken = true
     c.section_failed = true
@@ -920,15 +921,19 @@ fn pg_measure_clock(c: *Conn) {
     c.section_failed = true
     return
   }
-  dbnow := parse.value<i64>(r.rows[0].fields[0].value) catch { return }
-  c.clock_offset = dbnow - before
-  c.clock_at = mono
+  db_us := parse.value<i64>(r.rows[0].fields[0].value) catch { return }
+  after := time.monotonic_ns()
+  // The database read its clock somewhere in the round trip: take the middle. Only the
+  // monotonic clock is used here, so a step of the wall clock changes nothing.
+  c.clock_base = db_us * 1000 - (before + (after - before) / 2)
+  c.clock_at = after
 }
 
-/// The database's clock minus this machine's, in seconds (0 on SQLite or before a section).
-pub fn clock_offset(d: Database) i64 {
+/// Unix nanoseconds by the database minus this machine's monotonic clock, as last measured
+/// (0 on SQLite or before a section).
+pub fn clock_base(d: Database) i64 {
   if d.kind == .Sqlite { return 0 }
-  return d.clock_offset
+  return d.clock_base
 }
 
 /// Commits the critical section's transaction; false when it did not commit (the section

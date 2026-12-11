@@ -4,8 +4,11 @@
 // reader). No mapping or no grant: no access.
 
 use "core/bytes"
+use "core/io"
+use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
+use db "../db"
 
 /// The longest `sub` deck accepts (OpenID Connect allows 255 ASCII characters).
 pub const MaxOidcSub: usize = 255
@@ -123,22 +126,35 @@ pub fn person_access_key(arena: *mem.Arena, d: *Deck, ext: str) PersonAccess {
 
 /// Moves the identity map to issuer-scoped keys: every `oidc:<sub>` mapping (from before
 /// keys named their issuer) becomes `oidc:<issuer>#<sub>` for this server's issuer, and
-/// sessions under the old keys end. Runs at startup when OpenID Connect is set up; returns
-/// how many mappings moved.
-pub fn rescope_oidc_identities(arena: *mem.Arena, d: *Deck) i64 {
+/// sessions under the old keys end (audited). Runs at startup when OpenID Connect is set
+/// up; returns how many mappings moved. Fails as a whole (the caller's section must then
+/// not commit, and the server does not start) when any step fails.
+pub fn rescope_oidc_identities(arena: *mem.Arena, d: *Deck) i64!io.IoErr {
   if d.oidc == nil { return 0 }
-  ids := list_identities(arena, d.store) catch []
-  moved: i64 = 0
-  for *r in ids {
-    id := split_oidc_identity(r.external)
-    if !bytes.starts_with(r.external, "oidc:") || id.scoped { continue }
-    to := oidc_identity(arena, d.oidc.cfg.issuer, id.sub)
-    if !(rename_identity(d.store, r.external, to) catch false) { continue }
-    record_audit(d.store, "deck", "identity_rescope", to, "ok", strings.format(arena, "from={} subject={}", r.external, r.subject)) catch {}
-    moved += 1
+  // One transaction (a savepoint inside a PostgreSQL section): all of it or none. The audit
+  // rows follow (the audit chain has a transaction of its own).
+  moved := array.make_borrowing<str>(arena)
+  ended: i64 = 0
+  {
+    try db.begin(d.store.db)
+    errdefer db.rollback(d.store.db) catch {}
+    ids := try list_identities(arena, d.store)
+    for *r in ids {
+      id := split_oidc_identity(r.external)
+      if !bytes.starts_with(r.external, "oidc:") || id.scoped { continue }
+      to := oidc_identity(arena, d.oidc.cfg.issuer, id.sub)
+      if !(try rename_identity(d.store, r.external, to)) { continue }
+      array.push(&moved, strings.format(arena, "{}\x00from={} subject={}", to, r.external, r.subject))
+    }
+    ended = try end_unscoped_oidc_sessions(d.store)
+    try db.commit(d.store.db)
   }
-  end_unscoped_oidc_sessions(d.store) catch {}
-  return moved
+  for m in moved.items {
+    z := find_byte(m, 0)
+    try record_audit(d.store, "deck", "identity_rescope", m[..z], "ok", m[z + 1..])
+  }
+  if ended > 0 { try record_audit(d.store, "deck", "session_end", "oidc", "ok", strings.format(arena, "{} sessions under identities that named no issuer", ended)) }
+  return #cast(i64, moved.items.len)
 }
 
 /// The principal of a person's grant (audited as "<subject> (oidc)").

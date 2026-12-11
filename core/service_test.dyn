@@ -122,6 +122,8 @@ fn claim_expect(arena: *mem.Arena, d: *Deck, want: str) str {
   s := stack_of(arena, d, r.stack)
   c := claim_next(arena, d, run_pool(&s, r.run_type), "w1", now_unix_secs())
   testing.expect(c.ok && bytes.equal(c.run_id, want), strings.format(arena, "claimed '{}', wanted '{}'", c.run_id, want))
+  // As the server does when the job goes out to the worker.
+  testing.expect(mark_run_handed(d.store, c.run_id, sha256_hex(arena, c.lease)) catch false, "handed out")
   return c.lease
 }
 
@@ -344,6 +346,7 @@ fn test_cancel_and_lease_expiry() {
   lost := trigger(arena, d, "app", TypeTracked, ShaA)
   c := claim_next(arena, d, "default", "w1", 1000)
   testing.expect(c.ok && bytes.equal(c.run_id, lost), "claimed at t=1000")
+  _ = mark_run_handed(d.store, lost, sha256_hex(arena, c.lease)) catch false
   testing.expect(reap_expired_leases(arena, d, 1000 + d.lease_secs - 1) == 0, "the lease is still alive")
   testing.expect(reap_expired_leases(arena, d, 1000 + d.lease_secs + 1) == 1, "an expired lease is reaped")
   r := run_of(arena, d, lost)
@@ -355,6 +358,74 @@ fn test_cancel_and_lease_expiry() {
   _ = complete_plan(arena, d, un, lu, true, "")
   nc := decide_run(arena, d, &p, un, "cancel", "")
   testing.expect(!nc.ok && nc.status == 409, "unconfirmed runs are discarded, not canceled")
+}
+
+fn test_a_claim_that_never_reached_its_worker_is_queued_again() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", "")
+  // An approved apply: the claim commits, then handing the job out fails (poll_finish's
+  // section did not commit), so the job never reached the worker.
+  id := trigger(arena, d, "app", TypeTracked, ShaA)
+  l := claim_expect(arena, d, id)
+  testing.expect(complete_plan(arena, d, id, l, true, "").ok, "planned")
+  a1 := writer_p("alice", "app")
+  testing.expect(decide_run(arena, d, &a1, id, "approve", "").ok, "approved")
+  testing.expect(bytes.equal(state_of(arena, d, id), StateConfirmed), "confirmed")
+  c := claim_next(arena, d, "default", "w1", 1000)
+  testing.expect(c.ok && bytes.equal(c.run_id, id) && bytes.equal(state_of(arena, d, id), StateApplying), "claimed for the apply")
+  testing.expect(!release_unhanded_claim(arena, d, id, "not-the-lease", "test"), "only under its own lease")
+  // The release in a section of its own fails too: the reaper gives the claim back.
+  testing.expect(reap_expired_leases(arena, d, 1000 + d.lease_secs + 1) == 1, "the expired claim is dealt with")
+  r := run_of(arena, d, id)
+  testing.expect(bytes.equal(r.state, StateConfirmed) && r.lease_hash.len == 0 && r.error.len == 0, "back to confirmed, not failed")
+  apps := list_approvals(arena, d.store, id) catch []
+  testing.expect(apps.len == 1 && bytes.equal(apps[0].subject, "alice"), "the approval stands")
+  c2 := claim_next(arena, d, "default", "w2", now_unix_secs())
+  testing.expect(c2.ok && bytes.equal(c2.run_id, id), "the next worker gets the apply without a new approval")
+  // Handed out this time: the poll's section failing afterwards would not matter, and a lost
+  // lease is a lost worker (it may have started applying).
+  testing.expect(mark_run_handed(d.store, id, sha256_hex(arena, c2.lease)) catch false, "handed")
+  testing.expect(!release_unhanded_claim(arena, d, id, c2.lease, "test"), "a handed-out job is not given back")
+  testing.expect(reap_expired_leases(arena, d, now_unix_secs() + d.lease_secs + 1) == 1, "reaped")
+  testing.expect(bytes.equal(state_of(arena, d, id), StateFailed), "a worker lost during apply fails the run")
+
+  // A plan claim given back at once (poll_finish's follow-up section): queued again.
+  p2 := trigger(arena, d, "app", TypeProposed, ShaA)
+  c3 := claim_next(arena, d, "proposed", "w1", now_unix_secs())
+  testing.expect(c3.ok && bytes.equal(c3.run_id, p2), "claimed")
+  testing.expect(release_unhanded_claim(arena, d, p2, c3.lease, "test"), "released")
+  testing.expect(bytes.equal(state_of(arena, d, p2), StateQueued), "queued again")
+  audit := list_audit(arena, d.store, 3) catch []
+  testing.expect(audit.len > 0 && bytes.equal(audit[0].action, "run_requeue"), "audited")
+}
+
+fn test_a_wall_clock_step_does_not_reap_live_leases() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(clock_now(0, 5, 1700000000) == 1700000000, "unanchored: the wall clock")
+  testing.expect(clock_now(1700000000 * 1000000000 - 1000, 1000 + 2500000000, 1) == 1700000002, "anchored: the base plus the monotonic clock")
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "app", "")
+  id := trigger(arena, d, "app", TypeTracked, ShaA)
+  // Anchored as a measurement of the database's clock leaves it (on PostgreSQL every
+  // section does this).
+  prev := clock_base_ns()
+  if prev == 0 { set_clock_base(now_unix_secs() * 1000000000 - time.monotonic_ns()) }
+  l := claim_expect(arena, d, id)
+  _ = l
+  before := now_unix_secs()
+  // NTP steps this machine's clock two minutes ahead (it was that far behind).
+  step_wall_clock_for_test(120)
+  after := now_unix_secs()
+  testing.expect(after - before < 5, "deck's time does not jump with the wall clock")
+  testing.expect(reap_expired_leases(arena, d, now_unix_secs()) == 0, "the live lease is not reaped")
+  testing.expect(bytes.equal(state_of(arena, d, id), StatePreparing), "the run is still running")
+  step_wall_clock_for_test(0)
+  set_clock_base(prev)
 }
 
 fn test_drift_schedule_and_remediation() {

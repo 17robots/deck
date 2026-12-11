@@ -1247,7 +1247,35 @@ pub fn shared_pool_warnings(arena: *mem.Arena, d: *Deck) []str {
 
 // --- Background work ---
 
-/// Ends runs whose worker stopped sending heartbeats. Returns how many it ended.
+/// The state a claimed run returns to when its job never reached a worker ("" when it cannot).
+fn unclaimed_state(r: *const RunRecord) str {
+  if bytes.equal(r.state, StatePreparing) { return StateQueued }
+  // An approved apply is claimed straight from confirmed.
+  if bytes.equal(r.state, StateApplying) { return StateConfirmed }
+  return ""
+}
+
+/// Gives back a claim whose job never reached its worker (the section that hands it out did
+/// not commit): the run is queued again (an approved apply stays approved). False when the
+/// run moved on, or its job was handed out.
+pub fn release_unhanded_claim(arena: *mem.Arena, d: *Deck, run_id: str, lease: str, why: str) bool {
+  r := get_run(arena, d.store, run_id) catch { return false }
+  if r.handed_at != 0 || !ct_equal(r.lease_hash, sha256_hex(arena, lease)) { return false }
+  return requeue_claimed(arena, d, &r, why)
+}
+
+fn requeue_claimed(arena: *mem.Arena, d: *Deck, r: *const RunRecord, why: str) bool {
+  to := unclaimed_state(r)
+  if to.len == 0 { return false }
+  if !(unclaim_run(d.store, r.id, r.state, to, r.lease_hash) catch false) { return false }
+  record_audit(d.store, "deck", "run_requeue", r.stack, "ok", strings.format(arena, "run={} from={} to={}: {}", r.id, r.state, to, why)) catch {}
+  github_run_status(arena, d, r.id)
+  return true
+}
+
+/// Ends runs whose worker stopped sending heartbeats. A claim whose job never reached a worker
+/// (handed_at 0) is not a lost worker: that run is queued again, approvals kept. Returns how
+/// many it ended or requeued.
 pub fn reap_expired_leases(arena: *mem.Arena, d: *Deck, now: i64) i64 {
   runs := list_runs_in_states(arena, d.store, "'preparing','planning','applying'") catch []
   n: i64 = 0
@@ -1255,6 +1283,10 @@ pub fn reap_expired_leases(arena: *mem.Arena, d: *Deck, now: i64) i64 {
     if r.lease_expires == 0 || r.lease_expires > now { continue }
     if r.cancel_requested {
       if move_run(arena, d, r, StateCanceled, "canceled (the worker stopped responding)") catch false { n += 1 }
+      continue
+    }
+    if r.handed_at == 0 && requeue_claimed(arena, d, r, "the job never reached its worker before the lease expired") {
+      n += 1
       continue
     }
     msg: str = "worker lost: no heartbeat before the lease expired"

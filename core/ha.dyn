@@ -73,7 +73,7 @@ pub fn lock_deck(d: *Deck) {
     ha_warn(d, "a critical section did not get the database lock (unreachable, or held too long elsewhere)")
     return
   }
-  if db.is_postgres(d.store.db) { set_clock_skew(db.clock_offset(d.store.db)) }
+  if db.is_postgres(d.store.db) && db.clock_base(d.store.db) > 0 { set_clock_base(db.clock_base(d.store.db)) }
 }
 
 /// Commits the critical section's transaction and releases the deck lock. False when it did

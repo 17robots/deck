@@ -332,18 +332,24 @@ fn test_old_identities_move_to_the_issuer() {
   set_identity(d.store, "oidc:https://id.example#u-2", "bob2", "root") catch {}
   set_identity(d.store, "github:alice", "alice", "root") catch {}
   create_session(arena, d.store, "old", "", "oidc:u-1", "c", now_unix_secs() + 600) catch {}
+  create_session(arena, d.store, "stray", "", "oidc:u-9", "c", now_unix_secs() + 600) catch {}
   create_session(arena, d.store, "new", "", "oidc:https://id.example#u-2", "c", now_unix_secs() + 600) catch {}
   create_session(arena, d.store, "tok", "tok-1", "", "c", now_unix_secs() + 600) catch {}
-  testing.expect(rescope_oidc_identities(arena, d) == 2, "two old mappings")
+  testing.expect((rescope_oidc_identities(arena, d) catch -1) == 2, "two old mappings")
   testing.expect(bytes.equal(identity_subject(arena, d.store, "oidc:https://id.example#u-1") catch "", "alice"), "moved")
   testing.expect(bytes.equal(identity_subject(arena, d.store, "oidc:https://id.example#u-2") catch "", "bob2"), "a scoped mapping already there wins")
   testing.expect((identity_subject(arena, d.store, "oidc:u-1") catch "x").len == 0 && (identity_subject(arena, d.store, "oidc:u-2") catch "x").len == 0, "no old keys left")
   testing.expect(bytes.equal(identity_subject(arena, d.store, "github:alice") catch "", "alice"), "other identities untouched")
   empty_s := SessionRecord{}
   testing.expect((get_session(arena, d.store, "old") catch empty_s).subject.len == 0, "a session under an old key ends")
+  testing.expect((get_session(arena, d.store, "stray") catch empty_s).subject.len == 0, "so does one under an old key nobody mapped")
   testing.expect(bytes.equal((get_session(arena, d.store, "new") catch empty_s).subject, "oidc:https://id.example#u-2"), "a scoped session stays")
   testing.expect(bytes.equal((get_session(arena, d.store, "tok") catch empty_s).token_id, "tok-1"), "token sessions stay")
-  testing.expect(rescope_oidc_identities(arena, d) == 0, "once")
+  testing.expect((rescope_oidc_identities(arena, d) catch -1) == 0, "once")
+  audit := list_audit(arena, d.store, 10) catch []
+  ended := false
+  for *a in audit { if bytes.equal(a.action, "session_end") && bytes.contains(a.detail, "1 sessions") { ended = true } }
+  testing.expect(ended, "ending the old sessions is audited")
 }
 
 fn test_sign_ins_under_way_are_sealed_single_use_and_expire() {
@@ -433,4 +439,45 @@ fn test_cookies_under_tls_are_host_cookies() {
   plain := ServerState{ deck: d }
   c := ui_cookie(&plain, OidcCookie, "v", OidcCookiePath, 60, .Lax)
   testing.expect(bytes.equal(c.name, "deck_oidc") && bytes.equal(c.path, "/ui/oidc") && !c.secure, "without TLS: the narrow path")
+}
+
+fn test_moving_old_identities_is_all_or_nothing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := oidc_deck(arena, "https://id.example")
+  defer close_store(d.store)
+  set_identity(d.store, "oidc:u-1", "alice", "root") catch {}
+  // A step fails part-way (here: the sessions table is gone).
+  db.execute(d.store.db, "DROP TABLE sessions") catch { testing.expect(false, "drop") }
+  lock_deck(d)
+  failed := false
+  _ = rescope_oidc_identities(arena, d) catch {
+    failed = true
+    break 0
+  }
+  _ = unlock_deck(d)
+  testing.expect(failed, "the move fails (and the server would not start)")
+  testing.expect(bytes.equal(identity_subject(arena, d.store, "oidc:u-1") catch "", "alice"), "nothing moved")
+  testing.expect((identity_subject(arena, d.store, "oidc:https://id.example#u-1") catch "x").len == 0, "no half-moved mapping")
+  rows := list_audit(arena, d.store, 5) catch []
+  testing.expect(rows.len == 0, "no audit row for a move that did not happen")
+}
+
+fn test_junk_callbacks_cannot_grow_the_audit_log_without_bound() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  w := RefusalWindow{ started: 1000 }
+  for i in 0..500 { audit_refusal(arena, d.store, &w, 1000 + #cast(i64, i) / 100, "the state does not match") }
+  rows := list_audit(arena, d.store, 1000) catch []
+  testing.expect(rows.len == RefusalsAuditedPerMinute, "a minute's allowance audited one by one")
+  testing.expect(w.dropped == 500 - RefusalsAuditedPerMinute, "the rest counted")
+  flush_refusals(arena, d.store, &w, 1061)
+  rows2 := list_audit(arena, d.store, 1000) catch []
+  testing.expect(rows2.len == RefusalsAuditedPerMinute + 1 && bytes.contains(rows2[0].detail, "480 more refused"), rows2[0].detail)
+  testing.expect(w.dropped == 0 && w.audited == 0, "a new minute")
+  audit_refusal(arena, d.store, &w, 1062, "next")
+  testing.expect((list_audit(arena, d.store, 1000) catch []).len == RefusalsAuditedPerMinute + 2, "audited again in the new minute")
+  testing.expect(verify_audit_chain(arena, d.store).ok, "the chain")
 }

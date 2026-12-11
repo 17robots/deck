@@ -45,6 +45,10 @@ pub struct ServerState {
   tls_on: bool,
   /// Set at shutdown (under deck.lock) so long polls answer at once.
   stopping: bool,
+  /// Refused OpenID Connect callbacks (anyone can send one): audited one by one up to
+  /// RefusalsAuditedPerMinute a minute, then counted and audited as one row (under
+  /// deck.lock).
+  refusals: RefusalWindow,
 }
 
 server_routes: [_]http.Route<ServerState> = [
@@ -1092,7 +1096,8 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
   lock_deck(st.deck)
   empty_spec := JobSpec{}
   failed := false
-  spec := job_spec(arena, st.deck, run_id, job.lease[..job.lease_len]) catch {
+  lease := job.lease[..job.lease_len]
+  spec := job_spec(arena, st.deck, run_id, lease) catch {
     failed = true
     break empty_spec
   }
@@ -1100,10 +1105,17 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
     empty_r := RunRecord{}
     r := get_run(arena, st.deck.store, run_id) catch empty_r
     if r.id.len > 0 { _ = move_run(arena, st.deck, &r, StateFailed, "cannot prepare the job (a secret could not be opened with this server's master key?)") catch false }
+  } else {
+    // From here the worker may be running the job: a lost lease is then a lost worker.
+    _ = mark_run_handed(st.deck.store, run_id, sha256_hex(arena, lease)) catch false
   }
   if !unlock_deck(st.deck) {
-    // Nothing committed: the worker polls again (the claim's lease runs out and the run is
-    // queued again).
+    // Nothing committed, so the job was not handed out: give the claim back now, in a
+    // section of its own. If that fails too, the reaper queues the run again when the lease
+    // runs out (it was never handed out). Either way the run keeps its approvals.
+    lock_deck(st.deck)
+    _ = release_unhanded_claim(arena, st.deck, run_id, lease, "the job could not be handed to the worker")
+    _ = unlock_deck(st.deck)
     try send_err(arena, res, 503, "the database did not take the change; poll again")
     return
   }
@@ -1174,8 +1186,10 @@ fn ticker_loop(t: *Ticker) {
     sync.unlock(&t.lock)
     if stop { return }
     a := mem.arena_alloc(0)
-    now := now_unix_secs()
     lock_deck(t.st.deck)
+    // Read after lock_deck, which may have just measured the database's clock.
+    now := now_unix_secs()
+    flush_refusals(a, t.st.deck.store, &t.st.refusals, now)
     // The leader's work only (see core/ha.dyn); always this server's on SQLite.
     if leader_holds(a, t.st.deck) {
       _ = reap_expired_leases(a, t.st.deck, now)

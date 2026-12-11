@@ -201,10 +201,7 @@ fn test_the_clock_is_the_databases() {
   defer close_store(d.store)
   lock_deck(d)
   _ = unlock_deck(d)
-  if !db.is_postgres(d.store.db) {
-    testing.expect(clock_skew_secs() == 0, "SQLite: this machine's clock")
-    return
-  }
+  if !db.is_postgres(d.store.db) { return }
   q := db.prepare(d.store.db, "SELECT floor(extract(epoch from clock_timestamp()))::bigint") catch { return }
   defer db.finalize(&q.statement)
   dbnow: i64 = 0

@@ -88,6 +88,12 @@ const Migrations: [_]str = [
   `
   ALTER TABLE outbox ADD COLUMN claim TEXT NOT NULL DEFAULT '';
   `,
+  // 10: when a claimed run's job was handed to its worker (0: claimed, never handed out).
+  // Runs already under way count as handed out.
+  `
+  ALTER TABLE runs ADD COLUMN handed_at INTEGER NOT NULL DEFAULT 0;
+  UPDATE runs SET handed_at = updated_at WHERE state IN ('preparing', 'planning', 'applying');
+  `,
 ]
 
 /// Largest plan artifact a run may store.
@@ -209,6 +215,8 @@ pub struct RunRecord {
   inputs: str,
   /// What a tracked run's recipe wrote to DECK_OUTPUT: a JSON list of JobVar.
   outputs: str,
+  /// When the claimed job was handed to its worker (0: not since the claim).
+  handed_at: i64,
 }
 
 pub struct LogEntry {
@@ -523,7 +531,7 @@ pub fn list_stack_vars(arena: *mem.Arena, store: *const Store, stack: str) []Sta
 
 // --- Runs ---
 
-const RunCols: str = "id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs"
+const RunCols: str = "id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at"
 
 fn read_run_row(arena: *mem.Arena, st: *const db.Statement) RunRecord {
   return RunRecord{
@@ -559,6 +567,7 @@ fn read_run_row(arena: *mem.Arena, st: *const db.Statement) RunRecord {
     gate_approvals: db.integer(st, 29),
     inputs: db.text(arena, st, 30),
     outputs: db.text(arena, st, 31),
+    handed_at: db.integer(st, 32),
   }
 }
 
@@ -629,9 +638,27 @@ pub fn transition_run(store: *const Store, r: *const RunRecord, to: str, err_tex
 pub fn claim_run(store: *const Store, r: *const RunRecord, to: str, worker: str, pool: str, lease_hash: str, lease_expires: i64) bool!io.IoErr {
   if !transition_allowed(r.run_type, r.state, to) { return false }
   now := now_unix_secs()
-  p := try db.prepare(store.db, "UPDATE runs SET state = ?, worker = ?, pool = ?, lease_hash = ?, lease_expires = ?, updated_at = ?, started_at = CASE WHEN started_at = 0 THEN ? ELSE started_at END WHERE id = ? AND state = ?")
+  p := try db.prepare(store.db, "UPDATE runs SET state = ?, worker = ?, pool = ?, lease_hash = ?, lease_expires = ?, updated_at = ?, handed_at = 0, started_at = CASE WHEN started_at = 0 THEN ? ELSE started_at END WHERE id = ? AND state = ?")
   defer db.finalize(&p.statement)
   try db.run(&p.statement, to, worker, pool, lease_hash, lease_expires, now, now, r.id, r.state)
+  return db.changes(store.db) > 0
+}
+
+/// Records that run `id`'s job went to the worker holding `lease_hash`.
+pub fn mark_run_handed(store: *const Store, id: str, lease_hash: str) bool!io.IoErr {
+  p := try db.prepare(store.db, "UPDATE runs SET handed_at = ? WHERE id = ? AND lease_hash = ? AND lease_hash != ''")
+  defer db.finalize(&p.statement)
+  try db.run(&p.statement, now_unix_secs(), id, lease_hash)
+  return db.changes(store.db) > 0
+}
+
+/// Undoes a claim whose job never reached its worker: back to `to` (queued, or confirmed for
+/// an approved apply), lease and worker cleared, approvals kept. Only while the run is still
+/// in `from` under that lease and was never handed out.
+pub fn unclaim_run(store: *const Store, id: str, from: str, to: str, lease_hash: str) bool!io.IoErr {
+  p := try db.prepare(store.db, "UPDATE runs SET state = ?, worker = '', lease_hash = '', lease_expires = 0, updated_at = ? WHERE id = ? AND state = ? AND lease_hash = ? AND lease_hash != '' AND handed_at = 0")
+  defer db.finalize(&p.statement)
+  try db.run(&p.statement, to, now_unix_secs(), id, from, lease_hash)
   return db.changes(store.db) > 0
 }
 
@@ -916,10 +943,12 @@ pub fn rename_identity(store: *const Store, from: str, to: str) bool!io.IoErr {
 }
 
 /// Ends people's sessions whose identity does not name its issuer (`oidc:<sub>`).
-pub fn end_unscoped_oidc_sessions(store: *const Store) !io.IoErr {
+/// How many it ended.
+pub fn end_unscoped_oidc_sessions(store: *const Store) i64!io.IoErr {
   p := try db.prepare(store.db, "DELETE FROM sessions WHERE token_id = '' AND subject LIKE 'oidc:%' AND subject NOT LIKE 'oidc:https://%#%' AND subject NOT LIKE 'oidc:http://%#%'")
   defer db.finalize(&p.statement)
   try db.run(&p.statement)
+  return db.changes(store.db)
 }
 
 pub fn list_identities(arena: *mem.Arena, store: *const Store) []IdentityRecord!io.IoErr {

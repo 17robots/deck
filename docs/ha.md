@@ -51,8 +51,12 @@ tables, and later releases migrate them, one server at a time. The user needs to
   connection, or fails part-way runs none of its changes, and the request answers 503
   ("nothing was changed, try again"). It never runs without the lock, and a 200 always
   means the change committed. A worker's job claim that did not commit was not won.
-- **One clock.** Leases, delivery holds and timestamps use the database's clock, so a server
-  whose clock is off cannot reap a lease that is still live elsewhere.
+- **One clock.** Leases, delivery holds and timestamps use the database's clock, carried
+  forward by each server's monotonic clock, so a server whose clock is off, or is stepped,
+  cannot reap a lease that is still live.
+- **A job that never left the server is not a lost worker.** If handing a claimed job to its
+  worker fails, the claim is given back and the run is queued again; an approved apply keeps
+  its approvals.
 
 A worker can poll any server. Pointing it at the load balancer is the simplest setup.
 

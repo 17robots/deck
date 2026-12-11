@@ -362,9 +362,15 @@ branch, so a pull request's recipe is never what a tracked run executes.
   chain in short sections and checks the MACs outside the lock, so verifying never holds
   up the servers. Schema changes that lock tables run only when the catalog says they are
   needed. Sessions pin `read committed`.
-- Leases, outbox holds and timestamps use the database's clock (each server measures its
-  offset from the database every 30 seconds), so a server whose clock runs ahead cannot
-  reap a lease that is still live.
+- Leases, outbox holds and timestamps use the database's clock, carried forward by each
+  server's monotonic clock (measured against the database every 30 seconds). A server
+  whose wall clock is off, or is stepped by NTP, cannot reap a lease that is still live.
+- A worker's claim counts as a lost worker only once its job was handed out (recorded in
+  the same section that builds the job). A claim whose job never left the server (that
+  section did not commit) is given back at once in a section of its own, or else by the
+  reaper when the lease runs out: the run is queued again, and an approved apply keeps its
+  approvals. A job that was handed out and then goes silent still fails the run, since the
+  worker may have started applying.
 - Leader-only work (lease reaping, drift scheduling, the outbox) is fenced. Taking the lead
   bumps an epoch under the same lock, and each leader section checks the epoch in its own
   transaction before acting. A server that lost its session, even one paused or cut off
@@ -392,8 +398,9 @@ branch, so a pull request's recipe is never what a tracked run executes.
   configured issuer, and a mapping naming another issuer is refused, so changing
   `--oidc-issuer` never lets the new provider's holder of an old `sub` in. Sessions carry
   the full key and end when it no longer matches. Mappings from before keys named their
-  issuer move to the configured issuer at startup (audited as `identity_rescope`), and
-  their sessions end.
+  issuer move to the configured issuer at startup in one transaction (audited as
+  `identity_rescope`, and the ended sessions as `session_end`); a server that cannot do
+  that refuses to start.
 - The flow is the authorization code flow with PKCE (S256). The `state` (256 random bits),
   the nonce and the PKCE verifier live only in a cookie, sealed with ChaCha20-Poly1305 under
   a key of their own derived from the master key and bound to the issuer and client
@@ -425,7 +432,10 @@ branch, so a pull request's recipe is never what a tracked run executes.
   tokens are not accepted on the API.
 - The client secret is read from a file or the environment and sent only in the
   `Authorization` header to the token endpoint. It is never logged, stored or shown.
-  Refused sign-ins are audited with the reason.
+  Refused sign-ins are audited with the reason. Anyone can send a callback, so refused
+  callbacks are audited one by one up to 20 a minute per server; past that they are
+  counted and audited as one row per minute, and junk traffic cannot grow the audit log
+  without bound.
 
 ## Web UI
 
