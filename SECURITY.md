@@ -451,7 +451,7 @@ branch, so a pull request's recipe is never what a tracked run executes.
   'self'; form-action 'self'; frame-ancestors 'none'`, `X-Frame-Options: DENY`,
   `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. All page text is HTML-escaped.
 
-## Known limits (0.2.0)
+## Known limits (0.3.0)
 
 - Group claims from the identity provider are not used; each person is granted a role in
   deck.

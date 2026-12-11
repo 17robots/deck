@@ -22,7 +22,7 @@ git push ──webhook──▶ deck server ◀──long-poll── deck worker
    reviewer ──approve──┘  runs, artifacts, logs, audit           steps after it, with the approved artifacts
 ```
 
-Status: 0.2.0. See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next.
+Status: 0.3.0. See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next.
 
 ## Recipes
 
