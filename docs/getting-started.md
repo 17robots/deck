@@ -9,7 +9,7 @@ queues, gates, approves and runs for repositories in git. This page sets up both
 With [mise](https://mise.jdx.dev):
 
 ```sh
-mise use -g github:17robots/deck@0.3.0
+mise use -g github:17robots/deck@0.3.1
 deck --version
 ```
 
