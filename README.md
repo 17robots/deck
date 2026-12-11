@@ -89,6 +89,30 @@ deck runs approve run-0123abcd --note "reviewed"
 Open `http://127.0.0.1:9300/ui` and log in with a token to see pipelines, runs, plans and
 logs, and to trigger, approve, reject or cancel runs.
 
+## Verifying a release
+
+Releases from v0.3.0 on publish, beside the archives, `SHA256SUMS.txt`, its Ed25519
+signature `SHA256SUMS.txt.minisig`, and GitHub build provenance attestations for every
+archive and `SHA256SUMS.txt`.
+
+- `deck self-update` checks the signature against the 17robots release keys built into the
+  binary before it trusts `SHA256SUMS.txt`, and refuses a release from v0.3.0 on whose
+  signature is missing, does not verify, names another release or comes from an unknown key.
+  mise (`github:17robots/deck`) checks the attestations on install.
+- By hand, next to the downloaded archive, `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig`:
+
+  ```sh
+  minisign -Vm SHA256SUMS.txt -P RWRKdZ5kBBYIE4uzvPmLWJJbB97SPP7NxGiTYpUy3BJaouSl7H5vx/ix
+  sha256sum -c --ignore-missing SHA256SUMS.txt
+  gh attestation verify deck-VERSION-linux-x86_64.tar.gz -R 17robots/deck \
+    --signer-workflow 17robots/kit/.github/workflows/release.yml
+  ```
+
+The release key is `13081604649E754A`; [kit](https://github.com/17robots/kit#release-signing) holds
+the trusted keys and describes the format and key rotation. In an emergency (say, a release
+signed by a key this binary does not know yet) `ROBOTS17_INSECURE_SKIP_SIGNATURE=1` skips the
+signature check; the archive is still checked against `SHA256SUMS.txt`.
+
 ## Documentation
 
 The documentation site is **<https://17robots.github.io/deck/>**. Its pages live in this

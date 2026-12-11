@@ -16,6 +16,10 @@ use core "../core"
 use kit "../deps/kit"
 use db "../db"
 
+// The first deck release with a signed SHA256SUMS.txt: self-update refuses it and every
+// later release unless SHA256SUMS.txt.minisig verifies against kit's release keys.
+const SelfUpdateMinSigned: str = "0.3.0"
+
 const DefaultServer: str = "http://127.0.0.1:9300"
 
 fn find_flag(args: [][]const u8, flag: str, fallback: str) str {
@@ -111,7 +115,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     return 0
   }
   if bytes.equal(cmd, "self-update") {
-    return kit.run_self_update(arena, "17robots/deck", "deck", core.deck_version(), rest, "Restart running deck servers and workers to pick up the new binary.")
+    return kit.run_self_update(arena, "17robots/deck", "deck", core.deck_version(), SelfUpdateMinSigned, rest, "Restart running deck servers and workers to pick up the new binary.")
   }
   if has_flag(rest, "--help") || has_flag(rest, "-h") {
     print_usage()
