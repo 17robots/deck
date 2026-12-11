@@ -8,9 +8,30 @@ use "heap/mem"
 use "heap/strings"
 use "std/crypto/random"
 use "std/time"
+use atomic "core/sync/atomic"
 
+/// The database's clock minus this machine's, in seconds, plus ClockBias (PostgreSQL: several
+/// servers share one clock, the database's, so a server whose clock is off cannot reap live
+/// leases or let holds run out early; SQLite: 0).
+clock_skew: atomic.AtomicU64 = atomic.AtomicU64{ value: 1099511627776 }
+const ClockBias: i64 = 1099511627776
+
+/// Unix seconds by the database's clock (this machine's own on SQLite).
 pub fn now_unix_secs() i64 {
-  return time.realtime_now().seconds
+  return time.realtime_now().seconds + (#cast(i64, atomic.load_u64(&clock_skew, atomic.Relaxed)) - ClockBias)
+}
+
+/// Sets how far the database's clock is ahead of this machine's (seconds; within a day).
+pub fn set_clock_skew(secs: i64) {
+  s := secs
+  if s > 86400 { s = 86400 }
+  if s < -86400 { s = -86400 }
+  atomic.store_u64(&clock_skew, #cast(u64, s + ClockBias), atomic.Relaxed)
+}
+
+/// How far the database's clock is ahead of this machine's (seconds).
+pub fn clock_skew_secs() i64 {
+  return #cast(i64, atomic.load_u64(&clock_skew, atomic.Relaxed)) - ClockBias
 }
 
 pub fn is_space(c: u8) bool {

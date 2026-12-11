@@ -35,6 +35,7 @@ address):
 
 ```json
 {
+  "delivery": 1042,
   "event": "run.waiting",
   "pipeline": "prod",
   "run": {
@@ -91,7 +92,11 @@ last error, and every attempt is recorded in the audit log (`delivery`, with out
 `retry` or `failed`). Delivered and failed rows are kept for 30 days.
 
 Delivery is at least once: a server that stops in the middle of a request sends it again
-after it restarts. Receivers can use `X-Deck-Delivery` to drop duplicates.
+after it restarts, and so may another server after a failover. Receivers can use the
+delivery id (`"delivery"` in the signed body, also in `X-Deck-Delivery`) to drop
+duplicates. A dispatcher holds a delivery for five minutes; it starts no send in the last
+minute of that hold, and records a result only while it still holds the delivery, so a late
+result never overwrites a newer one.
 
 ## TLS and private CAs
 

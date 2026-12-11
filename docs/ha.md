@@ -44,20 +44,30 @@ tables, and later releases migrate them, one server at a time. The user needs to
 - **A stale leader cannot act.** Taking the lead bumps an epoch in the database, and every
   piece of leader work first checks, inside its own transaction, that the epoch is still its
   own. A server that lost the lead without noticing does no leader work, logs
-  `fenced: ... leads now`, and steps down.
+  `fenced: ... leads now`, and steps down. The leader checks again before every
+  notification it sends.
+- **A change happens fully or not at all, and deck says which.** A section that does not get
+  the lock within 10 seconds (another server stalled while holding it), loses its
+  connection, or fails part-way runs none of its changes, and the request answers 503
+  ("nothing was changed, try again"). It never runs without the lock, and a 200 always
+  means the change committed. A worker's job claim that did not commit was not won.
+- **One clock.** Leases, delivery holds and timestamps use the database's clock, so a server
+  whose clock is off cannot reap a lease that is still live elsewhere.
 
 A worker can poll any server. Pointing it at the load balancer is the simplest setup.
 
 ## Operating it
 
 - **Back up** with `pg_dump`, or the provider's snapshots, plus the master key. To verify
-  the audit chain, call `GET /v1/audit/verify` on any server. `deck audit --verify
-  --data-dir` reads only SQLite.
+  the audit chain, call `GET /v1/audit/verify` on any server. It reads the chain a few
+  thousand rows at a time, so a long chain does not hold up the servers. `deck audit
+  --verify --data-dir` reads only SQLite.
 - **Upgrade** every server to the same release. Stop the old ones before starting the new
   ones, because the first new server may migrate the schema.
 - **Monitor** each server's `GET /v1/health`: `"store":"postgres"`, and exactly one with
-  `"leader":true`. A server that cannot reach the database answers with errors and logs
-  `the database is unreachable` once a minute. It reconnects by itself.
+  `"leader":true`. A server that cannot reach the database answers 503 and logs that a
+  critical section did not get the database lock, at most once a minute. It reconnects by
+  itself.
 - `--audit-anchor` keeps working per server. Each server mirrors the chain's head as it
   appends.
 

@@ -291,8 +291,9 @@ branch, so a pull request's recipe is never what a tracked run executes.
   file or the environment and refuses a secret on the command line.
 - Webhook bodies are signed: `X-Deck-Signature` is HMAC-SHA256 under the channel's secret of
   `<X-Deck-Timestamp>.<body>`. Plain `http://` is accepted only to a loopback address
-  (`localhost`, a 127.x.y.z literal or `[::1]`, not a name that merely starts with `127.`),
-  and so is `smtp+insecure://`.
+  (`localhost`, a strict 127.x.y.z literal of four decimal octets without leading zeros, or
+  `[::1]`; not a name that merely starts with `127.`, nor `127..0.1` or `127.999.0.1`), and
+  so is `smtp+insecure://`. The same rule decides where `sslmode=disable` is allowed.
 - SMTP uses TLS: `smtps://` from the first byte, or `smtp://` with STARTTLS required (a server
   that does not offer it, or a man in the middle that strips it, gets neither mail nor
   password). Anything the server sent after its STARTTLS reply and before the handshake is
@@ -352,12 +353,28 @@ branch, so a pull request's recipe is never what a tracked run executes.
   serialize their changes exactly as one server's threads do. The checks that guard
   approvals, the apply slot and leases therefore hold across servers. Each write runs under a
   savepoint, so a refused write does not silently undo the rest of the section.
+- A section never runs without the lock. If the lock is not had within `lock_timeout` (10
+  seconds), the connection fails, or a read aborts the transaction, every statement of the
+  section fails and its end reports that nothing committed. The request then answers 503,
+  never success, and a worker's claim that did not commit counts as not won. So a stalled
+  server cannot make another append to the audit chain out of turn (forking it), schedule
+  a second drift run, or take a sign-in's state twice. `GET /v1/audit/verify` reads the
+  chain in short sections and checks the MACs outside the lock, so verifying never holds
+  up the servers. Schema changes that lock tables run only when the catalog says they are
+  needed. Sessions pin `read committed`.
+- Leases, outbox holds and timestamps use the database's clock (each server measures its
+  offset from the database every 30 seconds), so a server whose clock runs ahead cannot
+  reap a lease that is still live.
 - Leader-only work (lease reaping, drift scheduling, the outbox) is fenced. Taking the lead
   bumps an epoch under the same lock, and each leader section checks the epoch in its own
   transaction before acting. A server that lost its session, even one paused or cut off
   without noticing, cannot reap, schedule or claim deliveries after another server took
-  over. A delivery it had already claimed may still be sent once, as after a crash: the
-  outbox delivers at least once.
+  over. The dispatcher checks the epoch and its claim again before each delivery, starts
+  none late in its five-minute hold (and gives back what it did not send), and records a
+  result only under its own claim, so a late result never overwrites a newer one. A
+  delivery already under way may still be sent twice, as after a crash: the outbox
+  delivers at least once, and each webhook carries its delivery id (in the signed body and
+  `X-Deck-Delivery`) so receivers can drop duplicates.
 - Sessions set `lock_timeout`, `statement_timeout`, `idle_in_transaction_session_timeout`
   and TCP keepalives, so a server that hangs or disappears does not hold the lock for long.
 

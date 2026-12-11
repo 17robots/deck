@@ -285,6 +285,29 @@ wait_hooks 21
 dk s2 audit --verify >/dev/null || fail "the audit chain does not verify after the restart"
 pass "the database restarted: both servers reconnected, a leader was chosen again, nothing was lost"
 
+# --- a section that cannot get the lock in time does nothing ---
+# Another session holds the servers' lock well past lock_timeout (10 s), as a stalled server would
+# (each section waits its turn for the lock, then up to 10 s for the database's).
+RUNS_BEFORE=$(sql 'SELECT COUNT(*) FROM runs')
+AUDIT_BEFORE=$(sql 'SELECT COUNT(*) FROM audit_log')
+"$ENGINE" exec -e PGAPPNAME=smoke-holder "$PG_CTR" psql -U postgres -d deck -Atq -c 'BEGIN; SELECT pg_advisory_xact_lock(110386622431233); SELECT pg_sleep(45); COMMIT' >/dev/null 2>&1 &
+HOLDER=$!
+held=""
+for _ in $(seq 1 100); do
+  [ "$(sql "SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.granted AND a.application_name = 'smoke-holder'")" = 1 ] && { held=1; break; }
+  sleep 0.1
+done
+[ -n "$held" ] || fail "the other session did not get the lock"
+CODE=$(curl -s -o "$ROOT/held.json" -w '%{http_code}' --max-time 44 -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' -d '{}' "$(url_of s1)/v1/stacks/ok/runs")
+[ "$CODE" = 503 ] || fail "a trigger while the lock was held elsewhere answered $CODE: $(cat "$ROOT/held.json")"
+wait "$HOLDER" || true
+[ "$(sql 'SELECT COUNT(*) FROM runs')" = "$RUNS_BEFORE" ] || fail "a run was written without the lock"
+R6=$(dk s1 run trigger ok) || fail "a trigger after the lock was let go"
+wait_run s2 "$R6" finished
+[ "$(sql 'SELECT COUNT(*) FROM audit_log')" -gt "$AUDIT_BEFORE" ] || fail "nothing audited afterwards"
+dk s1 audit --verify >/dev/null || fail "the audit chain forked"
+pass "a request that could not get the lock in time answered 503 and wrote nothing; the chain stays whole"
+
 # --- refusals at start ---
 if DECK_MASTER_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))') timeout 20 "$DECK" server --addr 127.0.0.1:0 \
   --data-dir "$ROOT/bad-data" --pg-url-file "$ROOT/pg.url" --pg-ca "$ROOT/ca.pem" > "$ROOT/badkey.log" 2>&1; then

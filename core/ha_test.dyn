@@ -6,6 +6,7 @@
 use "core/bytes"
 use "heap/mem"
 use "heap/strings"
+use "std/process"
 use "std/testing"
 use db "../db"
 
@@ -78,11 +79,11 @@ fn test_a_failed_write_does_not_undo_the_section() {
   insert_stack(d.store, &c) catch {}
   db.rollback(d.store.db) catch { testing.expect(false, "rollback") }
   record_audit(d.store, "t", "test", "x", "ok", "") catch { testing.expect(false, "audit") }
-  unlock_deck(d)
+  testing.expect(unlock_deck(d), "the section commits")
   testing.expect(dup && meta_dup, "a duplicate is a constraint error")
   lock_deck(d)
   testing.expect(has_stack(arena, d, "a") && has_stack(arena, d, "b") && !has_stack(arena, d, "c"), "the section kept a and b, not c")
-  unlock_deck(d)
+  _ = unlock_deck(d)
   testing.expect(verify_audit_chain(arena, d.store).ok, "the audit chain")
 }
 
@@ -106,17 +107,108 @@ fn test_leader_work_is_fenced_by_the_epoch() {
   defer close_store(d.store)
   lock_deck(d)
   testing.expect(leader_holds(arena, d), "one server (no Ha) always leads")
-  unlock_deck(d)
+  _ = unlock_deck(d)
   if !db.is_postgres(d.store.db) { return }
   d.ha = new_ha(arena, db.PgUrl{}, "", "t1")
   testing.expect(!leader_holds(arena, d), "not leading: no leader work")
   set_leader(d.ha, true, 0)
   lock_deck(d)
   testing.expect(leader_holds(arena, d), "the epoch it took")
-  unlock_deck(d)
+  _ = unlock_deck(d)
   db.execute(d.store.db, "UPDATE deck_leader SET epoch = epoch + 1, holder = 'other' WHERE id = 1") catch { testing.expect(false, "bump") }
   lock_deck(d)
   testing.expect(!leader_holds(arena, d), "another server's epoch fences it")
-  unlock_deck(d)
+  _ = unlock_deck(d)
   testing.expect(d.ha.fenced && !ha_leading(d.ha), "it steps down")
+}
+
+/// A second server's session on the test store's database and schema (PostgreSQL only).
+fn other_server(arena: *mem.Arena, d: *Deck) db.Database {
+  empty_b: []u8
+  pg := process.environment(arena, "DECK_TEST_PG_URL") catch empty_b
+  url := db.parse_pg_url(arena, pg)
+  schema := ""
+  q := db.prepare(d.store.db, "SELECT current_schema()") catch { return nil }
+  if db.first(&q.statement) catch false { schema = db.text(arena, &q.statement, 0) }
+  db.finalize(&q.statement)
+  return db.open_postgres(arena, url, "", "deck-test-other", schema) catch nil
+}
+
+fn test_a_section_that_cannot_get_the_lock_does_nothing() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  if !db.is_postgres(d.store.db) { return }
+  // This test's own lock id, so other tests' sections are not held up.
+  d.store.state_lock = 0x6465636b7000 + #cast(i64, random_hex(arena, 1)[0])
+  other := other_server(arena, d)
+  testing.expect(other != nil, "a second server's session")
+  if other == nil { return }
+  defer db.close(other)
+  // The other server is in a section that outlasts lock_timeout (a stalled server, a long
+  // audit walk).
+  testing.expect(db.lock_begin(other, d.store.state_lock), "the other server holds the lock")
+  lock_deck(d)
+  s := stack_named(arena, "unlocked")
+  wrote := true
+  insert_stack(d.store, &s) catch { wrote = false }
+  audited := true
+  record_audit(d.store, "t", "test", "x", "ok", "") catch { audited = false }
+  testing.expect(!unlock_deck(d), "the section reports that nothing committed")
+  testing.expect(!wrote && !audited, "its statements failed instead of running unlocked")
+  _ = db.lock_end(other)
+  lock_deck(d)
+  testing.expect(!has_stack(arena, d, "unlocked"), "no row was written")
+  testing.expect((list_audit(arena, d.store, 5) catch []).len == 0, "no audit row either (the chain cannot fork)")
+  s2 := stack_named(arena, "locked")
+  insert_stack(d.store, &s2) catch { testing.expect(false, "the next section works") }
+  testing.expect(unlock_deck(d), "and commits")
+  testing.expect(verify_audit_chain(arena, d.store).ok, "the chain")
+}
+
+fn test_a_failed_read_fails_the_whole_section() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  if !db.is_postgres(d.store.db) { return }
+  make_stack(arena, d, "app", "")
+  id := trigger(arena, d, "app", TypeTracked, ShaA)
+  lock_deck(d)
+  c := claim_next(arena, d, "default", "w1", now_unix_secs())
+  testing.expect(c.ok, "claimed inside the section")
+  bad := db.prepare(d.store.db, "SELECT no_such_column FROM runs") catch { return }
+  failed := false
+  _ = db.first(&bad.statement) catch {
+    failed = true
+    break false
+  }
+  db.finalize(&bad.statement)
+  testing.expect(failed, "the read failed")
+  testing.expect(!unlock_deck(d), "a section whose read failed does not report success")
+  lock_deck(d)
+  empty_r := RunRecord{}
+  r := get_run(arena, d.store, id) catch empty_r
+  _ = unlock_deck(d)
+  testing.expect(bytes.equal(r.state, StateQueued) && r.lease_hash.len == 0, "the claim was not made: the run is still queued for a worker")
+}
+
+fn test_the_clock_is_the_databases() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  lock_deck(d)
+  _ = unlock_deck(d)
+  if !db.is_postgres(d.store.db) {
+    testing.expect(clock_skew_secs() == 0, "SQLite: this machine's clock")
+    return
+  }
+  q := db.prepare(d.store.db, "SELECT floor(extract(epoch from clock_timestamp()))::bigint") catch { return }
+  defer db.finalize(&q.statement)
+  dbnow: i64 = 0
+  if db.first(&q.statement) catch false { dbnow = db.integer(&q.statement, 0) }
+  n := now_unix_secs()
+  testing.expect(n - dbnow <= 2 && dbnow - n <= 2, "now is the database's time")
 }

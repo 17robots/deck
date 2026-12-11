@@ -32,6 +32,9 @@ pub struct Principal {
   token_id: str,
   /// Set for a UI session: its CSRF token.
   csrf: str,
+  /// Not ok because the database did not answer (PostgreSQL: the section could not commit),
+  /// not because of the credential: the caller answers 503, not 401.
+  unavailable: bool,
 }
 
 pub fn principal_from_token(t: *const TokenRecord) Principal {

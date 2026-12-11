@@ -64,6 +64,14 @@ pub struct Conn {
   changes: i64,
   in_tx: bool,
   depth: i64,
+  /// The database's clock minus this machine's (seconds), measured at most every
+  /// ClockCheckNs; `clock_at` is when (monotonic), 0 before the first.
+  clock_offset: i64,
+  clock_at: i64,
+  /// The critical section did not get its lock, or its transaction aborted: every statement
+  /// fails until lock_end, which reports that nothing committed. A section never runs
+  /// without its lock (statements would otherwise autocommit, unserialized).
+  section_failed: bool,
   /// The last PostgreSQL error (in err_arena), for logs.
   last_error: str,
   err_arena: *mem.Arena,
@@ -181,19 +189,37 @@ fn query_param(q: str, key: str) str {
   return ""
 }
 
-/// Whether host is a loopback name or address.
+/// Whether host is `localhost`, `::1` (`[::1]`) or a loopback IPv4 literal: exactly four
+/// decimal octets of 0-255 without leading zeros, the first 127. Nothing that a resolver or
+/// a lenient parser could take for another address (127..0.1, 127.999.0.1, 0177.0.0.1).
 pub fn loopback_host(h: str) bool {
   if bytes.equal(h, "localhost") || bytes.equal(h, "::1") || bytes.equal(h, "[::1]") { return true }
-  if !bytes.starts_with(h, "127.") { return false }
-  dots := 0
+  octets: [4]i64 = [0, 0, 0, 0]
+  n: usize = 0
+  digits: usize = 0
+  value: i64 = 0
+  lead_zero := false
   for c in h {
     if c == '.' {
-      dots += 1
-    } else if !bytes.ascii_is_digit(c) {
+      if digits == 0 || n >= 3 { return false }
+      octets[n] = value
+      n += 1
+      digits = 0
+      value = 0
+      lead_zero = false
+    } else if bytes.ascii_is_digit(c) {
+      if lead_zero { return false }
+      if digits == 0 && c == '0' { lead_zero = true }
+      digits += 1
+      value = value * 10 + (c - '0')
+      if digits > 3 || value > 255 { return false }
+    } else {
       return false
     }
   }
-  return dots == 3
+  if digits == 0 || n != 3 { return false }
+  octets[3] = value
+  return octets[0] == 127
 }
 
 /// Parses postgres://USER:PASSWORD@HOST:PORT/DATABASE?sslmode=verify-full|disable.
@@ -259,7 +285,7 @@ pub fn parse_pg_url(arena: *mem.Arena, url: str) PgUrl {
 const PgReplyTimeout: i64 = 45 * time.Second
 
 fn pg_session_sql(arena: *mem.Arena, c: *const Conn) str {
-  sql := strings.format(arena, "SET application_name = '{}'; SET lock_timeout = '10s'; SET statement_timeout = '30s'; SET idle_in_transaction_session_timeout = '60s'; SET tcp_keepalives_idle = 10; SET tcp_keepalives_interval = 5; SET tcp_keepalives_count = 3", sql_word(c.app_name))
+  sql := strings.format(arena, "SET application_name = '{}'; SET default_transaction_isolation = 'read committed'; SET lock_timeout = '10s'; SET statement_timeout = '30s'; SET idle_in_transaction_session_timeout = '60s'; SET tcp_keepalives_idle = 10; SET tcp_keepalives_interval = 5; SET tcp_keepalives_count = 3", sql_word(c.app_name))
   if c.schema.len > 0 { sql = strings.format(arena, "{}; SET search_path TO {}", sql, sql_word(c.schema)) }
   return sql
 }
@@ -616,25 +642,40 @@ fn pg_exec(s: *Statement, values: []const any) !io.IoErr {
   s.rows = []
   s.at = -1
   s.executed = true
+  if c.section_failed { fail .Library(PgErrorCode) }
   if !c.pg.connected || c.broken {
     set_error(c, "no database connection")
     fail .Library(PgErrorCode)
   }
   params := try pg_values(s.arena, values)
   guard := c.in_tx && !is_read(s.sql)
-  if guard && !pg_simple(c, "SAVEPOINT deck_w") { fail .Library(PgErrorCode) }
+  if guard && !pg_simple(c, "SAVEPOINT deck_w") {
+    c.section_failed = c.in_tx
+    fail .Library(PgErrorCode)
+  }
   r := pgdb.query_params(&c.pg.client, s.arena, s.sql, params) catch {
     set_error(c, "the database connection failed")
     c.broken = true
+    c.section_failed = c.in_tx
     fail .Library(PgErrorCode)
   }
   if r.has_error {
     set_error(c, r.error_message)
-    if guard { _ = pg_simple(c, "ROLLBACK TO SAVEPOINT deck_w; RELEASE SAVEPOINT deck_w") }
+    if guard {
+      // The write's own savepoint keeps the section going, as SQLite does.
+      if !pg_simple(c, "ROLLBACK TO SAVEPOINT deck_w; RELEASE SAVEPOINT deck_w") { c.section_failed = true }
+    } else if c.in_tx {
+      // A failed read aborts the whole transaction on PostgreSQL: the section fails
+      // explicitly, rather than reading nothing and committing nothing.
+      c.section_failed = true
+    }
     if bytes.starts_with(r.error_message, "duplicate key value") { fail .Library(ConstraintCode) }
     fail .Library(PgErrorCode)
   }
-  if guard && !pg_simple(c, "RELEASE SAVEPOINT deck_w") { fail .Library(PgErrorCode) }
+  if guard && !pg_simple(c, "RELEASE SAVEPOINT deck_w") {
+    c.section_failed = true
+    fail .Library(PgErrorCode)
+  }
   c.changes = tag_count(r.command_tag)
   s.rows = r.rows
 }
@@ -739,9 +780,14 @@ pub fn execute(d: Database, sql: str) !io.IoErr {
     try sq.execute(d.lite, sql, buf)
     return
   }
+  if d.section_failed { fail .Library(PgErrorCode) }
   a := mem.arena_alloc(0)
   defer mem.arena_release(a)
-  if !pg_simple(d, pg_schema(a, sql)) { fail .Library(PgErrorCode) }
+  if !pg_simple(d, pg_schema(a, sql)) {
+    // Unprotected by a savepoint: a failure inside a section aborts its transaction.
+    d.section_failed = d.in_tx
+    fail .Library(PgErrorCode)
+  }
 }
 
 // --- Transactions ---
@@ -752,6 +798,7 @@ pub fn begin(d: Database) !io.IoErr {
     try sq.begin(d.lite, sq.TransactionMode.Immediate)
     return
   }
+  if d.section_failed { fail .Library(PgErrorCode) }
   if d.in_tx {
     a := mem.arena_alloc(0)
     defer mem.arena_release(a)
@@ -824,31 +871,79 @@ fn pg_commit(d: *Conn) bool {
 }
 
 /// Opens the transaction a critical section runs in, holding transaction advisory lock
-/// `lock_id` (PostgreSQL; on SQLite, nothing). False when the database cannot be reached:
-/// the statements inside then fail.
+/// `lock_id` (PostgreSQL; on SQLite, nothing). False when the database cannot be reached or
+/// the lock was not had within lock_timeout: the section then fails as a whole (every
+/// statement in it fails, and lock_end says nothing committed). It never runs unlocked.
 pub fn lock_begin(d: Database, lock_id: i64) bool {
   if d.kind == .Sqlite { return true }
+  d.section_failed = false
   if d.in_tx {
     // Left open by a section that could not finish: end it first.
     _ = pg_simple(d, "ROLLBACK")
     d.in_tx = false
     d.depth = 0
   }
-  if !pg_ready(d) { return false }
+  if !pg_ready(d) {
+    d.section_failed = true
+    return false
+  }
   a := mem.arena_alloc(0)
   defer mem.arena_release(a)
   if !pg_simple(d, strings.format(a, "BEGIN; SELECT pg_advisory_xact_lock({})", lock_id)) {
     _ = pg_simple(d, "ROLLBACK")
+    d.section_failed = true
     return false
   }
   d.in_tx = true
   d.depth = 0
+  pg_measure_clock(d)
   return true
 }
 
-/// Commits the critical section's transaction; false when it did not commit.
+const ClockCheckNs: i64 = 30 * time.Second
+
+/// Reads the database's clock now and then (inside a section: one more round trip).
+fn pg_measure_clock(c: *Conn) {
+  mono := time.monotonic_ns()
+  if c.clock_at != 0 && mono - c.clock_at < ClockCheckNs { return }
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
+  before := time.realtime_now().seconds
+  r := pgdb.query(&c.pg.client, a, "SELECT floor(extract(epoch from clock_timestamp()))::bigint") catch {
+    set_error(c, "the database connection failed")
+    c.broken = true
+    c.section_failed = true
+    return
+  }
+  if r.has_error || r.rows.len != 1 || r.rows[0].fields.len != 1 {
+    // A failed statement aborts the section's transaction.
+    c.section_failed = true
+    return
+  }
+  dbnow := parse.value<i64>(r.rows[0].fields[0].value) catch { return }
+  c.clock_offset = dbnow - before
+  c.clock_at = mono
+}
+
+/// The database's clock minus this machine's, in seconds (0 on SQLite or before a section).
+pub fn clock_offset(d: Database) i64 {
+  if d.kind == .Sqlite { return 0 }
+  return d.clock_offset
+}
+
+/// Commits the critical section's transaction; false when it did not commit (the section
+/// had no lock, failed part-way, or COMMIT failed): then nothing it did happened.
 pub fn lock_end(d: Database) bool {
   if d.kind == .Sqlite { return true }
+  if d.section_failed {
+    d.section_failed = false
+    if d.in_tx {
+      _ = pg_simple(d, "ROLLBACK")
+      d.in_tx = false
+      d.depth = 0
+    }
+    return false
+  }
   if !d.in_tx { return false }
   return pg_commit(d)
 }

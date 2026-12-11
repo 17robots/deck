@@ -133,6 +133,17 @@ fn send_outcome(arena: *mem.Arena, res: *http.Response, o: *const Outcome, key: 
   try send_json(res, 200, strings.format(arena, "{{\"{}\":{}{}}}", key, json_str(arena, o.id), note))
 }
 
+/// Ends a handler's critical section. False, with a 503 sent, when its transaction did not
+/// commit (on PostgreSQL: the lock was not had in time, the connection failed, or a statement
+/// aborted it): nothing it did happened, so success must not be reported.
+pub const UnavailableText: str = "the database did not take this request (busy or unreachable); nothing was changed, try again"
+
+fn end_section(arena: *mem.Arena, res: *http.Response, st: *ServerState) bool!io.IoErr {
+  if unlock_deck(st.deck) { return true }
+  try send_err(arena, res, 503, UnavailableText)
+  return false
+}
+
 /// The principal behind the request's `Authorization: Bearer` token. The API never reads the
 /// UI's session cookie, so a page on another site cannot use it to call the API.
 fn bearer_principal(arena: *mem.Arena, req: *const http.Request, st: *ServerState) Principal {
@@ -148,19 +159,23 @@ fn bearer_principal(arena: *mem.Arena, req: *const http.Request, st: *ServerStat
     if !idt.ok { return Principal{} }
     lock_deck(st.deck)
     acc := person_access(arena, st.deck, idt.sub)
-    unlock_deck(st.deck)
+    if !unlock_deck(st.deck) { return Principal{ unavailable: true } }
     if acc.why.len > 0 { return Principal{} }
     return acc.principal
   }
   lock_deck(st.deck)
   p := authenticate_token(arena, st.deck, raw)
-  unlock_deck(st.deck)
+  if !unlock_deck(st.deck) { return Principal{ unavailable: true } }
   return p
 }
 
 /// The caller if it may read; otherwise answers 401/403 and returns a principal that is not ok.
 fn require_reader(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr {
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return Principal{}
+  }
   if !p.ok {
     try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
     return Principal{}
@@ -354,6 +369,10 @@ fn h_whoami(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   if !p.ok {
     try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
     return
@@ -373,7 +392,7 @@ fn h_stacks_list(res: *http.Response, req: *const http.Request, st: *ServerState
     vars := list_stack_vars(arena, st.deck.store, s.name) catch []
     array.push(&views, stack_view(arena, s, vars))
   }
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_json(res, 200, strings.format(arena, "{{\"stacks\":{}}}", marshal_or<[]StackView>(arena, views.items)))
 }
 
@@ -387,7 +406,7 @@ fn h_stack_get(res: *http.Response, req: *const http.Request, st: *ServerState) 
   empty_s := StackRecord{}
   s := get_stack(arena, st.deck.store, name) catch empty_s
   vars := list_stack_vars(arena, st.deck.store, name) catch []
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   if s.name.len == 0 {
     try send_err(arena, res, 404, "stack not found")
     return
@@ -399,6 +418,10 @@ fn h_stack_create(res: *http.Response, req: *const http.Request, st: *ServerStat
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   v := try parse_object(arena, res, req)
   if v == nil { return }
   c := BodyCheck{ arena: arena }
@@ -409,7 +432,7 @@ fn h_stack_create(res: *http.Response, req: *const http.Request, st: *ServerStat
   }
   lock_deck(st.deck)
   o := save_stack(arena, st.deck, &p, name, v, true)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "name")
 }
 
@@ -417,6 +440,10 @@ fn h_stack_update(res: *http.Response, req: *const http.Request, st: *ServerStat
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   v := try parse_object(arena, res, req)
   if v == nil { return }
   name := http.param(req, "name") catch ""
@@ -426,7 +453,7 @@ fn h_stack_update(res: *http.Response, req: *const http.Request, st: *ServerStat
   }
   lock_deck(st.deck)
   o := save_stack(arena, st.deck, &p, name, v, false)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "name")
 }
 
@@ -434,10 +461,14 @@ fn h_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerStat
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   name := http.param(req, "name") catch ""
   lock_deck(st.deck)
   o := remove_stack(arena, st.deck, &p, name)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "deleted")
 }
 
@@ -445,6 +476,10 @@ fn h_run_trigger(res: *http.Response, req: *const http.Request, st: *ServerState
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   if !p.ok {
     try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
     return
@@ -454,7 +489,7 @@ fn h_run_trigger(res: *http.Response, req: *const http.Request, st: *ServerState
   name := http.param(req, "name") catch ""
   lock_deck(st.deck)
   o := trigger_run(arena, st.deck, &p, name, v)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "id")
 }
 
@@ -469,7 +504,7 @@ fn h_runs_list(res: *http.Response, req: *const http.Request, st: *ServerState) 
   if limit < 1 || limit > 500 { limit = 50 }
   lock_deck(st.deck)
   runs := list_runs(arena, st.deck.store, stack, state, limit) catch []
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   views := array.make_borrowing<RunView>(arena)
   for *r in runs { array.push(&views, run_view(r)) }
   try send_json(res, 200, strings.format(arena, "{{\"runs\":{}}}", marshal_or<[]RunView>(arena, views.items)))
@@ -483,7 +518,7 @@ fn h_run_get(res: *http.Response, req: *const http.Request, st: *ServerState) !i
   id := http.param(req, "id") catch ""
   lock_deck(st.deck)
   dt := run_detail(arena, st.deck, id)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   if dt.run.id.len == 0 {
     try send_err(arena, res, 404, "run not found")
     return
@@ -522,7 +557,7 @@ fn h_run_logs(res: *http.Response, req: *const http.Request, st: *ServerState) !
   empty_r := RunRecord{}
   r := get_run(arena, st.deck.store, id) catch empty_r
   logs := list_logs(arena, st.deck.store, id, after, 500) catch []
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   if r.id.len == 0 {
     try send_err(arena, res, 404, "run not found")
     return
@@ -541,7 +576,7 @@ fn h_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) !
   lock_deck(st.deck)
   empty_a := ArtifactRecord{}
   art := get_artifact(arena, st.deck.store, id) catch empty_a
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   if art.sha256.len == 0 {
     try send_err(arena, res, 404, "this run has no plan artifact")
     return
@@ -557,6 +592,10 @@ fn run_action(res: *http.Response, req: *const http.Request, st: *ServerState, a
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   if !p.ok {
     try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
     return
@@ -574,7 +613,7 @@ fn run_action(res: *http.Response, req: *const http.Request, st: *ServerState, a
   o := decide_run(arena, st.deck, &p, id, action, note)
   empty_r := RunRecord{}
   r := get_run(arena, st.deck.store, id) catch empty_r
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   if !o.ok {
     try send_err(arena, res, o.status, o.error)
     return
@@ -615,13 +654,17 @@ fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *ServerState
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   if !is_admin(&p) {
     try send_err(arena, res, 403, "admin role required")
     return
   }
   lock_deck(st.deck)
   toks := list_tokens(arena, st.deck.store) catch []
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   views := array.make_borrowing<TokenView>(arena)
   for *t in toks {
     array.push(&views, TokenView{ id: t.id, subject: t.subject, role: t.role, stacks: t.stacks, pool: t.pool, expires_at: t.expires_at, revoked: t.revoked, created_at: t.created_at })
@@ -633,6 +676,10 @@ fn h_token_create(res: *http.Response, req: *const http.Request, st: *ServerStat
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   if !is_admin(&p) {
     try send_err(arena, res, 403, "admin role required")
     return
@@ -651,7 +698,7 @@ fn h_token_create(res: *http.Response, req: *const http.Request, st: *ServerStat
   }
   lock_deck(st.deck)
   nt := create_token(arena, st.deck, &p, subject, role, stacks, pool, ttl)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   if !nt.ok {
     try send_err(arena, res, nt.status, nt.error)
     return
@@ -666,10 +713,14 @@ fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerStat
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   id := http.param(req, "id") catch ""
   lock_deck(st.deck)
   o := revoke_token_by(arena, st.deck, &p, id)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "revoked")
 }
 
@@ -680,7 +731,7 @@ fn h_identities_list(res: *http.Response, req: *const http.Request, st: *ServerS
   if !p.ok { return }
   lock_deck(st.deck)
   rows := list_identities(arena, st.deck.store) catch []
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_json(res, 200, strings.format(arena, "{{\"identities\":{}}}", marshal_or<[]IdentityRecord>(arena, rows)))
 }
 
@@ -688,6 +739,10 @@ fn h_identity_map(res: *http.Response, req: *const http.Request, st: *ServerStat
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   v := try parse_object(arena, res, req)
   if v == nil { return }
   c := BodyCheck{ arena: arena }
@@ -699,7 +754,7 @@ fn h_identity_map(res: *http.Response, req: *const http.Request, st: *ServerStat
   }
   lock_deck(st.deck)
   o := map_identity(arena, st.deck, &p, ext, subject)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "identity")
 }
 
@@ -714,7 +769,7 @@ fn h_users_list(res: *http.Response, req: *const http.Request, st: *ServerState)
   }
   lock_deck(st.deck)
   rows := list_grants(arena, st.deck.store) catch []
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_json(res, 200, strings.format(arena, "{{\"users\":{}}}", marshal_or<[]GrantRecord>(arena, rows)))
 }
 
@@ -722,6 +777,10 @@ fn h_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState)
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   v := try parse_object(arena, res, req)
   if v == nil { return }
   c := BodyCheck{ arena: arena }
@@ -734,7 +793,7 @@ fn h_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState)
   }
   lock_deck(st.deck)
   o := grant_user(arena, st.deck, &p, subject, role, stacks)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "subject")
 }
 
@@ -742,6 +801,10 @@ fn h_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerState
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   v := try parse_object(arena, res, req)
   if v == nil { return }
   c := BodyCheck{ arena: arena }
@@ -752,7 +815,7 @@ fn h_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerState
   }
   lock_deck(st.deck)
   o := revoke_user(arena, st.deck, &p, subject)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "subject")
 }
 
@@ -760,6 +823,10 @@ fn h_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerSt
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   v := try parse_object(arena, res, req)
   if v == nil { return }
   c := BodyCheck{ arena: arena }
@@ -770,7 +837,7 @@ fn h_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerSt
   }
   lock_deck(st.deck)
   o := unmap_identity(arena, st.deck, &p, ext)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "identity")
 }
 
@@ -778,6 +845,10 @@ fn h_audit_list(res: *http.Response, req: *const http.Request, st: *ServerState)
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   if !is_admin(&p) {
     try send_err(arena, res, 403, "admin role required")
     return
@@ -786,7 +857,7 @@ fn h_audit_list(res: *http.Response, req: *const http.Request, st: *ServerState)
   if limit < 1 || limit > 10000 { limit = 100 }
   lock_deck(st.deck)
   rows := list_audit(arena, st.deck.store, limit) catch []
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_json(res, 200, strings.format(arena, "{{\"audit\":{}}}", marshal_or<[]AuditRecord>(arena, rows)))
 }
 
@@ -794,13 +865,17 @@ fn h_channels_list(res: *http.Response, req: *const http.Request, st: *ServerSta
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   if !is_admin(&p) {
     try send_err(arena, res, 403, "admin role required")
     return
   }
   lock_deck(st.deck)
   rows := list_channels(arena, st.deck.store) catch []
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   views := array.make_borrowing<ChannelView>(arena)
   for *c in rows { array.push(&views, channel_view(arena, c)) }
   try send_json(res, 200, strings.format(arena, "{{\"channels\":{}}}", marshal_or<[]ChannelView>(arena, views.items)))
@@ -810,11 +885,15 @@ fn h_channel_save(res: *http.Response, req: *const http.Request, st: *ServerStat
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   v := try parse_object(arena, res, req)
   if v == nil { return }
   lock_deck(st.deck)
   o := save_channel(arena, st.deck, &p, v)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "channel")
 }
 
@@ -822,10 +901,14 @@ fn h_channel_delete(res: *http.Response, req: *const http.Request, st: *ServerSt
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   name := http.param(req, "name") catch ""
   lock_deck(st.deck)
   o := remove_channel(arena, st.deck, &p, name)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "channel")
 }
 
@@ -833,10 +916,14 @@ fn h_channel_test(res: *http.Response, req: *const http.Request, st: *ServerStat
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   name := http.param(req, "name") catch ""
   lock_deck(st.deck)
   o := queue_test_notification(arena, st.deck, &p, name)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "channel")
 }
 
@@ -844,6 +931,10 @@ fn h_deliveries_list(res: *http.Response, req: *const http.Request, st: *ServerS
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   if !is_admin(&p) {
     try send_err(arena, res, 403, "admin role required")
     return
@@ -853,7 +944,7 @@ fn h_deliveries_list(res: *http.Response, req: *const http.Request, st: *ServerS
   run := query_param(arena, req, "run")
   lock_deck(st.deck)
   rows := list_outbox(arena, st.deck.store, run, limit) catch []
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   views := array.make_borrowing<DeliveryView>(arena)
   for *o in rows { array.push(&views, delivery_view(o)) }
   try send_json(res, 200, strings.format(arena, "{{\"deliveries\":{}}}", marshal_or<[]DeliveryView>(arena, views.items)))
@@ -863,15 +954,18 @@ fn h_audit_verify(res: *http.Response, req: *const http.Request, st: *ServerStat
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return
+  }
   if !is_admin(&p) {
     try send_err(arena, res, 403, "admin role required")
     return
   }
-  lock_deck(st.deck)
-  r := verify_audit_chain(arena, st.deck.store)
-  unlock_deck(st.deck)
+  r := verify_audit_in_steps(arena, st.deck)
   status: u16 = 200
   if !r.ok { status = 409 }
+  if bytes.equal(r.error, AuditUnavailable) { status = 503 }
   try send_json(res, status, marshal_or<AuditVerifyResult>(arena, r))
 }
 
@@ -883,7 +977,7 @@ fn h_github_webhook(res: *http.Response, req: *const http.Request, st: *ServerSt
   sig := http.header(req.raw, "X-Hub-Signature-256") catch ""
   lock_deck(st.deck)
   r := github_webhook(arena, st.deck, st.github_secret, event, delivery, sig, req.body)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_json(res, r.status, r.body)
 }
 
@@ -895,7 +989,7 @@ fn h_generic_webhook(res: *http.Response, req: *const http.Request, st: *ServerS
   sig := http.header(req.raw, "X-Deck-Signature") catch ""
   lock_deck(st.deck)
   r := generic_webhook(arena, st.deck, st.webhook_secret, stack, ts, sig, req.body, now_unix_secs())
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_json(res, r.status, r.body)
 }
 
@@ -903,6 +997,10 @@ fn h_generic_webhook(res: *http.Response, req: *const http.Request, st: *ServerS
 
 fn require_worker(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr {
   p := bearer_principal(arena, req, st)
+  if p.unavailable {
+    try send_err(arena, res, 503, UnavailableText)
+    return Principal{}
+  }
   if !is_worker(&p) {
     try send_err(arena, res, 401, "a worker token is required")
     return Principal{}
@@ -970,7 +1068,8 @@ fn poll_work(job: *PollJob) {
     stopping := job.st.stopping
     c := Claim{}
     if !stopping { c = claim_next(a, job.st.deck, job.pool[..job.pool_len], job.worker[..job.worker_len], now_unix_secs()) }
-    unlock_deck(job.st.deck)
+    // A claim whose transaction did not commit was not won: the run is still queued.
+    if !unlock_deck(job.st.deck) { c = Claim{} }
     if c.ok {
       job.run_len = copy_into(job.run_id[..], c.run_id)
       job.lease_len = copy_into(job.lease[..], c.lease)
@@ -1002,7 +1101,12 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
     r := get_run(arena, st.deck.store, run_id) catch empty_r
     if r.id.len > 0 { _ = move_run(arena, st.deck, &r, StateFailed, "cannot prepare the job (a secret could not be opened with this server's master key?)") catch false }
   }
-  unlock_deck(st.deck)
+  if !unlock_deck(st.deck) {
+    // Nothing committed: the worker polls again (the claim's lease runs out and the run is
+    // queued again).
+    try send_err(arena, res, 503, "the database did not take the change; poll again")
+    return
+  }
   if failed {
     try http.respond(res, "", http.ResponseOptions{ status: 204 })
     return
@@ -1022,7 +1126,7 @@ fn h_worker_progress(res: *http.Response, req: *const http.Request, st: *ServerS
   id := http.param(req, "id") catch ""
   lock_deck(st.deck)
   out := worker_progress(arena, st.deck, id, p.pool, &inp, now_unix_secs())
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   if !out.ok {
     try send_err(arena, res, out.status, out.error)
     return
@@ -1042,7 +1146,7 @@ fn h_worker_complete(res: *http.Response, req: *const http.Request, st: *ServerS
   id := http.param(req, "id") catch ""
   lock_deck(st.deck)
   o := worker_complete(arena, st.deck, id, p.pool, &inp)
-  unlock_deck(st.deck)
+  if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "id")
 }
 
@@ -1080,7 +1184,7 @@ fn ticker_loop(t: *Ticker) {
         last_drift = now
       }
     }
-    unlock_deck(t.st.deck)
+    _ = unlock_deck(t.st.deck)
     mem.arena_release(a)
     time.sleep(time.Second)
   }
@@ -1101,6 +1205,21 @@ fn dispatcher_stopping(t: *Dispatcher) bool {
   return stop
 }
 
+/// How long a dispatcher's claim on a batch lasts, and the batch's size.
+pub const OutboxHoldSecs: i64 = 300
+pub const OutboxBatch: i64 = 20
+/// A delivery is not started later than this into the hold (one takes at most the outgoing
+/// timeout, 15 seconds), so a result is always recorded while the claim holds.
+pub const OutboxStartWithinSecs: i64 = OutboxHoldSecs - 60
+
+/// Under the lock: whether row `p` may be sent now: this server still leads (the fencing
+/// epoch is checked again before every delivery), and the row is still pending under the
+/// batch's claim.
+fn may_deliver(arena: *mem.Arena, d: *Deck, p: *const Prepared) bool {
+  if !leader_holds(arena, d) { return false }
+  return outbox_claim_held(d.store, p.row.id, p.row.claim) catch false
+}
+
 fn dispatcher_loop(t: *Dispatcher) {
   last_prune: i64 = 0
   for {
@@ -1114,20 +1233,34 @@ fn dispatcher_loop(t: *Dispatcher) {
     lock_deck(d)
     // Only the leader sends (see core/ha.dyn); always this server on SQLite.
     if leader_holds(a, d) {
-      rows = claim_outbox(a, d.store, now, 20, 300) catch empty_rows
+      rows = claim_outbox(a, d.store, now, OutboxBatch, OutboxHoldSecs) catch empty_rows
       for *r in rows { array.push(&preps, prepare_delivery(a, d, r)) }
       if now - last_prune > 3600 {
         prune_outbox(d.store, now - 30 * 86400) catch {}
         last_prune = now
       }
     }
-    unlock_deck(d)
+    // A claim that did not commit was not made.
+    if !unlock_deck(d) { preps.items = preps.items[..0] }
+    sent: usize = 0
     for *p in preps.items {
-      if dispatcher_stopping(t) { break }
+      if dispatcher_stopping(t) || now_unix_secs() - now >= OutboxStartWithinSecs { break }
+      lock_deck(d)
+      go := may_deliver(a, d, p)
+      if !unlock_deck(d) { go = false }
+      if !go { break }
       res := deliver(a, d, p)
       lock_deck(d)
       record_delivery_result(a, d, &p.row, &res, now_unix_secs())
-      unlock_deck(d)
+      _ = unlock_deck(d)
+      sent += 1
+    }
+    if sent < preps.items.len {
+      // Give back what was not sent (fenced, stopping, or out of time): due again at once,
+      // for whoever leads. Only rows still under this batch's claim change.
+      lock_deck(d)
+      for *p in preps.items[sent..] { release_outbox(d.store, p.row.id, p.row.claim, now_unix_secs()) catch {} }
+      _ = unlock_deck(d)
     }
     mem.arena_release(a)
     if rows.len == 0 { time.sleep(time.Second) }
@@ -1258,7 +1391,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
     wa := mem.arena_alloc(0)
     lock_deck(st.deck)
     warns := shared_pool_warnings(wa, st.deck)
-    unlock_deck(st.deck)
+    _ = unlock_deck(st.deck)
     for w in warns { console.eprintln("deck: warning: {}", w) }
     mem.arena_release(wa)
   }
@@ -1271,7 +1404,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
   console.println("deck server stopping")
   lock_deck(deck)
   st.stopping = true
-  unlock_deck(deck)
+  _ = unlock_deck(deck)
   evented.stop(workers[..])
   evented.join(workers[..]) catch {}
   sync.lock(&ticker.lock)

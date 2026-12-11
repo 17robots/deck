@@ -247,6 +247,15 @@ pub fn slack_text(arena: *mem.Arena, s: str) str {
   return strings.bytes(&b)
 }
 
+/// A webhook's body: the event with `"delivery": <outbox id>` first, the same on every
+/// attempt, so a receiver can drop a delivery it already took (delivery is at least once).
+pub fn with_delivery_id(arena: *mem.Arena, payload: str, id: i64) str {
+  if payload.len < 2 || payload[0] != '{' { return payload }
+  rest := trim_ascii(payload[1..])
+  if rest.len > 0 && rest[0] == '}' { return strings.format(arena, "{{\"delivery\":{}}}", id) }
+  return strings.format(arena, "{{\"delivery\":{},{}", id, payload[1..])
+}
+
 /// The JSON a Slack incoming webhook gets.
 pub fn slack_body(arena: *mem.Arena, text: str) str {
   return strings.format(arena, "{{\"text\":{}}}", json_str(arena, slack_text(arena, text)))
@@ -382,14 +391,15 @@ pub fn deliver_notification(arena: *mem.Arena, ob: *const Outbound, p: *const Pr
   agent := strings.format(arena, "deck/{}", deck_version())
   if bytes.equal(p.kind, "webhook") {
     ts := now_unix_secs()
+    body := with_delivery_id(arena, p.row.payload, p.row.id)
     hdrs := array.make_borrowing<http.Header>(arena)
     array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
     array.push(&hdrs, http.Header{ name: "User-Agent", value: agent })
     array.push(&hdrs, http.Header{ name: "X-Deck-Event", value: p.row.event })
     array.push(&hdrs, http.Header{ name: "X-Deck-Delivery", value: strings.format(arena, "{}", p.row.id) })
     array.push(&hdrs, http.Header{ name: "X-Deck-Timestamp", value: strings.format(arena, "{}", ts) })
-    if p.secret.len > 0 { array.push(&hdrs, http.Header{ name: "X-Deck-Signature", value: webhook_signature(arena, p.secret, ts, p.row.payload) }) }
-    r := out_request(arena, ob, "POST", p.url, hdrs.items, p.row.payload)
+    if p.secret.len > 0 { array.push(&hdrs, http.Header{ name: "X-Deck-Signature", value: webhook_signature(arena, p.secret, ts, body) }) }
+    r := out_request(arena, ob, "POST", p.url, hdrs.items, body)
     return http_result(arena, &r)
   }
   text := doc.text
@@ -414,23 +424,26 @@ pub fn record_delivery_result(arena: *mem.Arena, d: *Deck, row: *const OutboxRec
   attempts := row.attempts + 1
   what := strings.format(arena, "id={} kind={} event={} run={} attempts={}", row.id, row.kind, row.event, row.run_id, attempts)
   if res.ok {
+    if !(finish_outbox(d.store, row.id, row.claim, "delivered", attempts, now, "") catch false) {
+      record_audit(d.store, "deck:notify", "delivery", row.channel, "late", strings.format(arena, "{} (sent, but the claim had lapsed: the row's newer state stands)", what)) catch {}
+      return
+    }
     if bytes.equal(row.kind, KindGitHubComment) && res.comment_id > 0 {
       empty_c := CommentRequest{}
       c := json.unmarshal<CommentRequest>(arena, row.payload) catch empty_c
       set_github_comment(d.store, c.stack, c.repo, c.pr, res.comment_id) catch {}
     }
-    finish_outbox(d.store, row.id, "delivered", attempts, now, "") catch {}
     record_audit(d.store, "deck:notify", "delivery", row.channel, "ok", what) catch {}
     return
   }
   err := clip(res.error, 500)
   if res.permanent || attempts >= MaxDeliveryAttempts {
-    finish_outbox(d.store, row.id, "failed", attempts, now, err) catch {}
+    if !(finish_outbox(d.store, row.id, row.claim, "failed", attempts, now, err) catch false) { return }
     record_audit(d.store, "deck:notify", "delivery", row.channel, "failed", strings.format(arena, "{} error={}", what, clip(err, 300))) catch {}
     return
   }
   next := now + backoff_secs(attempts)
-  finish_outbox(d.store, row.id, "pending", attempts, next, err) catch {}
+  if !(finish_outbox(d.store, row.id, row.claim, "pending", attempts, next, err) catch false) { return }
   record_audit(d.store, "deck:notify", "delivery", row.channel, "retry", strings.format(arena, "{} next_at={} error={}", what, next, clip(err, 300))) catch {}
 }
 

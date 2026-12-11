@@ -1,6 +1,7 @@
 // Notification channels, the events they get, and the outbox's retries.
 
 use "core/bytes"
+use db "../db"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
@@ -57,6 +58,52 @@ fn test_channels_are_checked_and_sealed() {
   a := admin_p()
   testing.expect(remove_channel(arena, d, &a, "mail").ok, "remove")
   testing.expect(remove_channel(arena, d, &a, "mail").status == 404, "removed once")
+}
+
+fn test_a_late_dispatcher_cannot_overwrite_a_newer_result() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  testing.expect(channel(arena, d, "{\"name\":\"ops\",\"kind\":\"slack\",\"url\":\"https://hooks.example/x\",\"events\":\"*\"}").ok, "channel")
+  a := admin_p()
+  testing.expect(queue_test_notification(arena, d, &a, "ops").ok, "a test notification")
+  now := now_unix_secs()
+  // Dispatcher A claims the row, then stalls past the hold; dispatcher B claims it again.
+  ra := claim_outbox(arena, d.store, now, 10, 300) catch []
+  testing.expect(ra.len == 1 && ra[0].claim.len == 32, "claimed by A")
+  testing.expect(outbox_claim_held(d.store, ra[0].id, ra[0].claim) catch false, "A holds it")
+  testing.expect((claim_outbox(arena, d.store, now + 100, 10, 300) catch []).len == 0, "not handed out while A's hold lasts")
+  rb := claim_outbox(arena, d.store, now + 301, 10, 300) catch []
+  testing.expect(rb.len == 1 && !bytes.equal(rb[0].claim, ra[0].claim), "B claims it once A's hold ran out")
+  testing.expect(!(outbox_claim_held(d.store, ra[0].id, ra[0].claim) catch true), "A's claim is gone: A does not send")
+  // B delivers; then A's late failure arrives and must not put the row back to pending.
+  record_delivery_result(arena, d, &rb[0], &Delivered{ ok: true }, now + 302)
+  record_delivery_result(arena, d, &ra[0], &Delivered{ error: "answered 503" }, now + 303)
+  row := (list_outbox(arena, d.store, "", 10) catch [])[0]
+  testing.expect(bytes.equal(row.state, "delivered") && row.attempts == 1 && row.last_error.len == 0, row.state)
+  // A late success after a newer failure does not mark it delivered either.
+  testing.expect(queue_test_notification(arena, d, &a, "ops").ok, "another")
+  n2 := now_unix_secs()
+  r2 := claim_outbox(arena, d.store, n2, 10, 300) catch []
+  r3 := claim_outbox(arena, d.store, n2 + 301, 10, 300) catch []
+  testing.expect(r2.len == 1 && r3.len == 1, "claimed twice, in turn")
+  record_delivery_result(arena, d, &r3[0], &Delivered{ permanent: true, error: "answered 404" }, now + 302)
+  record_delivery_result(arena, d, &r2[0], &Delivered{ ok: true }, now + 303)
+  testing.expect(bytes.equal((list_outbox(arena, d.store, "", 10) catch [])[0].state, "failed"), "the newer result stands")
+  // A batch given back unsent is due at once, and only under its own claim.
+  testing.expect(queue_test_notification(arena, d, &a, "ops").ok, "a third")
+  n4 := now_unix_secs()
+  r4 := claim_outbox(arena, d.store, n4, 10, 300) catch []
+  testing.expect(r4.len == 1, "claimed")
+  if r4.len == 0 { return }
+  release_outbox(d.store, r4[0].id, "not-the-claim", n4) catch {}
+  testing.expect((claim_outbox(arena, d.store, n4, 10, 300) catch []).len == 0, "another claim cannot release it")
+  release_outbox(d.store, r4[0].id, r4[0].claim, n4) catch {}
+  testing.expect((claim_outbox(arena, d.store, n4, 10, 300) catch []).len == 1, "released: due again at once")
+  // The webhook body carries the delivery id (the same on every attempt) inside the signature.
+  testing.expect(bytes.equal(with_delivery_id(arena, "{\"event\":\"run.failed\"}", 42), "{\"delivery\":42,\"event\":\"run.failed\"}"), "the id first")
+  testing.expect(bytes.equal(with_delivery_id(arena, "{}", 7), "{\"delivery\":7}"), "an empty object")
 }
 
 fn test_slack_text_is_escaped() {
@@ -117,8 +164,15 @@ fn test_deliveries_retry_with_backoff_then_give_up() {
   record_delivery_result(arena, d, &rows[0], &fail1, now)
   r1 := (list_outbox(arena, d.store, "", 10) catch [])[0]
   testing.expect(bytes.equal(r1.state, "pending") && r1.attempts == 1 && r1.next_at == now + 30 && bytes.contains(r1.last_error, "503"), "retried later")
-  r1.attempts = MaxDeliveryAttempts - 1
-  record_delivery_result(arena, d, &r1, &fail1, now)
+  testing.expect(r1.claim.len == 0, "a result ends the claim")
+  late := rows[0]
+  late.attempts = 0
+  record_delivery_result(arena, d, &late, &Delivered{ ok: true }, now)
+  testing.expect(bytes.equal((list_outbox(arena, d.store, "", 10) catch [])[0].state, "pending"), "a second result under the same claim changes nothing")
+  rc := claim_outbox(arena, d.store, now + 30, 10, 300) catch []
+  testing.expect(rc.len == 1, "due again")
+  rc[0].attempts = MaxDeliveryAttempts - 1
+  record_delivery_result(arena, d, &rc[0], &fail1, now)
   r2 := (list_outbox(arena, d.store, "", 10) catch [])[0]
   testing.expect(bytes.equal(r2.state, "failed"), "given up after the last attempt")
   audit := list_audit(arena, d.store, 5) catch []
@@ -168,5 +222,10 @@ fn test_webhook_signatures_and_mail_text() {
   testing.expect(!parse_smtp_url(arena, "smtp+insecure://mail.example:25").ok, "plain SMTP elsewhere")
   testing.expect(is_loopback_host("127.0.0.1") && is_loopback_host("localhost") && is_loopback_host("[::1]"), "loopback hosts")
   testing.expect(!is_loopback_host("127.example.com") && !is_loopback_host("127.0.0.1.nip.io") && !is_loopback_host("127.0.0") && !is_loopback_host("127.0.0.1234"), "names that only look like loopback")
+  testing.expect(is_loopback_host("127.255.0.1") && is_loopback_host("127.0.0.0"), "any 127.x.y.z")
+  for bad in ["127..0.1", "127.999.0.1", "127.0.0.256", "0177.0.0.1", "127.00.0.1", "127.0.0.01", ".127.0.0.1", "127.0.0.1.", "127.0.0.1:80", "128.0.0.1", "127.0.0.-1", "1270.0.0.1", "::1", "", "127.0.0.1 "] {
+    testing.expect(!is_loopback_host(bad), bad)
+    testing.expect(bytes.equal(bad, "::1") || !db.loopback_host(bad), bad)
+  }
   testing.expect(bytes.equal(url_host("http://u:p@127.0.0.1:8080/x"), "127.0.0.1") && bytes.equal(url_host("http://[::1]:80/"), "[::1]"), "url_host")
 }

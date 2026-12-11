@@ -146,7 +146,12 @@ fn session_principal(arena: *mem.Arena, req: *const http.Request, st: *ServerSta
   raw := http.cookie(req, cookie_name(st, SessionCookie)) catch ""
   if raw.len == 0 { return Principal{} }
   lock_deck(st.deck)
-  defer unlock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw)
+  if !unlock_deck(st.deck) { return Principal{ unavailable: true } }
+  return p
+}
+
+fn session_principal_locked(arena: *mem.Arena, st: *ServerState, raw: str) Principal {
   empty_s := SessionRecord{}
   s := get_session(arena, st.deck.store, raw) catch empty_s
   if s.token_id.len == 0 && bytes.starts_with(s.subject, "oidc:") {
@@ -171,6 +176,10 @@ fn session_principal(arena: *mem.Arena, req: *const http.Request, st: *ServerSta
 /// The session's principal for a page; redirects to the login page without one.
 fn ui_principal(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr {
   p := session_principal(arena, req, st)
+  if p.unavailable {
+    try ui_unavailable(arena, res)
+    return p
+  }
   if !p.ok { try http.redirect(res, "/ui/login", []) }
   return p
 }
@@ -183,6 +192,10 @@ fn form_value(arena: *mem.Arena, req: *const http.Request, name: str, max: usize
 /// The session's principal for a form POST whose CSRF field matches; answers 403 otherwise.
 fn ui_post_principal(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr {
   p := session_principal(arena, req, st)
+  if p.unavailable {
+    try ui_unavailable(arena, res)
+    return Principal{}
+  }
   if !p.ok {
     try http.redirect(res, "/ui/login", [])
     return Principal{}
@@ -249,7 +262,7 @@ fn ui_login(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   } else {
     record_audit(st.deck.store, "anonymous", "ui_login", "", "denied", "unknown, revoked, expired or worker token") catch {}
   }
-  unlock_deck(st.deck)
+  if !(try ui_end_section(arena, res, st)) { return }
   if !ok {
     try login_form(arena, res, st, 401, "That token is unknown, revoked, expired, or a worker token.")
     return
@@ -311,7 +324,7 @@ fn ui_oidc_start(res: *http.Response, req: *const http.Request, st: *ServerState
 fn oidc_refused(arena: *mem.Arena, res: *http.Response, st: *ServerState, code: u16, audit: str, message: str) !io.IoErr {
   lock_deck(st.deck)
   record_audit(st.deck.store, "anonymous", "ui_login", "oidc", "denied", clip(audit, 400)) catch {}
-  unlock_deck(st.deck)
+  if !(try ui_end_section(arena, res, st)) { return }
   try login_form(arena, res, st, code, message)
 }
 
@@ -343,7 +356,7 @@ fn ui_oidc_callback(res: *http.Response, req: *const http.Request, st: *ServerSt
   // and code) is refused here.
   lock_deck(st.deck)
   fresh := use_oidc_state(arena, st.deck.store, l.state, l.expires_at) catch false
-  unlock_deck(st.deck)
+  if !(try ui_end_section(arena, res, st)) { return }
   if !fresh {
     try oidc_refused(arena, res, st, 400, "this sign-in's state was already used", "This sign-in was already used. Try again.")
     return
@@ -376,7 +389,7 @@ fn ui_oidc_callback(res: *http.Response, req: *const http.Request, st: *ServerSt
   } else {
     record_audit(st.deck.store, "anonymous", "ui_login", ident, "denied", strings.format(arena, "{} (email={})", acc.why, idt.email)) catch {}
   }
-  unlock_deck(st.deck)
+  if !(try ui_end_section(arena, res, st)) { return }
   if !ok {
     msg := strings.format(arena, "You signed in as oidc:{} ({}), but {}. An admin can map and grant you with: deck identity map oidc:{} SUBJECT; deck user grant SUBJECT --role reader", idt.sub, idt.email, acc.why, idt.sub)
     if acc.subject.len > 0 { msg = strings.format(arena, "You signed in as {}, who has no role in deck. An admin can grant one with: deck user grant {} --role reader", acc.subject, acc.subject) }
@@ -408,7 +421,7 @@ fn ui_logout(res: *http.Response, req: *const http.Request, st: *ServerState) !i
   raw := http.cookie(req, cookie_name(st, SessionCookie)) catch ""
   lock_deck(st.deck)
   delete_session(arena, st.deck.store, raw) catch {}
-  unlock_deck(st.deck)
+  if !(try ui_end_section(arena, res, st)) { return }
   cookies: [1]http.Cookie = [ui_cookie(st, SessionCookie, "", "/ui", -1, .Strict)]
   try http.redirect(res, "/ui/login", cookies[..])
 }
@@ -440,7 +453,7 @@ fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !i
   lock_deck(st.deck)
   stacks := list_stacks(arena, st.deck.store) catch []
   runs := list_runs(arena, st.deck.store, "", "", 30) catch []
-  unlock_deck(st.deck)
+  if !(try ui_end_section(arena, res, st)) { return }
   pg := new_page(arena)
   page_head(pg, "Stacks", &p, 0)
   html.print(&pg.w, "<h1>Stacks</h1>")
@@ -485,7 +498,7 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   s := get_stack(arena, st.deck.store, name) catch empty_s
   vars := list_stack_vars(arena, st.deck.store, name) catch []
   runs := list_runs(arena, st.deck.store, name, "", 50) catch []
-  unlock_deck(st.deck)
+  if !(try ui_end_section(arena, res, st)) { return }
   if s.name.len == 0 {
     try not_found_page(arena, res, &p, "There is no such stack.")
     return
@@ -625,7 +638,7 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
   lock_deck(st.deck)
   empty_s := StackRecord{}
   s := get_stack(arena, st.deck.store, name) catch empty_s
-  unlock_deck(st.deck)
+  if !(try ui_end_section(arena, res, st)) { return }
   args_json: str = "[]"
   if bytes.equal(s.target_kind, TargetRecipe) {
     fa := posted_args(arena, req, &s)
@@ -644,13 +657,26 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
   if obj != nil {
     lock_deck(st.deck)
     o = trigger_run(arena, st.deck, &p, name, obj)
-    unlock_deck(st.deck)
+    if !unlock_deck(st.deck) { o = outcome_err(503, "the database did not take this request (busy or unreachable); nothing was changed, try again") }
   }
   if !o.ok {
     try error_page(arena, res, &p, o.status, o.error, strings.format(arena, "/ui/stacks/{}", name))
     return
   }
   try http.redirect(res, strings.format(arena, "/ui/runs/{}", o.id), [])
+}
+
+/// Ends a page's critical section; false, with a 503 page sent, when it did not commit.
+fn ui_end_section(arena: *mem.Arena, res: *http.Response, st: *ServerState) bool!io.IoErr {
+  if unlock_deck(st.deck) { return true }
+  try ui_unavailable(arena, res)
+  return false
+}
+
+fn ui_unavailable(arena: *mem.Arena, res: *http.Response) !io.IoErr {
+  pg := new_page(arena)
+  html.print(&pg.w, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Busy - deck</title><link rel=\"stylesheet\" href=\"/ui/style.css\"></head><body><main><h1>Try again</h1><p class=\"error\">The database did not take this request (busy or unreachable); nothing was changed.</p></main></body></html>")
+  try send_page(res, 503, pg)
 }
 
 fn error_page(arena: *mem.Arena, res: *http.Response, p: *const Principal, status: u16, msg: str, back: str) !io.IoErr {
@@ -678,7 +704,7 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
   size := run_log_size(st.deck.store, id) catch 0
   // The log's tail: skip whole entries until what is left fits the page.
   logs := list_logs(arena, st.deck.store, id, 0, 100000) catch []
-  unlock_deck(st.deck)
+  if !(try ui_end_section(arena, res, st)) { return }
   r := &dt.run
   if r.id.len == 0 {
     try not_found_page(arena, res, &p, "There is no such run.")
@@ -819,7 +845,7 @@ fn ui_run_action(res: *http.Response, req: *const http.Request, st: *ServerState
   note := form_value(arena, req, "note", 2048)
   lock_deck(st.deck)
   o := decide_run(arena, st.deck, &p, id, action, note)
-  unlock_deck(st.deck)
+  if !(try ui_end_section(arena, res, st)) { return }
   back := strings.format(arena, "/ui/runs/{}", id)
   if !o.ok {
     try error_page(arena, res, &p, o.status, o.error, back)
@@ -839,8 +865,8 @@ fn ui_audit(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   }
   lock_deck(st.deck)
   rows := list_audit(arena, st.deck.store, 300) catch []
-  v := verify_audit_chain(arena, st.deck.store)
-  unlock_deck(st.deck)
+  if !(try ui_end_section(arena, res, st)) { return }
+  v := verify_audit_in_steps(arena, st.deck)
   pg := new_page(arena)
   page_head(pg, "Audit", &p, 0)
   html.print(&pg.w, "<h1>Audit log</h1>")

@@ -77,7 +77,10 @@ fn test_runs_report_statuses_and_comment_on_their_pull_request() {
   // The dispatcher updates the comment it posted before.
   p := prepare_delivery(arena, d, &cm[0])
   testing.expect(p.comment_id == 0 && p.error.len == 0, "no comment yet")
-  record_delivery_result(arena, d, &cm[0], &Delivered{ ok: true, comment_id: 4242 }, now_unix_secs())
+  claimed := claim_outbox(arena, d.store, now_unix_secs(), 100, 300) catch []
+  for *row in claimed {
+    if row.id == cm[0].id { record_delivery_result(arena, d, row, &Delivered{ ok: true, comment_id: 4242 }, now_unix_secs()) }
+  }
   again := proposed_with_pr(arena, d, "app", 7)
   al := claim_expect(arena, d, again)
   ainp := plan_ok(arena, al, true, "")

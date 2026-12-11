@@ -61,16 +61,55 @@ fn ha_warn(d: *Deck, what: str) {
   if !quiet { console.eprintln("deck: {}: {}", what, db.last_error(d.store.db)) }
 }
 
-/// Takes the deck lock and, on PostgreSQL, opens the critical section's transaction.
+/// Takes the deck lock and, on PostgreSQL, opens the critical section's transaction holding
+/// StateLockId. When the database is unreachable or another server holds the lock past
+/// lock_timeout, the section fails as a whole: its statements fail, and unlock_deck answers
+/// false. It never runs without the lock.
 pub fn lock_deck(d: *Deck) {
   sync.lock(&d.lock)
-  if !db.lock_begin(d.store.db, StateLockId) { ha_warn(d, "the database is unreachable") }
+  lid := d.store.state_lock
+  if lid == 0 { lid = StateLockId }
+  if !db.lock_begin(d.store.db, lid) {
+    ha_warn(d, "a critical section did not get the database lock (unreachable, or held too long elsewhere)")
+    return
+  }
+  if db.is_postgres(d.store.db) { set_clock_skew(db.clock_offset(d.store.db)) }
 }
 
-/// Commits the critical section's transaction and releases the deck lock.
-pub fn unlock_deck(d: *Deck) {
-  if db.is_postgres(d.store.db) && !db.lock_end(d.store.db) { ha_warn(d, "a change did not commit") }
+/// Commits the critical section's transaction and releases the deck lock. False when it did
+/// not commit: nothing the section did happened, and the caller must not report success.
+pub fn unlock_deck(d: *Deck) bool {
+  ok := true
+  if db.is_postgres(d.store.db) && !db.lock_end(d.store.db) {
+    ha_warn(d, "a change did not commit")
+    ok = false
+  }
   sync.unlock(&d.lock)
+  return ok
+}
+
+pub const AuditUnavailable: str = "the database did not answer; try again"
+
+/// Verifies the audit chain taking the deck lock only to read each chunk (the MACs are
+/// checked outside it), so verifying a long log never stalls this server or, on PostgreSQL,
+/// the others.
+pub fn verify_audit_in_steps(arena: *mem.Arena, d: *Deck) AuditVerifyResult {
+  w := AuditWalk{}
+  lock_deck(d)
+  _ = audit_walk_start(arena, d.store, &w)
+  if !unlock_deck(d) { return AuditVerifyResult{ ok: false, error: AuditUnavailable } }
+  for !w.done {
+    a := mem.arena_alloc(0)
+    lock_deck(d)
+    rows := audit_walk_rows(a, d.store, &w)
+    if !unlock_deck(d) {
+      mem.arena_release(a)
+      return AuditVerifyResult{ ok: false, checked: w.checked, last_id: w.last_id, error: AuditUnavailable }
+    }
+    audit_walk_check(a, d.store, &w, rows)
+    mem.arena_release(a)
+  }
+  return audit_walk_result(arena, &w)
 }
 
 /// Under the deck lock: whether this server may do leader-only work now. Always true on

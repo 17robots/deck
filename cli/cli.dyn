@@ -312,7 +312,7 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
   if oidc != nil {
     core.lock_deck(d)
     moved := core.rescope_oidc_identities(arena, d)
-    core.unlock_deck(d)
+    if !core.unlock_deck(d) { console.eprintln("deck: could not move oidc:<sub> identity mappings to the issuer now; the next start tries again") }
     if moved > 0 { console.eprintln("deck: {} oidc:<sub> identity mappings now name the issuer {}", moved, oidc.cfg.issuer) }
   }
   admin := secret_input(arena, args, "--admin-token", "DECK_ADMIN_TOKEN")

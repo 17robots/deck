@@ -16,6 +16,7 @@ use "std/net/http"
 use "std/net/socket"
 use "std/net/tls13"
 use "std/time"
+use db "../db"
 
 /// How the server reaches other services.
 pub struct Outbound {
@@ -162,23 +163,8 @@ pub fn parse_smtp_url(arena: *mem.Arena, url: str) SmtpUrl {
 /// Whether host `h` is this machine: "localhost", an IPv4 literal 127.x.y.z or [::1]. A name
 /// that merely starts with "127." (127.example.com) is a DNS name like any other.
 pub fn is_loopback_host(h: str) bool {
-  if bytes.equal(h, "localhost") || bytes.equal(h, "[::1]") { return true }
-  if !bytes.starts_with(h, "127.") { return false }
-  dots := 0
-  run := 0
-  for c in h {
-    if c == '.' {
-      if run == 0 { return false }
-      dots += 1
-      run = 0
-    } else if bytes.ascii_is_digit(c) {
-      run += 1
-      if run > 3 { return false }
-    } else {
-      return false
-    }
-  }
-  return dots == 3 && run > 0
+  if bytes.equal(h, "::1") { return false }
+  return db.loopback_host(h)
 }
 
 /// The host of an http(s) URL, without user information or port ("" if there is none).

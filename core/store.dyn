@@ -83,6 +83,11 @@ const Migrations: [_]str = [
   DROP TABLE oidc_logins;
   CREATE TABLE oidc_used (state_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
   `,
+  // 9: an outbox row's claim: a dispatcher records its result only while it still holds
+  // the claim, so a late result never overwrites a newer one.
+  `
+  ALTER TABLE outbox ADD COLUMN claim TEXT NOT NULL DEFAULT '';
+  `,
 ]
 
 /// Largest plan artifact a run may store.
@@ -101,6 +106,8 @@ pub struct Store {
   db: db.Database,
   open: bool,
   master_key: [32]u8,
+  /// The advisory lock critical sections take (0: StateLockId; tests use their own).
+  state_lock: i64,
   /// When set, the audit checkpoint is also written to this file after every audit row, so a
   /// database restored from an older copy is caught by `deck audit --verify --anchor`.
   audit_anchor: str,
@@ -304,7 +311,17 @@ pub fn schema_version(store: *const Store) i64!io.IoErr {
 
 // PostgreSQL only: what SQLite has built in (a row order for runs), the leader's fencing
 // epoch (core/ha.dyn) and the master key's check value.
-const PgExtras: str = "ALTER TABLE runs ADD COLUMN IF NOT EXISTS rowid BIGSERIAL; CREATE TABLE IF NOT EXISTS deck_leader (id INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, holder TEXT NOT NULL, since INTEGER NOT NULL); INSERT INTO deck_leader (id, epoch, holder, since) VALUES (1, 0, '', 0) ON CONFLICT (id) DO NOTHING"
+// The rowid column is added only when the catalog says it is missing: ALTER TABLE takes an
+// exclusive lock on runs even when IF NOT EXISTS makes it do nothing, which would stall
+// every other server's sections at each start.
+const PgRowid: str = "ALTER TABLE runs ADD COLUMN IF NOT EXISTS rowid BIGSERIAL"
+const PgExtras: str = "CREATE TABLE IF NOT EXISTS deck_leader (id INTEGER PRIMARY KEY, epoch INTEGER NOT NULL, holder TEXT NOT NULL, since INTEGER NOT NULL); INSERT INTO deck_leader (id, epoch, holder, since) VALUES (1, 0, '', 0) ON CONFLICT (id) DO NOTHING"
+
+fn pg_has_column(store: *const Store, table: str, column: str) bool!io.IoErr {
+  q := try db.prepare(store.db, "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?")
+  defer db.finalize(&q.statement)
+  return try db.first(&q.statement, table, column)
+}
 
 pub fn migrate(store: *const Store) !io.IoErr {
   pg := db.is_postgres(store.db)
@@ -325,6 +342,7 @@ pub fn migrate(store: *const Store) !io.IoErr {
     v += 1
   }
   if pg {
+    if !(try pg_has_column(store, "runs", "rowid")) { try exec_sql(store, PgRowid) }
     try exec_sql(store, PgExtras)
     try check_master_key(store)
     if !db.lock_end(store.db) { fail .Library(db.PgErrorCode) }
@@ -1075,16 +1093,18 @@ pub struct OutboxRecord {
   last_error: str,
   created_at: i64,
   updated_at: i64,
+  /// The dispatcher's claim on the row (random; "" before the first).
+  claim: str,
 }
 
-const OutboxCols: str = "id, kind, channel, event, stack, run_id, payload, attempts, next_at, state, last_error, created_at, updated_at"
+const OutboxCols: str = "id, kind, channel, event, stack, run_id, payload, attempts, next_at, state, last_error, created_at, updated_at, claim"
 
 fn read_outbox_row(arena: *mem.Arena, st: *const db.Statement) OutboxRecord {
   return OutboxRecord{
     id: db.integer(st, 0), kind: db.text(arena, st, 1), channel: db.text(arena, st, 2), event: db.text(arena, st, 3),
     stack: db.text(arena, st, 4), run_id: db.text(arena, st, 5), payload: db.text(arena, st, 6), attempts: db.integer(st, 7),
     next_at: db.integer(st, 8), state: db.text(arena, st, 9), last_error: db.text(arena, st, 10), created_at: db.integer(st, 11),
-    updated_at: db.integer(st, 12),
+    updated_at: db.integer(st, 12), claim: db.text(arena, st, 13),
   }
 }
 
@@ -1095,27 +1115,47 @@ pub fn enqueue_outbox(store: *const Store, o: *const OutboxRecord) !io.IoErr {
   try db.run(&p.statement, o.kind, o.channel, o.event, o.stack, o.run_id, o.payload, now, now, now)
 }
 
-/// Pending deliveries that are due, oldest first, each claimed for `hold_secs` (a dispatcher
-/// that dies mid-delivery leaves it to be retried then).
+/// Pending deliveries that are due, oldest first, each claimed for `hold_secs` under a new
+/// claim token (a dispatcher that dies mid-delivery leaves them to be retried then; one that
+/// comes back late finds its claim gone).
 pub fn claim_outbox(arena: *mem.Arena, store: *const Store, now: i64, limit: i64, hold_secs: i64) []OutboxRecord!io.IoErr {
   q := try db.prepare(store.db, strings.format(arena, "SELECT {} FROM outbox WHERE state = 'pending' AND next_at <= ? ORDER BY next_at, id LIMIT ?", OutboxCols))
   defer db.finalize(&q.statement)
   try db.query(&q.statement, now, limit)
   rows := array.make_borrowing<OutboxRecord>(arena)
   for try db.next(&q.statement) { array.push(&rows, read_outbox_row(arena, &q.statement)) }
+  claim := random_hex(arena, 16)
   for *r in rows.items {
-    u := try db.prepare(store.db, "UPDATE outbox SET next_at = ?, updated_at = ? WHERE id = ?")
+    u := try db.prepare(store.db, "UPDATE outbox SET next_at = ?, updated_at = ?, claim = ? WHERE id = ? AND state = 'pending'")
     defer db.finalize(&u.statement)
-    try db.run(&u.statement, now + hold_secs, now, r.id)
+    try db.run(&u.statement, now + hold_secs, now, claim, r.id)
+    r.claim = claim
   }
   return rows.items
 }
 
-/// Records the result of one delivery attempt.
-pub fn finish_outbox(store: *const Store, id: i64, state: str, attempts: i64, next_at: i64, last_error: str) !io.IoErr {
-  p := try db.prepare(store.db, "UPDATE outbox SET state = ?, attempts = ?, next_at = ?, last_error = ?, updated_at = ? WHERE id = ?")
+/// Whether the row is still pending under `claim` (nobody re-claimed or finished it).
+pub fn outbox_claim_held(store: *const Store, id: i64, claim: str) bool!io.IoErr {
+  q := try db.prepare(store.db, "SELECT 1 FROM outbox WHERE id = ? AND claim = ? AND claim != '' AND state = 'pending'")
+  defer db.finalize(&q.statement)
+  return try db.first(&q.statement, id, claim)
+}
+
+/// Gives a claimed row back unsent, due at `now`.
+pub fn release_outbox(store: *const Store, id: i64, claim: str, now: i64) !io.IoErr {
+  p := try db.prepare(store.db, "UPDATE outbox SET next_at = ?, claim = '' WHERE id = ? AND claim = ? AND claim != '' AND state = 'pending'")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, state, attempts, next_at, last_error, now_unix_secs(), id)
+  try db.run(&p.statement, now, id, claim)
+}
+
+/// Records the result of one delivery attempt, only while the row is still pending under
+/// `claim`; false when it is not (re-claimed after the hold ran out, superseded, or finished):
+/// a late result then changes nothing.
+pub fn finish_outbox(store: *const Store, id: i64, claim: str, state: str, attempts: i64, next_at: i64, last_error: str) bool!io.IoErr {
+  p := try db.prepare(store.db, "UPDATE outbox SET state = ?, attempts = ?, next_at = ?, last_error = ?, updated_at = ?, claim = '' WHERE id = ? AND claim = ? AND claim != '' AND state = 'pending'")
+  defer db.finalize(&p.statement)
+  try db.run(&p.statement, state, attempts, next_at, last_error, now_unix_secs(), id, claim)
+  return db.changes(store.db) > 0
 }
 
 /// Deliveries, newest first, optionally of one run.
