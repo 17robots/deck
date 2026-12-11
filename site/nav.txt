@@ -8,6 +8,7 @@ Guide
   docs/sign-in.md  Sign-in
   docs/migrating-from-just.md  Migrating from just
   docs/operations.md  Operations
+  docs/ha.md  High availability
 Reference
   docs/recipes.md  deck.dcf reference
   docs/cli.md  CLI reference

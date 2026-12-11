@@ -7,7 +7,9 @@ deck runs recipes, on your machine and on a server.
   `sh` steps that do. No server and no network.
 - **On a server**, the same recipes become pipelines: deck queues, gates, approves and runs
   them for repositories in git, with signed webhooks, worker pools, secrets, an approval
-  flow, policy gates, drift detection and a tamper-evident audit log. A recipe's `approve`
+  flow, policy gates, drift detection, a tamper-evident audit log, notifications, GitHub
+  statuses and pull request comments, single sign-on, and several servers on PostgreSQL
+  for high availability. A recipe's `approve`
   step is where a run waits for people, and a commit cannot remove or move that gate.
   [dam](https://github.com/17robots/dam) stacks are the built-in pipeline kind.
 
@@ -16,7 +18,7 @@ Workers dial out to the server, so they can run anywhere, including as
 
 ```
 git push ──webhook──▶ deck server ◀──long-poll── deck worker ──▶ git fetch <sha>
-                       │  SQLite                                 steps before the gate (or dam plan)
+                       │  SQLite or PostgreSQL                   steps before the gate (or dam plan)
    reviewer ──approve──┘  runs, artifacts, logs, audit           steps after it, with the approved artifacts
 ```
 

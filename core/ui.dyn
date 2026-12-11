@@ -128,8 +128,8 @@ fn short_sha(sha: str) str {
 fn session_principal(arena: *mem.Arena, req: *const http.Request, st: *ServerState) Principal {
   raw := http.cookie(req, SessionCookie) catch ""
   if raw.len == 0 { return Principal{} }
-  sync.lock(&st.deck.lock)
-  defer sync.unlock(&st.deck.lock)
+  lock_deck(st.deck)
+  defer unlock_deck(st.deck)
   empty_s := SessionRecord{}
   s := get_session(arena, st.deck.store, raw) catch empty_s
   if s.token_id.len == 0 && bytes.starts_with(s.subject, "oidc:") {
@@ -220,7 +220,7 @@ fn ui_login(res: *http.Response, req: *const http.Request, st: *ServerState) !io
     return
   }
   raw := trim_ascii(form_value(arena, req, "token", 512))
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   p := authenticate_token(arena, st.deck, raw)
   ok := can_read(&p)
   sid: str = ""
@@ -232,7 +232,7 @@ fn ui_login(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   } else {
     record_audit(st.deck.store, "anonymous", "ui_login", "", "denied", "unknown, revoked, expired or worker token") catch {}
   }
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   if !ok {
     try login_form(arena, res, st, 401, "That token is unknown, revoked, expired, or a worker token.")
     return
@@ -281,9 +281,9 @@ fn ui_oidc_start(res: *http.Response, req: *const http.Request, st: *ServerState
   }
   state := random_hex(arena, 32)
   l := OidcLogin{ nonce: random_hex(arena, 24), verifier: random_hex(arena, 32), expires_at: now_unix_secs() + OidcLoginTtlSecs }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   saved := put_oidc_login(arena, st.deck.store, state, &l) catch false
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   if !saved {
     try login_form(arena, res, st, 503, "Too many sign-ins are under way; try again in a few minutes.")
     return
@@ -295,9 +295,9 @@ fn ui_oidc_start(res: *http.Response, req: *const http.Request, st: *ServerState
 }
 
 fn oidc_refused(arena: *mem.Arena, res: *http.Response, st: *ServerState, code: u16, audit: str, message: str) !io.IoErr {
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   record_audit(st.deck.store, "anonymous", "ui_login", "oidc", "denied", clip(audit, 400)) catch {}
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try login_form(arena, res, st, code, message)
 }
 
@@ -324,10 +324,10 @@ fn ui_oidc_callback(res: *http.Response, req: *const http.Request, st: *ServerSt
     try oidc_refused(arena, res, st, 400, "the state does not match this browser's sign-in", "This sign-in was not started in this browser, or it expired. Try again.")
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   empty_l := OidcLogin{}
   l := take_oidc_login(arena, st.deck.store, state) catch empty_l
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   if l.verifier.len == 0 {
     try oidc_refused(arena, res, st, 400, "no sign-in under way for that state (used, expired or unknown)", "This sign-in expired or was already used. Try again.")
     return
@@ -347,7 +347,7 @@ fn ui_oidc_callback(res: *http.Response, req: *const http.Request, st: *ServerSt
     try oidc_refused(arena, res, st, 401, idt.error, "The identity provider's answer did not check out; you are not signed in.")
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   acc := person_access(arena, st.deck, idt.sub)
   sid: str = ""
   ok := acc.why.len == 0
@@ -359,7 +359,7 @@ fn ui_oidc_callback(res: *http.Response, req: *const http.Request, st: *ServerSt
   } else {
     record_audit(st.deck.store, "anonymous", "ui_login", strings.format(arena, "oidc:{}", idt.sub), "denied", strings.format(arena, "{} (email={})", acc.why, idt.email)) catch {}
   }
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   if !ok {
     msg := strings.format(arena, "You signed in as oidc:{} ({}), but {}. An admin can map and grant you with: deck identity map oidc:{} SUBJECT; deck user grant SUBJECT --role reader", idt.sub, idt.email, acc.why, idt.sub)
     if acc.subject.len > 0 { msg = strings.format(arena, "You signed in as {}, who has no role in deck. An admin can grant one with: deck user grant {} --role reader", acc.subject, acc.subject) }
@@ -389,9 +389,9 @@ fn ui_logout(res: *http.Response, req: *const http.Request, st: *ServerState) !i
   p := try ui_post_principal(arena, res, req, st)
   if !p.ok { return }
   raw := http.cookie(req, SessionCookie) catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   delete_session(arena, st.deck.store, raw) catch {}
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   cookies: [1]http.Cookie = [http.Cookie{ name: SessionCookie, value: "", path: "/ui", max_age: -1, secure: st.secure_cookies, http_only: true, same_site: .Strict }]
   try http.redirect(res, "/ui/login", cookies[..])
 }
@@ -420,10 +420,10 @@ fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !i
   defer mem.arena_release(arena)
   p := try ui_principal(arena, res, req, st)
   if !p.ok { return }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   stacks := list_stacks(arena, st.deck.store) catch []
   runs := list_runs(arena, st.deck.store, "", "", 30) catch []
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   pg := new_page(arena)
   page_head(pg, "Stacks", &p, 0)
   html.print(&pg.w, "<h1>Stacks</h1>")
@@ -463,12 +463,12 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   p := try ui_principal(arena, res, req, st)
   if !p.ok { return }
   name := http.param(req, "name") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   empty_s := StackRecord{}
   s := get_stack(arena, st.deck.store, name) catch empty_s
   vars := list_stack_vars(arena, st.deck.store, name) catch []
   runs := list_runs(arena, st.deck.store, name, "", 50) catch []
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   if s.name.len == 0 {
     try not_found_page(arena, res, &p, "There is no such stack.")
     return
@@ -605,10 +605,10 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
   if !p.ok { return }
   name := http.param(req, "name") catch ""
   rollback := bytes.equal(form_value(arena, req, "rollback", 8), "1")
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   empty_s := StackRecord{}
   s := get_stack(arena, st.deck.store, name) catch empty_s
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   args_json: str = "[]"
   if bytes.equal(s.target_kind, TargetRecipe) {
     fa := posted_args(arena, req, &s)
@@ -625,9 +625,9 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
   obj := json.parse(arena, body) catch empty_obj
   o := outcome_err(400, "bad form")
   if obj != nil {
-    sync.lock(&st.deck.lock)
+    lock_deck(st.deck)
     o = trigger_run(arena, st.deck, &p, name, obj)
-    sync.unlock(&st.deck.lock)
+    unlock_deck(st.deck)
   }
   if !o.ok {
     try error_page(arena, res, &p, o.status, o.error, strings.format(arena, "/ui/stacks/{}", name))
@@ -656,12 +656,12 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
   p := try ui_principal(arena, res, req, st)
   if !p.ok { return }
   id := http.param(req, "id") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   dt := run_detail(arena, st.deck, id)
   size := run_log_size(st.deck.store, id) catch 0
   // The log's tail: skip whole entries until what is left fits the page.
   logs := list_logs(arena, st.deck.store, id, 0, 100000) catch []
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   r := &dt.run
   if r.id.len == 0 {
     try not_found_page(arena, res, &p, "There is no such run.")
@@ -800,9 +800,9 @@ fn ui_run_action(res: *http.Response, req: *const http.Request, st: *ServerState
     return
   }
   note := form_value(arena, req, "note", 2048)
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := decide_run(arena, st.deck, &p, id, action, note)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   back := strings.format(arena, "/ui/runs/{}", id)
   if !o.ok {
     try error_page(arena, res, &p, o.status, o.error, back)
@@ -820,10 +820,10 @@ fn ui_audit(res: *http.Response, req: *const http.Request, st: *ServerState) !io
     try error_page(arena, res, &p, 403, "The audit log needs an admin token.", "/ui")
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   rows := list_audit(arena, st.deck.store, 300) catch []
   v := verify_audit_chain(arena, st.deck.store)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   pg := new_page(arena)
   page_head(pg, "Audit", &p, 0)
   html.print(&pg.w, "<h1>Audit log</h1>")

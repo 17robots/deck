@@ -17,6 +17,10 @@ test:
     {{dyn}} test core --race
     {{dyn}} test core --check-memory --check-overflow
 
+# The unit tests with every store on PostgreSQL (a throwaway container; needs podman or docker)
+test-pg:
+    ./scripts/test_pg.sh
+
 build:
     mkdir -p build
     {{dyn}} build . --output build/deck
@@ -38,6 +42,10 @@ smoke: release
     ./scripts/smoke.sh ./build/deck
     ./scripts/smoke_basic.sh ./build/deck
     ./scripts/smoke_integrations.sh ./build/deck
+
+# Several servers on one PostgreSQL database: failover, fencing, recovery (needs podman or docker)
+smoke-ha: release
+    ./scripts/smoke_ha.sh ./build/deck
 
 # The example desk manifests against desk's workload schema (DESK_SCHEMAS: a desk checkout's schemas/)
 example:

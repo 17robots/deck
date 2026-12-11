@@ -17,7 +17,7 @@ use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
-use sq "vendor/sqlite"
+use db "../db"
 
 pub struct AuditRecord {
   id: i64,
@@ -102,23 +102,23 @@ fn parse_checkpoint(arena: *mem.Arena, store: *const Store, raw: []const u8) Aud
 }
 
 fn read_checkpoint(arena: *mem.Arena, store: *const Store) AuditCheckpoint!io.IoErr {
-  q := try sq.prepare(store.db, "SELECT value FROM meta WHERE key = 'audit_checkpoint'")
-  defer sq.finalize(&q.statement)
-  if !(try sq.next(&q.statement)) { return AuditCheckpoint{} }
-  return parse_checkpoint(arena, store, sq.text(arena, &q.statement, 0))
+  q := try db.prepare(store.db, "SELECT value FROM meta WHERE key = 'audit_checkpoint'")
+  defer db.finalize(&q.statement)
+  if !(try db.next(&q.statement)) { return AuditCheckpoint{} }
+  return parse_checkpoint(arena, store, db.text(arena, &q.statement, 0))
 }
 
 fn write_checkpoint(arena: *mem.Arena, store: *const Store, ck: *const AuditCheckpoint) !io.IoErr {
-  p := try sq.prepare(store.db, "INSERT INTO meta (key, value) VALUES ('audit_checkpoint', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-  defer sq.finalize(&p.statement)
-  try sq.run(&p.statement, format_checkpoint(arena, store, ck))
+  p := try db.prepare(store.db, "INSERT INTO meta (key, value) VALUES ('audit_checkpoint', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+  defer db.finalize(&p.statement)
+  try db.run(&p.statement, format_checkpoint(arena, store, ck))
 }
 
 fn read_head(arena: *mem.Arena, store: *const Store) AuditCheckpoint!io.IoErr {
-  q := try sq.prepare(store.db, "SELECT id, entry_hash, (SELECT COUNT(*) FROM audit_log) FROM audit_log ORDER BY id DESC LIMIT 1")
-  defer sq.finalize(&q.statement)
-  if !(try sq.next(&q.statement)) { return AuditCheckpoint{} }
-  return AuditCheckpoint{ present: true, last_id: sq.integer(&q.statement, 0), head_hash: sq.text(arena, &q.statement, 1), count: sq.integer(&q.statement, 2) }
+  q := try db.prepare(store.db, "SELECT id, entry_hash, (SELECT COUNT(*) FROM audit_log) FROM audit_log ORDER BY id DESC LIMIT 1")
+  defer db.finalize(&q.statement)
+  if !(try db.next(&q.statement)) { return AuditCheckpoint{} }
+  return AuditCheckpoint{ present: true, last_id: db.integer(&q.statement, 0), head_hash: db.text(arena, &q.statement, 1), count: db.integer(&q.statement, 2) }
 }
 
 fn checkpoint_is_head(ck: *const AuditCheckpoint, head: *const AuditCheckpoint) bool {
@@ -126,23 +126,30 @@ fn checkpoint_is_head(ck: *const AuditCheckpoint, head: *const AuditCheckpoint) 
 }
 
 /// Appends one row to the chain and advances the checkpoint, in one transaction.
-pub fn record_audit(store: *const Store, subject: str, action: str, target: str, outcome: str, detail: str) !io.IoErr {
+pub fn record_audit(store: *const Store, subject_in: str, action_in: str, target_in: str, outcome_in: str, detail_in: str) !io.IoErr {
   a := mem.arena_alloc(0)
   defer mem.arena_release(a)
-  try sq.begin(store.db, sq.TransactionMode.Immediate)
-  errdefer sq.rollback(store.db) catch {}
+  // The MAC covers the text as stored: valid UTF-8 without NUL, which both databases keep
+  // byte for byte (PostgreSQL would change anything else).
+  subject := db.clean_text(a, subject_in)
+  action := db.clean_text(a, action_in)
+  target := db.clean_text(a, target_in)
+  outcome := db.clean_text(a, outcome_in)
+  detail := db.clean_text(a, detail_in)
+  try db.begin(store.db)
+  errdefer db.rollback(store.db) catch {}
   prev := try read_head(a, store)
   prev_hash: str = "genesis"
   if prev.present { prev_hash = prev.head_hash }
   ts := now_unix_secs()
-  ins := try sq.prepare(store.db, "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash) VALUES (?, ?, ?, ?, ?, ?, ?)")
-  defer sq.finalize(&ins.statement)
-  try sq.run(&ins.statement, subject, action, target, outcome, detail, ts, prev_hash)
-  id := sq.last_insert_rowid(store.db)
+  ins := try db.prepare(store.db, "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash) VALUES (?, ?, ?, ?, ?, ?, ?)")
+  defer db.finalize(&ins.statement)
+  try db.run(&ins.statement, subject, action, target, outcome, detail, ts, prev_hash)
+  id := try db.last_insert_rowid(store.db)
   eh := audit_entry_mac(a, store, audit_preimage(a, id, prev_hash, ts, subject, action, target, outcome, detail))
-  upd := try sq.prepare(store.db, "UPDATE audit_log SET entry_hash = ? WHERE id = ?")
-  defer sq.finalize(&upd.statement)
-  try sq.run(&upd.statement, eh, id)
+  upd := try db.prepare(store.db, "UPDATE audit_log SET entry_hash = ? WHERE id = ?")
+  defer db.finalize(&upd.statement)
+  try db.run(&upd.statement, eh, id)
   // Advance the checkpoint only while it still describes the head this row chains onto: a
   // checkpoint that no longer matches (rows dropped or rewritten) stays, so verify keeps failing.
   old := try read_checkpoint(a, store)
@@ -152,7 +159,7 @@ pub fn record_audit(store: *const Store, subject: str, action: str, target: str,
     try write_checkpoint(a, store, &ck)
     advanced = true
   }
-  try sq.commit(store.db)
+  try db.commit(store.db)
   if advanced && store.audit_anchor.len > 0 { write_anchor(a, store, &ck) }
 }
 
@@ -172,11 +179,11 @@ pub fn check_audit_anchor(arena: *mem.Arena, store: *const Store, anchor_path: s
   ck := parse_checkpoint(arena, store, raw)
   if ck.forged { return "the audit anchor's MAC does not verify (not written with this master key, or edited)" }
   if !ck.present { return "the audit anchor is malformed" }
-  q := sq.prepare(store.db, "SELECT entry_hash, (SELECT COUNT(*) FROM audit_log WHERE id <= ?) FROM audit_log WHERE id = ?") catch { return "cannot read the audit log" }
-  defer sq.finalize(&q.statement)
-  found := sq.first(&q.statement, ck.last_id, ck.last_id) catch false
+  q := db.prepare(store.db, "SELECT entry_hash, (SELECT COUNT(*) FROM audit_log WHERE id <= ?) FROM audit_log WHERE id = ?") catch { return "cannot read the audit log" }
+  defer db.finalize(&q.statement)
+  found := db.first(&q.statement, ck.last_id, ck.last_id) catch false
   if !found { return strings.format(arena, "the audit log has no row {} (the anchor's head): rows were removed or the database was restored from an older copy", ck.last_id) }
-  if !bytes.equal(sq.text(arena, &q.statement, 0), ck.head_hash) || sq.integer(&q.statement, 1) != ck.count {
+  if !bytes.equal(db.text(arena, &q.statement, 0), ck.head_hash) || db.integer(&q.statement, 1) != ck.count {
     return strings.format(arena, "row {} does not match the anchor: the log was rewritten", ck.last_id)
   }
   return ""
@@ -184,27 +191,27 @@ pub fn check_audit_anchor(arena: *mem.Arena, store: *const Store, anchor_path: s
 
 /// The newest audit rows, newest first.
 pub fn list_audit(arena: *mem.Arena, store: *const Store, limit: i64) []AuditRecord!io.IoErr {
-  q := try sq.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?")
-  defer sq.finalize(&q.statement)
-  try sq.query(&q.statement, limit)
+  q := try db.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?")
+  defer db.finalize(&q.statement)
+  try db.query(&q.statement, limit)
   rows := array.make_borrowing<AuditRecord>(arena)
-  for try sq.next(&q.statement) {
+  for try db.next(&q.statement) {
     array.push(&rows, read_audit_row(arena, &q.statement))
   }
   return rows.items
 }
 
-fn read_audit_row(arena: *mem.Arena, st: *const sq.Statement) AuditRecord {
+fn read_audit_row(arena: *mem.Arena, st: *const db.Statement) AuditRecord {
   return AuditRecord{
-    id: sq.integer(st, 0),
-    subject: sq.text(arena, st, 1),
-    action: sq.text(arena, st, 2),
-    target: sq.text(arena, st, 3),
-    outcome: sq.text(arena, st, 4),
-    detail: sq.text(arena, st, 5),
-    created_at: sq.integer(st, 6),
-    prev_hash: sq.text(arena, st, 7),
-    entry_hash: sq.text(arena, st, 8),
+    id: db.integer(st, 0),
+    subject: db.text(arena, st, 1),
+    action: db.text(arena, st, 2),
+    target: db.text(arena, st, 3),
+    outcome: db.text(arena, st, 4),
+    detail: db.text(arena, st, 5),
+    created_at: db.integer(st, 6),
+    prev_hash: db.text(arena, st, 7),
+    entry_hash: db.text(arena, st, 8),
   }
 }
 
@@ -213,17 +220,17 @@ pub fn verify_audit_chain(arena: *mem.Arena, store: *const Store) AuditVerifyRes
   ck := read_checkpoint(arena, store) catch {
     return AuditVerifyResult{ ok: false, error: "cannot read the audit checkpoint" }
   }
-  q := sq.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id ASC") catch {
+  q := db.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id ASC") catch {
     return AuditVerifyResult{ ok: false, error: "cannot read the audit log" }
   }
-  defer sq.finalize(&q.statement)
+  defer db.finalize(&q.statement)
   expected_prev: str = "genesis"
   checked: i64 = 0
   last_id: i64 = 0
   ck_seen := false
   ck_matched := false
   for {
-    has := sq.next(&q.statement) catch {
+    has := db.next(&q.statement) catch {
       return AuditVerifyResult{ ok: false, checked: checked, last_id: last_id, error: strings.format(arena, "cannot read the audit log after id {}", last_id) }
     }
     if !has { break }

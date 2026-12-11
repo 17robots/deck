@@ -22,8 +22,9 @@ repositories keep using just until a pilot conversion.
   file that something else can refresh. Check runs (which need a GitHub App) are next.
 - **Notifications** (done). Signed webhooks, Slack-compatible webhooks and email over SMTP
   for runs waiting on approval, applied, failed and drift, retried from an outbox and audited.
-- **Postgres and high availability.** Several servers sharing one Postgres database, with the
-  same leases and audit chain, as desk does.
+- **Postgres and high availability** (done). Several servers on one PostgreSQL database over
+  checked TLS: every change serialized by one advisory lock, one leader (with a fencing epoch)
+  for leases, drift and the outbox, failover in seconds.
 - **Dependencies between pipelines** (done). `after` queues a tracked run of a pipeline when
   an upstream applies a change, with the upstream recipe's `DECK_OUTPUT` values as inputs.
   dam stack outputs as inputs are next (the worker would read them from the stack's state).

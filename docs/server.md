@@ -2,7 +2,7 @@
 
 ```
 git push ──webhook──▶ deck server ◀──long-poll── deck worker ──▶ git fetch <sha>
-                       │  SQLite                                 steps before the gate (or dam plan)
+                       │  SQLite or PostgreSQL                   steps before the gate (or dam plan)
    reviewer ──approve──┘  runs, artifacts, logs, audit           steps after it, with the approved artifacts
 ```
 

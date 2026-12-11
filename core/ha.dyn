@@ -1,0 +1,206 @@
+// Several servers on one PostgreSQL database (`deck server --pg-url`).
+//
+// Every critical section (everything done under Deck.lock) runs in one transaction that
+// holds the transaction advisory lock StateLockId, so the servers take turns exactly as the
+// threads of one server do: a run is claimed once, an approval counted once, and the audit
+// chain grows one row at a time. Any server answers the API, the UI and workers.
+//
+// The work that must happen once (reaping expired leases, scheduling drift runs, sending the
+// outbox) is the leader's. A server leads while its own session holds the advisory lock
+// LeaderLockId; on taking it, it bumps deck_leader.epoch (under StateLockId) and remembers
+// the value. That epoch is the fencing token: every leader-only section first reads
+// deck_leader inside its own locked transaction, and a server whose epoch is no longer
+// there (its session died and another server took over, even if it has not noticed yet)
+// does nothing, steps down and lets go of the leader lock.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/console"
+use "std/sync"
+use "std/time"
+use db "../db"
+
+pub struct Ha {
+  /// This server's name in deck_leader and in logs.
+  name: str,
+  url: db.PgUrl,
+  ca_file: str,
+  lock: sync.Mutex,
+  leader: bool,
+  epoch: i64,
+  /// A leader-only section found a newer epoch: the election loop lets go of the lock.
+  fenced: bool,
+  stop: bool,
+  /// When the database was last reported unreachable (to log it once a minute).
+  warned_at: i64,
+}
+
+pub fn new_ha(arena: *mem.Arena, url: db.PgUrl, ca_file: str, name: str) *Ha {
+  h := mem.push<Ha>(arena)
+  h.* = Ha{ name: name, url: url, ca_file: ca_file, lock: sync.mutex() }
+  return h
+}
+
+/// Whether this server leads now (for /v1/health).
+pub fn ha_leading(h: *Ha) bool {
+  if h == nil { return true }
+  sync.lock(&h.lock)
+  defer sync.unlock(&h.lock)
+  return h.leader
+}
+
+fn ha_warn(d: *Deck, what: str) {
+  h := d.ha
+  if h == nil { return }
+  now := now_unix_secs()
+  sync.lock(&h.lock)
+  quiet := now - h.warned_at < 60
+  if !quiet { h.warned_at = now }
+  sync.unlock(&h.lock)
+  if !quiet { console.eprintln("deck: {}: {}", what, db.last_error(d.store.db)) }
+}
+
+/// Takes the deck lock and, on PostgreSQL, opens the critical section's transaction.
+pub fn lock_deck(d: *Deck) {
+  sync.lock(&d.lock)
+  if !db.lock_begin(d.store.db, StateLockId) { ha_warn(d, "the database is unreachable") }
+}
+
+/// Commits the critical section's transaction and releases the deck lock.
+pub fn unlock_deck(d: *Deck) {
+  if db.is_postgres(d.store.db) && !db.lock_end(d.store.db) { ha_warn(d, "a change did not commit") }
+  sync.unlock(&d.lock)
+}
+
+/// Under the deck lock: whether this server may do leader-only work now. Always true on
+/// SQLite. On PostgreSQL it reads the fencing epoch in the section's own transaction.
+pub fn leader_holds(arena: *mem.Arena, d: *Deck) bool {
+  h := d.ha
+  if h == nil { return true }
+  sync.lock(&h.lock)
+  leading := h.leader
+  epoch := h.epoch
+  sync.unlock(&h.lock)
+  if !leading { return false }
+  q := db.prepare(d.store.db, "SELECT epoch, holder FROM deck_leader WHERE id = 1") catch { return false }
+  defer db.finalize(&q.statement)
+  found := db.first(&q.statement) catch false
+  if !found { return false }
+  now_epoch := db.integer(&q.statement, 0)
+  if now_epoch == epoch { return true }
+  holder := db.text(arena, &q.statement, 1)
+  sync.lock(&h.lock)
+  h.leader = false
+  h.fenced = true
+  sync.unlock(&h.lock)
+  console.eprintln("deck: fenced: {} leads now (epoch {}); this server (epoch {}) stops its leader work", holder, now_epoch, epoch)
+  return false
+}
+
+fn ha_stopping(h: *Ha) bool {
+  sync.lock(&h.lock)
+  defer sync.unlock(&h.lock)
+  return h.stop
+}
+
+pub fn ha_stop(h: *Ha) {
+  sync.lock(&h.lock)
+  h.stop = true
+  sync.unlock(&h.lock)
+}
+
+fn set_leader(h: *Ha, leading: bool, epoch: i64) {
+  sync.lock(&h.lock)
+  h.leader = leading
+  h.epoch = epoch
+  h.fenced = false
+  sync.unlock(&h.lock)
+}
+
+/// Takes leadership on `conn`, whose session now holds LeaderLockId: bumps the epoch. The
+/// new epoch, or 0 when it could not be recorded.
+fn take_lead(arena: *mem.Arena, conn: db.Database, name: str) i64 {
+  if !db.lock_begin(conn, StateLockId) { return 0 }
+  up := db.prepare(conn, "UPDATE deck_leader SET epoch = epoch + 1, holder = ?, since = ? WHERE id = 1") catch { return 0 }
+  defer db.finalize(&up.statement)
+  db.run(&up.statement, name, now_unix_secs()) catch { return 0 }
+  q := db.prepare(conn, "SELECT epoch FROM deck_leader WHERE id = 1") catch { return 0 }
+  defer db.finalize(&q.statement)
+  found := db.first(&q.statement) catch false
+  if !found { return 0 }
+  epoch := db.integer(&q.statement, 0)
+  if !db.lock_end(conn) { return 0 }
+  _ = arena
+  return epoch
+}
+
+/// The election: a session of its own that tries for LeaderLockId every two seconds, and
+/// while it holds it checks that the session is alive. Losing the session (or being fenced)
+/// ends leadership; ending the session lets the lock go.
+pub fn ha_loop(d: *Deck) {
+  h := d.ha
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  conn: db.Database = nil
+  app := strings.format(arena, "deck leader {}", h.name)
+  for !ha_stopping(h) {
+    a := mem.arena_alloc(0)
+    sync.lock(&h.lock)
+    leading := h.leader
+    fenced := h.fenced
+    sync.unlock(&h.lock)
+    if fenced {
+      // Let go: ending the session releases the leader lock. Wait, so another server can
+      // take it.
+      if conn != nil {
+        db.close(conn)
+        conn = nil
+      }
+      set_leader(h, false, 0)
+      mem.arena_release(a)
+      time.sleep(5 * time.Second)
+      continue
+    }
+    if conn == nil {
+      conn = db.open_postgres(arena, h.url, h.ca_file, app, "") catch nil
+    }
+    if conn != nil {
+      if leading {
+        alive := true
+        db.execute(conn, "SELECT 1") catch { alive = false }
+        if !alive {
+          console.eprintln("deck: lost the leader's database session ({}); no longer leading", db.last_error(conn))
+          set_leader(h, false, 0)
+          db.close(conn)
+          conn = nil
+        }
+      } else {
+        got := false
+        empty_q := db.Prepared{}
+        q := db.prepare(conn, strings.format(a, "SELECT pg_try_advisory_lock({})", LeaderLockId)) catch empty_q
+        if q.statement.conn != nil {
+          if db.first(&q.statement) catch false { got = bytes.equal(db.text(a, &q.statement, 0), "t") }
+          db.finalize(&q.statement)
+        }
+        if got {
+          epoch := take_lead(a, conn, h.name)
+          if epoch > 0 {
+            set_leader(h, true, epoch)
+            console.println("deck: this server ({}) now leads (epoch {})", h.name, epoch)
+          } else {
+            db.close(conn)
+            conn = nil
+          }
+        } else if db.last_error(conn).len > 0 && conn.broken {
+          db.close(conn)
+          conn = nil
+        }
+      }
+    }
+    mem.arena_release(a)
+    time.sleep(2 * time.Second)
+  }
+  if conn != nil { db.close(conn) }
+  set_leader(h, false, 0)
+}

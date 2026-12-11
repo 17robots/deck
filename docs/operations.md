@@ -71,7 +71,9 @@ reaches the anchor's head and refuses to start when it does not; `deck audit --v
 
 ## Monitoring
 
-- `GET /v1/health` (no token) answers `{"status":"ok","version":"...","tls":...}`.
+- `GET /v1/health` (no token) answers `{"status":"ok","version":"...","tls":...,"store":"sqlite","leader":true}`.
+  With several servers on PostgreSQL ([High availability](ha.md)), exactly one has
+  `"leader":true`.
 - The server and workers log to standard output: worker claims, run state changes, lease
   expiries and the warnings printed at start (pools spanning repositories, no TLS beyond
   loopback, the worker's containment).

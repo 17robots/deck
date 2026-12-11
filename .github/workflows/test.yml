@@ -56,6 +56,13 @@ jobs:
           ./scripts/smoke_basic.sh ./build/deck
           ./scripts/smoke_integrations.sh ./build/deck
 
+      - name: PostgreSQL (unit tests on it; two servers with failover and fencing)
+        env:
+          DYN: dyn
+        run: |
+          ./scripts/test_pg.sh
+          ./scripts/smoke_ha.sh ./build/deck
+
       - name: Documentation site (HTML, links, anchors, deck.dcf reference against the schema)
         run: python3 tests/site.py
 

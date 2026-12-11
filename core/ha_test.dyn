@@ -1,0 +1,122 @@
+// The database layer and several servers on PostgreSQL: URLs, SQL translation, critical
+// sections that survive a failed write, savepoints, text PostgreSQL would change, and
+// fencing. With DECK_TEST_PG_URL set every store here (and in the other tests) is on
+// PostgreSQL; the fencing test needs it.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+use db "../db"
+
+fn test_database_urls_are_checked() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  u := db.parse_pg_url(arena, "postgres://deck:p%40ss%3Aword@db.internal:6432/deck_prod")
+  testing.expect(u.ok && bytes.equal(u.user, "deck") && bytes.equal(u.password, "p@ss:word") && bytes.equal(u.host, "db.internal") && u.port == 6432 && bytes.equal(u.database, "deck_prod") && u.tls, "a full URL, TLS by default")
+  d := db.parse_pg_url(arena, "postgresql://db.internal")
+  testing.expect(d.ok && d.port == 5432 && bytes.equal(d.user, "postgres") && bytes.equal(d.database, "postgres"), "defaults")
+  testing.expect(db.parse_pg_url(arena, "postgres://u:p@db.internal/x?sslmode=verify-full").tls, "verify-full")
+  l := db.parse_pg_url(arena, "postgres://u:p@127.0.0.1:5432/x?sslmode=disable")
+  testing.expect(l.ok && !l.tls, "clear text to a loopback address")
+  testing.expect(db.parse_pg_url(arena, "postgres://u:p@localhost/x?sslmode=disable").ok, "localhost")
+  no := db.parse_pg_url(arena, "postgres://u:p@db.internal/x?sslmode=disable")
+  testing.expect(!no.ok && bytes.contains(no.error, "loopback"), "clear text elsewhere refused")
+  testing.expect(!db.parse_pg_url(arena, "postgres://u:p@127.0.0.1.evil.example/x?sslmode=disable").ok, "not loopback")
+  for mode in ["require", "prefer", "allow", "verify-ca"] {
+    r := db.parse_pg_url(arena, strings.format(arena, "postgres://u:p@db.internal/x?sslmode={}", mode))
+    testing.expect(!r.ok && bytes.contains(r.error, "verify-full"), mode)
+  }
+  testing.expect(!db.parse_pg_url(arena, "mysql://u:p@db/x").ok, "scheme")
+  testing.expect(!db.parse_pg_url(arena, "postgres://u:p@db.internal:99999/x").ok, "port")
+  testing.expect(!db.parse_pg_url(arena, "postgres://u:p@/x").ok, "no host")
+  testing.expect(!db.parse_pg_url(arena, "postgres://u:p@db;internal/x").ok, "odd host")
+}
+
+fn test_sql_is_translated_for_postgres() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  testing.expect(bytes.equal(db.pg_params(arena, "SELECT a FROM t WHERE b = ? AND c = '?' AND d = ?"), "SELECT a FROM t WHERE b = $1 AND c = '?' AND d = $2"), "parameters, not inside quotes")
+  testing.expect(bytes.equal(db.pg_schema(arena, "CREATE TABLE x (id INTEGER PRIMARY KEY AUTOINCREMENT, n INTEGER NOT NULL, b BLOB, integers TEXT)"), "CREATE TABLE x (id BIGSERIAL PRIMARY KEY, n BIGINT NOT NULL, b BYTEA, integers TEXT)"), "schema types, whole words")
+  testing.expect(db.tag_count("UPDATE 3") == 3 && db.tag_count("INSERT 0 1") == 1 && db.tag_count("BEGIN") == 0, "row counts")
+  testing.expect(bytes.equal(db.clean_text(arena, "plain é ✓"), "plain é ✓"), "valid UTF-8 kept")
+  testing.expect(bytes.equal(db.clean_text(arena, "a\x00b\xffc\xc3"), "a\xef\xbf\xbdb\xef\xbf\xbdc\xef\xbf\xbd"), "NUL and invalid bytes replaced")
+  testing.expect(bytes.equal(db.clean_text(arena, "\xed\xa0\x80"), "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"), "surrogates replaced")
+}
+
+fn stack_named(arena: *mem.Arena, name: str) StackRecord {
+  return StackRecord{ name: name, repo_url: "https://git.example/x.git", branch: "main", target_kind: TargetRecipe, target: "ok", worker_pool: "default", proposed_pool: "proposed", timeout_secs: 60 }
+}
+
+fn has_stack(arena: *mem.Arena, d: *Deck, name: str) bool {
+  _ = get_stack(arena, d.store, name) catch { return false }
+  return true
+}
+
+fn test_a_failed_write_does_not_undo_the_section() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  lock_deck(d)
+  a := stack_named(arena, "a")
+  insert_stack(d.store, &a) catch { testing.expect(false, "first insert") }
+  dup := false
+  insert_stack(d.store, &a) catch err { dup = db.constraint(err) }
+  // A write the database itself refuses (a duplicate primary key).
+  meta_dup := false
+  for _ in 0..2 {
+    p := db.prepare(d.store.db, "INSERT INTO meta (key, value) VALUES ('t', 'v')") catch { break }
+    db.run(&p.statement) catch err { meta_dup = db.constraint(err) }
+    db.finalize(&p.statement)
+  }
+  b := stack_named(arena, "b")
+  insert_stack(d.store, &b) catch { testing.expect(false, "an insert after a failed one") }
+  // A nested transaction (the audit chain's) that rolls back undoes only itself.
+  db.begin(d.store.db) catch { testing.expect(false, "begin") }
+  c := stack_named(arena, "c")
+  insert_stack(d.store, &c) catch {}
+  db.rollback(d.store.db) catch { testing.expect(false, "rollback") }
+  record_audit(d.store, "t", "test", "x", "ok", "") catch { testing.expect(false, "audit") }
+  unlock_deck(d)
+  testing.expect(dup && meta_dup, "a duplicate is a constraint error")
+  lock_deck(d)
+  testing.expect(has_stack(arena, d, "a") && has_stack(arena, d, "b") && !has_stack(arena, d, "c"), "the section kept a and b, not c")
+  unlock_deck(d)
+  testing.expect(verify_audit_chain(arena, d.store).ok, "the audit chain")
+}
+
+fn test_audit_text_is_kept_as_verified() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  record_audit(d.store, "web\xff", "webhook_rejected", "a\x00b", "denied", "bad \xc3 bytes") catch { testing.expect(false, "audit") }
+  record_audit(d.store, "root", "after", "x", "ok", "") catch {}
+  v := verify_audit_chain(arena, d.store)
+  testing.expect(v.ok && v.checked == 2, v.error)
+  rows := list_audit(arena, d.store, 5) catch []
+  testing.expect(rows.len == 2 && bytes.equal(rows[1].target, "a\xef\xbf\xbdb"), "stored as cleaned")
+}
+
+fn test_leader_work_is_fenced_by_the_epoch() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  lock_deck(d)
+  testing.expect(leader_holds(arena, d), "one server (no Ha) always leads")
+  unlock_deck(d)
+  if !db.is_postgres(d.store.db) { return }
+  d.ha = new_ha(arena, db.PgUrl{}, "", "t1")
+  testing.expect(!leader_holds(arena, d), "not leading: no leader work")
+  set_leader(d.ha, true, 0)
+  lock_deck(d)
+  testing.expect(leader_holds(arena, d), "the epoch it took")
+  unlock_deck(d)
+  db.execute(d.store.db, "UPDATE deck_leader SET epoch = epoch + 1, holder = 'other' WHERE id = 1") catch { testing.expect(false, "bump") }
+  lock_deck(d)
+  testing.expect(!leader_holds(arena, d), "another server's epoch fences it")
+  unlock_deck(d)
+  testing.expect(d.ha.fenced && !ha_leading(d.ha), "it steps down")
+}

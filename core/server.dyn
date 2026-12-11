@@ -146,15 +146,15 @@ fn bearer_principal(arena: *mem.Arena, req: *const http.Request, st: *ServerStat
     // the keys may be fetched), then the person's mapping and grant decide.
     idt := oidc_verify(arena, o, &st.deck.outbound, raw, "")
     if !idt.ok { return Principal{} }
-    sync.lock(&st.deck.lock)
+    lock_deck(st.deck)
     acc := person_access(arena, st.deck, idt.sub)
-    sync.unlock(&st.deck.lock)
+    unlock_deck(st.deck)
     if acc.why.len > 0 { return Principal{} }
     return acc.principal
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   p := authenticate_token(arena, st.deck, raw)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   return p
 }
 
@@ -345,7 +345,9 @@ fn h_root(res: *http.Response, _req: *const http.Request, _st: *ServerState) !io
 fn h_health(res: *http.Response, _req: *const http.Request, st: *ServerState) !io.IoErr {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"version\":{},\"tls\":{}}}", json_str(arena, deck_version()), bool_text(st.tls_on)))
+  store := "sqlite"
+  if st.deck.ha != nil { store = "postgres" }
+  try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"version\":{},\"tls\":{},\"store\":\"{}\",\"leader\":{}}}", json_str(arena, deck_version()), bool_text(st.tls_on), store, bool_text(ha_leading(st.deck.ha))))
 }
 
 fn h_whoami(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -365,13 +367,13 @@ fn h_stacks_list(res: *http.Response, req: *const http.Request, st: *ServerState
   p := try require_reader(arena, res, req, st)
   if !p.ok { return }
   views := array.make_borrowing<StackView>(arena)
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   stacks := list_stacks(arena, st.deck.store) catch []
   for *s in stacks {
     vars := list_stack_vars(arena, st.deck.store, s.name) catch []
     array.push(&views, stack_view(arena, s, vars))
   }
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_json(res, 200, strings.format(arena, "{{\"stacks\":{}}}", marshal_or<[]StackView>(arena, views.items)))
 }
 
@@ -381,11 +383,11 @@ fn h_stack_get(res: *http.Response, req: *const http.Request, st: *ServerState) 
   p := try require_reader(arena, res, req, st)
   if !p.ok { return }
   name := http.param(req, "name") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   empty_s := StackRecord{}
   s := get_stack(arena, st.deck.store, name) catch empty_s
   vars := list_stack_vars(arena, st.deck.store, name) catch []
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   if s.name.len == 0 {
     try send_err(arena, res, 404, "stack not found")
     return
@@ -405,9 +407,9 @@ fn h_stack_create(res: *http.Response, req: *const http.Request, st: *ServerStat
     try send_err(arena, res, 400, c.error)
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := save_stack(arena, st.deck, &p, name, v, true)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_outcome(arena, res, &o, "name")
 }
 
@@ -422,9 +424,9 @@ fn h_stack_update(res: *http.Response, req: *const http.Request, st: *ServerStat
     try send_err(arena, res, 400, "a stack cannot be renamed")
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := save_stack(arena, st.deck, &p, name, v, false)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_outcome(arena, res, &o, "name")
 }
 
@@ -433,9 +435,9 @@ fn h_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerStat
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
   name := http.param(req, "name") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := remove_stack(arena, st.deck, &p, name)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_outcome(arena, res, &o, "deleted")
 }
 
@@ -450,9 +452,9 @@ fn h_run_trigger(res: *http.Response, req: *const http.Request, st: *ServerState
   v := try parse_object(arena, res, req)
   if v == nil { return }
   name := http.param(req, "name") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := trigger_run(arena, st.deck, &p, name, v)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_outcome(arena, res, &o, "id")
 }
 
@@ -465,9 +467,9 @@ fn h_runs_list(res: *http.Response, req: *const http.Request, st: *ServerState) 
   state := query_param(arena, req, "state")
   limit := parse.value<i64>(query_param(arena, req, "limit")) catch 50
   if limit < 1 || limit > 500 { limit = 50 }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   runs := list_runs(arena, st.deck.store, stack, state, limit) catch []
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   views := array.make_borrowing<RunView>(arena)
   for *r in runs { array.push(&views, run_view(r)) }
   try send_json(res, 200, strings.format(arena, "{{\"runs\":{}}}", marshal_or<[]RunView>(arena, views.items)))
@@ -479,9 +481,9 @@ fn h_run_get(res: *http.Response, req: *const http.Request, st: *ServerState) !i
   p := try require_reader(arena, res, req, st)
   if !p.ok { return }
   id := http.param(req, "id") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   dt := run_detail(arena, st.deck, id)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   if dt.run.id.len == 0 {
     try send_err(arena, res, 404, "run not found")
     return
@@ -516,11 +518,11 @@ fn h_run_logs(res: *http.Response, req: *const http.Request, st: *ServerState) !
   if !p.ok { return }
   id := http.param(req, "id") catch ""
   after := parse.value<i64>(query_param(arena, req, "after")) catch 0
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   empty_r := RunRecord{}
   r := get_run(arena, st.deck.store, id) catch empty_r
   logs := list_logs(arena, st.deck.store, id, after, 500) catch []
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   if r.id.len == 0 {
     try send_err(arena, res, 404, "run not found")
     return
@@ -536,10 +538,10 @@ fn h_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) !
   p := try require_reader(arena, res, req, st)
   if !p.ok { return }
   id := http.param(req, "id") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   empty_a := ArtifactRecord{}
   art := get_artifact(arena, st.deck.store, id) catch empty_a
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   if art.sha256.len == 0 {
     try send_err(arena, res, 404, "this run has no plan artifact")
     return
@@ -568,11 +570,11 @@ fn run_action(res: *http.Response, req: *const http.Request, st: *ServerState, a
     return
   }
   id := http.param(req, "id") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := decide_run(arena, st.deck, &p, id, action, note)
   empty_r := RunRecord{}
   r := get_run(arena, st.deck.store, id) catch empty_r
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   if !o.ok {
     try send_err(arena, res, o.status, o.error)
     return
@@ -617,9 +619,9 @@ fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *ServerState
     try send_err(arena, res, 403, "admin role required")
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   toks := list_tokens(arena, st.deck.store) catch []
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   views := array.make_borrowing<TokenView>(arena)
   for *t in toks {
     array.push(&views, TokenView{ id: t.id, subject: t.subject, role: t.role, stacks: t.stacks, pool: t.pool, expires_at: t.expires_at, revoked: t.revoked, created_at: t.created_at })
@@ -647,9 +649,9 @@ fn h_token_create(res: *http.Response, req: *const http.Request, st: *ServerStat
     try send_err(arena, res, 400, c.error)
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   nt := create_token(arena, st.deck, &p, subject, role, stacks, pool, ttl)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   if !nt.ok {
     try send_err(arena, res, nt.status, nt.error)
     return
@@ -665,9 +667,9 @@ fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerStat
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
   id := http.param(req, "id") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := revoke_token_by(arena, st.deck, &p, id)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_outcome(arena, res, &o, "revoked")
 }
 
@@ -676,9 +678,9 @@ fn h_identities_list(res: *http.Response, req: *const http.Request, st: *ServerS
   defer mem.arena_release(arena)
   p := try require_reader(arena, res, req, st)
   if !p.ok { return }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   rows := list_identities(arena, st.deck.store) catch []
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_json(res, 200, strings.format(arena, "{{\"identities\":{}}}", marshal_or<[]IdentityRecord>(arena, rows)))
 }
 
@@ -695,9 +697,9 @@ fn h_identity_map(res: *http.Response, req: *const http.Request, st: *ServerStat
     try send_err(arena, res, 400, c.error)
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := map_identity(arena, st.deck, &p, ext, subject)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_outcome(arena, res, &o, "identity")
 }
 
@@ -710,9 +712,9 @@ fn h_users_list(res: *http.Response, req: *const http.Request, st: *ServerState)
     try send_err(arena, res, 403, "admin role required")
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   rows := list_grants(arena, st.deck.store) catch []
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_json(res, 200, strings.format(arena, "{{\"users\":{}}}", marshal_or<[]GrantRecord>(arena, rows)))
 }
 
@@ -730,9 +732,9 @@ fn h_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState)
     try send_err(arena, res, 400, c.error)
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := grant_user(arena, st.deck, &p, subject, role, stacks)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_outcome(arena, res, &o, "subject")
 }
 
@@ -748,9 +750,9 @@ fn h_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerState
     try send_err(arena, res, 400, c.error)
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := revoke_user(arena, st.deck, &p, subject)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_outcome(arena, res, &o, "subject")
 }
 
@@ -766,9 +768,9 @@ fn h_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerSt
     try send_err(arena, res, 400, c.error)
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := unmap_identity(arena, st.deck, &p, ext)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_outcome(arena, res, &o, "identity")
 }
 
@@ -782,9 +784,9 @@ fn h_audit_list(res: *http.Response, req: *const http.Request, st: *ServerState)
   }
   limit := parse.value<i64>(query_param(arena, req, "limit")) catch 100
   if limit < 1 || limit > 10000 { limit = 100 }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   rows := list_audit(arena, st.deck.store, limit) catch []
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_json(res, 200, strings.format(arena, "{{\"audit\":{}}}", marshal_or<[]AuditRecord>(arena, rows)))
 }
 
@@ -796,9 +798,9 @@ fn h_channels_list(res: *http.Response, req: *const http.Request, st: *ServerSta
     try send_err(arena, res, 403, "admin role required")
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   rows := list_channels(arena, st.deck.store) catch []
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   views := array.make_borrowing<ChannelView>(arena)
   for *c in rows { array.push(&views, channel_view(arena, c)) }
   try send_json(res, 200, strings.format(arena, "{{\"channels\":{}}}", marshal_or<[]ChannelView>(arena, views.items)))
@@ -810,9 +812,9 @@ fn h_channel_save(res: *http.Response, req: *const http.Request, st: *ServerStat
   p := bearer_principal(arena, req, st)
   v := try parse_object(arena, res, req)
   if v == nil { return }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := save_channel(arena, st.deck, &p, v)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_outcome(arena, res, &o, "channel")
 }
 
@@ -821,9 +823,9 @@ fn h_channel_delete(res: *http.Response, req: *const http.Request, st: *ServerSt
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
   name := http.param(req, "name") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := remove_channel(arena, st.deck, &p, name)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_outcome(arena, res, &o, "channel")
 }
 
@@ -832,9 +834,9 @@ fn h_channel_test(res: *http.Response, req: *const http.Request, st: *ServerStat
   defer mem.arena_release(arena)
   p := bearer_principal(arena, req, st)
   name := http.param(req, "name") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := queue_test_notification(arena, st.deck, &p, name)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_outcome(arena, res, &o, "channel")
 }
 
@@ -849,9 +851,9 @@ fn h_deliveries_list(res: *http.Response, req: *const http.Request, st: *ServerS
   limit := parse.value<i64>(query_param(arena, req, "limit")) catch 100
   if limit < 1 || limit > 1000 { limit = 100 }
   run := query_param(arena, req, "run")
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   rows := list_outbox(arena, st.deck.store, run, limit) catch []
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   views := array.make_borrowing<DeliveryView>(arena)
   for *o in rows { array.push(&views, delivery_view(o)) }
   try send_json(res, 200, strings.format(arena, "{{\"deliveries\":{}}}", marshal_or<[]DeliveryView>(arena, views.items)))
@@ -865,9 +867,9 @@ fn h_audit_verify(res: *http.Response, req: *const http.Request, st: *ServerStat
     try send_err(arena, res, 403, "admin role required")
     return
   }
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   r := verify_audit_chain(arena, st.deck.store)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   status: u16 = 200
   if !r.ok { status = 409 }
   try send_json(res, status, marshal_or<AuditVerifyResult>(arena, r))
@@ -879,9 +881,9 @@ fn h_github_webhook(res: *http.Response, req: *const http.Request, st: *ServerSt
   event := http.header(req.raw, "X-GitHub-Event") catch ""
   delivery := http.header(req.raw, "X-GitHub-Delivery") catch ""
   sig := http.header(req.raw, "X-Hub-Signature-256") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   r := github_webhook(arena, st.deck, st.github_secret, event, delivery, sig, req.body)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_json(res, r.status, r.body)
 }
 
@@ -891,9 +893,9 @@ fn h_generic_webhook(res: *http.Response, req: *const http.Request, st: *ServerS
   stack := http.param(req, "stack") catch ""
   ts := http.header(req.raw, "X-Deck-Timestamp") catch ""
   sig := http.header(req.raw, "X-Deck-Signature") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   r := generic_webhook(arena, st.deck, st.webhook_secret, stack, ts, sig, req.body, now_unix_secs())
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_json(res, r.status, r.body)
 }
 
@@ -964,11 +966,11 @@ fn poll_work(job: *PollJob) {
   deadline := time.monotonic_ns() + job.wait_ms * time.Millisecond
   for {
     a := mem.arena_alloc(0)
-    sync.lock(&job.st.deck.lock)
+    lock_deck(job.st.deck)
     stopping := job.st.stopping
     c := Claim{}
     if !stopping { c = claim_next(a, job.st.deck, job.pool[..job.pool_len], job.worker[..job.worker_len], now_unix_secs()) }
-    sync.unlock(&job.st.deck.lock)
+    unlock_deck(job.st.deck)
     if c.ok {
       job.run_len = copy_into(job.run_id[..], c.run_id)
       job.lease_len = copy_into(job.lease[..], c.lease)
@@ -988,7 +990,7 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
   defer mem.arena_release(arena)
   st := job.st
   run_id := job.run_id[..job.run_len]
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   empty_spec := JobSpec{}
   failed := false
   spec := job_spec(arena, st.deck, run_id, job.lease[..job.lease_len]) catch {
@@ -1000,7 +1002,7 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
     r := get_run(arena, st.deck.store, run_id) catch empty_r
     if r.id.len > 0 { _ = move_run(arena, st.deck, &r, StateFailed, "cannot prepare the job (a secret could not be opened with this server's master key?)") catch false }
   }
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   if failed {
     try http.respond(res, "", http.ResponseOptions{ status: 204 })
     return
@@ -1018,9 +1020,9 @@ fn h_worker_progress(res: *http.Response, req: *const http.Request, st: *ServerS
     return
   }
   id := http.param(req, "id") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   out := worker_progress(arena, st.deck, id, p.pool, &inp, now_unix_secs())
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   if !out.ok {
     try send_err(arena, res, out.status, out.error)
     return
@@ -1038,9 +1040,9 @@ fn h_worker_complete(res: *http.Response, req: *const http.Request, st: *ServerS
     return
   }
   id := http.param(req, "id") catch ""
-  sync.lock(&st.deck.lock)
+  lock_deck(st.deck)
   o := worker_complete(arena, st.deck, id, p.pool, &inp)
-  sync.unlock(&st.deck.lock)
+  unlock_deck(st.deck)
   try send_outcome(arena, res, &o, "id")
 }
 
@@ -1069,13 +1071,16 @@ fn ticker_loop(t: *Ticker) {
     if stop { return }
     a := mem.arena_alloc(0)
     now := now_unix_secs()
-    sync.lock(&t.st.deck.lock)
-    _ = reap_expired_leases(a, t.st.deck, now)
-    if now - last_drift >= 10 {
-      _ = drift_tick(a, t.st.deck, now)
-      last_drift = now
+    lock_deck(t.st.deck)
+    // The leader's work only (see core/ha.dyn); always this server's on SQLite.
+    if leader_holds(a, t.st.deck) {
+      _ = reap_expired_leases(a, t.st.deck, now)
+      if now - last_drift >= 10 {
+        _ = drift_tick(a, t.st.deck, now)
+        last_drift = now
+      }
     }
-    sync.unlock(&t.st.deck.lock)
+    unlock_deck(t.st.deck)
     mem.arena_release(a)
     time.sleep(time.Second)
   }
@@ -1104,20 +1109,25 @@ fn dispatcher_loop(t: *Dispatcher) {
     now := now_unix_secs()
     d := t.st.deck
     preps := array.make_borrowing<Prepared>(a)
-    sync.lock(&d.lock)
-    rows := claim_outbox(a, d.store, now, 20, 300) catch []
-    for *r in rows { array.push(&preps, prepare_delivery(a, d, r)) }
-    if now - last_prune > 3600 {
-      prune_outbox(d.store, now - 30 * 86400) catch {}
-      last_prune = now
+    empty_rows: []OutboxRecord
+    rows := empty_rows
+    lock_deck(d)
+    // Only the leader sends (see core/ha.dyn); always this server on SQLite.
+    if leader_holds(a, d) {
+      rows = claim_outbox(a, d.store, now, 20, 300) catch empty_rows
+      for *r in rows { array.push(&preps, prepare_delivery(a, d, r)) }
+      if now - last_prune > 3600 {
+        prune_outbox(d.store, now - 30 * 86400) catch {}
+        last_prune = now
+      }
     }
-    sync.unlock(&d.lock)
+    unlock_deck(d)
     for *p in preps.items {
       if dispatcher_stopping(t) { break }
       res := deliver(a, d, p)
-      sync.lock(&d.lock)
+      lock_deck(d)
       record_delivery_result(a, d, &p.row, &res, now_unix_secs())
-      sync.unlock(&d.lock)
+      unlock_deck(d)
     }
     mem.arena_release(a)
     if rows.len == 0 { time.sleep(time.Second) }
@@ -1224,6 +1234,16 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
     fail .Unsupported
   }
 
+  ht: *posix.Thread = nil
+  if deck.ha != nil {
+    ht = posix.spawn<Deck>(arena, ha_loop, deck, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch {
+      evented.stop(workers[..])
+      evented.join(workers[..]) catch {}
+      console.eprintln("deck: cannot start the leader election thread")
+      fail .Unsupported
+    }
+  }
+
   ticker := mem.push<Ticker>(arena)
   ticker.* = Ticker{ st: st, lock: sync.mutex() }
   tt := posix.spawn<Ticker>(arena, ticker_loop, ticker, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch {
@@ -1236,9 +1256,9 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
   console.println("deck server {} listening on {}://{}:{} (ui at /ui)", deck_version(), scheme, host, port)
   {
     wa := mem.arena_alloc(0)
-    sync.lock(&st.deck.lock)
+    lock_deck(st.deck)
     warns := shared_pool_warnings(wa, st.deck)
-    sync.unlock(&st.deck.lock)
+    unlock_deck(st.deck)
     for w in warns { console.eprintln("deck: warning: {}", w) }
     mem.arena_release(wa)
   }
@@ -1249,9 +1269,9 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
   }
   wait_for_stop(&signals)
   console.println("deck server stopping")
-  sync.lock(&deck.lock)
+  lock_deck(deck)
   st.stopping = true
-  sync.unlock(&deck.lock)
+  unlock_deck(deck)
   evented.stop(workers[..])
   evented.join(workers[..]) catch {}
   sync.lock(&ticker.lock)
@@ -1262,4 +1282,8 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
   disp.stop = true
   sync.unlock(&disp.lock)
   posix.join(dt) catch {}
+  if deck.ha != nil {
+    ha_stop(deck.ha)
+    posix.join(ht) catch {}
+  }
 }

@@ -47,12 +47,13 @@ deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--t
             [--github-token-file F] [--github-api URL]
             [--oidc-issuer URL --oidc-client-id ID --oidc-client-secret-file F] [--oidc-scopes S]
             [--oidc-label TEXT] [--oidc-api-tokens]
+            [--pg-url-file F] [--pg-ca F] [--server-name NAME]
 ```
 
 | Flag | Environment | Meaning |
 | --- | --- | --- |
 | `--addr` | `DECK_ADDR` | listen address (default `127.0.0.1:9300`; port 0 picks one) |
-| `--data-dir` | `DECK_DATA_DIR` | the SQLite database and `master.key` (default `deck-data`) |
+| `--data-dir` | `DECK_DATA_DIR` | the SQLite database (unless `--pg-url-file`) and `master.key` (default `deck-data`) |
 | | `DECK_MASTER_KEY` | the master key as 64 hex digits, instead of `master.key` |
 | `--admin-token-file` | `DECK_ADMIN_TOKEN` | the bootstrap admin token (at least 24 characters), installed as token id `admin` |
 | `--tls-cert`, `--tls-key` | | serve HTTPS (Linux builds) |
@@ -73,6 +74,9 @@ deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--t
 | `--oidc-scopes` | | scopes to ask for (default `openid email profile`) |
 | `--oidc-label` | | the sign-in button's text (default "single sign-on") |
 | `--oidc-api-tokens` | | accept the provider's ID tokens for deck on the API |
+| `--pg-url-file` | `DECK_PG_URL` | keep the state in this PostgreSQL database instead of SQLite, shared with other servers ([High availability](ha.md)) |
+| `--pg-ca` | `DECK_PG_CA` | a PEM bundle of CAs that replaces the system's for the database's certificate |
+| `--server-name` | `DECK_SERVER_NAME` | this server's name among the others (default `deck-` and random hex) |
 
 ## Worker
 

@@ -14,6 +14,7 @@ public issue.
 | Proposed-pool workers (`proposed_pool`, default `proposed`) | nothing beyond `plan_safe` secrets | any other secret, any other pool's runs, the facts reviewers see |
 | People with push access to the repository | proposing changes; adding approve steps | approving them; removing, moving or weakening an approve step or a protected step; the policy kept in deck; the policy file on the tracked branch, unless they can push to it |
 | Webhook senders | nothing: every delivery is signed, checked and accepted once | |
+| The PostgreSQL database (with `--pg-url`) | everything the server holds except the master key: sealed secrets, tokens' hashes, runs and the audit chain (whose MACs need the key) | |
 | The OpenID Connect provider (when set up) | saying who a person is (`sub`) | what they may do: the identity map and grants in deck decide |
 
 Proposed runs plan pull request code, and planning runs a repository's code (dam stacks,
@@ -324,6 +325,33 @@ branch, so a pull request's recipe is never what a tracked run executes.
   repository, and only edits comments it posted (their ids are kept per pipeline and pull
   request).
 
+## Several servers on PostgreSQL
+
+- The database holds what SQLite holds. Secrets stay sealed with the master key, which never
+  leaves the servers, and the audit chain stays keyed by it. Anyone who can write to the
+  database can still delete or reorder rows, and `GET /v1/audit/verify` (or `--audit-anchor`)
+  catches that, as with SQLite. Give deck its own database and user.
+- The connection always uses TLS with the certificate checked against the host name
+  (`sslmode=verify-full`). The only exception is `sslmode=disable`, and only to a loopback
+  address; deck refuses `require`, `prefer` and `verify-ca`. `--pg-ca` replaces the
+  system's CAs. Linux uses OpenSSL with TLS 1.2 or later; macOS uses deck's TLS 1.3 client.
+  The password comes from a file or the environment and is never logged.
+- Every server must hold the same master key. The first server records a MAC of a fixed
+  text, and a server with another key refuses to start rather than seal secrets or chain
+  audit rows the others cannot read.
+- Every critical section is one transaction holding one advisory lock, so the servers
+  serialize their changes exactly as one server's threads do. The checks that guard
+  approvals, the apply slot and leases therefore hold across servers. Each write runs under a
+  savepoint, so a refused write does not silently undo the rest of the section.
+- Leader-only work (lease reaping, drift scheduling, the outbox) is fenced. Taking the lead
+  bumps an epoch under the same lock, and each leader section checks the epoch in its own
+  transaction before acting. A server that lost its session, even one paused or cut off
+  without noticing, cannot reap, schedule or claim deliveries after another server took
+  over. A delivery it had already claimed may still be sent once, as after a crash: the
+  outbox delivers at least once.
+- Sessions set `lock_timeout`, `statement_timeout`, `idle_in_transaction_session_timeout`
+  and TCP keepalives, so a server that hangs or disappears does not hold the lock for long.
+
 ## Sign-in (OpenID Connect)
 
 - The provider authenticates; deck authorizes. A person gets in only when an admin mapped
@@ -377,7 +405,8 @@ branch, so a pull request's recipe is never what a tracked run executes.
   deck.
 - SMTP logs in with AUTH PLAIN only (inside TLS); servers that want other mechanisms need a
   local relay.
-- SQLite on one server; no high availability.
+- With PostgreSQL, the servers serialize every change. deck's TLS client on macOS offers only
+  X25519 (PostgreSQL 17 and older need `ssl_ecdh_curve = 'X25519'`).
 - Approval rules are per stack, not per path or resource.
 - A recipe run has one gate; separately approved stages need separate pipelines.
 - The apply-pool worker, not the server, reads the repository and places a recipe run's gate;

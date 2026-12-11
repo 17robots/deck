@@ -5,9 +5,10 @@ use "core/bytes"
 use "heap/mem"
 use "heap/strings"
 use "std/fs"
+use "std/process"
 use "std/testing"
 use "std/time"
-use sq "vendor/sqlite"
+use db "../db"
 
 fn fixed_key() [32]u8 {
   k: [32]u8
@@ -30,8 +31,28 @@ fn token_found(arena: *mem.Arena, st: *const Store, raw: str) bool {
   return true
 }
 
+/// A fresh store: in memory, or with DECK_TEST_PG_URL a new schema in that PostgreSQL
+/// database (so every query also runs on PostgreSQL).
 fn open_test_store(arena: *mem.Arena) *Store {
   s := mem.push<Store>(arena)
+  empty_b: []u8
+  pg := process.environment(arena, "DECK_TEST_PG_URL") catch empty_b
+  if pg.len > 0 {
+    url := db.parse_pg_url(arena, pg)
+    testing.expect(url.ok, url.error)
+    schema := strings.format(arena, "t_{}", random_hex(arena, 8))
+    admin := db.open_postgres(arena, url, "", "deck-test", "") catch {
+      testing.expect(false, "connect to DECK_TEST_PG_URL")
+      return nil
+    }
+    db.execute(admin, strings.format(arena, "CREATE SCHEMA {}", schema)) catch { testing.expect(false, db.last_error(admin)) }
+    db.close(admin)
+    s.* = open_pg_store(arena, url, "", fixed_key(), "deck-test", schema) catch {
+      testing.expect(false, "open a PostgreSQL store")
+      return nil
+    }
+    return s
+  }
   s.* = open_store(arena, ":memory:", fixed_key()) catch {
     testing.expect(false, "open an in-memory store")
     return nil
@@ -306,7 +327,7 @@ fn test_sqlite_constraint_helper() {
   s.repo_url = "/srv/git/app"
   insert_stack(st, &s) catch {}
   dup := false
-  insert_stack(st, &s) catch err { dup = sq.constraint(err) }
+  insert_stack(st, &s) catch err { dup = db.constraint(err) }
   testing.expect(dup, "a duplicate stack is a constraint failure")
 }
 

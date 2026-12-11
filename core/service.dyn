@@ -10,7 +10,7 @@ use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/sync"
-use sq "vendor/sqlite"
+use db "../db"
 
 pub struct Deck {
   store: *Store,
@@ -26,6 +26,8 @@ pub struct Deck {
   github: GitHub,
   /// OpenID Connect sign-in (nil when off).
   oidc: *Oidc,
+  /// Several servers on one PostgreSQL database (nil on SQLite).
+  ha: *Ha,
 }
 
 /// The result of an operation: `status` is the HTTP status to answer with.
@@ -394,7 +396,7 @@ pub fn remove_stack(arena: *mem.Arena, d: *Deck, p: *const Principal, name: str)
 }
 
 fn sq_constraint(err: io.IoErr) bool {
-  return sq.constraint(err)
+  return db.constraint(err)
 }
 
 // --- Runs ---

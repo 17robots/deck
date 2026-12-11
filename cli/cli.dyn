@@ -14,6 +14,7 @@ use "std/sync"
 use "std/time"
 use core "../core"
 use kit "../deps/kit"
+use db "../db"
 
 const DefaultServer: str = "http://127.0.0.1:9300"
 
@@ -148,6 +149,7 @@ fn print_usage() {
   console.println("              [--github-token-file F] [--github-api URL]")
   console.println("              [--oidc-issuer URL --oidc-client-id ID --oidc-client-secret-file F] [--oidc-scopes S]")
   console.println("              [--oidc-label TEXT] [--oidc-api-tokens]")
+  console.println("              [--pg-url-file F] [--pg-ca F] [--server-name NAME]")
   console.println("  deck worker --server URL [--token-file F] [--name N] [--work-dir DIR] [--dam PATH] [--git PATH]")
   console.println("              [--inherit-env A,B] [--ca FILE] [--once] [--keep-workspaces] [--no-cgroup]")
   console.println("  deck stack (or pipeline) list | show NAME | delete NAME")
@@ -193,11 +195,39 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     console.eprintln("deck: DECK_MASTER_KEY must be 64 hex digits, or {}/master.key must be readable and valid", data_dir)
     return 1
   }
-  db_path := strings.format(arena, "{}/deck.db", data_dir)
   store := mem.push<core.Store>(arena)
-  store.* = core.open_store(arena, db_path, key) catch {
-    console.eprintln("deck: cannot open the database {} (written by a newer deck?)", db_path)
-    return 1
+  ha: *core.Ha = nil
+  pg_raw := secret_input(arena, args, "--pg-url", "DECK_PG_URL")
+  if pg_raw.len > 0 {
+    url := db.parse_pg_url(arena, pg_raw)
+    if !url.ok {
+      console.eprintln("deck: --pg-url: {}", url.error)
+      return 2
+    }
+    pg_ca := find_flag(args, "--pg-ca", env_or(arena, "DECK_PG_CA", ""))
+    if pg_ca.len > 0 {
+      _ = core.new_outbound(arena, pg_ca, 15) catch {
+        console.eprintln("deck: --pg-ca must be a readable PEM bundle of CA certificates")
+        return 2
+      }
+    }
+    name := find_flag(args, "--server-name", env_or(arena, "DECK_SERVER_NAME", strings.format(arena, "deck-{}", core.random_hex(arena, 3))))
+    if !core.valid_name(name) {
+      console.eprintln("deck: --server-name must be a lowercase name (letters, digits, '-', '_', '.')")
+      return 2
+    }
+    store.* = core.open_pg_store(arena, url, pg_ca, key, strings.format(arena, "deck {}", name), "") catch err {
+      console.eprintln("deck: cannot use the PostgreSQL database at {}:{}/{}: {}", url.host, url.port, url.database, core.pg_open_error(arena, url, pg_ca, err))
+      return 1
+    }
+    ha = core.new_ha(arena, url, pg_ca, name)
+    console.println("deck: sharing the PostgreSQL database at {}:{}/{} as {}", url.host, url.port, url.database, name)
+  } else {
+    db_path := strings.format(arena, "{}/deck.db", data_dir)
+    store.* = core.open_store(arena, db_path, key) catch {
+      console.eprintln("deck: cannot open the database {} (written by a newer deck?)", db_path)
+      return 1
+    }
   }
   defer core.close_store(store)
   anchor := find_flag(args, "--audit-anchor", env_or(arena, "DECK_AUDIT_ANCHOR", ""))
@@ -277,7 +307,7 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     }
     oidc = core.new_oidc(arena, ocfg)
   }
-  d.* = core.Deck{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: public_url, outbound: outbound, github: gh, oidc: oidc }
+  d.* = core.Deck{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: public_url, outbound: outbound, github: gh, oidc: oidc, ha: ha }
   admin := secret_input(arena, args, "--admin-token", "DECK_ADMIN_TOKEN")
   if admin.len > 0 {
     if admin.len < 24 {

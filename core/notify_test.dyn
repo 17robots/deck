@@ -113,13 +113,13 @@ fn test_deliveries_retry_with_backoff_then_give_up() {
   audit := list_audit(arena, d.store, 5) catch []
   testing.expect(audit.len > 0 && bytes.equal(audit[0].action, "delivery") && bytes.equal(audit[0].outcome, "failed"), "a delivery given up is audited")
   testing.expect(queue_test_notification(arena, d, &a, "ops").ok, "another")
-  rows3 := claim_outbox(arena, d.store, now, 10, 300) catch []
+  rows3 := claim_outbox(arena, d.store, now_unix_secs(), 10, 300) catch []
   perm := Delivered{ permanent: true, error: "answered 404: no_service" }
   record_delivery_result(arena, d, &rows3[0], &perm, now)
   testing.expect(bytes.equal((list_outbox(arena, d.store, "", 10) catch [])[0].state, "failed"), "a refused request is not retried")
   okd := Delivered{ ok: true }
   testing.expect(queue_test_notification(arena, d, &a, "ops").ok, "and another")
-  rows4 := claim_outbox(arena, d.store, now, 10, 300) catch []
+  rows4 := claim_outbox(arena, d.store, now_unix_secs(), 10, 300) catch []
   record_delivery_result(arena, d, &rows4[0], &okd, now)
   testing.expect(bytes.equal((list_outbox(arena, d.store, "", 10) catch [])[0].state, "delivered"), "delivered")
   audit2 := list_audit(arena, d.store, 1) catch []
