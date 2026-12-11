@@ -42,10 +42,20 @@ smoke: release
 example:
     for f in examples/*.desk.dcf; do {{dcf}} check "$f" --schema "${DESK_SCHEMAS:-../desk/schemas}/workload.schema.dcf"; done
 
+# The documentation site (pure Dyn, site/) into build/site
+site:
+    mkdir -p build
+    {{dyn}} build site --release --output build/deck-site
+    ./build/deck-site . build/site
+
+# Build the site and check its HTML, links and anchors, and the deck.dcf reference against the schema
+site-check:
+    mise exec -- python3 tests/site.py
+
 lint:
     mise x actionlint@1.7.12 aqua:koalaman/shellcheck@0.11.0 -- actionlint
     mise x actionlint@1.7.12 aqua:koalaman/shellcheck@0.11.0 -- shellcheck scripts/*.sh
     # CI's lint job uses ubuntu-24.04's shellcheck 0.9.0, which reports notes 0.11.0 does not.
     mise x aqua:koalaman/shellcheck@0.9.0 -- shellcheck scripts/*.sh
 
-verify: check vet test schema smoke lint
+verify: check vet test schema smoke lint site-check

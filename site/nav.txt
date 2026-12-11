@@ -1,0 +1,13 @@
+// Pages in reading order for the deck documentation site.
+Guide
+  docs/getting-started.md  Getting started
+  docs/server.md  Server and workers
+  docs/pipelines.md  Pipelines, gates and approvals
+  docs/migrating-from-just.md  Migrating from just
+  docs/operations.md  Operations
+Reference
+  docs/recipes.md  deck.dcf reference
+  docs/cli.md  CLI reference
+  docs/api.md  HTTP API
+  SECURITY.md  Security model
+  docs/ROADMAP.md  Roadmap

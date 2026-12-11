@@ -55,6 +55,9 @@ jobs:
           ./scripts/smoke.sh ./build/deck
           ./scripts/smoke_basic.sh ./build/deck
 
+      - name: Documentation site (HTML, links, anchors, deck.dcf reference against the schema)
+        run: python3 tests/site.py
+
   macos:
     # Release builds for macOS are otherwise only compiled; run them for real.
     runs-on: macos-15

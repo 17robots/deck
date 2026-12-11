@@ -21,5 +21,5 @@ jobs:
       apt_packages: libsqlite3-dev libssl-dev
       smoke: scripts/smoke_basic.sh
       files: LICENSE README.md SECURITY.md
-      docs: docs/ROADMAP.md docs/recipes.md docs/migrating-from-just.md examples/deck-worker.desk.dcf examples/deck-proposed-worker.desk.dcf
+      docs: docs/ROADMAP.md docs/getting-started.md docs/server.md docs/pipelines.md docs/operations.md docs/recipes.md docs/cli.md docs/api.md docs/migrating-from-just.md examples/deck-worker.desk.dcf examples/deck-proposed-worker.desk.dcf
       sbom: true

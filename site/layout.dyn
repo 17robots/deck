@@ -1,0 +1,274 @@
+// Page frame and home page for the deck documentation site.
+
+use "core/bytes"
+use "heap/strings"
+
+const Tagline: []const u8 = "Recipes in typed DCF that run like just on your machine and become gated pipelines on a server: approve steps a commit cannot remove, artifacts bound to the approval, dial-out workers and a tamper-evident audit log."
+
+const Logo: []const u8 = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"6\"/><path d=\"M7 11h18M7 16h18M7 21h11M21 19l3 2.5-3 2.5\"/></svg>"
+
+const MenuIcon: []const u8 = "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M4 7h16M4 12h16M4 17h16\"/></svg>"
+
+const SearchIcon: []const u8 = "<svg class=\"sicon\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"M20 20l-3.5-3.5\"/></svg>"
+
+const ThemeIcon: []const u8 = "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 3v18\"/><path d=\"M12 7.5l4.5 4.5-4.5 4.5\"/></svg>"
+
+const ThemeScript: []const u8 = "<script>try{var t=localStorage.getItem(\"dcf-theme\");if(t)document.documentElement.dataset.theme=t;if(localStorage.getItem(\"dcf-side\")===\"1\")document.documentElement.classList.add(\"side-collapsed\")}catch(e){}</script>"
+
+const HeroRecipeSample: []const u8 = "//@schema $deck/deck.schema.dcf\nshell = [bash, \"-euo\", pipefail, \"-c\"]\nvars { version { sh = \"git describe --tags --always\" } }\n\nrecipes {\n  test {\n    doc = \"Run the tests\"\n    args = [\"*pkgs\"]\n    cmd = [go, test, \"{{pkgs}}\"]\n  }\n  release {\n    args = [target]\n    steps {\n      package { cmd = [tar, czf, \"app.tgz\", \"build/app\"], artifacts = [\"app.tgz\"] }\n      ok      { approve = \"Ship app.tgz to {{target}}?\", approvals = 2 }\n      ship    { sh = \"scp app.tgz \\\"$1\\\":/srv/app/\" }\n    }\n  }\n}\n"
+
+const HeroServerSample: []const u8 = "# The same recipe as a pipeline: deck queues it on every push,\n# runs the steps before the gate, then waits for two people.\ndeck pipeline create app --repo https://github.com/acme/app.git \\\n  --recipe release --protect release/ship --approvals 2\n\n# Workers dial out to the server, so they run anywhere.\nDECK_WORKER_TOKEN=deck_... deck worker --server https://deck.acme.example\n\ndeck runs trigger app --arg prod\ndeck runs approve run-0123abcd --note \"reviewed\"\n"
+
+fn section_tab(o: *Out, prefix: []const u8, target: []const u8, label: []const u8, active: bool) {
+  raw(o, "<a href=\"")
+  text(o, prefix)
+  text(o, target)
+  raw(o, "\"")
+  if active { raw(o, " class=\"active\" aria-current=\"true\"") }
+  raw(o, ">")
+  text(o, label)
+  raw(o, "</a>")
+}
+
+fn head(o: *Out, prefix: []const u8, title: []const u8, description: []const u8) {
+  raw(o, "<!doctype html>\n<html lang=\"en\" data-root=\"")
+  text(o, prefix)
+  raw(o, "\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>")
+  text(o, title)
+  raw(o, "</title>\n<meta name=\"description\" content=\"")
+  text(o, description)
+  raw(o, "\">\n<meta name=\"color-scheme\" content=\"light dark\">\n<link rel=\"stylesheet\" href=\"")
+  text(o, prefix)
+  raw(o, "site.css\">\n<link rel=\"icon\" href=\"")
+  text(o, prefix)
+  raw(o, "favicon.svg\" type=\"image/svg+xml\">\n")
+  raw(o, ThemeScript)
+  raw(o, "\n<script src=\"")
+  text(o, prefix)
+  raw(o, "site.js\" defer></script>\n</head>\n")
+}
+
+fn top_bar(o: *Out, prefix: []const u8, active_section: []const u8, has_sidebar: bool) {
+  raw(o, "<a class=\"skip\" href=\"#dcf-content\">Skip to content</a>\n<header class=\"top\">\n<div class=\"top-inner\">\n")
+  if has_sidebar {
+    raw(o, "<button class=\"icon menu\" type=\"button\" title=\"Toggle sidebar\" aria-label=\"Toggle navigation sidebar\" aria-controls=\"dcf-sidebar\" aria-expanded=\"true\">")
+    raw(o, MenuIcon)
+    raw(o, "</button>\n")
+  }
+  raw(o, "<a class=\"brand\" href=\"")
+  text(o, prefix)
+  raw(o, "index.html\">")
+  raw(o, Logo)
+  raw(o, "<span>deck</span></a>\n<nav class=\"sections\" aria-label=\"Sections\">")
+  section_tab(o, prefix, "docs/getting-started.html#install", "Install", false)
+  section_tab(o, prefix, "docs/getting-started.html", "Guide", bytes.equal(active_section, "guide"))
+  section_tab(o, prefix, "docs/pipelines.html", "Pipelines", false)
+  section_tab(o, prefix, "docs/recipes.html", "Reference", bytes.equal(active_section, "reference"))
+  raw(o, "</nav>\n<div class=\"search\" role=\"search\">")
+  raw(o, SearchIcon)
+  raw(o, "<input id=\"dcf-search\" type=\"search\" placeholder=\"Search deck docs...\" autocomplete=\"off\" spellcheck=\"false\" aria-label=\"Search the documentation\" aria-controls=\"dcf-results\"><kbd>/</kbd><div id=\"dcf-panel\" class=\"search-panel\" hidden><div id=\"dcf-search-tabs\" class=\"search-tabs\" role=\"tablist\" aria-label=\"Filter search results\"></div><ul id=\"dcf-results\" role=\"listbox\"></ul><div id=\"dcf-search-foot\" class=\"search-foot\"><span><kbd>&#8593;</kbd><kbd>&#8595;</kbd> navigate</span><span><kbd>&#8629;</kbd> open</span><span><kbd>Esc</kbd> close</span></div></div></div>\n")
+  raw(o, "<button class=\"icon theme\" type=\"button\" title=\"Switch theme (Light / Warm / Dark)\" aria-label=\"Switch color theme\">")
+  raw(o, ThemeIcon)
+  raw(o, "</button>\n<a class=\"repo\" href=\"")
+  raw(o, Repository)
+  raw(o, "\">GitHub</a>\n</div>\n</header>\n")
+}
+
+fn sidebar(o: *Out, site: *const Site, current: usize) {
+  cur := site.pages[current]
+  prefix := root_prefix(o.arena, cur.output)
+  raw(o, "<nav class=\"sidebar\" id=\"dcf-sidebar\" aria-label=\"Documentation\">\n")
+  i: usize = 0
+  for i < site.pages.len {
+    group := site.pages[i].group
+    end := i + 1
+    for end < site.pages.len && bytes.equal(site.pages[end].group, group) {
+      end += 1
+    }
+    raw(o, "<div class=\"nav-section\">\n<p class=\"group\"><span>")
+    text(o, group)
+    raw(o, "</span></p>\n<ul>\n")
+    for idx in i..end {
+      p := site.pages[idx]
+      raw(o, "<li><a href=\"")
+      text(o, prefix)
+      text(o, p.output)
+      raw(o, "\"")
+      if idx == current { raw(o, " aria-current=\"page\"") }
+      raw(o, ">")
+      text(o, p.label)
+      raw(o, "</a></li>\n")
+    }
+    raw(o, "</ul>\n</div>\n")
+    i = end
+  }
+  raw(o, "<div class=\"side-foot\"><a href=\"https://17robots.github.io/dcf/\">DCF Config &#8599;</a><a href=\"https://17robots.github.io/dam/\">Dam IaC &#8599;</a><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator &#8599;</a><a href=\"https://17robots.github.io/dial/\">Dial Secrets &#8599;</a><a href=\"https://17robots.github.io/door/\">Door Access &#8599;</a></div>\n")
+  raw(o, "</nav>\n")
+}
+
+fn contents(o: *Out, headings: []const Heading) {
+  raw(o, "<aside class=\"toc\" aria-label=\"On this page\">\n")
+  shown: usize = 0
+  for heading in headings {
+    if heading.level <= 3 { shown += 1 }
+  }
+  if shown > 1 {
+    raw(o, "<p class=\"group\">On this page</p>\n<ul>\n")
+    for heading in headings {
+      if heading.level > 3 { continue }
+      raw(o, "<li class=\"level")
+      number(o, heading.level)
+      raw(o, "\"><a href=\"#")
+      text(o, heading.id)
+      raw(o, "\">")
+      text(o, heading.title)
+      raw(o, "</a></li>\n")
+    }
+    raw(o, "</ul>\n")
+  }
+  raw(o, "</aside>\n")
+}
+
+fn pager_link(o: *Out, prefix: []const u8, page: Page, class: []const u8, label: []const u8) {
+  raw(o, "<a class=\"")
+  raw(o, class)
+  raw(o, "\" href=\"")
+  text(o, prefix)
+  text(o, page.output)
+  raw(o, "\"><span>")
+  raw(o, label)
+  raw(o, "</span>")
+  text(o, page.label)
+  raw(o, "</a>")
+}
+
+fn footer(o: *Out, version: []const u8) {
+  raw(o, "<footer class=\"foot\"><p>Built from the <a href=\"")
+  raw(o, Repository)
+  raw(o, "\">deck repository</a> (v")
+  text(o, version)
+  raw(o, ") by a static generator written in <a href=\"https://17robots.github.io/dyn/\">Dyn</a>.</p></footer>\n")
+}
+
+fn page_frame(r: *Render, o: *Out, body: []const u8) {
+  site := r.site
+  page := site.pages[r.page]
+  prefix := root_prefix(r.scratch, page.output)
+  head(o, prefix, strings.format(r.scratch, "{} - deck", page.title), r.description)
+  raw(o, "<body class=\"mode-book\">\n")
+  top_bar(o, prefix, page.section, true)
+  raw(o, "<div class=\"progress\" aria-hidden=\"true\"><div class=\"progress-bar\" id=\"dcf-progress\"></div></div>\n")
+  raw(o, "<div class=\"frame\">\n")
+  sidebar(o, site, r.page)
+  raw(o, "<main id=\"dcf-content\" class=\"main\">\n<article class=\"doc\">\n<p class=\"crumb\">")
+  text(o, page.group)
+  raw(o, "</p>\n")
+  raw(o, body)
+  raw(o, "</article>\n<nav class=\"pager\" aria-label=\"Previous and next\">")
+  if r.page > 0 {
+    pager_link(o, prefix, site.pages[r.page - 1], "previous", "Previous")
+  }
+  if r.page + 1 < site.pages.len {
+    pager_link(o, prefix, site.pages[r.page + 1], "next", "Next")
+  }
+  raw(o, "</nav>\n<p class=\"source\"><a href=\"")
+  raw(o, Repository)
+  raw(o, "/blob/main/")
+  text(o, page.source)
+  raw(o, "\">View page source on GitHub</a></p>\n")
+  footer(o, site.version)
+  raw(o, "</main>\n")
+  contents(o, r.headings.items)
+  raw(o, "</div>\n</body>\n</html>\n")
+}
+
+fn feature_card(o: *Out, href: []const u8, title: []const u8, words: []const u8, cta: []const u8) {
+  raw(o, "<div class=\"domain\"><h3>")
+  text(o, title)
+  raw(o, "</h3><p>")
+  text(o, words)
+  raw(o, "</p><a class=\"domain-link\" href=\"")
+  text(o, href)
+  raw(o, "\">")
+  text(o, cta)
+  raw(o, " &#8594;</a></div>\n")
+}
+
+fn eco_card(o: *Out, href: []const u8, badge: []const u8, name: []const u8, words: []const u8, meta: []const u8) {
+  raw(o, "<a class=\"eco-card\" href=\"")
+  text(o, href)
+  raw(o, "\"><div class=\"eco-top\"><span class=\"eco-badge\">")
+  text(o, badge)
+  raw(o, "</span><span class=\"eco-arrow\" aria-hidden=\"true\">&#8594;</span></div><h3>")
+  text(o, name)
+  raw(o, "</h3><p>")
+  text(o, words)
+  raw(o, "</p><span class=\"eco-meta\">")
+  text(o, meta)
+  raw(o, "</span></a>\n")
+}
+
+fn home(o: *Out, site: *const Site) {
+  head(o, "", "deck — recipes on your machine, gated pipelines on a server", Tagline)
+  raw(o, "<body class=\"home\">\n")
+  top_bar(o, "", "", false)
+  raw(o, "<main id=\"dcf-content\">\n")
+
+  raw(o, "<section class=\"band band-hero\">\n<div class=\"band-inner hero\">\n<div class=\"pitch\">\n<a class=\"release-pill\" href=\"docs/getting-started.html\"><span class=\"dot\" aria-hidden=\"true\"></span><span>v")
+  text(o, site.version)
+  raw(o, "</span><span class=\"sep\" aria-hidden=\"true\">&#183;</span><span>One deck.dcf for your laptop and your pipelines &#8594;</span></a>\n<h1>deck</h1>\n<p class=\"lead\">")
+  text(o, Tagline)
+  raw(o, "</p>\n<p class=\"actions\"><a class=\"button primary\" href=\"docs/getting-started.html\">Get Started</a><a class=\"button\" href=\"docs/recipes.html\">deck.dcf Reference</a><a class=\"button\" href=\"docs/pipelines.html\">Gates &amp; Approvals</a></p>\n")
+  raw(o, "<div class=\"hero-install\">\n<div class=\"install-box\"><span class=\"prompt\" aria-hidden=\"true\">$</span><code id=\"deck-install-cmd\">mise use -g github:17robots/deck@")
+  text(o, site.version)
+  raw(o, "</code><button type=\"button\" class=\"install-copy\" data-copy-target=\"deck-install-cmd\" aria-label=\"Copy install command\">Copy</button></div>\n<p class=\"install-meta\">One native binary &#183; runner, server, worker and web UI &#183; SQLite, no runtime</p>\n</div>\n</div>\n")
+
+  raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><span class=\"dots\" aria-hidden=\"true\"><i></i><i></i><i></i></span><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"deck examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"recipe\">deck.dcf</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"server\">on a server</button></div><span class=\"chrome-tag\">Recipes</span></div>\n")
+  raw(o, "<div class=\"hero-pane\" data-pane=\"recipe\"><div class=\"code\" data-lang=\"dcf\"><pre><code>")
+  highlight_dcf(o, bytes.trim_right(HeroRecipeSample))
+  raw(o, "</code></pre></div></div>\n")
+  raw(o, "<div class=\"hero-pane\" data-pane=\"server\" hidden><div class=\"code\" data-lang=\"sh\"><pre><code>")
+  highlight(o, "sh", bytes.trim_right(HeroServerSample))
+  raw(o, "</code></pre></div></div>\n")
+  raw(o, "<div class=\"hero-term\"><span class=\"t-prompt\">$</span> <span class=\"t-cmd\">deck run release prod</span><span class=\"t-out\">deck: release/ok  Ship app.tgz to prod? [y/N]</span></div>\n</div>\n</div>\n</div>\n")
+
+  raw(o, "<div class=\"band-inner\">\n<div class=\"stats-bar\">\n")
+  raw(o, "<div class=\"stat\"><span class=\"stat-n\">argv</span><span class=\"stat-l\">Arguments Are Data, Never Shell Code</span></div>\n")
+  raw(o, "<div class=\"stat\"><span class=\"stat-n\">GATE</span><span class=\"stat-l\">Approve Steps a Commit Cannot Remove</span></div>\n")
+  raw(o, "<div class=\"stat\"><span class=\"stat-n\">SHA-256</span><span class=\"stat-l\">Artifacts Bound to the Approval</span></div>\n")
+  raw(o, "<div class=\"stat\"><span class=\"stat-n\">HMAC</span><span class=\"stat-l\">Keyed, Anchored Audit Chain</span></div>\n")
+  raw(o, "</div>\n</div>\n</section>\n")
+
+  raw(o, "<section class=\"band band-why\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">Why deck?</h2>\n<div class=\"why-grid\">\n")
+  raw(o, "<div class=\"why-card\"><span class=\"why-num\">01</span><h3>A Task Runner First</h3><p><code>deck run</code> reads recipes from <code>deck.dcf</code>: arguments, dependencies, variables, dotenv, <code>cmd</code> steps without a shell and <code>sh</code> steps with one. No server, no network, live output and real exit codes.</p></div>\n")
+  raw(o, "<div class=\"why-card\"><span class=\"why-num\">02</span><h3>The Same Recipe, Gated</h3><p>On a server, a recipe becomes a pipeline. Steps before its <code>approve</code> step run first, their artifacts are hashed and stored, and the rest waits for people. A commit can add a gate but never remove or move one.</p></div>\n")
+  raw(o, "<div class=\"why-card\"><span class=\"why-num\">03</span><h3>Secrets Stay Secret</h3><p>Secrets are sealed with the server's master key, handed to steps only as environment variables, and redacted from logs, also base64-, JSON- or URL-encoded. Pull request runs get only <code>plan_safe</code> secrets on their own pool.</p></div>\n")
+  raw(o, "</div>\n</div>\n</section>\n")
+
+  raw(o, "<section class=\"band band-build\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">From a Laptop to a Change-Managed Pipeline</h2>\n<p class=\"band-sub\">One pure-Dyn binary: a just-style runner, a run service with webhooks and approvals, and the workers that run its jobs.</p>\n<div class=\"domain-grid\">\n")
+  feature_card(o, "docs/recipes.html", "deck.dcf Recipes", "Typed recipes with args, deps, vars, env, secrets, dam steps, artifacts and approve gates, checked by dcf lsp against deck's schema.", "deck.dcf reference")
+  feature_card(o, "docs/pipelines.html", "Pipelines, Gates & Approvals", "Tracked, proposed, drift and destroy runs; approvals from distinct people through an identity map; policy gates and exact-plan applies.", "Pipelines")
+  feature_card(o, "docs/server.html", "Server & Workers", "Signed GitHub and generic webhooks, dial-out workers in separate pools, leases, process-tree containment and a web UI.", "Server & workers")
+  feature_card(o, "security.html", "Security Model", "Who can make a change happen, what exactly runs after approval, which code sees which secret, and the keyed audit chain.", "Security model")
+  raw(o, "</div>\n</div>\n</section>\n")
+
+  raw(o, "<section class=\"band band-ecosystem\">\n<div class=\"band-inner\">\n<h2 class=\"band-title\">The 17robots Stack</h2>\n<p class=\"band-sub\">Single-binary pure-Dyn tools sharing one typed config language — zero YAML, zero HCL, zero runtimes.</p>\n<div class=\"eco-grid\">\n")
+  eco_card(o, "https://17robots.github.io/dcf/", "Config", "DCF", "Typed configuration language with schemas, units, use/extend composition, and a built-in LSP.", "dcf check · dcf lsp")
+  eco_card(o, "https://17robots.github.io/dam/", "IaC", "Dam", "Declarative infrastructure as code; deck's built-in pipeline kind, with exact-plan applies and policy checks.", "dam plan · dam apply")
+  eco_card(o, "https://17robots.github.io/desk/", "Orchestrator", "Desk", "Multi-node container and workload orchestrator; deck workers run well as desk workloads.", "desk apply · desk ui")
+  eco_card(o, "https://17robots.github.io/dial/", "Secrets", "Dial", "Secrets manager, transit KMS and internal PKI; dial run feeds recipe secrets.", "dial run · dial pki")
+  eco_card(o, "https://17robots.github.io/door/", "Access", "Door", "Zero-trust access gateway for SSH, PostgreSQL, Redis, HTTP and TCP with JIT approvals.", "door connect")
+  eco_card(o, "https://17robots.github.io/draw/", "Images", "Draw", "Declarative OCI container and VM image baker with content-addressed caching.", "draw build")
+  raw(o, "</div>\n</div>\n</section>\n")
+
+  raw(o, "</main>\n<div class=\"band-foot\"><div class=\"band-inner\">\n<div class=\"foot-grid\">\n")
+  raw(o, "<div class=\"foot-brand\"><div class=\"brand\">")
+  raw(o, Logo)
+  raw(o, "<span>deck</span></div><p>Recipes and gated pipelines (v")
+  text(o, site.version)
+  raw(o, "). Built in Dyn with zero runtime dependencies.</p></div>\n")
+  raw(o, "<div class=\"foot-col\"><h4>Guide</h4><ul><li><a href=\"docs/getting-started.html\">Getting started</a></li><li><a href=\"docs/server.html\">Server and workers</a></li><li><a href=\"docs/pipelines.html\">Pipelines, gates and approvals</a></li><li><a href=\"docs/migrating-from-just.html\">Migrating from just</a></li><li><a href=\"docs/operations.html\">Operations</a></li></ul></div>\n")
+  raw(o, "<div class=\"foot-col\"><h4>Reference</h4><ul><li><a href=\"docs/recipes.html\">deck.dcf reference</a></li><li><a href=\"docs/cli.html\">CLI reference</a></li><li><a href=\"docs/api.html\">HTTP API</a></li><li><a href=\"security.html\">Security model</a></li></ul></div>\n")
+  raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li><li><a href=\"https://17robots.github.io/dial/\">Dial Secrets</a></li><li><a href=\"https://17robots.github.io/door/\">Door Access</a></li></ul></div>\n")
+  raw(o, "</div>\n</div></div>\n</body>\n</html>\n")
+}

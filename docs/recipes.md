@@ -1,12 +1,15 @@
-# Recipes
+# deck.dcf reference
 
 A `deck.dcf` file holds recipes. `deck run` finds it in the current directory or the
 nearest parent (or takes `--file F`) and runs recipes there, from the file's directory. The
-same file drives recipe pipelines on a deck server (README, "Recipe pipelines").
+same file drives recipe pipelines on a deck server ([Pipelines, gates and
+approvals](pipelines.md#recipe-pipelines)).
 
 The schema is `schemas/deck.schema.dcf`, also built into the binary: `deck schemas` installs
 it under `~/.deck/schemas` and registers the `$deck` prefix with dcf, so a file starting with
-`//@schema $deck/deck.schema.dcf` gets completion and checks from `dcf lsp`.
+`//@schema $deck/deck.schema.dcf` gets completion and checks from `dcf lsp`. The field
+tables on this page are checked against that schema (`just site-check`), so they list every
+field it has.
 
 ## The file
 
@@ -34,6 +37,28 @@ recipes {
 ```
 
 Unquoted words that start with `-` read as numbers in DCF, so quote flags: `"-euo"`.
+
+| Field | Meaning |
+| --- | --- |
+| `shell` | the program and flags `sh` steps run with (default `[sh, -eu, -c]`) |
+| `dotenv` | a file of `KEY=value` lines loaded into the environment when it exists (not on a server) |
+| `dotenv_required` | fail when the dotenv file is missing |
+| `vars` | variables usable as `{{name}}` (see Vars) |
+| `env` | environment for every step; values may hold `{{...}}` |
+| `secrets` | environment variables every recipe needs and that are never printed (see Secrets) |
+| `default` | the recipe `deck run` runs with no name (default: the first public one) |
+| `recipes` | the recipes, by name (1 to 63 characters) |
+
+### Vars
+
+A var is a plain string, or a table:
+
+| Field | Meaning |
+| --- | --- |
+| `env` | the environment variable that sets it when present |
+| `default` | the value when `env` is unset (may hold `{{...}}`) |
+| `sh` | a shell command (run with the file's `shell`) whose trimmed standard output is the value; run at most once per invocation, and only when the var is used |
+| `path` | make the value an absolute path, relative to the directory of deck.dcf |
 
 ## Recipes
 
@@ -73,11 +98,25 @@ Each step has exactly one action:
   answers yes; without a terminal and without `--yes` the run fails with exit status 1
   before any later step. On a server the run waits for `approvals` people.
 
-Other step fields: `doc`, `env`, `dir` (relative to the recipe's directory), `shell`,
-`approvals` (1 to 10, server), `artifacts` (files or directories the step writes, relative
-to the recipe's directory; on a server, those of steps before the gate are bound to the
-approval; a symbolic link in or on the way to an artifact fails the run) and `changes_exit_code` (an exit status that means "changes found": the step
-succeeds, and a drift run reports the pipeline drifted).
+| Field | Meaning |
+| --- | --- |
+| `cmd`, `sh`, `dam`, `approve` | the step's action: exactly one of them |
+| `doc` | what the step does, for `deck show` and the UI |
+| `env` | environment over the recipe's |
+| `dir` | working directory, relative to the recipe's directory |
+| `shell` | the shell for `sh`, e.g. `[python3, "-c"]`; default the recipe's |
+| `approvals` | for `approve`: how many distinct people must approve on a server (1 to 10; at least the pipeline's own count) |
+| `artifacts` | files or directories the step writes, relative to the recipe's directory; on a server, those of steps before the gate are bound to the approval, and a symbolic link in or on the way to an artifact fails the run |
+| `changes_exit_code` | an exit status that means "changes found": the step succeeds, and a drift run reports the pipeline drifted |
+
+### dam steps
+
+| Field | Meaning |
+| --- | --- |
+| `action` | `plan`, `apply`, `destroy` or `drift` |
+| `stack` | the stack file, relative to the recipe's directory |
+| `project` | the project file (`dam project ...`), relative to the recipe's directory; a step has `stack` or `project` |
+| `policy` | policy files dam checks (`--policy`); on a server deck adds the pipeline's policies |
 
 Add `.deck/` to `.gitignore`.
 
