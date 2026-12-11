@@ -1,0 +1,76 @@
+// People who sign in through OpenID Connect. Their identity provider's subject maps to a deck
+// subject through the identity map (`oidc:<sub>`), and an admin grants that subject a role
+// (admin, writer with its pipelines, or reader). No mapping or no grant: no access.
+
+use "core/bytes"
+use "heap/mem"
+use "heap/strings"
+
+/// The longest `sub` deck accepts (OpenID Connect allows 255 ASCII characters).
+pub const MaxOidcSub: usize = 255
+
+/// An identity provider's `sub` as deck stores it: printable ASCII without spaces or commas.
+pub fn valid_oidc_sub(sub: str) bool {
+  if sub.len == 0 || sub.len > MaxOidcSub { return false }
+  for c in sub {
+    if c <= ' ' || c >= 0x7f || c == ',' { return false }
+  }
+  return true
+}
+
+/// Who may hold a grant: the same rules as a token's subject.
+fn grant_subject_error(subject: str) str {
+  if subject.len == 0 || subject.len > 100 { return "subject must be 1-100 characters" }
+  for c in subject {
+    if c < ' ' || c == 127 { return "subject must not hold control characters" }
+  }
+  if bytes.starts_with(subject, "deck") || bytes.starts_with(subject, "worker:") || bytes.starts_with(subject, "upstream:") { return "subjects starting with 'deck', 'worker:' or 'upstream:' are reserved" }
+  return ""
+}
+
+/// Grants (or changes) a person's role (admin).
+pub fn grant_user(arena: *mem.Arena, d: *Deck, p: *const Principal, subject: str, role: str, stacks: str) Outcome {
+  if !is_admin(p) { return outcome_err(403, "admin role required") }
+  why := grant_subject_error(subject)
+  if why.len > 0 { return outcome_err(400, why) }
+  if !bytes.equal(role, RoleAdmin) && !bytes.equal(role, RoleWriter) && !bytes.equal(role, RoleReader) { return outcome_err(400, "role must be admin, writer or reader") }
+  st := trim_ascii(stacks)
+  if bytes.equal(role, RoleWriter) && st.len == 0 { return outcome_err(400, "a writer needs stacks: the pipelines (names or globs) they may operate ('*' for all)") }
+  if !bytes.equal(role, RoleWriter) { st = "" }
+  g := GrantRecord{ subject: subject, role: role, stacks: st, created_by: actor_name(arena, p) }
+  put_grant(d.store, &g) catch { return outcome_err(500, "cannot save the grant") }
+  record_audit(d.store, actor_name(arena, p), "user_grant", subject, "ok", strings.format(arena, "role={} stacks={}", role, st)) catch {}
+  return outcome_ok(subject)
+}
+
+/// Takes a person's role away and ends their sessions (admin).
+pub fn revoke_user(arena: *mem.Arena, d: *Deck, p: *const Principal, subject: str) Outcome {
+  if !is_admin(p) { return outcome_err(403, "admin role required") }
+  found := delete_grant(d.store, subject) catch { return outcome_err(500, "cannot remove the grant") }
+  if !found { return outcome_err(404, "no grant for that subject") }
+  record_audit(d.store, actor_name(arena, p), "user_revoke", subject, "ok", "") catch {}
+  return outcome_ok(subject)
+}
+
+/// Why a person who signed in has no access ("" when they have).
+pub struct PersonAccess {
+  principal: Principal,
+  /// The deck subject `oidc:<sub>` maps to ("" when unmapped).
+  subject: str,
+  why: str,
+}
+
+/// The principal of a person whose identity provider vouched for `sub` (under the lock).
+pub fn person_access(arena: *mem.Arena, d: *Deck, sub: str) PersonAccess {
+  if !valid_oidc_sub(sub) { return PersonAccess{ why: "the identity provider's subject is not usable" } }
+  ext := strings.format(arena, "oidc:{}", sub)
+  subject := identity_subject(arena, d.store, ext) catch ""
+  if subject.len == 0 { return PersonAccess{ why: strings.format(arena, "{} is not mapped to a deck subject", ext) } }
+  g := get_grant(arena, d.store, subject) catch { return PersonAccess{ subject: subject, why: strings.format(arena, "{} has no role in deck", subject) } }
+  return PersonAccess{ subject: subject, principal: person_principal(&g) }
+}
+
+/// The principal of a person's grant (audited as "<subject> (oidc)").
+pub fn person_principal(g: *const GrantRecord) Principal {
+  return Principal{ ok: true, subject: g.subject, role: g.role, stacks: g.stacks, token_id: "oidc" }
+}

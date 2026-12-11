@@ -19,6 +19,7 @@ takes `Authorization: Bearer <token>`; bodies and answers are JSON, and errors a
 | `GET /v1/tokens`, `POST /v1/tokens`, `POST /v1/tokens/:id/revoke` | admin |
 | `GET /v1/identities` | reader |
 | `POST /v1/identities` (`identity`, `subject`), `POST /v1/identities/delete` (`identity`) | admin |
+| `GET /v1/users`, `POST /v1/users` (`subject`, `role`, `stacks`), `POST /v1/users/revoke` (`subject`) | admin |
 | `GET /v1/audit?limit=`, `GET /v1/audit/verify` | admin |
 | `GET /v1/channels`, `POST /v1/channels`, `POST /v1/channels/:name/delete`, `POST /v1/channels/:name/test` | admin |
 | `GET /v1/deliveries?run=&limit=` | admin |
@@ -26,6 +27,11 @@ takes `Authorization: Bearer <token>`; bodies and answers are JSON, and errors a
 | `POST /v1/worker/poll`, `POST /v1/worker/runs/:id/progress`, `/complete` | worker |
 
 A writer may act only on the pipelines its token's `stacks` globs match.
+
+The bearer token is a deck token. With `--oidc-api-tokens` it may also be an ID token that
+the OpenID Connect provider issued to deck's client, for a person with a grant; the person's
+role applies ([Sign-in](sign-in.md#id-tokens-for-the-api)). The web UI's sign-in routes,
+`GET /ui/oidc/start` and `GET /ui/oidc/callback`, are for browsers.
 
 ## Pipeline bodies
 

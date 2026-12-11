@@ -13,10 +13,10 @@ repositories keep using just until a pilot conversion.
 
 ## Milestone 2
 
-- **OIDC login for the UI.** desk's OIDC support is built into its own server and session
-  model; deck will take the same approach (authorization code flow with PKCE, ID token
-  verification against the issuer's keys, group claims mapped to deck roles per stack) rather
-  than share code with it. Until then the UI logs in with API tokens.
+- **Sign-in through OpenID Connect** (done). The authorization code flow with PKCE, ID
+  tokens verified against the provider's keys (RS256, ES256), and people let in by an
+  `oidc:<sub>` identity mapping plus a role an admin grants (`deck user grant`). ID tokens
+  also work on the API when the server allows it. Group claims mapped to roles are next.
 - **GitHub statuses and pull request comments** (done). Commit statuses for proposed and
   tracked runs, and one comment per pull request with the plan, kept up to date; a token
   file that something else can refresh. Check runs (which need a GitHub App) are next.

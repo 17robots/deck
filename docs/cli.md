@@ -45,6 +45,8 @@ deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--t
             [--github-secret-file F] [--webhook-secret-file F] [--lease-secs 60] [--poll-wait-secs 25]
             [--secure-cookies] [--port-file F] [--audit-anchor F] [--public-url URL] [--outbound-ca F]
             [--github-token-file F] [--github-api URL]
+            [--oidc-issuer URL --oidc-client-id ID --oidc-client-secret-file F] [--oidc-scopes S]
+            [--oidc-label TEXT] [--oidc-api-tokens]
 ```
 
 | Flag | Environment | Meaning |
@@ -61,10 +63,16 @@ deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--t
 | `--secure-cookies` | | mark UI cookies `Secure` behind a TLS proxy |
 | `--port-file` | | write the port the server listens on to this file |
 | `--audit-anchor` | `DECK_AUDIT_ANCHOR` | mirror the audit chain's signed head to this file and check it at start ([Operations](operations.md#the-audit-log-and-its-anchor)) |
-| `--public-url` | `DECK_PUBLIC_URL` | the address people open deck at, for links in notifications |
+| `--public-url` | `DECK_PUBLIC_URL` | the address people open deck at, for links in notifications and the sign-in redirect |
 | `--outbound-ca` | `DECK_OUTBOUND_CA` | a PEM bundle of CAs that replaces the system's for outgoing connections (notifications, GitHub) |
 | `--github-token-file` | `DECK_GITHUB_TOKEN_FILE`, `DECK_GITHUB_TOKEN` | a GitHub token for commit statuses and pull request comments ([GitHub](github.md)) |
 | `--github-api` | `DECK_GITHUB_API` | the GitHub API's base URL (default `https://api.github.com`) |
+| `--oidc-issuer` | `DECK_OIDC_ISSUER` | turns on sign-in through this OpenID Connect provider ([Sign-in](sign-in.md)); needs `--public-url` |
+| `--oidc-client-id` | `DECK_OIDC_CLIENT_ID` | deck's client id at the provider |
+| `--oidc-client-secret-file` | `DECK_OIDC_CLIENT_SECRET` | the client secret |
+| `--oidc-scopes` | | scopes to ask for (default `openid email profile`) |
+| `--oidc-label` | | the sign-in button's text (default "single sign-on") |
+| `--oidc-api-tokens` | | accept the provider's ID tokens for deck on the API |
 
 ## Worker
 
@@ -138,12 +146,13 @@ deck runs approve|reject|cancel|discard ID [--note TEXT]
 | `cancel` | stop a queued or running run (its process tree is killed) |
 | `discard` | drop a run waiting for approval |
 
-## Tokens, identities and the audit log
+## Tokens, people, identities and the audit log
 
 ```
 deck token create --subject S --role admin|writer|reader|worker [--stacks GLOBS|'*'] [--pool P] [--ttl SECS]
 deck token list | revoke ID
-deck identity list | map github:LOGIN|email:ADDRESS SUBJECT | unmap IDENTITY
+deck user list | grant SUBJECT --role admin|writer|reader [--stacks GLOBS] | revoke SUBJECT
+deck identity list | map github:LOGIN|email:ADDRESS|oidc:SUB SUBJECT | unmap IDENTITY
 deck audit [--limit N] | --verify [--data-dir DIR [--anchor F]]
 ```
 
@@ -151,7 +160,9 @@ A writer token needs `--stacks` (`'*'` for every pipeline); a worker token belon
 `--pool` (default `default`). `--ttl` makes a token expire. `deck token create` prints the
 token once. [Server and workers](server.md#roles-and-tokens) describes the roles, and
 [Pipelines, gates and approvals](pipelines.md#nobody-approves-their-own-change) the identity
-map.
+map. `deck user` grants roles to people who sign in through OpenID Connect; they also need
+an `oidc:<sub>` mapping ([Sign-in](sign-in.md)). Revoking a grant, or unmapping the
+identity, ends their sessions.
 
 ## Notifications
 

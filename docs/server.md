@@ -155,7 +155,7 @@ once the pin is raised and the suite passes against it.
 
 | Role | May |
 | --- | --- |
-| admin | everything: pipelines, tokens, the identity map, the audit log, every run |
+| admin | everything: pipelines, tokens, people's grants, the identity map, the audit log, every run |
 | writer | read everything; trigger, approve, reject, cancel and discard runs of the pipelines matching its `--stacks` globs (`app-*,network`; required: `'*'` for every pipeline) |
 | reader | read pipelines, runs, plans and logs |
 | worker | poll for jobs of its pool and report on them; nothing else |
@@ -173,8 +173,9 @@ bootstrap admin token (`--admin-token-file` or `DECK_ADMIN_TOKEN`) is installed 
 ## The web UI
 
 `/ui` shows pipelines, runs, plans, policy results and logs, and lets people trigger,
-approve, reject or cancel runs. Login takes an admin, writer or reader token and opens a
-12-hour server-side session; the pages use no JavaScript. Behind a TLS proxy, pass
+approve, reject or cancel runs. Login takes an admin, writer or reader token, or a sign-in
+through an OpenID Connect provider ([Sign-in](sign-in.md)), and opens a 12-hour server-side
+session; the pages use no JavaScript. Behind a TLS proxy, pass
 `--secure-cookies`.
 
 ## TLS

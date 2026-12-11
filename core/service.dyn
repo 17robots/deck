@@ -24,6 +24,8 @@ pub struct Deck {
   outbound: Outbound,
   /// Commit statuses and pull request comments (off without a token).
   github: GitHub,
+  /// OpenID Connect sign-in (nil when off).
+  oidc: *Oidc,
 }
 
 /// The result of an operation: `status` is the HTTP status to answer with.
@@ -1177,13 +1179,18 @@ pub fn normalize_identity(arena: *mem.Arena, raw: str) str {
     }
     return strings.format(arena, "email:{}", clean_email(arena, addr))
   }
+  if bytes.starts_with(t, "oidc:") {
+    // An identity provider's subject is case-sensitive: kept as it is.
+    if !valid_oidc_sub(t[5..]) { return "" }
+    return strings.clone(arena, t)
+  }
   return ""
 }
 
 pub fn map_identity(arena: *mem.Arena, d: *Deck, p: *const Principal, raw: str, subject: str) Outcome {
   if !is_admin(p) { return outcome_err(403, "admin role required") }
   ext := normalize_identity(arena, raw)
-  if ext.len == 0 { return outcome_err(400, "the identity must be github:<login> or email:<address>") }
+  if ext.len == 0 { return outcome_err(400, "the identity must be github:<login>, email:<address> or oidc:<sub>") }
   sub := trim_ascii(subject)
   if sub.len == 0 || sub.len > 200 { return outcome_err(400, "subject must be a deck subject (1-200 characters)") }
   set_identity(d.store, ext, sub, actor_name(arena, p)) catch { return outcome_err(500, "cannot store the mapping") }

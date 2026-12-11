@@ -123,6 +123,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "pipeline") { return cmd_stack(arena, rest) }
   if bytes.equal(cmd, "token") { return cmd_token(arena, rest) }
   if bytes.equal(cmd, "identity") { return cmd_identity(arena, rest) }
+  if bytes.equal(cmd, "user") || bytes.equal(cmd, "users") { return cmd_user(arena, rest) }
   if bytes.equal(cmd, "notify") { return cmd_notify(arena, rest) }
   if bytes.equal(cmd, "audit") { return cmd_audit(arena, rest) }
   console.eprintln("deck: unknown command '{}'", cmd)
@@ -145,6 +146,8 @@ fn print_usage() {
   console.println("              [--github-secret-file F] [--webhook-secret-file F] [--lease-secs 60] [--poll-wait-secs 25]")
   console.println("              [--secure-cookies] [--port-file F] [--audit-anchor F] [--public-url URL] [--outbound-ca F]")
   console.println("              [--github-token-file F] [--github-api URL]")
+  console.println("              [--oidc-issuer URL --oidc-client-id ID --oidc-client-secret-file F] [--oidc-scopes S]")
+  console.println("              [--oidc-label TEXT] [--oidc-api-tokens]")
   console.println("  deck worker --server URL [--token-file F] [--name N] [--work-dir DIR] [--dam PATH] [--git PATH]")
   console.println("              [--inherit-env A,B] [--ca FILE] [--once] [--keep-workspaces] [--no-cgroup]")
   console.println("  deck stack (or pipeline) list | show NAME | delete NAME")
@@ -165,7 +168,8 @@ fn print_usage() {
   console.println("  (`deck run list|show|logs|plan|trigger|approve|reject|cancel|discard` still work when no recipe has that name)")
   console.println("  deck token create --subject S --role admin|writer|reader|worker [--stacks GLOBS|'*'] [--pool P] [--ttl SECS]")
   console.println("  deck token list | revoke ID")
-  console.println("  deck identity list | map github:LOGIN|email:ADDRESS SUBJECT | unmap IDENTITY")
+  console.println("  deck identity list | map github:LOGIN|email:ADDRESS|oidc:SUB SUBJECT | unmap IDENTITY")
+  console.println("  deck user list | grant SUBJECT --role admin|writer|reader [--stacks GLOBS] | revoke SUBJECT")
   console.println("  deck notify list | deliveries [--run ID] [--limit N] | delete NAME | test NAME")
   console.println("  deck notify set NAME --kind webhook|slack|email --url URL|--url-file F|--url-env VAR --events E,...")
   console.println("              [--stacks GLOBS] [--secret-file F | --secret-env VAR] [--from ADDR --to ADDR,...]")
@@ -244,7 +248,36 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
       return 2
     }
   }
-  d.* = core.Deck{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: public_url, outbound: outbound, github: gh }
+  oidc: *core.Oidc = nil
+  issuer := find_flag(args, "--oidc-issuer", env_or(arena, "DECK_OIDC_ISSUER", ""))
+  if issuer.len > 0 {
+    ocfg := core.OidcConfig{
+      issuer: issuer,
+      client_id: find_flag(args, "--oidc-client-id", env_or(arena, "DECK_OIDC_CLIENT_ID", "")),
+      client_secret: secret_input(arena, args, "--oidc-client-secret", "DECK_OIDC_CLIENT_SECRET"),
+      scopes: find_flag(args, "--oidc-scopes", "openid email profile"),
+      label: find_flag(args, "--oidc-label", "single sign-on"),
+      api_tokens: has_flag(args, "--oidc-api-tokens"),
+    }
+    if !core.oidc_url_ok(issuer) {
+      console.eprintln("deck: --oidc-issuer must be an https:// URL (http:// only to a loopback address)")
+      return 2
+    }
+    if ocfg.client_id.len == 0 || ocfg.client_secret.len == 0 {
+      console.eprintln("deck: OpenID Connect needs --oidc-client-id and --oidc-client-secret-file (or DECK_OIDC_CLIENT_ID and DECK_OIDC_CLIENT_SECRET)")
+      return 2
+    }
+    if public_url.len == 0 {
+      console.eprintln("deck: OpenID Connect needs --public-url: the provider sends people back to <public-url>/ui/oidc/callback")
+      return 2
+    }
+    if !core.scopes_include(ocfg.scopes, "openid") {
+      console.eprintln("deck: --oidc-scopes must include openid")
+      return 2
+    }
+    oidc = core.new_oidc(arena, ocfg)
+  }
+  d.* = core.Deck{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: public_url, outbound: outbound, github: gh, oidc: oidc }
   admin := secret_input(arena, args, "--admin-token", "DECK_ADMIN_TOKEN")
   if admin.len > 0 {
     if admin.len < 24 {
@@ -1084,7 +1117,7 @@ fn cmd_identity(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   if bytes.equal(sub, "map") {
     if plain.items.len != 2 {
-      console.eprintln("usage: deck identity map github:LOGIN|email:ADDRESS SUBJECT")
+      console.eprintln("usage: deck identity map github:LOGIN|email:ADDRESS|oidc:SUB SUBJECT")
       return 2
     }
     body := strings.format(arena, "{{\"identity\":{},\"subject\":{}}}", core.json_str(arena, plain.items[0]), core.json_str(arena, plain.items[1]))
@@ -1102,6 +1135,55 @@ fn cmd_identity(arena: *mem.Arena, args: [][]const u8) i32 {
     return exit_for(&r)
   }
   console.eprintln("deck: unknown identity command '{}'", sub)
+  return 2
+}
+
+// --- people (OpenID Connect sign-in) ---
+
+struct UserList {
+  users: []core.GrantRecord,
+}
+
+fn cmd_user(arena: *mem.Arena, args: [][]const u8) i32 {
+  if args.len == 0 {
+    console.eprintln("usage: deck user list | grant SUBJECT --role admin|writer|reader [--stacks GLOBS] | revoke SUBJECT")
+    return 2
+  }
+  sub := args[0]
+  rest := args[1..]
+  c := client_for(arena, rest)
+  if c == nil { return 2 }
+  defer core.close_client(c)
+  if bytes.equal(sub, "list") {
+    r := request(arena, c, "GET", "/v1/users", "")
+    if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
+    empty_l := UserList{}
+    l := json.unmarshal<UserList>(arena, r.body) catch empty_l
+    if l.users.len == 0 {
+      console.println("no roles granted to people (map their oidc:<sub> identity, then deck user grant)")
+      return 0
+    }
+    console.println("{:<24} {:<8} {:<30} {}", "SUBJECT", "ROLE", "PIPELINES", "GRANTED BY")
+    for *x in l.users { console.println("{:<24} {:<8} {:<30} {}", x.subject, x.role, x.stacks, x.created_by) }
+    return 0
+  }
+  if rest.len == 0 || bytes.starts_with(rest[0], "--") {
+    console.eprintln("usage: deck user {} SUBJECT", sub)
+    return 2
+  }
+  subject := rest[0]
+  if bytes.equal(sub, "grant") {
+    body := strings.format(arena, "{{\"subject\":{},\"role\":{},\"stacks\":{}}}", core.json_str(arena, subject), core.json_str(arena, find_flag(rest, "--role", "")), core.json_str(arena, find_flag(rest, "--stacks", "")))
+    r := request(arena, c, "POST", "/v1/users", body)
+    if ok_reply(&r) { console.println("granted {} the {} role", subject, find_flag(rest, "--role", "")) }
+    return exit_for(&r)
+  }
+  if bytes.equal(sub, "revoke") {
+    r := request(arena, c, "POST", "/v1/users/revoke", strings.format(arena, "{{\"subject\":{}}}", core.json_str(arena, subject)))
+    if ok_reply(&r) { console.println("revoked {}'s role and ended their sessions", subject) }
+    return exit_for(&r)
+  }
+  console.eprintln("deck: unknown user command '{}'", sub)
   return 2
 }
 

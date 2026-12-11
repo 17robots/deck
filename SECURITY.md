@@ -14,6 +14,7 @@ public issue.
 | Proposed-pool workers (`proposed_pool`, default `proposed`) | nothing beyond `plan_safe` secrets | any other secret, any other pool's runs, the facts reviewers see |
 | People with push access to the repository | proposing changes; adding approve steps | approving them; removing, moving or weakening an approve step or a protected step; the policy kept in deck; the policy file on the tracked branch, unless they can push to it |
 | Webhook senders | nothing: every delivery is signed, checked and accepted once | |
+| The OpenID Connect provider (when set up) | saying who a person is (`sub`) | what they may do: the identity map and grants in deck decide |
 
 Proposed runs plan pull request code, and planning runs a repository's code (dam stacks,
 providers, `local.exec`). Treat proposed-pool workers as running untrusted code: give them
@@ -323,9 +324,45 @@ branch, so a pull request's recipe is never what a tracked run executes.
   repository, and only edits comments it posted (their ids are kept per pipeline and pull
   request).
 
+## Sign-in (OpenID Connect)
+
+- The provider authenticates; deck authorizes. A person gets in only when an admin mapped
+  their `sub` (`oidc:<sub>`) to a deck subject and granted that subject a role (admin,
+  writer with its pipelines, or reader; never worker). deck reads no groups, roles or
+  email addresses from the token to decide access. An email address can be reused, and a
+  provider that lets anyone create an account would otherwise let anyone in. The mapping
+  and the grant are checked on every request, so revoking either ends the person's
+  sessions at once.
+- The flow is the authorization code flow with PKCE (S256). The `state` is 256 random bits,
+  bound to the browser by a cookie (`deck_oidc`: HttpOnly, SameSite=Lax, `Path=/ui/oidc`,
+  ten minutes) and compared in constant time. The server keeps it, hashed, for ten minutes
+  and takes it once, so a callback cannot be replayed or carried to another browser. At
+  most 10,000 sign-ins can be under way at a time, which bounds what anonymous visitors
+  can store.
+- The ID token comes straight from the token endpoint, which deck reaches with the client
+  secret over a checked TLS connection. deck still verifies everything:
+  - the signature: RS256 with a key of at least 2048 bits, or ES256 on P-256, by a published
+    key whose `kty`, `alg` and `use` agree. `none`, HMAC (no key confusion with an RSA key)
+    and `crit` headers are refused.
+  - the claims: `iss` exactly, `aud` (and `azp`), `exp`, `iat` and `nbf` with 60 seconds of
+    skew, the sign-in's nonce in constant time, and a printable `sub`.
+  - the encoding: strict base64url. A header or claims with a key twice is refused,
+    because parsers disagree about which copy counts.
+- Discovery must name the configured issuer exactly, and its endpoints must be https (or
+  http to a loopback address). The keys are cached for five minutes. A token signed with an
+  unknown key id refetches them at most once every ten seconds, so forged tokens cannot make
+  deck hammer the provider.
+- With `--oidc-api-tokens`, the API accepts ID tokens for deck's client as bearer tokens
+  until they expire. They are bearer credentials like API tokens. Without the flag, ID
+  tokens are not accepted on the API.
+- The client secret is read from a file or the environment and sent only in the
+  `Authorization` header to the token endpoint. It is never logged, stored or shown.
+  Refused sign-ins are audited with the reason.
+
 ## Web UI
 
-- Login takes an API token and opens a server-side session: the cookie is random, stored
+- Login takes an API token, or a sign-in through OpenID Connect (above), and opens a
+  server-side session: the cookie is random, stored
   hashed, HttpOnly, `SameSite=Strict`, `Path=/ui`, and `Secure` under TLS or
   `--secure-cookies` (set it behind a TLS proxy). Sessions last 12 hours.
 - Every form POST carries the session's CSRF token (compared in constant time); the login form
@@ -336,7 +373,8 @@ branch, so a pull request's recipe is never what a tracked run executes.
 
 ## Known limits (0.2.0)
 
-- No OIDC login yet; UI users log in with API tokens.
+- Group claims from the identity provider are not used; each person is granted a role in
+  deck.
 - SMTP logs in with AUTH PLAIN only (inside TLS); servers that want other mechanisms need a
   local relay.
 - SQLite on one server; no high availability.

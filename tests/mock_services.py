@@ -132,14 +132,34 @@ class Http(BaseHTTPRequestHandler):
         if u.path == "/jwks":
             return self.reply(200, {"keys": [{"kty": "RSA", "kid": KID, "alg": "RS256", "use": "sig", "n": b64u_int(N), "e": b64u_int(E)}]})
         if u.path == "/authorize":
-            # Logs the "user" in at once: the user is chosen by the login_hint the smoke test sets.
+            # Logs the "user" in at once: the login_hint the smoke test passes through deck picks
+            # the user, and after a colon how the token goes wrong ("alice:expired").
             record("oidc_authorize", query=q)
             code = os.urandom(12).hex()
+            user, _, mode = (q.get("login_hint") or "alice").partition(":")
             with LOCK:
-                STATE["codes"][code] = {"nonce": q.get("nonce", ""), "user": q.get("login_hint", "alice"), "challenge": q.get("code_challenge", ""), "redirect_uri": q.get("redirect_uri", ""), "mode": q.get("mock_mode", "")}
+                STATE["codes"][code] = {"nonce": q.get("nonce", ""), "user": user, "challenge": q.get("code_challenge", ""), "redirect_uri": q.get("redirect_uri", ""), "mode": mode}
             sep = "&" if "?" in q.get("redirect_uri", "") else "?"
             loc = q.get("redirect_uri", "") + sep + urllib.parse.urlencode({"code": code, "state": q.get("state", "")})
             return self.reply(302, "", headers={"Location": loc})
+        if u.path == "/mint":
+            # An ID token for the API (no sign-in, no nonce), as a CLI that signed in would hold.
+            now = int(time.time())
+            claims = {"iss": self.base(), "sub": "sub-" + q.get("user", "alice"), "aud": OIDC_CLIENT_ID, "iat": now, "exp": now + 300}
+            mode = q.get("mode", "")
+            alg, key, kid = "RS256", None, KID
+            if mode == "wrong_aud":
+                claims["aud"] = "someone-else"
+            elif mode == "expired":
+                claims["exp"], claims["iat"] = now - 600, now - 900
+            elif mode == "alg_none":
+                alg = "none"
+            elif mode == "bad_sig":
+                key = (N, D - 2)
+            elif mode == "unknown_kid":
+                kid = "not-published"
+            record("oidc_mint", user=q.get("user", "alice"), mode=mode)
+            return self.reply(200, {"id_token": jwt(claims, alg=alg, kid=kid, key=key)})
         if u.path == "/state":
             with LOCK:
                 return self.reply(200, {"comments": STATE["comments"]})
@@ -224,6 +244,9 @@ class Http(BaseHTTPRequestHandler):
                 alg = "none"
             elif mode == "bad_sig":
                 key = (N, D - 2)
+            elif mode == "no_id_token":
+                record("oidc_token", user=c["user"], mode=mode)
+                return self.reply(200, {"access_token": "at-" + os.urandom(8).hex(), "token_type": "Bearer"})
             record("oidc_token", user=c["user"], mode=mode)
             return self.reply(200, {"access_token": "at-" + os.urandom(8).hex(), "token_type": "Bearer", "expires_in": 300, "id_token": jwt(claims, alg=alg, key=key)})
         return self.reply(404, {"message": "Not Found"})

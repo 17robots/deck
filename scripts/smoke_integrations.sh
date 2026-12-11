@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Integration smoke test: a real `deck server` and `deck worker` talking to mock services
 # (tests/mock_services.py): notifications (webhook, Slack, SMTP with and without TLS),
-# pipeline dependencies, and GitHub commit statuses and pull request comments.
+# pipeline dependencies, GitHub commit statuses and pull request comments, and sign-in through
+# OpenID Connect.
 # Nothing here reaches the internet: every service is a mock on the loopback interface.
 #
 #   scripts/smoke_integrations.sh [path/to/deck]
@@ -110,10 +111,13 @@ printf '%s\n' "$SMTP_PASSWORD" > "$ROOT/smtp.pw"
 printf 'wrong-password\n' > "$ROOT/smtp.badpw"
 printf '%s\n' "$GH_TOKEN" > "$ROOT/gh.token"
 printf '%s\n' "$GH_SECRET" > "$ROOT/gh.secret"
-chmod 600 "$ROOT/admin.tok" "$ROOT/hook.secret" "$ROOT/smtp.pw" "$ROOT/smtp.badpw" "$ROOT/gh.token" "$ROOT/gh.secret"
+OIDC_SECRET="oidc-$(rand)"
+printf '%s\n' "$OIDC_SECRET" > "$ROOT/oidc.secret"
+chmod 600 "$ROOT/admin.tok" "$ROOT/hook.secret" "$ROOT/smtp.pw" "$ROOT/smtp.badpw" "$ROOT/gh.token" "$ROOT/gh.secret" "$ROOT/oidc.secret"
 
 # --- mock services ---
 MOCK_HOOK_SECRET="$HOOK_SECRET" MOCK_SMTP_USER=deck MOCK_SMTP_PASSWORD="$SMTP_PASSWORD" MOCK_GITHUB_TOKEN="$GH_TOKEN" \
+  MOCK_OIDC_CLIENT_ID=deck-smoke MOCK_OIDC_CLIENT_SECRET="$OIDC_SECRET" \
   python3 "$HERE/tests/mock_services.py" "$ROOT/mock" > "$ROOT/mock.log" 2>&1 &
 MOCK_PID=$!
 for _ in $(seq 1 150); do [ -s "$ROOT/mock/ports.json" ] && break; sleep 0.1; done
@@ -160,6 +164,8 @@ git -C "$ROOT/pipe" -c user.name=smoke -c user.email=smoke@example.invalid -c co
 "$DECK" server --addr 127.0.0.1:0 --data-dir "$ROOT/data" --admin-token-file "$ROOT/admin.tok" \
   --public-url https://deck.example.invalid --outbound-ca "$ROOT/mock/ca.pem" \
   --github-secret-file "$ROOT/gh.secret" --github-token-file "$ROOT/gh.token" --github-api "$MOCK" \
+  --oidc-issuer "$MOCK" --oidc-client-id deck-smoke --oidc-client-secret-file "$ROOT/oidc.secret" \
+  --oidc-label "Mock ID" --oidc-api-tokens \
   --poll-wait-secs 2 --port-file "$ROOT/port" > "$ROOT/server.log" 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 100); do [ -s "$ROOT/port" ] && break; sleep 0.1; done
@@ -390,7 +396,138 @@ done
 if { "$DECK" notify deliveries --json; "$DECK" audit --json --limit 1000; "$DECK" run logs "$PR1_RUN"; } | grep -q "$GH_TOKEN"; then fail "the GitHub token was shown"; fi
 pass "GitHub: a revoked token fails the request, the token file is read again, the token is never shown"
 
-# --- 6. the audit chain still verifies ---
+# --- 6. sign-in through OpenID Connect: mapped and granted people only, every check enforced ---
+cat > "$ROOT/oidc_login.py" <<'EOF'
+# oidc_login.py DECK_URL PUBLIC_URL HINT [ATTACK]: a browser's sign-in, by hand (no redirects
+# followed, cookies kept per host). Prints JSON: each step's status, whether a session cookie
+# was set, and whether that session reaches /ui.
+import http.client, json, re, sys, urllib.parse
+
+deck, public, hint = sys.argv[1], sys.argv[2], sys.argv[3]
+attack = sys.argv[4] if len(sys.argv) > 4 else ""
+
+def get(url, cookie=""):
+    u = urllib.parse.urlsplit(url)
+    c = http.client.HTTPConnection(u.hostname, u.port, timeout=20)
+    c.request("GET", u.path + ("?" + u.query if u.query else ""), headers={"Cookie": cookie} if cookie else {})
+    r = c.getresponse()
+    body = r.read().decode(errors="replace")
+    cookies = {}
+    for k, v in r.getheaders():
+        if k.lower() == "set-cookie":
+            name, _, rest = v.partition("=")
+            cookies[name] = (rest.split(";")[0], v)
+    return r.status, r.getheader("Location", ""), cookies, body
+
+out = {}
+s, loc, ck, _ = get(deck + "/ui/oidc/start?login_hint=" + urllib.parse.quote(hint))
+out["start"] = s
+state_cookie = ck.get("deck_oidc", ("", ""))
+out["state_cookie"] = state_cookie[1]
+s, back, _, _ = get(loc)
+out["authorize"] = s
+if not back.startswith(public + "/ui/oidc/callback?"):
+    out["error"] = "the provider sent the browser to " + back
+    print(json.dumps(out)); sys.exit(0)
+callback = deck + back[len(public):]
+cookie = "deck_oidc=" + state_cookie[0]
+if attack == "other_state":
+    cookie = "deck_oidc=" + "0" * 64
+elif attack == "no_cookie":
+    cookie = ""
+elif attack == "swap_state":
+    callback = re.sub(r"state=[0-9a-f]+", "state=" + "1" * 64, callback)
+    cookie = "deck_oidc=" + "1" * 64
+s, _, ck, body = get(callback, cookie)
+out["callback"] = s
+out["error_text"] = " ".join(re.findall(r'<p class="error">(.*?)</p>', body))
+sid = ck.get("deck_session", ("", ""))[0]
+out["session"] = bool(sid)
+if sid:
+    s, _, _, page = get(deck + "/ui", "deck_session=" + sid)
+    out["ui"] = s
+    m = re.search(r'<span class="muted">([^<]*)</span><form method="post" action="/ui/logout"', page)
+    out["who"] = m.group(1) if m else ""
+    out["sid"] = sid
+if attack == "replay":
+    s, _, ck, _ = get(callback, cookie)
+    out["replay"] = s
+    out["replay_session"] = "deck_session" in ck
+print(json.dumps(out))
+EOF
+oidc_login() { python3 "$ROOT/oidc_login.py" "$URL" https://deck.example.invalid "$@"; }
+
+L=$(oidc_login carol)
+if ! { [ "$(jget "$L" start)" = 302 ] || [ "$(jget "$L" start)" = 303 ]; }; then fail "sign-in start: $L"; fi
+case "$(jget "$L" state_cookie)" in *HttpOnly*SameSite=Lax*|*SameSite=Lax*HttpOnly*) ;; *) fail "the state cookie: $(jget "$L" state_cookie)";; esac
+if ! { [ "$(jget "$L" callback)" = 403 ] && [ "$(jget "$L" session)" = false ]; }; then fail "an unmapped person was let in: $L"; fi
+case "$(jget "$L" error_text)" in *"deck identity map oidc:sub-carol"*) ;; *) fail "the refusal does not say what to do: $L";; esac
+"$DECK" identity map oidc:sub-carol carol >/dev/null
+L=$(oidc_login carol)
+if ! { [ "$(jget "$L" callback)" = 403 ] && [ "$(jget "$L" session)" = false ]; }; then fail "a person without a role was let in: $L"; fi
+case "$(jget "$L" error_text)" in *"deck user grant carol"*) ;; *) fail "the refusal does not say what to do: $L";; esac
+if DECK_TOKEN="$WRITER_TOKEN" "$DECK" user grant carol --role admin >/dev/null 2>&1; then fail "a writer granted a role"; fi
+"$DECK" user grant carol --role writer --stacks 'ok' >/dev/null
+"$DECK" user list | grep -q "^carol .*writer .*ok" || fail "user list: $("$DECK" user list)"
+L=$(oidc_login carol replay)
+if ! { [ "$(jget "$L" callback)" = 200 ] && [ "$(jget "$L" session)" = true ]; }; then fail "a granted person cannot sign in: $L"; fi
+if ! { [ "$(jget "$L" ui)" = 200 ] && [ "$(jget "$L" who)" = "carol (writer)" ]; }; then fail "the session's page: $L"; fi
+if ! { [ "$(jget "$L" replay)" != 200 ] && [ "$(jget "$L" replay_session)" = false ]; }; then fail "the same callback worked twice: $L"; fi
+CAROL_SID=$(jget "$L" sid)
+ui_status() { curl -s -o /dev/null -w '%{http_code}' -H "Cookie: deck_session=$1" "$URL/ui"; }
+[ "$(ui_status "$CAROL_SID")" = 200 ] || fail "carol's session"
+pass "sign-in: unmapped and ungranted people refused with what to do; a granted person signs in once per code"
+
+for attack in other_state no_cookie swap_state; do
+  L=$(oidc_login carol "$attack")
+  if ! { [ "$(jget "$L" callback)" = 400 ] && [ "$(jget "$L" session)" = false ]; }; then fail "sign-in with $attack: $L"; fi
+done
+denied_for() { # denied_for TEXT: the newest refused sign-in's audited reason holds TEXT
+  "$DECK" audit --json --limit 5 | python3 -c '
+import json, sys
+d = [a for a in json.load(sys.stdin)["audit"] if a["action"] == "ui_login" and a["outcome"] == "denied"]
+sys.exit(0 if d and sys.argv[1] in max(d, key=lambda a: a["id"])["detail"] else 1)' "$1"
+}
+for case_ in "wrong_aud:another client" "expired:expired" "wrong_nonce:nonce does not match" "wrong_iss:another issuer" \
+  "alg_none:algorithm 'none'" "bad_sig:signature does not verify" "no_id_token:no ID token"; do
+  mode=${case_%%:*}
+  L=$(oidc_login "carol:$mode")
+  case "$(jget "$L" callback)" in 401|502) ;; *) fail "a token with $mode: $L";; esac
+  [ "$(jget "$L" session)" = false ] || fail "a session from a token with $mode"
+  denied_for "${case_#*:}" || fail "a token with $mode was refused for another reason: $("$DECK" audit --json --limit 1)"
+done
+[ "$(events "e['kind'] == 'oidc_token_refused'")" = 0 ] || fail "deck sent the provider a bad client, code or PKCE verifier"
+pass "sign-in: a state from another browser, and tokens for another client, expired, replayed across sign-ins, from another issuer, unsigned or forged, all refused"
+
+mint() { jget "$(curl -sf "$MOCK/mint?user=$1&mode=${2:-}")" id_token; }
+api_status() { curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $1" "$URL/v1/stacks"; }
+[ "$(api_status "$(mint carol)")" = 200 ] || fail "an ID token for the API"
+[ "$(jget "$(curl -s -H "Authorization: Bearer $(mint carol)" "$URL/v1/whoami")" subject)" = carol ] || fail "whoami with an ID token"
+for mode in wrong_aud expired alg_none bad_sig unknown_kid; do
+  [ "$(api_status "$(mint carol "$mode")")" = 401 ] || fail "an API ID token with $mode was accepted"
+done
+[ "$(api_status "$(mint dave)")" = 401 ] || fail "an unmapped person's ID token was accepted"
+L=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $(mint carol)" -H 'Content-Type: application/json' -d '{"subject":"carol","role":"admin"}' "$URL/v1/users")
+[ "$L" = 403 ] || fail "a writer's ID token granted a role ($L)"
+pass "API: ID tokens for deck's client work as bearer tokens, within the person's role; bad ones refused"
+
+"$DECK" user revoke carol >/dev/null
+[ "$(ui_status "$CAROL_SID")" != 200 ] || fail "carol's session outlived her grant"
+[ "$(api_status "$(mint carol)")" = 401 ] || fail "carol's ID token outlived her grant"
+"$DECK" user grant carol --role reader >/dev/null
+L=$(oidc_login carol)
+[ "$(jget "$L" who)" = "carol (reader)" ] || fail "signing in again: $L"
+"$DECK" identity unmap oidc:sub-carol >/dev/null
+[ "$(ui_status "$(jget "$L" sid)")" != 200 ] || fail "carol's session outlived her mapping"
+if grep -q "$OIDC_SECRET" "$ROOT/server.log"; then fail "the client secret is in the server log"; fi
+if { "$DECK" audit --json --limit 1000; "$DECK" user list --json; } | grep -q "$OIDC_SECRET"; then fail "the client secret was shown"; fi
+[ "$(events "e['kind'] == 'oidc_token'")" -ge 8 ] || fail "the mock saw too few code exchanges"
+"$DECK" audit --json --limit 1000 | python3 -c '
+import json, sys
+sys.exit(0 if any(a["action"] == "ui_login" and a["target"] == "oidc:sub-carol" and a["outcome"] == "denied" for a in json.load(sys.stdin)["audit"]) else 1)' || fail "refused sign-ins are not audited"
+pass "sign-in: revoking the grant or unmapping the identity ends sessions at once; the client secret is never shown"
+
+# --- 7. the audit chain still verifies ---
 "$DECK" audit --verify >/dev/null || fail "audit chain"
 kill -TERM "$WORKER_PID"; wait "$WORKER_PID" 2>/dev/null || true; WORKER_PID=""
 kill -TERM "$PWORKER_PID"; wait "$PWORKER_PID" 2>/dev/null || true; PWORKER_PID=""

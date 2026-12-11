@@ -1,0 +1,467 @@
+// OpenID Connect sign-in: the authorization code flow with PKCE, state and nonce, and ID
+// token verification (RS256 or ES256) against the provider's published keys. Discovery and
+// keys are fetched through Outbound (certificates checked, no redirects) and cached; an
+// unknown key id refetches the keys, at most every ten seconds.
+
+use "core/bytes"
+use "core/crypto/p256"
+use "core/crypto/rsa"
+use "core/crypto/sha256"
+use "heap/container/array"
+use "heap/encoding/base64"
+use json "heap/encoding/json"
+use "heap/mem"
+use "heap/strings"
+use "core/io"
+use "std/net/http"
+use "std/sync"
+
+pub struct OidcConfig {
+  /// The issuer exactly as the provider names itself in tokens (https; http only to a
+  /// loopback address).
+  issuer: str,
+  client_id: str,
+  client_secret: str,
+  scopes: str,
+  /// The sign-in button's text.
+  label: str,
+  /// Accept ID tokens as API bearer tokens too.
+  api_tokens: bool,
+}
+
+/// One key of the provider's JWKS.
+pub struct Jwk {
+  kid: str,
+  kty: str,
+  alg: str,
+  usage: str,
+  n: []u8,
+  e: []u8,
+  x: []u8,
+  y: []u8,
+}
+
+pub struct Oidc {
+  cfg: OidcConfig,
+  lock: sync.Mutex,
+  /// Holds the discovery document (replaced, under the lock, on every refetch).
+  cache: *mem.Arena,
+  /// Holds the keys (replaced, under the lock, on every refetch).
+  keys_arena: *mem.Arena,
+  authorization_endpoint: str,
+  token_endpoint: str,
+  jwks_uri: str,
+  discovered_at: i64,
+  keys: []Jwk,
+  keys_at: i64,
+  forced_at: i64,
+}
+
+const DiscoveryTtlSecs: i64 = 3600
+const KeysTtlSecs: i64 = 300
+const ForcedRefetchSecs: i64 = 10
+/// Clock skew allowed on exp, iat and nbf.
+pub const OidcSkewSecs: i64 = 60
+const MaxTokenBytes: usize = 16 * 1024
+/// A sign-in must come back within this.
+pub const OidcLoginTtlSecs: i64 = 600
+
+pub fn new_oidc(arena: *mem.Arena, cfg: OidcConfig) *Oidc {
+  o := mem.push<Oidc>(arena)
+  o.* = Oidc{ cfg: cfg, lock: sync.mutex() }
+  return o
+}
+
+/// http(s) URL deck will talk to for OpenID Connect: https, or http to a loopback address.
+pub fn oidc_url_ok(url: str) bool {
+  if !valid_out_url(url) { return false }
+  if bytes.starts_with(url, "https://") { return true }
+  return is_loopback_host(url_host(url))
+}
+
+// --- Encoding ---
+
+/// base64url without padding (RFC 7515), strictly: other characters, padding or a
+/// leftover of one character are refused.
+pub fn b64url_decode(arena: *mem.Arena, s: str) []u8!io.IoErr {
+  if s.len % 4 == 1 { fail .InvalidInput }
+  b := strings.make_builder(arena, s.len + 3)
+  for c in s {
+    if bytes.ascii_is_alpha(c) || bytes.ascii_is_digit(c) {
+      strings.push_byte(&b, c)
+    } else if c == '-' {
+      strings.push_byte(&b, '+')
+    } else if c == '_' {
+      strings.push_byte(&b, '/')
+    } else {
+      fail .InvalidInput
+    }
+  }
+  for _ in 0..(4 - s.len % 4) % 4 { strings.push_byte(&b, '=') }
+  return base64.decode(arena, strings.bytes(&b)) catch { fail .InvalidInput }
+}
+
+pub fn b64url_encode(arena: *mem.Arena, data: []const u8) str {
+  std := base64.encode(arena, data)
+  out := strings.make_builder(arena, std.len)
+  for c in std {
+    if c == '+' {
+      strings.push_byte(&out, '-')
+    } else if c == '/' {
+      strings.push_byte(&out, '_')
+    } else if c != '=' {
+      strings.push_byte(&out, c)
+    }
+  }
+  return strings.bytes(&out)
+}
+
+/// The PKCE S256 challenge of `verifier`.
+pub fn pkce_challenge(arena: *mem.Arena, verifier: str) str {
+  digest: [32]u8
+  _ = sha256.sum(digest[..], verifier)
+  return b64url_encode(arena, digest[..])
+}
+
+/// Whether a space-separated scope list names `word`.
+pub fn scopes_include(scopes: str, word: str) bool {
+  i := 0
+  for i < scopes.len {
+    for i < scopes.len && scopes[i] == ' ' { i += 1 }
+    j := i
+    for j < scopes.len && scopes[j] != ' ' { j += 1 }
+    if j > i && bytes.equal(scopes[i..j], word) { return true }
+    i = j
+  }
+  return false
+}
+
+fn form_part(arena: *mem.Arena, s: str) str {
+  return url_encoded(arena, s, true, false)
+}
+
+/// Where the browser goes to sign in.
+pub fn authorize_url(arena: *mem.Arena, endpoint: str, cfg: *const OidcConfig, redirect_uri: str, state: str, nonce: str, challenge: str, login_hint: str) str {
+  sep := "?"
+  if bytes.contains(endpoint, "?") { sep = "&" }
+  scopes := cfg.scopes
+  if scopes.len == 0 { scopes = "openid email profile" }
+  u := strings.format(arena, "{}{}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
+    endpoint, sep, form_part(arena, cfg.client_id), form_part(arena, redirect_uri), form_part(arena, scopes), state, nonce, challenge)
+  if login_hint.len > 0 { u = strings.format(arena, "{}&login_hint={}", u, form_part(arena, login_hint)) }
+  return u
+}
+
+// --- Discovery and keys ---
+
+struct Fetched {
+  ok: bool,
+  error: str,
+  body: []const u8,
+}
+
+fn fetch_json(arena: *mem.Arena, ob: *const Outbound, url: str) Fetched {
+  hdrs: [2]http.Header = [http.Header{ name: "Accept", value: "application/json" }, http.Header{ name: "User-Agent", value: strings.format(arena, "deck/{}", deck_version()) }]
+  r := out_request(arena, ob, "GET", url, hdrs[..], "")
+  if !r.ok { return Fetched{ error: r.error } }
+  if r.status != 200 { return Fetched{ error: strings.format(arena, "{} answered {}", url_display(arena, url), r.status) } }
+  return Fetched{ ok: true, body: r.body }
+}
+
+fn json_text(v: *const json.Value, key: str) str {
+  x := json.object_get(v, key)
+  if json.kind(x) != .String { return "" }
+  return x.text
+}
+
+/// Fetches the discovery document when it is stale (under o.lock). "" or why not (in `out`).
+fn discover_locked(out: *mem.Arena, o: *Oidc, ob: *const Outbound, now: i64) str {
+  if o.discovered_at > 0 && now - o.discovered_at < DiscoveryTtlSecs { return "" }
+  a := mem.arena_alloc(0)
+  base := o.cfg.issuer
+  for base.len > 0 && base[base.len - 1] == '/' { base = base[..base.len - 1] }
+  f := fetch_json(a, ob, strings.format(a, "{}/.well-known/openid-configuration", base))
+  if !f.ok {
+    why := strings.format(out, "discovery: {}", f.error)
+    mem.arena_release(a)
+    return why
+  }
+  doc := json.parse(a, f.body) catch {
+    mem.arena_release(a)
+    return "discovery: the document is not JSON"
+  }
+  // The provider must name itself exactly as configured (OpenID Connect Discovery 4.3).
+  if !bytes.equal(json_text(doc, "issuer"), o.cfg.issuer) {
+    mem.arena_release(a)
+    return "discovery: the document names another issuer"
+  }
+  ae := json_text(doc, "authorization_endpoint")
+  te := json_text(doc, "token_endpoint")
+  ju := json_text(doc, "jwks_uri")
+  if !oidc_url_ok(ae) || !oidc_url_ok(te) || !oidc_url_ok(ju) {
+    mem.arena_release(a)
+    return "discovery: the endpoints must be https:// URLs"
+  }
+  old := o.cache
+  o.cache = a
+  o.authorization_endpoint = ae
+  o.token_endpoint = te
+  o.jwks_uri = ju
+  o.discovered_at = now
+  // Fetch the keys again from the (maybe new) jwks_uri.
+  o.keys_at = 0
+  if old != nil { mem.arena_release(old) }
+  return ""
+}
+
+pub fn parse_jwks(arena: *mem.Arena, body: []const u8) []Jwk {
+  out := array.make_borrowing<Jwk>(arena)
+  root := json.parse(arena, body) catch { return out.items }
+  keys := json.object_get(root, "keys")
+  if json.kind(keys) != .Array { return out.items }
+  for i in 0..json.count(keys) {
+    k := json.at(keys, i)
+    if json.kind(k) != .Object { continue }
+    empty_b: []u8
+    j := Jwk{
+      kid: json_text(k, "kid"), kty: json_text(k, "kty"), alg: json_text(k, "alg"), usage: json_text(k, "use"),
+      n: b64url_decode(arena, json_text(k, "n")) catch empty_b,
+      e: b64url_decode(arena, json_text(k, "e")) catch empty_b,
+      x: b64url_decode(arena, json_text(k, "x")) catch empty_b,
+      y: b64url_decode(arena, json_text(k, "y")) catch empty_b,
+    }
+    if bytes.equal(j.kty, "EC") && !bytes.equal(json_text(k, "crv"), "P-256") { continue }
+    array.push(&out, j)
+  }
+  return out.items
+}
+
+/// Fetches the keys when stale, or when `force` (an unknown key id) and not done in the last
+/// few seconds (under o.lock).
+fn keys_locked(out: *mem.Arena, o: *Oidc, ob: *const Outbound, now: i64, force: bool) str {
+  why := discover_locked(out, o, ob, now)
+  if why.len > 0 { return why }
+  fresh := o.keys.len > 0 && now - o.keys_at < KeysTtlSecs
+  if fresh && !force { return "" }
+  if force && now - o.forced_at < ForcedRefetchSecs { return "" }
+  if force { o.forced_at = now }
+  ka := mem.arena_alloc(0)
+  f := fetch_json(ka, ob, o.jwks_uri)
+  if !f.ok {
+    why2 := strings.format(out, "keys: {}", f.error)
+    mem.arena_release(ka)
+    return why2
+  }
+  keys := parse_jwks(ka, f.body)
+  if keys.len == 0 {
+    mem.arena_release(ka)
+    return "keys: the provider published no usable key"
+  }
+  old := o.keys_arena
+  o.keys_arena = ka
+  o.keys = keys
+  o.keys_at = now
+  if old != nil { mem.arena_release(old) }
+  return ""
+}
+
+/// The provider's endpoints (copied into `arena`), or why they cannot be had.
+pub struct Endpoints {
+  ok: bool,
+  error: str,
+  authorization: str,
+  token: str,
+}
+
+pub fn oidc_endpoints(arena: *mem.Arena, o: *Oidc, ob: *const Outbound) Endpoints {
+  sync.lock(&o.lock)
+  defer sync.unlock(&o.lock)
+  why := discover_locked(arena, o, ob, now_unix_secs())
+  if why.len > 0 { return Endpoints{ error: why } }
+  return Endpoints{ ok: true, authorization: strings.clone(arena, o.authorization_endpoint), token: strings.clone(arena, o.token_endpoint) }
+}
+
+// --- ID tokens ---
+
+/// What a verified ID token says about the person.
+pub struct IdToken {
+  ok: bool,
+  error: str,
+  /// The key id was not among the keys (a refetch may help).
+  unknown_key: bool,
+  sub: str,
+  email: str,
+  email_verified: bool,
+  name: str,
+  exp: i64,
+}
+
+fn bad(arena: *mem.Arena, why: str) IdToken {
+  return IdToken{ error: strings.clone(arena, why) }
+}
+
+/// A NumericDate claim (an integer, or a number with a fraction); `ok` false when missing.
+fn numeric_date(v: *const json.Value, key: str, out: *i64) bool {
+  x := json.object_get(v, key)
+  if json.kind(x) != .Number { return false }
+  n := json.as<i64>(x) catch {
+    f := json.as<f64>(x) catch { return false }
+    if f < 0.0 || f > 1.0e12 { return false }
+    out.* = #cast(i64, f)
+    return true
+  }
+  out.* = n
+  return true
+}
+
+/// Whether an object has a key twice (parsers disagree about which one counts).
+fn has_duplicate_keys(v: *const json.Value) bool {
+  a := v.first
+  for a != nil {
+    b := a.next
+    for b != nil {
+      if bytes.equal(a.key, b.key) { return true }
+      b = b.next
+    }
+    a = a.next
+  }
+  return false
+}
+
+fn verify_signature(alg: str, signing_input: []const u8, sig: []const u8, k: *const Jwk) bool {
+  if k.usage.len > 0 && !bytes.equal(k.usage, "sig") { return false }
+  if k.alg.len > 0 && !bytes.equal(k.alg, alg) { return false }
+  if bytes.equal(alg, "RS256") {
+    if !bytes.equal(k.kty, "RSA") { return false }
+    // At least 2048 bits.
+    n := k.n
+    for n.len > 0 && n[0] == 0 { n = n[1..] }
+    if n.len < 256 || k.e.len == 0 { return false }
+    return rsa.verify_pkcs1v15(rsa.PublicKey{ modulus: n, exponent: k.e }, rsa.HashAlg.Sha256, signing_input, sig)
+  }
+  if bytes.equal(alg, "ES256") {
+    if !bytes.equal(k.kty, "EC") || k.x.len != 32 || k.y.len != 32 || sig.len != 64 { return false }
+    pubkey: [65]u8
+    pubkey[0] = 4
+    for i in 0..32 {
+      pubkey[1 + i] = k.x[i]
+      pubkey[33 + i] = k.y[i]
+    }
+    return p256.verify(sig, signing_input, pubkey[..])
+  }
+  return false
+}
+
+/// Verifies an ID token against `keys`: the signature (RS256 or ES256, by a key whose type
+/// and algorithm match), then iss, aud (and azp), exp, iat, nbf, the nonce when one is
+/// expected, and sub.
+pub fn verify_id_token(arena: *mem.Arena, cfg: *const OidcConfig, keys: []const Jwk, token: str, nonce: str, now: i64) IdToken {
+  if token.len == 0 || token.len > MaxTokenBytes { return bad(arena, "the ID token is missing or too large") }
+  d1 := bytes.find(token, ".") catch { return bad(arena, "the ID token is not a JWS") }
+  rest := token[d1 + 1..]
+  d2 := bytes.find(rest, ".") catch { return bad(arena, "the ID token is not a JWS") }
+  sig_b64 := rest[d2 + 1..]
+  if bytes.contains(sig_b64, ".") { return bad(arena, "the ID token is encrypted or malformed") }
+  hdr_raw := b64url_decode(arena, token[..d1]) catch { return bad(arena, "the ID token's header is not base64url") }
+  pay_raw := b64url_decode(arena, rest[..d2]) catch { return bad(arena, "the ID token's claims are not base64url") }
+  sig := b64url_decode(arena, sig_b64) catch { return bad(arena, "the ID token's signature is not base64url") }
+  hdr := json.parse(arena, hdr_raw) catch { return bad(arena, "the ID token's header is not JSON") }
+  pay := json.parse(arena, pay_raw) catch { return bad(arena, "the ID token's claims are not JSON") }
+  if json.kind(hdr) != .Object || json.kind(pay) != .Object || has_duplicate_keys(hdr) || has_duplicate_keys(pay) { return bad(arena, "the ID token's header or claims are not a JSON object with unique keys") }
+  alg := json_text(hdr, "alg")
+  if !bytes.equal(alg, "RS256") && !bytes.equal(alg, "ES256") { return bad(arena, strings.format(arena, "the ID token's algorithm '{}' is not RS256 or ES256", clip(alg, 20))) }
+  if json.kind(json.object_get(hdr, "crit")) != .Missing { return bad(arena, "the ID token has critical header parameters deck does not know") }
+  kid := json_text(hdr, "kid")
+  signing_input := token[..d1 + 1 + d2]
+  tried := 0
+  sig_ok := false
+  for *k in keys {
+    if kid.len > 0 && !bytes.equal(k.kid, kid) { continue }
+    tried += 1
+    if verify_signature(alg, signing_input, sig, k) {
+      sig_ok = true
+      break
+    }
+  }
+  if tried == 0 {
+    r := bad(arena, "the ID token is signed with a key the provider does not publish")
+    r.unknown_key = true
+    return r
+  }
+  if !sig_ok { return bad(arena, "the ID token's signature does not verify") }
+  if !bytes.equal(json_text(pay, "iss"), cfg.issuer) { return bad(arena, "the ID token is from another issuer") }
+  aud := json.object_get(pay, "aud")
+  aud_ok := false
+  aud_count: usize = 0
+  if json.kind(aud) == .String {
+    aud_count = 1
+    aud_ok = bytes.equal(aud.text, cfg.client_id)
+  } else if json.kind(aud) == .Array {
+    aud_count = json.count(aud)
+    for i in 0..aud_count {
+      e := json.at(aud, i)
+      if json.kind(e) == .String && bytes.equal(e.text, cfg.client_id) { aud_ok = true }
+    }
+  }
+  if !aud_ok { return bad(arena, "the ID token is for another client") }
+  azp := json_text(pay, "azp")
+  if (aud_count > 1 || azp.len > 0) && !bytes.equal(azp, cfg.client_id) { return bad(arena, "the ID token was issued to another party (azp)") }
+  exp: i64 = 0
+  iat: i64 = 0
+  if !numeric_date(pay, "exp", &exp) || !numeric_date(pay, "iat", &iat) { return bad(arena, "the ID token has no exp or iat") }
+  if now > exp + OidcSkewSecs { return bad(arena, "the ID token expired") }
+  if iat > now + OidcSkewSecs { return bad(arena, "the ID token was issued in the future") }
+  nbf: i64 = 0
+  if numeric_date(pay, "nbf", &nbf) && nbf > now + OidcSkewSecs { return bad(arena, "the ID token is not valid yet") }
+  if nonce.len > 0 && !ct_equal(json_text(pay, "nonce"), nonce) { return bad(arena, "the ID token's nonce does not match this sign-in") }
+  sub := json_text(pay, "sub")
+  if !valid_oidc_sub(sub) { return bad(arena, "the ID token has no usable sub") }
+  verified := json.get<bool>(pay, "email_verified") catch false
+  return IdToken{ ok: true, sub: strings.clone(arena, sub), email: strings.clone(arena, clip(json_text(pay, "email"), 200)), email_verified: verified, name: strings.clone(arena, clip(json_text(pay, "name"), 200)), exp: exp }
+}
+
+/// Verifies an ID token with the provider's current keys, refetching them once when the
+/// token names a key deck has not seen.
+pub fn oidc_verify(arena: *mem.Arena, o: *Oidc, ob: *const Outbound, token: str, nonce: str) IdToken {
+  sync.lock(&o.lock)
+  defer sync.unlock(&o.lock)
+  now := now_unix_secs()
+  why := keys_locked(arena, o, ob, now, false)
+  if why.len > 0 { return bad(arena, why) }
+  r := verify_id_token(arena, &o.cfg, o.keys, token, nonce, now)
+  if !r.ok && r.unknown_key {
+    why2 := keys_locked(arena, o, ob, now, true)
+    if why2.len > 0 { return bad(arena, why2) }
+    r = verify_id_token(arena, &o.cfg, o.keys, token, nonce, now)
+  }
+  return r
+}
+
+// --- The token endpoint ---
+
+pub struct CodeAnswer {
+  ok: bool,
+  error: str,
+  id_token: str,
+}
+
+/// Trades the authorization code for tokens (client_secret_basic, with the PKCE verifier).
+pub fn exchange_code(arena: *mem.Arena, o: *const Oidc, ob: *const Outbound, endpoint: str, code: str, redirect_uri: str, verifier: str) CodeAnswer {
+  basic := base64.encode(arena, strings.format(arena, "{}:{}", form_part(arena, o.cfg.client_id), form_part(arena, o.cfg.client_secret)))
+  hdrs: [4]http.Header = [
+    http.Header{ name: "Content-Type", value: "application/x-www-form-urlencoded" },
+    http.Header{ name: "Accept", value: "application/json" },
+    http.Header{ name: "Authorization", value: strings.format(arena, "Basic {}", basic) },
+    http.Header{ name: "User-Agent", value: strings.format(arena, "deck/{}", deck_version()) },
+  ]
+  body := strings.format(arena, "grant_type=authorization_code&code={}&redirect_uri={}&code_verifier={}", form_part(arena, code), form_part(arena, redirect_uri), form_part(arena, verifier))
+  r := out_request(arena, ob, "POST", endpoint, hdrs[..], body)
+  if !r.ok { return CodeAnswer{ error: r.error } }
+  doc := json.parse(arena, r.body) catch { return CodeAnswer{ error: strings.format(arena, "the token endpoint answered {} without JSON", r.status) } }
+  if r.status != 200 {
+    return CodeAnswer{ error: strings.format(arena, "the token endpoint refused the code ({}: {})", r.status, clip(reply_excerpt(arena, json_text(doc, "error")), 60)) }
+  }
+  idt := json_text(doc, "id_token")
+  if idt.len == 0 { return CodeAnswer{ error: "the token endpoint sent no ID token (is 'openid' among the scopes?)" } }
+  return CodeAnswer{ ok: true, id_token: idt }
+}

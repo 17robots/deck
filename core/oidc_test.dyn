@@ -1,0 +1,300 @@
+// OpenID Connect: ID token verification (and the many ways a token must be refused), the
+// strict encodings, and people's access through the identity map and grants.
+
+use "core/bytes"
+use "core/crypto/p256"
+use "core/crypto/rsa"
+use "core/crypto/sha256"
+use "heap/mem"
+use "heap/strings"
+use "std/testing"
+
+// Throwaway test keys (generated for these tests; they guard nothing).
+const TestN2048: str = "ee0ae0a830949e8e5b0919f8c274e91a7e7f5d9762d04809f17d84f75e7b66d1680c0166ab07271689203d05b8eb2c286c510f9fae6f76573e68febfe4bbb73f4126a7cb3096b0810524cca2193e9276396830a84fd5c85cc83aefd41830357a9579b6ab49b1aea03fed17e353d8204e081b84757f8b6152765604dce1a981925d4623e87b0ecae92b18e1683b966a78043b16612fc9ca7c32f74d5374622cfb91b35e7470125d42ebae7e7b5c99a47f80eb7b92710073e1e2c531f68ec85ed5e2341b6ed60ea64dcf77cb778d38dd38cebad9a3c9141666068ff171e120c78363580ae267c5e4d512eb92dd5bf85019c4ee9a415c4615b5f6e1c8538a29a8f9"
+const TestD2048: str = "39f01956ae7e59ea35b3ad27dc32a6f2ed239474ce96f9d5bbbaac94a5e13cb90ecd4f40fd33303b1eb4a34da380cffe65c0c41ffe4dc05cc342bc7099dc6ba1607ae75fc00b8959d9d5e75db3edc429b4d6cc7306fd767748bff99422b00730373608f53f6a5921c575707942f4c9861c989000a642d735023af5138af45e25f8c1ac49a8fb2ecd1c85ed91bf668e8498271f4a8246a4a09c23b610298a440975e2311350067caff8b28d0244677742b2bca3b128d5e01539f93ed8910e103ae8af9bf3c6ae3ca996a15a98b5553c66bb56f706a6051a9bd7fcd25ea5fed621f0f229b9f89597bd4dfe50fc7dc3a3d1b4143c9b2c65c1873f0723b65e1b8985"
+const TestN1024: str = "d1d705fdeced883ed1d342ea830e39ee4d2e72297ac6a825593ab866b79de0885abcb9228cd6f3ddc5cdba0b3b056865a614fe4cf83cc2389c0e8d97aafc262aa3b6f5ed943c01c0c1708db744c21db5f53de266deb30d1238d2d4bc20510868af93322614367ba2bd16eaef9a4426a1529e98407ff72c1c0d07d935da51bdf9"
+const TestD1024: str = "aba7951c3a73b90f827faa6ec294a1a921f40ba988e8f765ce0f6e0780cf227d0894f7719efabbf5403961a68c3a894315d07892a842b3b2b15e6a4f96acbbde8bc9f71feadc546f06ebf7165ae509446378043c0807546bf5a6059f6f17c035249567214580005d6a40f6ad8f362b73ba335cb871169037b5a8a60423fc6c81"
+
+const TestNow: i64 = 1800000000
+const TestIss: str = "https://id.example"
+const TestClient: str = "deck-client"
+
+fn test_cfg() OidcConfig {
+  return OidcConfig{ issuer: TestIss, client_id: TestClient, client_secret: "s", scopes: "openid email" }
+}
+
+fn ec_private(arena: *mem.Arena) []u8 {
+  k := mem.push_bytes(arena, 32)
+  _ = sha256.sum(k, "deck oidc test key")
+  return k
+}
+
+fn ec_jwk(arena: *mem.Arena, kid: str) Jwk {
+  pubkey := mem.push_bytes(arena, 65)
+  p256.public_key(pubkey, ec_private(arena)) catch { testing.expect(false, "public key") }
+  return Jwk{ kid: kid, kty: "EC", alg: "ES256", usage: "sig", x: pubkey[1..33], y: pubkey[33..65] }
+}
+
+fn unhex(arena: *mem.Arena, h: str) []u8 {
+  empty_b: []u8
+  return hex_decode(arena, h) catch empty_b
+}
+
+fn rsa_jwk(arena: *mem.Arena, kid: str, n: str) Jwk {
+  e := mem.push_bytes(arena, 3)
+  e[0] = 1
+  e[1] = 0
+  e[2] = 1
+  return Jwk{ kid: kid, kty: "RSA", alg: "RS256", usage: "sig", n: unhex(arena, n), e: e }
+}
+
+/// RSASSA-PKCS1-v1_5 with SHA-256, by hand (deck only verifies).
+fn rsa_sign(arena: *mem.Arena, msg: []const u8, nh: str, dh: str) []u8 {
+  n := unhex(arena, nh)
+  d := unhex(arena, dh)
+  k := n.len
+  prefix := unhex(arena, "3031300d060960864801650304020105000420")
+  digest: [32]u8
+  _ = sha256.sum(digest[..], msg)
+  em := mem.push_bytes(arena, k)
+  em[0] = 0
+  em[1] = 1
+  ps := k - 3 - prefix.len - 32
+  for i in 0..ps { em[2 + i] = 0xff }
+  em[2 + ps] = 0
+  for i in 0..prefix.len { em[3 + ps + i] = prefix[i] }
+  for i in 0..32 { em[3 + ps + prefix.len + i] = digest[i] }
+  out := mem.push_bytes(arena, k)
+  rsa.modexp(out, em, d, n) catch { testing.expect(false, "modexp") }
+  return out
+}
+
+/// A compact JWS of `header` and `claims`, signed as `alg` says (ES256 with the EC key,
+/// RS256 with the 2048-bit key, RS1024 with the short one; anything else unsigned).
+fn jws(arena: *mem.Arena, header: str, claims: str, alg: str) str {
+  input := strings.format(arena, "{}.{}", b64url_encode(arena, header), b64url_encode(arena, claims))
+  sig: []u8 = mem.push_bytes(arena, 0)
+  if bytes.equal(alg, "ES256") {
+    sig = mem.push_bytes(arena, 64)
+    p256.sign(sig, input, ec_private(arena)) catch { testing.expect(false, "sign") }
+  } else if bytes.equal(alg, "RS256") {
+    sig = rsa_sign(arena, input, TestN2048, TestD2048)
+  } else if bytes.equal(alg, "RS1024") {
+    sig = rsa_sign(arena, input, TestN1024, TestD1024)
+  }
+  return strings.format(arena, "{}.{}", input, b64url_encode(arena, sig))
+}
+
+fn claims(arena: *mem.Arena, extra: str) str {
+  return strings.format(arena, "{{\"iss\":\"{}\",\"aud\":\"{}\",\"sub\":\"u-123\",\"email\":\"alice@example.com\",\"email_verified\":true,\"exp\":{},\"iat\":{},\"nonce\":\"n1\"{}}}", TestIss, TestClient, TestNow + 300, TestNow - 10, extra)
+}
+
+fn claims_with(arena: *mem.Arena, body: str) str {
+  return strings.format(arena, "{{{}}}", body)
+}
+
+fn test_keys(arena: *mem.Arena) []Jwk {
+  k := mem.push_array<Jwk>(arena, 3)
+  k[0] = ec_jwk(arena, "ec")
+  k[1] = rsa_jwk(arena, "rsa", TestN2048)
+  k[2] = rsa_jwk(arena, "short", TestN1024)
+  return k
+}
+
+fn expect_refused(arena: *mem.Arena, token: str, nonce: str, why: str, label: str) {
+  cfg := test_cfg()
+  r := verify_id_token(arena, &cfg, test_keys(arena), token, nonce, TestNow)
+  testing.expect(!r.ok, label)
+  if r.ok { return }
+  if !bytes.contains(r.error, why) {
+    testing.expect(false, strings.format(arena, "{}: said '{}', expected '{}'", label, r.error, why))
+  }
+}
+
+fn test_signed_id_tokens_verify() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  cfg := test_cfg()
+  keys := test_keys(arena)
+  es := jws(arena, "{\"alg\":\"ES256\",\"kid\":\"ec\"}", claims(arena, ""), "ES256")
+  r := verify_id_token(arena, &cfg, keys, es, "n1", TestNow)
+  testing.expect(r.ok, r.error)
+  testing.expect(bytes.equal(r.sub, "u-123") && bytes.equal(r.email, "alice@example.com") && r.email_verified, "ES256 claims")
+  rs := jws(arena, "{\"alg\":\"RS256\",\"kid\":\"rsa\",\"typ\":\"JWT\"}", claims(arena, ""), "RS256")
+  r2 := verify_id_token(arena, &cfg, keys, rs, "n1", TestNow)
+  testing.expect(r2.ok, r2.error)
+  // No kid: every key is tried.
+  nokid := jws(arena, "{\"alg\":\"RS256\"}", claims(arena, ""), "RS256")
+  testing.expect(verify_id_token(arena, &cfg, keys, nokid, "n1", TestNow).ok, "no kid")
+  // Several audiences with azp naming deck.
+  multi := jws(arena, "{\"alg\":\"ES256\",\"kid\":\"ec\"}", claims_with(arena, strings.format(arena, "\"iss\":\"{}\",\"aud\":[\"other\",\"{}\"],\"azp\":\"{}\",\"sub\":\"u-1\",\"exp\":{},\"iat\":{}", TestIss, TestClient, TestClient, TestNow + 60, TestNow)), "ES256")
+  testing.expect(verify_id_token(arena, &cfg, keys, multi, "", TestNow).ok, "aud array with azp")
+  // Within the clock skew.
+  late := jws(arena, "{\"alg\":\"ES256\",\"kid\":\"ec\"}", claims_with(arena, strings.format(arena, "\"iss\":\"{}\",\"aud\":\"{}\",\"sub\":\"u-1\",\"exp\":{},\"iat\":{}.5", TestIss, TestClient, TestNow - 30, TestNow - 400)), "ES256")
+  testing.expect(verify_id_token(arena, &cfg, keys, late, "", TestNow).ok, "exp within the skew, fractional iat")
+}
+
+fn test_id_tokens_are_refused_when_anything_is_off() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ec := "{\"alg\":\"ES256\",\"kid\":\"ec\"}"
+  good := claims(arena, "")
+  // The algorithm.
+  expect_refused(arena, jws(arena, "{\"alg\":\"none\"}", good, "none"), "n1", "algorithm", "alg none")
+  expect_refused(arena, strings.format(arena, "{}.{}.", b64url_encode(arena, "{\"alg\":\"none\"}"), b64url_encode(arena, good)), "n1", "algorithm", "alg none, empty signature")
+  expect_refused(arena, jws(arena, "{\"alg\":\"HS256\",\"kid\":\"rsa\"}", good, "none"), "n1", "algorithm", "HS256")
+  expect_refused(arena, jws(arena, "{\"alg\":\"RS256\",\"kid\":\"ec\"}", good, "ES256"), "n1", "does not verify", "RS256 named for an EC key")
+  expect_refused(arena, jws(arena, "{\"alg\":\"ES256\",\"kid\":\"rsa\"}", good, "RS256"), "n1", "does not verify", "ES256 named for an RSA key")
+  expect_refused(arena, jws(arena, "{\"alg\":\"ES256\",\"kid\":\"ec\",\"crit\":[\"exp\"]}", good, "ES256"), "n1", "critical", "crit")
+  // The key.
+  unknown := jws(arena, "{\"alg\":\"ES256\",\"kid\":\"gone\"}", good, "ES256")
+  cfg := test_cfg()
+  u := verify_id_token(arena, &cfg, test_keys(arena), unknown, "n1", TestNow)
+  testing.expect(!u.ok && u.unknown_key, "an unknown kid asks for a refetch")
+  expect_refused(arena, jws(arena, "{\"alg\":\"RS256\",\"kid\":\"short\"}", good, "RS1024"), "n1", "does not verify", "a 1024-bit RSA key")
+  enc_keys := test_keys(arena)
+  enc_keys[0].usage = "enc"
+  e := verify_id_token(arena, &cfg, enc_keys, jws(arena, ec, good, "ES256"), "n1", TestNow)
+  testing.expect(!e.ok, "a key for encryption does not sign")
+  // The signature.
+  t := jws(arena, ec, good, "ES256")
+  forged := strings.format(arena, "{}.{}.{}", b64url_encode(arena, ec), b64url_encode(arena, claims(arena, ",\"x\":1")), t[(bytes.find_last(t, ".") catch 0) + 1..])
+  expect_refused(arena, forged, "n1", "does not verify", "claims changed after signing")
+  // The claims.
+  expect_refused(arena, jws(arena, ec, claims_with(arena, strings.format(arena, "\"iss\":\"{}/\",\"aud\":\"{}\",\"sub\":\"u\",\"exp\":{},\"iat\":{}", TestIss, TestClient, TestNow + 60, TestNow)), "ES256"), "", "another issuer", "iss with a trailing slash")
+  expect_refused(arena, jws(arena, ec, claims_with(arena, strings.format(arena, "\"iss\":\"{}\",\"aud\":\"other\",\"sub\":\"u\",\"exp\":{},\"iat\":{}", TestIss, TestNow + 60, TestNow)), "ES256"), "", "another client", "aud")
+  expect_refused(arena, jws(arena, ec, claims_with(arena, strings.format(arena, "\"iss\":\"{}\",\"aud\":[\"{}\",\"other\"],\"sub\":\"u\",\"exp\":{},\"iat\":{}", TestIss, TestClient, TestNow + 60, TestNow)), "ES256"), "", "azp", "several audiences, no azp")
+  expect_refused(arena, jws(arena, ec, claims(arena, ",\"azp\":\"other\""), "ES256"), "n1", "azp", "azp names another party")
+  expect_refused(arena, jws(arena, ec, claims_with(arena, strings.format(arena, "\"iss\":\"{}\",\"aud\":\"{}\",\"sub\":\"u\",\"exp\":{},\"iat\":{}", TestIss, TestClient, TestNow - 61, TestNow - 400)), "ES256"), "", "expired", "expired")
+  expect_refused(arena, jws(arena, ec, claims_with(arena, strings.format(arena, "\"iss\":\"{}\",\"aud\":\"{}\",\"sub\":\"u\",\"exp\":{},\"iat\":{}", TestIss, TestClient, TestNow + 600, TestNow + 120)), "ES256"), "", "future", "iat in the future")
+  expect_refused(arena, jws(arena, ec, claims_with(arena, strings.format(arena, "\"iss\":\"{}\",\"aud\":\"{}\",\"sub\":\"u\",\"iat\":{}", TestIss, TestClient, TestNow)), "ES256"), "", "no exp", "no exp")
+  expect_refused(arena, jws(arena, ec, claims_with(arena, strings.format(arena, "\"iss\":\"{}\",\"aud\":\"{}\",\"sub\":\"u\",\"exp\":\"{}\",\"iat\":{}", TestIss, TestClient, TestNow + 60, TestNow)), "ES256"), "", "no exp", "exp as a string")
+  expect_refused(arena, jws(arena, ec, claims(arena, strings.format(arena, ",\"nbf\":{}", TestNow + 120)), "ES256"), "n1", "not valid yet", "nbf")
+  expect_refused(arena, jws(arena, ec, good, "ES256"), "n2", "nonce", "another sign-in's nonce")
+  expect_refused(arena, jws(arena, ec, claims_with(arena, strings.format(arena, "\"iss\":\"{}\",\"aud\":\"{}\",\"sub\":\"u\",\"exp\":{},\"iat\":{}", TestIss, TestClient, TestNow + 60, TestNow)), "ES256"), "n1", "nonce", "no nonce when one is expected")
+  expect_refused(arena, jws(arena, ec, claims_with(arena, strings.format(arena, "\"iss\":\"{}\",\"aud\":\"{}\",\"sub\":\"a b\",\"exp\":{},\"iat\":{}", TestIss, TestClient, TestNow + 60, TestNow)), "ES256"), "", "sub", "a sub with a space")
+  expect_refused(arena, jws(arena, ec, claims_with(arena, strings.format(arena, "\"iss\":\"{}\",\"aud\":\"{}\",\"exp\":{},\"iat\":{}", TestIss, TestClient, TestNow + 60, TestNow)), "ES256"), "", "sub", "no sub")
+  expect_refused(arena, jws(arena, ec, claims(arena, ",\"sub\":\"root\""), "ES256"), "n1", "unique keys", "a duplicate sub")
+  expect_refused(arena, jws(arena, "{\"alg\":\"ES256\",\"alg\":\"none\",\"kid\":\"ec\"}", good, "ES256"), "n1", "unique keys", "a duplicate alg")
+  // The encoding.
+  std64 := strings.format(arena, "{}+", t)
+  expect_refused(arena, std64, "n1", "base64url", "a + in the signature")
+  expect_refused(arena, strings.format(arena, "{}=", t), "n1", "base64url", "padding")
+  expect_refused(arena, strings.format(arena, "{}.x.y", t), "n1", "encrypted", "five parts (JWE)")
+  expect_refused(arena, "abc", "n1", "not a JWS", "one part")
+  expect_refused(arena, "", "n1", "missing", "empty")
+  big := mem.push_bytes(arena, 17000)
+  for i in 0..big.len { big[i] = 'a' }
+  expect_refused(arena, big, "n1", "too large", "too large")
+  expect_refused(arena, strings.format(arena, "{}.{}.", b64url_encode(arena, "[1]"), b64url_encode(arena, good)), "n1", "JSON object", "header not an object")
+}
+
+fn decodes(arena: *mem.Arena, s: str) bool {
+  _ = b64url_decode(arena, s) catch { return false }
+  return true
+}
+
+fn test_encodings_are_strict() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  raw := "\xfb\xff\x00deck?>"
+  enc := b64url_encode(arena, raw)
+  testing.expect(!bytes.contains(enc, "+") && !bytes.contains(enc, "/") && !bytes.contains(enc, "="), "url alphabet, no padding")
+  back := b64url_decode(arena, enc) catch mem.push_bytes(arena, 0)
+  testing.expect(bytes.equal(back, raw), "round trip")
+  testing.expect(!decodes(arena, "YQ=="), "padding refused")
+  testing.expect(!decodes(arena, "a+b/"), "standard alphabet refused")
+  testing.expect(!decodes(arena, "abcde"), "a leftover character refused")
+  // RFC 7636 appendix B.
+  testing.expect(bytes.equal(pkce_challenge(arena, "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"), "PKCE S256")
+  testing.expect(oidc_url_ok("https://id.example") && oidc_url_ok("http://127.0.0.1:5556/dex") && oidc_url_ok("http://localhost:8080"), "https, or http to loopback")
+  testing.expect(!oidc_url_ok("http://id.example") && !oidc_url_ok("http://localhost.evil.example") && !oidc_url_ok("ftp://id.example") && !oidc_url_ok("http://127.0.0.1.evil.example"), "plain http elsewhere refused")
+  testing.expect(scopes_include("openid email", "openid") && scopes_include("  email  openid ", "openid") && !scopes_include("openidx email", "openid") && !scopes_include("", "openid"), "scopes")
+  cfg := test_cfg()
+  u := authorize_url(arena, "https://id.example/auth?tenant=1", &cfg, "https://deck.example/ui/oidc/callback", "st", "no", "ch", "a&b=c")
+  testing.expect(bytes.starts_with(u, "https://id.example/auth?tenant=1&response_type=code&client_id=deck-client&redirect_uri=https%3A%2F%2Fdeck.example%2Fui%2Foidc%2Fcallback&scope=openid%20email&state=st&nonce=no&code_challenge=ch&code_challenge_method=S256"), u)
+  testing.expect(bytes.ends_with(u, "&login_hint=a%26b%3Dc"), "the hint is encoded")
+}
+
+fn test_jwks_keep_only_usable_keys() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  ec := ec_jwk(arena, "ec")
+  doc := strings.format(arena, "{{\"keys\":[{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"a\",\"x\":\"{}\",\"y\":\"{}\"}},{{\"kty\":\"EC\",\"crv\":\"P-384\",\"kid\":\"b\",\"x\":\"AA\",\"y\":\"AA\"}},{{\"kty\":\"RSA\",\"kid\":\"c\",\"n\":\"{}\",\"e\":\"AQAB\",\"use\":\"sig\"}},7]}}", b64url_encode(arena, ec.x), b64url_encode(arena, ec.y), b64url_encode(arena, unhex(arena, TestN2048)))
+  keys := parse_jwks(arena, doc)
+  testing.expect(keys.len == 2 && bytes.equal(keys[0].kid, "a") && bytes.equal(keys[1].kid, "c"), "P-384 and junk dropped")
+  testing.expect(keys[1].n.len == 256 && keys[1].e.len == 3, "RSA decoded")
+  testing.expect(parse_jwks(arena, "not json").len == 0 && parse_jwks(arena, "{\"keys\":{}}").len == 0, "garbage")
+  cfg := test_cfg()
+  t := jws(arena, "{\"alg\":\"ES256\",\"kid\":\"a\"}", claims(arena, ""), "ES256")
+  testing.expect(verify_id_token(arena, &cfg, keys, t, "n1", TestNow).ok, "a parsed key verifies")
+}
+
+fn test_people_need_a_mapping_and_a_grant() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  admin := admin_p()
+  a := person_access(arena, d, "u-123")
+  testing.expect(!a.principal.ok && bytes.contains(a.why, "not mapped"), a.why)
+  testing.expect(!person_access(arena, d, "a b").principal.ok, "an unusable sub")
+  testing.expect(map_identity(arena, d, &admin, "oidc:u-123", "alice").ok, "map")
+  b := person_access(arena, d, "u-123")
+  testing.expect(!b.principal.ok && bytes.equal(b.subject, "alice") && bytes.contains(b.why, "no role"), b.why)
+  testing.expect(person_access(arena, d, "U-123").why.len > 0, "subs are case-sensitive")
+  w := writer_p("w", "*")
+  testing.expect(grant_user(arena, d, &w, "alice", RoleAdmin, "").status == 403, "only an admin grants")
+  testing.expect(grant_user(arena, d, &admin, "alice", RoleWriter, "").status == 400, "a writer needs pipelines")
+  testing.expect(grant_user(arena, d, &admin, "alice", "worker", "").status == 400, "no worker role for people")
+  testing.expect(grant_user(arena, d, &admin, "deck-system", RoleReader, "").status == 400, "reserved subject")
+  testing.expect(grant_user(arena, d, &admin, "worker:x", RoleReader, "").status == 400, "reserved subject")
+  testing.expect(grant_user(arena, d, &admin, "alice", RoleWriter, "web-*").ok, "grant")
+  c := person_access(arena, d, "u-123")
+  testing.expect(c.principal.ok && bytes.equal(c.principal.role, RoleWriter) && bytes.equal(c.principal.stacks, "web-*"), c.why)
+  testing.expect(bytes.equal(actor_name(arena, &c.principal), "alice (oidc)"), "audited as a person")
+  testing.expect(grant_user(arena, d, &admin, "alice", RoleReader, "ignored").ok, "regrant")
+  r := person_access(arena, d, "u-123")
+  testing.expect(bytes.equal(r.principal.role, RoleReader) && r.principal.stacks.len == 0, "the new role")
+  rows := list_grants(arena, d.store) catch []
+  testing.expect(rows.len == 1 && bytes.equal(rows[0].created_by, "root (admin)"), "listed")
+  testing.expect(revoke_user(arena, d, &w, "alice").status == 403, "only an admin revokes")
+  testing.expect(revoke_user(arena, d, &admin, "alice").ok, "revoke")
+  testing.expect(!person_access(arena, d, "u-123").principal.ok, "revoked")
+  testing.expect(revoke_user(arena, d, &admin, "alice").status == 404, "already revoked")
+}
+
+fn test_person_sessions_end_with_their_grant_or_mapping() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  admin := admin_p()
+  _ = map_identity(arena, d, &admin, "oidc:u-1", "bob")
+  _ = grant_user(arena, d, &admin, "bob", RoleReader, "")
+  create_session(arena, d.store, "sid-1", "", "oidc:u-1", "c", now_unix_secs() + 600) catch { testing.expect(false, "session") }
+  empty_s := SessionRecord{}
+  testing.expect(bytes.equal((get_session(arena, d.store, "sid-1") catch empty_s).subject, "oidc:u-1"), "a person's session")
+  _ = revoke_user(arena, d, &admin, "bob")
+  testing.expect((get_session(arena, d.store, "sid-1") catch empty_s).subject.len == 0, "revoking ends the session")
+  _ = grant_user(arena, d, &admin, "bob", RoleReader, "")
+  create_session(arena, d.store, "sid-2", "", "oidc:u-1", "c", now_unix_secs() + 600) catch {}
+  testing.expect(unmap_identity(arena, d, &admin, "oidc:u-1").ok, "unmap")
+  testing.expect((get_session(arena, d.store, "sid-2") catch empty_s).subject.len == 0, "unmapping ends the session")
+}
+
+fn test_sign_ins_under_way_are_single_use_and_expire() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  l := OidcLogin{ nonce: "n", verifier: "v", expires_at: now_unix_secs() + 60 }
+  testing.expect(put_oidc_login(arena, d.store, "state-1", &l) catch false, "saved")
+  empty_l := OidcLogin{}
+  testing.expect(bytes.equal((take_oidc_login(arena, d.store, "state-1") catch empty_l).verifier, "v"), "taken")
+  testing.expect((take_oidc_login(arena, d.store, "state-1") catch empty_l).verifier.len == 0, "not twice")
+  testing.expect((take_oidc_login(arena, d.store, "state-2") catch empty_l).verifier.len == 0, "unknown state")
+  old := OidcLogin{ nonce: "n", verifier: "v", expires_at: now_unix_secs() - 1 }
+  _ = put_oidc_login(arena, d.store, "state-3", &old) catch false
+  testing.expect((take_oidc_login(arena, d.store, "state-3") catch empty_l).verifier.len == 0, "expired")
+}

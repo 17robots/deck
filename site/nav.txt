@@ -5,6 +5,7 @@ Guide
   docs/pipelines.md  Pipelines, gates and approvals
   docs/notifications.md  Notifications
   docs/github.md  GitHub
+  docs/sign-in.md  Sign-in
   docs/migrating-from-just.md  Migrating from just
   docs/operations.md  Operations
 Reference

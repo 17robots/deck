@@ -77,6 +77,9 @@ server_routes: [_]http.Route<ServerState> = [
   http.get("/v1/identities", h_identities_list),
   http.post("/v1/identities", h_identity_map),
   http.post("/v1/identities/delete", h_identity_unmap),
+  http.get("/v1/users", h_users_list),
+  http.post("/v1/users", h_user_grant),
+  http.post("/v1/users/revoke", h_user_revoke),
   http.get("/v1/channels", h_channels_list),
   http.post("/v1/channels", h_channel_save),
   http.post("/v1/channels/:name/delete", h_channel_delete),
@@ -96,6 +99,8 @@ server_routes: [_]http.Route<ServerState> = [
   http.get("/ui/login", ui_login_page),
   http.post("/ui/login", ui_login),
   http.post("/ui/logout", ui_logout),
+  http.get("/ui/oidc/start", ui_oidc_start),
+  http.get("/ui/oidc/callback", ui_oidc_callback),
   http.get("/ui/stacks/:name", ui_stack),
   http.post("/ui/stacks/:name/trigger", ui_trigger),
   http.get("/ui/runs/:id", ui_run),
@@ -135,6 +140,18 @@ fn bearer_principal(arena: *mem.Arena, req: *const http.Request, st: *ServerStat
   if !bytes.starts_with(auth, "Bearer ") && !bytes.starts_with(auth, "bearer ") { return Principal{} }
   raw := trim_ascii(auth[7..])
   if raw.len == 0 { return Principal{} }
+  o := st.deck.oidc
+  if o != nil && o.cfg.api_tokens && bytes.starts_with(raw, "eyJ") {
+    // An ID token from the provider, for deck's client: verified (outside the store's lock;
+    // the keys may be fetched), then the person's mapping and grant decide.
+    idt := oidc_verify(arena, o, &st.deck.outbound, raw, "")
+    if !idt.ok { return Principal{} }
+    sync.lock(&st.deck.lock)
+    acc := person_access(arena, st.deck, idt.sub)
+    sync.unlock(&st.deck.lock)
+    if acc.why.len > 0 { return Principal{} }
+    return acc.principal
+  }
   sync.lock(&st.deck.lock)
   p := authenticate_token(arena, st.deck, raw)
   sync.unlock(&st.deck.lock)
@@ -682,6 +699,59 @@ fn h_identity_map(res: *http.Response, req: *const http.Request, st: *ServerStat
   o := map_identity(arena, st.deck, &p, ext, subject)
   sync.unlock(&st.deck.lock)
   try send_outcome(arena, res, &o, "identity")
+}
+
+fn h_users_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try require_reader(arena, res, req, st)
+  if !p.ok { return }
+  if !is_admin(&p) {
+    try send_err(arena, res, 403, "admin role required")
+    return
+  }
+  sync.lock(&st.deck.lock)
+  rows := list_grants(arena, st.deck.store) catch []
+  sync.unlock(&st.deck.lock)
+  try send_json(res, 200, strings.format(arena, "{{\"users\":{}}}", marshal_or<[]GrantRecord>(arena, rows)))
+}
+
+fn h_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  v := try parse_object(arena, res, req)
+  if v == nil { return }
+  c := BodyCheck{ arena: arena }
+  subject := bc_str(&c, v, "subject", "")
+  role := bc_str(&c, v, "role", "")
+  stacks := bc_str(&c, v, "stacks", "")
+  if c.error.len > 0 {
+    try send_err(arena, res, 400, c.error)
+    return
+  }
+  sync.lock(&st.deck.lock)
+  o := grant_user(arena, st.deck, &p, subject, role, stacks)
+  sync.unlock(&st.deck.lock)
+  try send_outcome(arena, res, &o, "subject")
+}
+
+fn h_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := bearer_principal(arena, req, st)
+  v := try parse_object(arena, res, req)
+  if v == nil { return }
+  c := BodyCheck{ arena: arena }
+  subject := bc_str(&c, v, "subject", "")
+  if c.error.len > 0 {
+    try send_err(arena, res, 400, c.error)
+    return
+  }
+  sync.lock(&st.deck.lock)
+  o := revoke_user(arena, st.deck, &p, subject)
+  sync.unlock(&st.deck.lock)
+  try send_outcome(arena, res, &o, "subject")
 }
 
 fn h_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {

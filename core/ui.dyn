@@ -10,11 +10,16 @@ use html "core/html"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
+use "std/console"
 use "std/net/http"
 use "std/sync"
 
 const SessionCookie: str = "deck_session"
 const LoginCsrfCookie: str = "deck_login_csrf"
+/// A sign-in's state, bound to the browser that started it. SameSite=Lax: the provider
+/// sends the browser back with a top-level GET from its own site.
+const OidcCookie: str = "deck_oidc"
+const OidcCookiePath: str = "/ui/oidc"
 const SessionTtlSecs: i64 = 12 * 3600
 const PageBytes: usize = 4 * 1024 * 1024
 /// The tail of a run's log a page shows.
@@ -58,6 +63,8 @@ code { font-size: 13px; }
 input, select, button { font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--fg); }
 button { cursor: pointer; }
 button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+a.button { display: inline-block; padding: 4px 12px; border: 1px solid var(--line); border-radius: 4px; text-decoration: none; }
+a.button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
 button.danger { color: var(--bad); }
 .error { color: var(--bad); }
 label { display: flex; flex-direction: column; font-size: 0.9em; color: var(--muted); }
@@ -125,6 +132,15 @@ fn session_principal(arena: *mem.Arena, req: *const http.Request, st: *ServerSta
   defer sync.unlock(&st.deck.lock)
   empty_s := SessionRecord{}
   s := get_session(arena, st.deck.store, raw) catch empty_s
+  if s.token_id.len == 0 && bytes.starts_with(s.subject, "oidc:") {
+    // A person's session: their mapping and grant decide, at every request (unmapping them
+    // or revoking the grant ends it).
+    acc := person_access(arena, st.deck, s.subject["oidc:".len..])
+    if acc.why.len > 0 { return Principal{} }
+    pp := acc.principal
+    pp.csrf = s.csrf
+    return pp
+  }
   if s.token_id.len == 0 { return Principal{} }
   empty_t := TokenRecord{}
   t := get_usable_token(arena, st.deck.store, s.token_id) catch empty_t
@@ -174,8 +190,13 @@ fn login_form(arena: *mem.Arena, res: *http.Response, st: *ServerState, code: u1
   csrf := random_hex(arena, 16)
   pg := new_page(arena)
   page_head(pg, "Log in", &Principal{}, 0)
-  html.print(&pg.w, "<div class=\"login\"><h1>deck</h1><p class=\"muted\">Log in with an API token (admin, writer or reader). Single sign-on comes in a later release.</p>")
+  html.print(&pg.w, "<div class=\"login\"><h1>deck</h1>")
   if message.len > 0 { html.print(&pg.w, "<p class=\"error\">{}</p>", message) }
+  if st.deck.oidc != nil {
+    html.print(&pg.w, "<p><a class=\"button primary\" href=\"/ui/oidc/start\">Sign in with {}</a></p><p class=\"muted\">Or log in with an API token (admin, writer or reader).</p>", st.deck.oidc.cfg.label)
+  } else {
+    html.print(&pg.w, "<p class=\"muted\">Log in with an API token (admin, writer or reader).</p>")
+  }
   html.print(&pg.w, "<form method=\"post\" action=\"/ui/login\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Token<input type=\"password\" name=\"token\" autocomplete=\"current-password\" required></label><button class=\"primary\">Log in</button></form></div>", csrf)
   page_end(pg)
   out := html.finish(&pg.w) catch html.trusted("")
@@ -206,7 +227,7 @@ fn ui_login(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   if ok {
     sid = random_hex(arena, 32)
     csrf := random_hex(arena, 24)
-    create_session(arena, st.deck.store, sid, p.token_id, csrf, now_unix_secs() + SessionTtlSecs) catch { ok = false }
+    create_session(arena, st.deck.store, sid, p.token_id, "", csrf, now_unix_secs() + SessionTtlSecs) catch { ok = false }
     record_audit(st.deck.store, actor_name(arena, &p), "ui_login", p.token_id, bool_text_outcome(ok), "") catch {}
   } else {
     record_audit(st.deck.store, "anonymous", "ui_login", "", "denied", "unknown, revoked, expired or worker token") catch {}
@@ -221,6 +242,140 @@ fn ui_login(res: *http.Response, req: *const http.Request, st: *ServerState) !io
     http.Cookie{ name: LoginCsrfCookie, value: "", path: "/ui", max_age: -1, secure: st.secure_cookies, http_only: true, same_site: .Strict },
   ]
   try http.redirect(res, "/ui", cookies[..])
+}
+
+// --- OpenID Connect ---
+
+fn oidc_redirect_uri(arena: *mem.Arena, st: *const ServerState) str {
+  return strings.format(arena, "{}/ui/oidc/callback", st.deck.public_url)
+}
+
+fn clear_oidc_cookie(st: *const ServerState) http.Cookie {
+  return http.Cookie{ name: OidcCookie, value: "", path: OidcCookiePath, max_age: -1, secure: st.secure_cookies, http_only: true, same_site: .Lax }
+}
+
+/// A login hint the provider may use to preselect the account: short, no spaces or controls.
+fn clean_login_hint(h: str) str {
+  if h.len > 200 { return "" }
+  for c in h {
+    if !(bytes.ascii_is_alpha(c) || bytes.ascii_is_digit(c) || c == '@' || c == '.' || c == '_' || c == '-' || c == '+' || c == ':') { return "" }
+  }
+  return h
+}
+
+/// Starts a sign-in: a fresh state (also in a cookie), nonce and PKCE verifier, kept for ten
+/// minutes; the browser goes to the provider.
+fn ui_oidc_start(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  o := st.deck.oidc
+  if o == nil {
+    try login_form(arena, res, st, 404, "Single sign-on is not set up on this server.")
+    return
+  }
+  ep := oidc_endpoints(arena, o, &st.deck.outbound)
+  if !ep.ok {
+    console.eprintln("deck: sign-in: {}", ep.error)
+    try login_form(arena, res, st, 502, "The identity provider cannot be reached; try again later, or log in with a token.")
+    return
+  }
+  state := random_hex(arena, 32)
+  l := OidcLogin{ nonce: random_hex(arena, 24), verifier: random_hex(arena, 32), expires_at: now_unix_secs() + OidcLoginTtlSecs }
+  sync.lock(&st.deck.lock)
+  saved := put_oidc_login(arena, st.deck.store, state, &l) catch false
+  sync.unlock(&st.deck.lock)
+  if !saved {
+    try login_form(arena, res, st, 503, "Too many sign-ins are under way; try again in a few minutes.")
+    return
+  }
+  hint := clean_login_hint(http.query_or(req, "login_hint", mem.push_bytes(arena, 256), "") catch "")
+  url := authorize_url(arena, ep.authorization, &o.cfg, oidc_redirect_uri(arena, st), state, l.nonce, pkce_challenge(arena, l.verifier), hint)
+  cookies: [1]http.Cookie = [http.Cookie{ name: OidcCookie, value: state, path: OidcCookiePath, max_age: OidcLoginTtlSecs, secure: st.secure_cookies, http_only: true, same_site: .Lax }]
+  try http.redirect(res, url, cookies[..])
+}
+
+fn oidc_refused(arena: *mem.Arena, res: *http.Response, st: *ServerState, code: u16, audit: str, message: str) !io.IoErr {
+  sync.lock(&st.deck.lock)
+  record_audit(st.deck.store, "anonymous", "ui_login", "oidc", "denied", clip(audit, 400)) catch {}
+  sync.unlock(&st.deck.lock)
+  try login_form(arena, res, st, code, message)
+}
+
+/// The provider sends the browser back here: the state must match the cookie and a sign-in
+/// under way (used once), the code is traded for an ID token, the token verified, and the
+/// person's subject must be mapped and granted a role.
+fn ui_oidc_callback(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  o := st.deck.oidc
+  if o == nil {
+    try login_form(arena, res, st, 404, "Single sign-on is not set up on this server.")
+    return
+  }
+  perr := http.query_or(req, "error", mem.push_bytes(arena, 256), "") catch ""
+  if perr.len > 0 {
+    try oidc_refused(arena, res, st, 401, strings.format(arena, "the provider answered error={}", perr), "The identity provider did not sign you in.")
+    return
+  }
+  state := http.query_or(req, "state", mem.push_bytes(arena, 256), "") catch ""
+  code := http.query_or(req, "code", mem.push_bytes(arena, 4096), "") catch ""
+  want := http.cookie(req, OidcCookie) catch ""
+  if state.len == 0 || code.len == 0 || want.len == 0 || !ct_equal(state, want) {
+    try oidc_refused(arena, res, st, 400, "the state does not match this browser's sign-in", "This sign-in was not started in this browser, or it expired. Try again.")
+    return
+  }
+  sync.lock(&st.deck.lock)
+  empty_l := OidcLogin{}
+  l := take_oidc_login(arena, st.deck.store, state) catch empty_l
+  sync.unlock(&st.deck.lock)
+  if l.verifier.len == 0 {
+    try oidc_refused(arena, res, st, 400, "no sign-in under way for that state (used, expired or unknown)", "This sign-in expired or was already used. Try again.")
+    return
+  }
+  ep := oidc_endpoints(arena, o, &st.deck.outbound)
+  if !ep.ok {
+    try oidc_refused(arena, res, st, 502, ep.error, "The identity provider cannot be reached; try again later.")
+    return
+  }
+  ans := exchange_code(arena, o, &st.deck.outbound, ep.token, code, oidc_redirect_uri(arena, st), l.verifier)
+  if !ans.ok {
+    try oidc_refused(arena, res, st, 502, ans.error, "The identity provider would not complete the sign-in.")
+    return
+  }
+  idt := oidc_verify(arena, o, &st.deck.outbound, ans.id_token, l.nonce)
+  if !idt.ok {
+    try oidc_refused(arena, res, st, 401, idt.error, "The identity provider's answer did not check out; you are not signed in.")
+    return
+  }
+  sync.lock(&st.deck.lock)
+  acc := person_access(arena, st.deck, idt.sub)
+  sid: str = ""
+  ok := acc.why.len == 0
+  if ok {
+    sid = random_hex(arena, 32)
+    csrf := random_hex(arena, 24)
+    create_session(arena, st.deck.store, sid, "", strings.format(arena, "oidc:{}", idt.sub), csrf, now_unix_secs() + SessionTtlSecs) catch { ok = false }
+    record_audit(st.deck.store, acc.principal.subject, "ui_login", strings.format(arena, "oidc:{}", idt.sub), bool_text_outcome(ok), strings.format(arena, "openid connect, email={} role={}", idt.email, acc.principal.role)) catch {}
+  } else {
+    record_audit(st.deck.store, "anonymous", "ui_login", strings.format(arena, "oidc:{}", idt.sub), "denied", strings.format(arena, "{} (email={})", acc.why, idt.email)) catch {}
+  }
+  sync.unlock(&st.deck.lock)
+  if !ok {
+    msg := strings.format(arena, "You signed in as oidc:{} ({}), but {}. An admin can map and grant you with: deck identity map oidc:{} SUBJECT; deck user grant SUBJECT --role reader", idt.sub, idt.email, acc.why, idt.sub)
+    if acc.subject.len > 0 { msg = strings.format(arena, "You signed in as {}, who has no role in deck. An admin can grant one with: deck user grant {} --role reader", acc.subject, acc.subject) }
+    try login_form(arena, res, st, 403, msg)
+    return
+  }
+  // A page that moves on to /ui itself: the session cookie is SameSite=Strict, and a browser
+  // does not send it on a redirect that started at the provider's site.
+  pg := new_page(arena)
+  html.print(&pg.w, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/ui\"><title>Signed in - deck</title><link rel=\"stylesheet\" href=\"/ui/style.css\"></head><body><main><p>Signed in. <a href=\"/ui\">Continue</a></p></main></body></html>")
+  out := html.finish(&pg.w) catch html.trusted("")
+  cookies: [2]http.Cookie = [
+    http.Cookie{ name: SessionCookie, value: sid, path: "/ui", max_age: SessionTtlSecs, secure: st.secure_cookies, http_only: true, same_site: .Strict },
+    clear_oidc_cookie(st),
+  ]
+  try http.respond(res, out.bytes, http.ResponseOptions{ status: 200, content_type: "text/html; charset=utf-8", headers: PageHeaders[..], cookies: cookies[..] })
 }
 
 fn bool_text_outcome(ok: bool) str {
