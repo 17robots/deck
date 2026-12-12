@@ -19,11 +19,13 @@ use kit "../deps/kit"
 
 const SessionCookie: str = "deck_session"
 const LoginCsrfCookie: str = "deck_login_csrf"
+const UiModeCookie: str = "deck_ui_mode"
 /// A sign-in's state, bound to the browser that started it. SameSite=Lax: the provider
 /// sends the browser back with a top-level GET from its own site.
 const OidcCookie: str = "deck_oidc"
 const OidcCookiePath: str = "/ui/oidc"
 const SessionTtlSecs: i64 = 12 * 3600
+const UiModeTtlSecs: i64 = 365 * 86400
 
 /// A UI cookie. Under TLS (`Secure`) it is a `__Host-` cookie: the browser takes it only from
 /// a secure page of this very host, with `Path=/` and no `Domain`, so neither a sibling
@@ -39,7 +41,26 @@ fn cookie_name(st: *const ServerState, name: str) str {
   if !st.secure_cookies { return name }
   if bytes.equal(name, SessionCookie) { return "__Host-deck_session" }
   if bytes.equal(name, LoginCsrfCookie) { return "__Host-deck_login_csrf" }
+  if bytes.equal(name, UiModeCookie) { return "__Host-deck_ui_mode" }
   return "__Host-deck_oidc"
+}
+
+/// True when the user selected Full UI mode (defaults to Simple when unset).
+fn ui_is_full(req: *const http.Request, st: *const ServerState) bool {
+  raw := http.cookie(req, cookie_name(st, UiModeCookie)) catch ""
+  return bytes.equal(raw, "full")
+}
+
+/// Validates a relative redirect target under `/ui` (rejects protocol-relative `//`,
+/// backslashes, control characters, or paths outside `/ui`).
+pub fn safe_ui_next(raw: str) str {
+  if raw.len < 3 || !bytes.starts_with(raw, "/ui") { return "/ui" }
+  if raw.len > 3 && raw[3] != '/' { return "/ui" }
+  if bytes.contains(raw, "//") || bytes.contains(raw, "\\") { return "/ui" }
+  for c in raw {
+    if c < 0x21 || c > 0x7e { return "/ui" }
+  }
+  return raw
 }
 const PageBytes: usize = 4 * 1024 * 1024
 /// The tail of a run's log a page shows.
@@ -83,7 +104,7 @@ fn pending_gates_locked(arena: *mem.Arena, store: *const Store) i64 {
 
 /// Starts the kit/ui sidebar shell and leaves `.topbar-title` open so the caller can append
 /// badges before calling `topbar_actions` and `topbar_end`.
-fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i64, p: *const Principal, refresh_secs: i64) {
+fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i64, p: *const Principal, refresh_secs: i64, full_mode: bool, current_path: str) {
   html.print(&pg.w, "<!doctype html><html lang=\"en\" data-app=\"deck\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
   if refresh_secs > 0 { html.print(&pg.w, "<meta http-equiv=\"refresh\" content=\"{}\">", refresh_secs) }
   html.print(&pg.w, "<title>{} - deck</title><link rel=\"stylesheet\" href=\"/ui/style.css\"></head><body>", title)
@@ -93,7 +114,7 @@ fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i
   html.print(&pg.w, "<a class=\"{}\" href=\"/ui\"><span>Stacks &amp; Runs</span>", nav_cls(active, "stacks"))
   if pending_gates > 0 { html.print(&pg.w, "<span class=\"nav-count alert\">{}</span>", pending_gates) }
   html.print(&pg.w, "</a>")
-  if is_admin(p) {
+  if full_mode && is_admin(p) {
     html.print(&pg.w, "<div class=\"nav-label\">Administration</div>")
     html.print(&pg.w, "<a class=\"{}\" href=\"/ui/tokens\"><span>Tokens</span></a>", nav_cls(active, "tokens"))
     html.print(&pg.w, "<a class=\"{}\" href=\"/ui/users\"><span>Users &amp; Identities</span></a>", nav_cls(active, "users"))
@@ -102,7 +123,17 @@ fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i
   }
   html.print(&pg.w, "</nav></div>")
   if p.ok {
-    html.print(&pg.w, "<div class=\"sidebar-foot\"><div class=\"user-box\"><span class=\"muted\">{} ({})</span><form method=\"post\" action=\"/ui/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn sm\">Log out</button></form></div></div>", p.subject, p.role, p.csrf)
+    simple_cls := "active"
+    full_cls := ""
+    if full_mode {
+      simple_cls = ""
+      full_cls = "active"
+    }
+    next_path := safe_ui_next(current_path)
+    html.print(&pg.w, "<div class=\"sidebar-foot\">")
+    html.print(&pg.w, "<form class=\"theme-row\" method=\"post\" action=\"/ui/mode\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"next\" value=\"{}\"><button type=\"submit\" name=\"mode\" value=\"simple\" class=\"{}\">Simple</button><button type=\"submit\" name=\"mode\" value=\"full\" class=\"{}\">Full</button></form>", p.csrf, next_path, simple_cls, full_cls)
+    html.print(&pg.w, "<div class=\"user-box\"><span class=\"muted\">{} ({})</span><form method=\"post\" action=\"/ui/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn sm\">Log out</button></form></div>", p.subject, p.role, p.csrf)
+    html.print(&pg.w, "</div>")
   }
   html.print(&pg.w, "</aside><div class=\"content\"><header class=\"topbar\"><div class=\"topbar-title\"><h1>{}</h1>", heading)
 }
@@ -115,8 +146,8 @@ fn topbar_end(pg: *Page) {
   html.print(&pg.w, "</div></header><main class=\"body\">")
 }
 
-fn page_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i64, p: *const Principal, refresh_secs: i64) {
-  shell_head(pg, title, heading, active, pending_gates, p, refresh_secs)
+fn page_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i64, p: *const Principal, refresh_secs: i64, full_mode: bool, current_path: str) {
+  shell_head(pg, title, heading, active, pending_gates, p, refresh_secs, full_mode, current_path)
   topbar_actions(pg)
   topbar_end(pg)
 }
@@ -285,9 +316,9 @@ fn login_form(arena: *mem.Arena, res: *http.Response, st: *ServerState, code: u1
     html.print(&pg.w, "<div class=\"banner bad\"><p class=\"error\">{}</p></div>", message)
   }
   if st.deck.oidc != nil {
-    html.print(&pg.w, "<p><a class=\"btn primary\" href=\"/ui/oidc/start\">Sign in with {}</a></p><p class=\"muted\">Or log in with an API token (admin, writer or reader).</p>", st.deck.oidc.cfg.label)
+    html.print(&pg.w, "<p><a class=\"btn primary\" href=\"/ui/oidc/start\">Sign in with {}</a></p><p class=\"muted\">Or sign in with a deck API token (admin, writer, or reader) to manage stacks, review plans, and approve runs.</p>", st.deck.oidc.cfg.label)
   } else {
-    html.print(&pg.w, "<p class=\"muted\">Log in with an API token (admin, writer or reader).</p>")
+    html.print(&pg.w, "<p class=\"muted\">Sign in with a deck API token (admin, writer, or reader) to manage stacks, review plans, and approve runs.</p>")
   }
   html.print(&pg.w, "<form class=\"stack\" method=\"post\" action=\"/ui/login\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label class=\"field\">API token<input type=\"password\" name=\"token\" autocomplete=\"current-password\" required></label><button class=\"btn primary\">Log in</button></form></div></div></body></html>", csrf)
   out := html.finish(&pg.w) catch html.trusted("")
@@ -517,6 +548,18 @@ fn ui_logout(res: *http.Response, req: *const http.Request, st: *ServerState) !i
   try http.redirect(res, "/ui/login", cookies[..])
 }
 
+fn ui_mode_set(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  p := try ui_post_principal(arena, res, req, st)
+  if !p.ok { return }
+  mode := trim_ascii(form_value(arena, req, "mode", 16))
+  if !bytes.equal(mode, "full") { mode = "simple" }
+  next := safe_ui_next(trim_ascii(form_value(arena, req, "next", 512)))
+  cookies: [1]http.Cookie = [ui_cookie(st, UiModeCookie, mode, "/ui", UiModeTtlSecs, .Strict)]
+  try http.redirect(res, next, cookies[..])
+}
+
 // --- Shared Form Helpers ---
 
 fn csv_json_array(arena: *mem.Arena, raw: str) str {
@@ -570,7 +613,7 @@ fn kv_lines_entries(arena: *mem.Arena, raw: str, plan_safe_obj: bool) KvParseRes
   return KvParseResult{ ok: true, entries: strings.bytes(&b), count: count }
 }
 
-fn stack_form_fields(arena: *mem.Arena, pg: *Page, s: *const StackRecord, is_create: bool) {
+fn stack_form_fields(arena: *mem.Arena, pg: *Page, s: *const StackRecord, is_create: bool, full_mode: bool) {
   html.print(&pg.w, "<div class=\"form-grid\">")
   if is_create {
     html.print(&pg.w, "<label class=\"field\">Name<input type=\"text\" name=\"name\" placeholder=\"prod-network\" required maxlength=\"63\"></label>")
@@ -579,7 +622,6 @@ fn stack_form_fields(arena: *mem.Arena, pg: *Page, s: *const StackRecord, is_cre
   if !is_create { repo_val = display_url(arena, s.repo_url) }
   html.print(&pg.w, "<label class=\"field\">Repository URL<input type=\"text\" name=\"repo\" value=\"{}\" placeholder=\"https://github.com/org/repo.git\" required maxlength=\"1024\"></label>", repo_val)
   html.print(&pg.w, "<label class=\"field\">Branch<input type=\"text\" name=\"branch\" value=\"{}\" placeholder=\"main\" maxlength=\"255\"></label>", s.branch)
-  html.print(&pg.w, "<label class=\"field\">Path in repo<input type=\"text\" name=\"path\" value=\"{}\" placeholder=\"infra/prod\" maxlength=\"512\"></label>", s.path)
   html.print(&pg.w, "<label class=\"field\">Target kind<select name=\"target_kind\">")
   select_option(pg, TargetStack, "stack (dam stack.dcf)", s.target_kind)
   select_option(pg, TargetProject, "project (dam project.dcf)", s.target_kind)
@@ -587,6 +629,18 @@ fn stack_form_fields(arena: *mem.Arena, pg: *Page, s: *const StackRecord, is_cre
   html.print(&pg.w, "</select></label>")
   html.print(&pg.w, "<label class=\"field\">Target file / recipe<input type=\"text\" name=\"target\" value=\"{}\" placeholder=\"stack.dcf\" maxlength=\"512\"></label>", s.target)
   html.print(&pg.w, "<label class=\"field\">Approvals needed<input type=\"number\" name=\"required_approvals\" value=\"{}\" min=\"1\" max=\"10\"></label>", s.required_approvals)
+  html.print(&pg.w, "</div>")
+  html.print(&pg.w, "<div class=\"row\">")
+  checkbox_field(pg, "autodeploy", "Autodeploy (apply automatically without manual approval for dam stacks/projects)", s.autodeploy)
+  html.print(&pg.w, "</div>")
+
+  if full_mode {
+    html.print(&pg.w, "<details class=\"panel\" open><summary><span>Advanced settings</span><span class=\"faint\">Policy, drift, pools, GitHub, variables &amp; secrets</span></summary><div class=\"card-bd stack\">")
+  } else {
+    html.print(&pg.w, "<details class=\"panel\"><summary><span>Advanced settings</span><span class=\"faint\">Policy, drift, pools, GitHub, variables &amp; secrets</span></summary><div class=\"card-bd stack\">")
+  }
+  html.print(&pg.w, "<div class=\"form-grid\">")
+  html.print(&pg.w, "<label class=\"field\">Path in repo<input type=\"text\" name=\"path\" value=\"{}\" placeholder=\"infra/prod\" maxlength=\"512\"></label>", s.path)
   html.print(&pg.w, "<label class=\"field\">Timeout (seconds)<input type=\"number\" name=\"timeout_secs\" value=\"{}\" min=\"1\" max=\"86400\"></label>", s.timeout_secs)
   html.print(&pg.w, "<label class=\"field\">Worker pool<input type=\"text\" name=\"worker_pool\" value=\"{}\" maxlength=\"63\"></label>", s.worker_pool)
   html.print(&pg.w, "<label class=\"field\">Proposed pool (PRs)<input type=\"text\" name=\"proposed_pool\" value=\"{}\" maxlength=\"63\"></label>", s.proposed_pool)
@@ -600,7 +654,6 @@ fn stack_form_fields(arena: *mem.Arena, pg: *Page, s: *const StackRecord, is_cre
   }
   html.print(&pg.w, "</div>")
   html.print(&pg.w, "<div class=\"row\">")
-  checkbox_field(pg, "autodeploy", "Autodeploy (dam stack/project)", s.autodeploy)
   checkbox_field(pg, "drift_remediate", "Drift remediate", s.drift_remediate)
   checkbox_field(pg, "allow_self_approval", "Allow self-approval", s.allow_self_approval)
   checkbox_field(pg, "allow_unmapped_authors", "Allow unmapped authors", s.allow_unmapped_authors)
@@ -612,6 +665,7 @@ fn stack_form_fields(arena: *mem.Arena, pg: *Page, s: *const StackRecord, is_cre
   html.print(&pg.w, "<label class=\"field\">Secrets (NAME=VALUE per line, sealed at rest)<textarea name=\"secret_lines\" placeholder=\"API_KEY=...\"></textarea></label>")
   html.print(&pg.w, "<label class=\"field\">Plan-safe secrets (NAME=VALUE, also for PR runs)<textarea name=\"plan_safe_secret_lines\" placeholder=\"git_token=...\"></textarea></label>")
   html.print(&pg.w, "</div>")
+  html.print(&pg.w, "</div></details>")
 }
 
 struct StackBodyResult {
@@ -711,7 +765,11 @@ fn build_stack_json_from_form(arena: *mem.Arena, req: *const http.Request, is_cr
 
 fn run_rows(arena: *mem.Arena, pg: *Page, runs: []const RunRecord, with_stack: bool) {
   if runs.len == 0 {
-    html.print(&pg.w, "<div class=\"empty\">No runs yet.</div>")
+    if with_stack {
+      html.print(&pg.w, "<div class=\"empty\">No runs yet. Open a stack and click <strong>Queue run</strong>, or run <code>deck runs trigger &lt;stack&gt;</code> from the CLI.</div>")
+    } else {
+      html.print(&pg.w, "<div class=\"empty\">No runs for this stack yet. Queue a run above to preview planned changes and stream worker logs here.</div>")
+    }
     return
   }
   html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>Run</th>")
@@ -740,12 +798,17 @@ fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !i
   for *s in stacks {
     if s.drifted { drifted += 1 }
   }
+  full_mode := ui_is_full(req, st)
   pg := new_page(arena)
-  shell_head(pg, "Stacks", "Stacks & Runs", "stacks", pending, &p, 0)
+  shell_head(pg, "Stacks", "Stacks & Runs", "stacks", pending, &p, 0, full_mode, "/ui")
   html.print(&pg.w, "<span class=\"badge\">{} stacks</span>", stacks.len)
   if pending > 0 { html.print(&pg.w, "<span class=\"badge warn\">{} awaiting approval</span>", pending) }
   topbar_actions(pg)
   topbar_end(pg)
+
+  if stacks.len == 0 {
+    html.print(&pg.w, "<div class=\"banner info\"><div><div class=\"banner-title\">Welcome to deck</div><div class=\"banner-sub\">A stack (or pipeline) connects a Git repository and a <code>dam</code> stack or <code>deck.dcf</code> recipe to gated, audited runs with human approvals. Create your first stack below to start queuing runs.</div></div></div>")
+  }
 
   html.print(&pg.w, "<div class=\"stats\">")
   html.print(&pg.w, "<div class=\"stat-card\"><div class=\"stat-k\">Stacks</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">configured pipelines</div></div>", stacks.len)
@@ -756,14 +819,18 @@ fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !i
 
   if is_admin(&p) {
     def := default_stack("")
-    html.print(&pg.w, "<details class=\"panel\"><summary><span>+ Create stack / pipeline</span><span class=\"faint\">Admin</span></summary><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/stacks/create\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
-    stack_form_fields(arena, pg, &def, true)
+    if stacks.len == 0 {
+      html.print(&pg.w, "<details class=\"panel\" open><summary><span>+ Create stack / pipeline</span><span class=\"faint\">Admin</span></summary><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/stacks/create\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
+    } else {
+      html.print(&pg.w, "<details class=\"panel\"><summary><span>+ Create stack / pipeline</span><span class=\"faint\">Admin</span></summary><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/stacks/create\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
+    }
+    stack_form_fields(arena, pg, &def, true, full_mode)
     html.print(&pg.w, "<div><button class=\"btn primary\">Create stack</button></div></form></div></details>")
   }
 
   html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Stacks</h2><span class=\"faint\">{} total</span></div>", stacks.len)
   if stacks.len == 0 {
-    html.print(&pg.w, "<div class=\"empty\">No stacks yet. Create one above or with <code>deck stack create</code>.</div>")
+    html.print(&pg.w, "<div class=\"empty\">No stacks or pipelines yet. Use the form above to connect a Git repository (a <code>dam</code> stack, project, or <code>deck.dcf</code> recipe), or run <code>deck stack create</code> from the CLI.</div>")
   } else {
     html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>Name</th><th>Repository</th><th>Branch</th><th>Target</th><th>Autodeploy</th><th>Drift</th><th>Last applied</th></tr>")
     for *s in stacks {
@@ -829,7 +896,7 @@ fn ui_stack_create(res: *http.Response, req: *const http.Request, st: *ServerSta
 
 fn not_found_page(arena: *mem.Arena, res: *http.Response, p: *const Principal, what: str) !io.IoErr {
   pg := new_page(arena)
-  page_head(pg, "Not found", "Not found", "", 0, p, 0)
+  page_head(pg, "Not found", "Not found", "", 0, p, 0, false, "/ui")
   html.print(&pg.w, "<div class=\"banner bad\"><div><div class=\"banner-title\">Not found</div><div class=\"banner-sub\">{}</div></div><a class=\"btn sm\" href=\"/ui\">Back to stacks</a></div>", what)
   page_end(pg)
   try send_page(res, 404, pg)
@@ -852,8 +919,9 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
     try not_found_page(arena, res, &p, "There is no such stack.")
     return
   }
+  full_mode := ui_is_full(req, st)
   pg := new_page(arena)
-  shell_head(pg, s.name, strings.format(arena, "Stack {}", s.name), "stacks", pending, &p, 0)
+  shell_head(pg, s.name, strings.format(arena, "Stack {}", s.name), "stacks", pending, &p, 0, full_mode, strings.format(arena, "/ui/stacks/{}", s.name))
   html.print(&pg.w, "<span class=\"badge\">{}</span>", s.target_kind)
   if s.drifted {
     html.print(&pg.w, "<span class=\"badge drifted\">drifted</span>")
@@ -915,7 +983,7 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   html.print(&pg.w, "</dd></dl></div></section>")
 
   if can_operate(&p, s.name) {
-    html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Trigger a run</h2></div><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/stacks/{}/trigger\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", s.name, p.csrf)
+    html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Trigger a run</h2><span class=\"faint\">Plan, review, then approve before apply</span></div><div class=\"card-bd\"><p class=\"muted\">Queue a tracked run (plan and apply after approval), a proposed dry run (plan only), or a drift check against this repository.</p><form class=\"stack\" method=\"post\" action=\"/ui/stacks/{}/trigger\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", s.name, p.csrf)
     html.print(&pg.w, "<div class=\"form-grid\"><label class=\"field\">Type<select name=\"type\"><option value=\"tracked\">tracked (plan, then apply)</option><option value=\"proposed\">proposed (plan only)</option><option value=\"drift\">drift check</option><option value=\"destroy\">destroy</option></select></label>")
     html.print(&pg.w, "<label class=\"field\">Branch<input type=\"text\" name=\"branch\" value=\"{}\"></label><label class=\"field\">Commit (empty: branch head)<input type=\"text\" name=\"commit_sha\" pattern=\"[0-9a-f]{{40}}|[0-9a-f]{{64}}\"></label><label class=\"field\">Message<input type=\"text\" name=\"message\" maxlength=\"200\"></label></div>", s.branch)
     if is_admin(&p) { html.print(&pg.w, "<label class=\"check-lbl\"><input type=\"checkbox\" name=\"rollback\" value=\"1\"> Rollback (tracked: apply an older commit)</label>") }
@@ -925,7 +993,7 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
 
   if is_admin(&p) {
     html.print(&pg.w, "<details class=\"panel\"><summary><span>Edit stack configuration</span><span class=\"faint\">Admin</span></summary><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/stacks/{}/edit\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", s.name, p.csrf)
-    stack_form_fields(arena, pg, &s, false)
+    stack_form_fields(arena, pg, &s, false, full_mode)
     html.print(&pg.w, "<div><button class=\"btn primary\">Save changes</button></div></form></div></details>")
 
     html.print(&pg.w, "<details class=\"panel\"><summary><span>Delete stack</span><span class=\"faint\">Danger zone</span></summary><div class=\"card-bd\"><div class=\"banner bad\"><div><div class=\"banner-title\">Delete {}</div><div class=\"banner-sub\">Removes this stack and its configuration. Active runs or downstream dependencies must be cleared first.</div></div><form method=\"post\" action=\"/ui/stacks/{}/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn danger\">Delete stack</button></form></div></div></details>", s.name, s.name, p.csrf)
@@ -1110,7 +1178,7 @@ fn ui_unavailable(arena: *mem.Arena, res: *http.Response) !io.IoErr {
 
 fn error_page(arena: *mem.Arena, res: *http.Response, p: *const Principal, status: u16, msg: str, back: str) !io.IoErr {
   pg := new_page(arena)
-  page_head(pg, "Error", "Request failed", "", 0, p, 0)
+  page_head(pg, "Error", "Request failed", "", 0, p, 0, false, safe_ui_next(back))
   html.print(&pg.w, "<div class=\"banner bad\"><div><div class=\"banner-title\">That did not work</div><div class=\"banner-sub\">{}</div></div><a class=\"btn sm\" href=\"{}\">Back</a></div>", msg, back)
   page_end(pg)
   try send_page(res, status, pg)
@@ -1178,8 +1246,9 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     if !bytes.equal(pa.action, "noop") && !bytes.equal(pa.action, "unchanged") { change_count += 1 }
   }
 
+  full_mode := ui_is_full(req, st)
   pg := new_page(arena)
-  shell_head(pg, r.id, strings.format(arena, "Run {}", r.id), "stacks", pending, &p, refresh)
+  shell_head(pg, r.id, strings.format(arena, "Run {}", r.id), "stacks", pending, &p, refresh, full_mode, strings.format(arena, "/ui/runs/{}", r.id))
   html.print(&pg.w, "<span class=\"{}\">{}</span><span class=\"badge\">{}</span>", state_badge_class(r.state), r.state, r.run_type)
   topbar_actions(pg)
   if dt.plan_sha256.len > 0 { html.print(&pg.w, "<a class=\"btn sm\" href=\"/ui/runs/{}/plan\">Download plan</a>", r.id) }
@@ -1386,7 +1455,7 @@ fn ui_run_action(res: *http.Response, req: *const http.Request, st: *ServerState
 
 // --- Tokens (admin) ---
 
-fn render_tokens_page(arena: *mem.Arena, res: *http.Response, st: *ServerState, p: *const Principal, created: *const NewToken) !io.IoErr {
+fn render_tokens_page(arena: *mem.Arena, res: *http.Response, st: *ServerState, p: *const Principal, created: *const NewToken, full_mode: bool) !io.IoErr {
   lock_deck(st.deck)
   toks := list_tokens(arena, st.deck.store) catch []
   pending := pending_gates_locked(arena, st.deck.store)
@@ -1402,10 +1471,12 @@ fn render_tokens_page(arena: *mem.Arena, res: *http.Response, st: *ServerState, 
     }
   }
   pg := new_page(arena)
-  shell_head(pg, "Tokens", "API Tokens", "tokens", pending, p, 0)
+  shell_head(pg, "Tokens", "API Tokens", "tokens", pending, p, 0, full_mode, "/ui/tokens")
   html.print(&pg.w, "<span class=\"badge\">{} active</span>", active)
   topbar_actions(pg)
   topbar_end(pg)
+
+  html.print(&pg.w, "<p class=\"muted\">API tokens authenticate the <code>deck</code> CLI, browser sessions, and remote workers. Each secret is shown once at creation and stored only as a cryptographic hash.</p>")
 
   if created != nil && created.ok {
     html.print(&pg.w, "<div class=\"banner accent\"><div class=\"stack\"><div class=\"banner-title\">Token created for {} ({}) &mdash; <code>{}</code></div><div class=\"banner-sub\">Copy this token now. It is never stored in plaintext and will not be shown again.</div><pre class=\"codebox\">{}</pre></div></div>",
@@ -1429,7 +1500,7 @@ fn render_tokens_page(arena: *mem.Arena, res: *http.Response, st: *ServerState, 
 
   html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Issued tokens</h2><span class=\"faint\">{} total</span></div>", toks.len)
   if toks.len == 0 {
-    html.print(&pg.w, "<div class=\"empty\">No tokens found.</div>")
+    html.print(&pg.w, "<div class=\"empty\">No API tokens issued yet. Create a token above for a human user, CI workflow, or <code>deck worker</code>.</div>")
   } else {
     html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>ID</th><th>Subject</th><th>Role</th><th>Stacks</th><th>Pool</th><th>Expires</th><th>Status</th><th>Actions</th></tr>")
     for *t in toks {
@@ -1473,7 +1544,7 @@ fn ui_tokens(res: *http.Response, req: *const http.Request, st: *ServerState) !i
     try error_page(arena, res, &p, 403, "Managing tokens needs an admin token.", "/ui")
     return
   }
-  try render_tokens_page(arena, res, st, &p, nil)
+  try render_tokens_page(arena, res, st, &p, nil, ui_is_full(req, st))
 }
 
 fn ui_token_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -1504,7 +1575,7 @@ fn ui_token_create(res: *http.Response, req: *const http.Request, st: *ServerSta
     try error_page(arena, res, &p, nt.status, nt.error, "/ui/tokens")
     return
   }
-  try render_tokens_page(arena, res, st, &p, &nt)
+  try render_tokens_page(arena, res, st, &p, &nt, ui_is_full(req, st))
 }
 
 fn ui_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -1547,11 +1618,14 @@ fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   oidc_status := "off"
   if st.deck.oidc != nil { oidc_status = st.deck.oidc.cfg.label }
 
+  full_mode := ui_is_full(req, st)
   pg := new_page(arena)
-  shell_head(pg, "Users & Identities", "Users & Identities", "users", pending, &p, 0)
+  shell_head(pg, "Users & Identities", "Users & Identities", "users", pending, &p, 0, full_mode, "/ui/users")
   html.print(&pg.w, "<span class=\"badge\">{} grants</span><span class=\"badge\">{} mappings</span>", grants.len, idents.len)
   topbar_actions(pg)
   topbar_end(pg)
+
+  html.print(&pg.w, "<p class=\"muted\">Grant roles to people signing in with OpenID Connect (SSO), and map GitHub logins, email addresses, or OIDC subjects so approval gates know who authored each change.</p>")
 
   html.print(&pg.w, "<div class=\"stats\">")
   html.print(&pg.w, "<div class=\"stat-card\"><div class=\"stat-k\">Role Grants</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">SSO subjects with roles</div></div>", grants.len)
@@ -1574,7 +1648,7 @@ fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io
 
   html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>User role grants</h2><span class=\"faint\">{} total</span></div>", grants.len)
   if grants.len == 0 {
-    html.print(&pg.w, "<div class=\"empty\">No user grants yet.</div>")
+    html.print(&pg.w, "<div class=\"empty\">No user role grants yet. Grant a role above so an SSO user can sign in to deck.</div>")
   } else {
     html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>Subject</th><th>Role</th><th>Stacks</th><th>Granted by</th><th>Updated</th><th>Actions</th></tr>")
     for *g in grants {
@@ -1589,7 +1663,7 @@ fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io
 
   html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Identity mappings</h2><span class=\"faint\">{} total</span></div>", idents.len)
   if idents.len == 0 {
-    html.print(&pg.w, "<div class=\"empty\">No identity mappings yet.</div>")
+    html.print(&pg.w, "<div class=\"empty\">No external identity mappings yet. Map a GitHub login, email address, or OIDC subject above to link commit authors and SSO accounts.</div>")
   } else {
     html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>External identity</th><th>Deck subject</th><th>Mapped by</th><th>Created</th><th>Actions</th></tr>")
     for *m in idents {
@@ -1717,11 +1791,14 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
     }
   }
 
+  full_mode := ui_is_full(req, st)
   pg := new_page(arena)
-  shell_head(pg, "Notifications", "Notifications", "notifications", pending_gates, &p, 0)
+  shell_head(pg, "Notifications", "Notifications", "notifications", pending_gates, &p, 0, full_mode, "/ui/notifications")
   html.print(&pg.w, "<span class=\"badge\">{} channels</span>", chans.len)
   topbar_actions(pg)
   topbar_end(pg)
+
+  html.print(&pg.w, "<p class=\"muted\">Send alerts to signed webhooks, Slack, or SMTP email whenever runs wait for approval, finish applying, fail, or detect infrastructure drift.</p>")
 
   html.print(&pg.w, "<div class=\"stats\">")
   html.print(&pg.w, "<div class=\"stat-card\"><div class=\"stat-k\">Channels</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">configured targets</div></div>", chans.len)
@@ -1744,7 +1821,7 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
 
   html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Channels</h2><span class=\"faint\">{} total</span></div>", chans.len)
   if chans.len == 0 {
-    html.print(&pg.w, "<div class=\"empty\">No notification channels configured yet.</div>")
+    html.print(&pg.w, "<div class=\"empty\">No notification channels configured yet. Add a webhook, Slack, or email target above to get alerted on approvals, failures, and drift.</div>")
   } else {
     html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>Name</th><th>Kind</th><th>Target</th><th>Events</th><th>Stacks</th><th>Updated</th><th>Actions</th></tr>")
     for *c in chans {
@@ -1763,7 +1840,7 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
 
   html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Recent deliveries</h2><span class=\"faint\">latest {}</span></div>", deliveries.len)
   if deliveries.len == 0 {
-    html.print(&pg.w, "<div class=\"empty\">No deliveries yet.</div>")
+    html.print(&pg.w, "<div class=\"empty\">No notification deliveries yet. Trigger a run event or click <strong>Test</strong> on a channel above to verify delivery.</div>")
   } else {
     html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>#</th><th>Channel</th><th>Kind</th><th>Event</th><th>Pipeline / Run</th><th>State</th><th>Attempts</th><th>Updated</th><th>Last error</th></tr>")
     for *o in deliveries {
@@ -1884,8 +1961,9 @@ fn ui_audit(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   pending := pending_gates_locked(arena, st.deck.store)
   if !(try ui_end_section(arena, res, st)) { return }
   v := verify_audit_in_steps(arena, st.deck)
+  full_mode := ui_is_full(req, st)
   pg := new_page(arena)
-  shell_head(pg, "Audit", "Audit Log", "audit", pending, &p, 0)
+  shell_head(pg, "Audit", "Audit Log", "audit", pending, &p, 0, full_mode, "/ui/audit")
   if v.ok {
     html.print(&pg.w, "<span class=\"badge ok\">chain valid</span>")
   } else {

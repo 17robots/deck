@@ -21,6 +21,7 @@ use db "../db"
 const SelfUpdateMinSigned: str = "0.3.0"
 
 const DefaultServer: str = "http://127.0.0.1:9300"
+const DevAdminToken: str = "deck-dev-admin-token-000000000000"
 
 fn find_flag(args: [][]const u8, flag: str, fallback: str) str {
   i: usize = 0
@@ -175,7 +176,8 @@ fn print_usage() {
   console.println("  deck schemas [DIR]                 install deck.schema.dcf for dcf lsp (prefix $deck)")
   console.println("")
   console.println("Server:")
-  console.println("  deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--tls-cert C --tls-key K]")
+  console.println("  deck server [--dev] [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--tls-cert C --tls-key K]")
+  console.println("              (--dev: local-only loopback SQLite mode in .deck-dev with a built-in dev admin token)")
   console.println("              [--github-secret-file F] [--webhook-secret-file F] [--lease-secs 60] [--poll-wait-secs 25]")
   console.println("              [--secure-cookies] [--port-file F] [--audit-anchor F] [--public-url URL] [--outbound-ca F]")
   console.println("              [--github-token-file F] [--github-api URL] [--github-status-details]")
@@ -218,7 +220,26 @@ fn print_usage() {
 // --- server ---
 
 fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
-  data_dir := find_flag(args, "--data-dir", env_or(arena, "DECK_DATA_DIR", "deck-data"))
+  dev := has_flag(args, "--dev")
+  addr := find_flag(args, "--addr", env_or(arena, "DECK_ADDR", "127.0.0.1:9300"))
+  pg_raw := secret_input(arena, args, "--pg-url", "DECK_PG_URL")
+  if dev {
+    if pg_raw.len > 0 {
+      console.eprintln("deck: --dev is for local development only and cannot be used with --pg-url / DECK_PG_URL")
+      return 2
+    }
+    bind := core.parse_listen_addr(addr) catch {
+      console.eprintln("deck: --addr '{}' must be HOST:PORT with an IP address or localhost", addr)
+      return 2
+    }
+    if !core.bind_is_loopback(&bind) {
+      console.eprintln("deck: --dev only binds loopback addresses (127.0.0.1, localhost, [::1]); refusing '{}'", addr)
+      return 2
+    }
+  }
+  default_data_dir := "deck-data"
+  if dev { default_data_dir = ".deck-dev" }
+  data_dir := find_flag(args, "--data-dir", env_or(arena, "DECK_DATA_DIR", default_data_dir))
   fs.make_directory_all(data_dir) catch {
     console.eprintln("deck: cannot create --data-dir '{}'", data_dir)
     return 1
@@ -229,7 +250,6 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
   }
   store := mem.push<core.Store>(arena)
   ha: *core.Ha = nil
-  pg_raw := secret_input(arena, args, "--pg-url", "DECK_PG_URL")
   if pg_raw.len > 0 {
     url := db.parse_pg_url(arena, pg_raw)
     if !url.ok {
@@ -358,6 +378,9 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     if moved > 0 { console.eprintln("deck: {} oidc:<sub> identity mappings now name the issuer {}", moved, oidc.cfg.issuer) }
   }
   admin := secret_input(arena, args, "--admin-token", "DECK_ADMIN_TOKEN")
+  if dev && admin.len == 0 {
+    admin = DevAdminToken
+  }
   if admin.len > 0 {
     if admin.len < 24 {
       console.eprintln("deck: the admin token must be at least 24 characters")
@@ -367,7 +390,7 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     if !installed { console.eprintln("deck: the bootstrap admin token was revoked; it stays revoked (pass a new value to rotate it)") }
   }
   cfg := core.ServerConfig{
-    addr: find_flag(args, "--addr", env_or(arena, "DECK_ADDR", "127.0.0.1:9300")),
+    addr: addr,
     data_dir: data_dir,
     tls_cert: find_flag(args, "--tls-cert", ""),
     tls_key: find_flag(args, "--tls-key", ""),
@@ -376,6 +399,8 @@ fn cmd_server(arena: *mem.Arena, args: [][]const u8) i32 {
     poll_wait_secs: wait,
     secure_cookies: has_flag(args, "--secure-cookies"),
     port_file: find_flag(args, "--port-file", ""),
+    dev_mode: dev,
+    dev_admin_token: admin,
   }
   core.serve(d, &cfg) catch { return 1 }
   return 0

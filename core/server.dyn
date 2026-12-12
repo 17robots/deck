@@ -34,6 +34,10 @@ pub struct ServerConfig {
   secure_cookies: bool,
   /// Written with the port the server listens on (for `--addr 127.0.0.1:0`).
   port_file: str,
+  /// Local development mode (`deck server --dev`): prints a startup banner with UI URL,
+  /// admin token, and CLI/worker hints.
+  dev_mode: bool,
+  dev_admin_token: str,
 }
 
 pub struct ServerState {
@@ -103,6 +107,7 @@ server_routes: [_]http.Route<ServerState> = [
   http.get("/ui/login", ui_login_page),
   http.post("/ui/login", ui_login),
   http.post("/ui/logout", ui_logout),
+  http.post("/ui/mode", ui_mode_set),
   http.get("/ui/oidc/start", ui_oidc_start),
   http.get("/ui/oidc/callback", ui_oidc_callback),
   http.post("/ui/stacks/create", ui_stack_create),
@@ -1426,6 +1431,17 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
   }
 
   console.println("deck server {} listening on {}://{}:{} (ui at /ui)", deck_version(), scheme, host, port)
+  if cfg.dev_mode {
+    base := strings.format(arena, "{}://{}:{}", scheme, host, port)
+    console.println("")
+    console.println("  deck --dev mode (LOCAL DEVELOPMENT ONLY - do not use in production)")
+    console.println("  Data dir:     {}", cfg.data_dir)
+    console.println("  Web UI:       {}/ui", base)
+    console.println("  Admin token:  {}", cfg.dev_admin_token)
+    console.println("  CLI setup:    export DECK_SERVER={} DECK_TOKEN={}", base, cfg.dev_admin_token)
+    console.println("  Worker setup: deck token create --subject local --role worker  (then: DECK_WORKER_TOKEN=<token> deck worker --server {})", base)
+    console.println("")
+  }
   {
     wa := mem.arena_alloc(0)
     lock_deck(st.deck)

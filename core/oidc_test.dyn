@@ -430,15 +430,31 @@ fn test_cookies_under_tls_are_host_cookies() {
   d := new_deck(arena)
   defer close_store(d.store)
   tls_st := ServerState{ deck: d, secure_cookies: true }
-  for name in [SessionCookie, LoginCsrfCookie, OidcCookie] {
+  for name in [SessionCookie, LoginCsrfCookie, UiModeCookie, OidcCookie] {
     c := ui_cookie(&tls_st, name, "v", "/ui", 60, .Strict)
     testing.expect(bytes.starts_with(c.name, "__Host-") && bytes.equal(cookie_name(&tls_st, name), c.name), c.name)
     testing.expect(c.secure && c.http_only && bytes.equal(c.path, "/") && c.domain.len == 0, "Secure, Path=/, no Domain")
   }
   testing.expect(!bytes.equal(cookie_name(&tls_st, SessionCookie), cookie_name(&tls_st, OidcCookie)), "distinct names")
+  testing.expect(bytes.equal(cookie_name(&tls_st, UiModeCookie), "__Host-deck_ui_mode"), "mode host cookie")
   plain := ServerState{ deck: d }
   c := ui_cookie(&plain, OidcCookie, "v", OidcCookiePath, 60, .Lax)
   testing.expect(bytes.equal(c.name, "deck_oidc") && bytes.equal(c.path, "/ui/oidc") && !c.secure, "without TLS: the narrow path")
+  mc := ui_cookie(&plain, UiModeCookie, "full", "/ui", UiModeTtlSecs, .Strict)
+  testing.expect(bytes.equal(mc.name, "deck_ui_mode") && bytes.equal(mc.path, "/ui") && !mc.secure && mc.http_only, "mode plain cookie")
+}
+
+fn test_safe_ui_next() {
+  testing.expect(bytes.equal(safe_ui_next("/ui"), "/ui"), "root ui")
+  testing.expect(bytes.equal(safe_ui_next("/ui/stacks/app"), "/ui/stacks/app"), "stack path")
+  testing.expect(bytes.equal(safe_ui_next("/ui/audit"), "/ui/audit"), "audit path")
+  testing.expect(bytes.equal(safe_ui_next(""), "/ui"), "empty")
+  testing.expect(bytes.equal(safe_ui_next("//evil.example/ui"), "/ui"), "protocol-relative")
+  testing.expect(bytes.equal(safe_ui_next("/ui//evil"), "/ui"), "double slash")
+  testing.expect(bytes.equal(safe_ui_next("/ui.evil.com"), "/ui"), "prefix spoof")
+  testing.expect(bytes.equal(safe_ui_next("https://evil.example"), "/ui"), "absolute url")
+  testing.expect(bytes.equal(safe_ui_next("/ui/stacks/a\r\nSet-Cookie: x"), "/ui"), "crlf")
+  testing.expect(bytes.equal(safe_ui_next("/ui\\evil"), "/ui"), "backslash")
 }
 
 fn test_moving_old_identities_is_all_or_nothing() {
