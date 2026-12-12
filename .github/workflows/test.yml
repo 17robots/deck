@@ -11,7 +11,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     env:
-      DYN_VERSION: 0.1.0-preview.72
+      DYN_VERSION: 0.1.0-preview.73
       # The dam release deck is tested against; keep it in step with mise.toml and the README.
       DAM_VERSION: 0.31.0
     steps:
@@ -70,7 +70,7 @@ jobs:
     # Release builds for macOS are otherwise only compiled; run them for real.
     runs-on: macos-15
     env:
-      DYN_VERSION: 0.1.0-preview.72
+      DYN_VERSION: 0.1.0-preview.73
       # The dam release deck is tested against; keep it in step with mise.toml and the README.
       DAM_VERSION: 0.31.0
     steps:

@@ -73,7 +73,7 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
   kitsite.raw(o, "). Built in Dyn with zero runtime dependencies.</p></div>\n")
   kitsite.raw(o, "<div class=\"foot-col\"><h4>Guide</h4><ul><li><a href=\"docs/getting-started.html\">Getting started</a></li><li><a href=\"docs/server.html\">Server and workers</a></li><li><a href=\"docs/pipelines.html\">Pipelines, gates and approvals</a></li><li><a href=\"docs/migrating-from-just.html\">Migrating from just</a></li><li><a href=\"docs/operations.html\">Operations</a></li></ul></div>\n")
   kitsite.raw(o, "<div class=\"foot-col\"><h4>Reference</h4><ul><li><a href=\"docs/recipes.html\">deck.dcf reference</a></li><li><a href=\"docs/cli.html\">CLI reference</a></li><li><a href=\"docs/api.html\">HTTP API</a></li><li><a href=\"security.html\">Security model</a></li></ul></div>\n")
-  kitsite.raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li><li><a href=\"https://17robots.github.io/dial/\">Dial Secrets</a></li><li><a href=\"https://17robots.github.io/door/\">Door Access</a></li></ul></div>\n")
+  kitsite.raw(o, "<div class=\"foot-col\"><h4>17robots</h4><ul><li><a href=\"https://17robots.github.io/\">All 17robots Tools</a></li><li><a href=\"https://17robots.github.io/dyn/\">Dyn Language</a></li><li><a href=\"https://17robots.github.io/dcf/\">DCF Config</a></li><li><a href=\"https://17robots.github.io/dam/\">Dam IaC</a></li><li><a href=\"https://17robots.github.io/desk/\">Desk Orchestrator</a></li><li><a href=\"https://17robots.github.io/dial/\">Dial Secrets</a></li><li><a href=\"https://17robots.github.io/door/\">Door Access</a></li></ul></div>\n")
   kitsite.raw(o, "</div>\n</div></div>\n</body>\n</html>\n")
 }
 
@@ -84,7 +84,8 @@ fn main() i32 {
     kitsite.NavLink{ href: "docs/pipelines.html", label: "Pipelines" },
     kitsite.NavLink{ href: "docs/recipes.html", label: "Reference", section: "reference" },
   ]
-  side: [5]kitsite.NavLink = [
+  side: [6]kitsite.NavLink = [
+    kitsite.NavLink{ href: "https://17robots.github.io/", label: "17robots Hub" },
     kitsite.NavLink{ href: "https://17robots.github.io/dcf/", label: "DCF Config" },
     kitsite.NavLink{ href: "https://17robots.github.io/dam/", label: "Dam IaC" },
     kitsite.NavLink{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator" },
