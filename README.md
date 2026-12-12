@@ -54,7 +54,8 @@ recipes {
 
 ```sh
 deck list                 # recipes, their arguments and docs (also --list)
-deck run test ./api ./db  # deps first, each once; arguments are argv
+deck test ./api ./db      # shorthand when the name isn't a built-in (same as `deck run` / `deck r`)
+deck r -n release prod    # short alias with runner flags: --dry-run (-n), --yes (-y), --set
 deck run release prod     # asks before `ship`; --yes answers, --dry-run prints the steps
 deck show release
 deck init                 # a starter deck.dcf

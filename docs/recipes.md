@@ -208,13 +208,19 @@ On a server, a step's secrets are the pipeline's secrets (proposed runs get only
 ## Running
 
 ```
-deck run [--file F] [--dry-run|-n] [--yes|-y] [--quiet|-q] [--set VAR=VALUE]... [--dam PATH] [RECIPE [ARG...]]
+deck run | r [--file F] [--dry-run|-n] [--yes|-y] [--quiet|-q] [--set VAR=VALUE]... [--dam PATH] [RECIPE [ARG...]]
+deck RECIPE [ARG...]
 deck list | deck --list | deck -l
 deck show RECIPE
 deck init [FILE]
 deck schemas [DIR]
 ```
 
+- `deck r` is a short alias for `deck run` (local recipes only, with the same flags).
+- `deck RECIPE [ARG...]` runs a matching recipe (or alias) directly when `RECIPE` is not a
+  built-in command (`server`, `worker`, `stack`, `runs`, `audit`, etc.). Use `deck run` (or
+  `deck r`) for recipes whose name matches a built-in, or when passing runner flags like
+  `--dry-run`, `--yes`, or `--set`.
 - Dependencies run first, in order, each once. The first failure stops the run, and deck
   exits with that step's exit status (128 + the signal number when a signal killed it).
 - Ctrl-C and SIGTERM go to the running step; output streams as it is written.

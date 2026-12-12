@@ -102,6 +102,7 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   core.ignore_sigpipe()
   // The local runner first: a recipe's own arguments may look like deck's flags.
   if bytes.equal(cmd, "run") { return cmd_run_any(arena, rest) }
+  if bytes.equal(cmd, "r") { return cmd_run_local(arena, rest) }
   if bytes.equal(cmd, "list") || bytes.equal(cmd, "--list") || bytes.equal(cmd, "-l") { return cmd_list(arena, rest) }
   if bytes.equal(cmd, "show") { return cmd_show(arena, rest) }
   if bytes.equal(cmd, "init") { return cmd_init(arena, rest) }
@@ -117,30 +118,57 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
   if bytes.equal(cmd, "self-update") {
     return kit.run_self_update(arena, "17robots/deck", "deck", core.deck_version(), SelfUpdateMinSigned, rest, "Restart running deck servers and workers to pick up the new binary.")
   }
+  if is_server_cmd(cmd) {
+    if has_flag(rest, "--help") || has_flag(rest, "-h") {
+      print_usage()
+      return 0
+    }
+    if bytes.equal(cmd, "server") { return cmd_server(arena, rest) }
+    if bytes.equal(cmd, "worker") { return cmd_worker(arena, rest) }
+    if bytes.equal(cmd, "stack") { return cmd_stack(arena, rest) }
+    if bytes.equal(cmd, "runs") { return cmd_run(arena, rest) }
+    if bytes.equal(cmd, "pipeline") { return cmd_stack(arena, rest) }
+    if bytes.equal(cmd, "token") { return cmd_token(arena, rest) }
+    if bytes.equal(cmd, "identity") { return cmd_identity(arena, rest) }
+    if bytes.equal(cmd, "user") || bytes.equal(cmd, "users") { return cmd_user(arena, rest) }
+    if bytes.equal(cmd, "notify") { return cmd_notify(arena, rest) }
+    if bytes.equal(cmd, "audit") { return cmd_audit(arena, rest) }
+  }
+  // Shorthand `deck <recipe> [arg...]`: only when deck.dcf defines a matching recipe or alias,
+  // so built-ins always win and typos still report an unknown command.
+  if !bytes.starts_with(cmd, "-") {
+    cwd := core.working_dir(arena)
+    path := core.find_recipe_path(arena, cwd, "")
+    if path.len > 0 {
+      l := core.load_recipe_path(arena, path, cwd)
+      if l.ok && core.find_recipe(&l.file, cmd) != nil {
+        opts := core.LocalOptions{ recipe: cmd, args: rest }
+        return core.run_local(arena, &opts)
+      }
+    }
+  }
   if has_flag(rest, "--help") || has_flag(rest, "-h") {
     print_usage()
     return 0
   }
-  if bytes.equal(cmd, "server") { return cmd_server(arena, rest) }
-  if bytes.equal(cmd, "worker") { return cmd_worker(arena, rest) }
-  if bytes.equal(cmd, "stack") { return cmd_stack(arena, rest) }
-  if bytes.equal(cmd, "runs") { return cmd_run(arena, rest) }
-  if bytes.equal(cmd, "pipeline") { return cmd_stack(arena, rest) }
-  if bytes.equal(cmd, "token") { return cmd_token(arena, rest) }
-  if bytes.equal(cmd, "identity") { return cmd_identity(arena, rest) }
-  if bytes.equal(cmd, "user") || bytes.equal(cmd, "users") { return cmd_user(arena, rest) }
-  if bytes.equal(cmd, "notify") { return cmd_notify(arena, rest) }
-  if bytes.equal(cmd, "audit") { return cmd_audit(arena, rest) }
   console.eprintln("deck: unknown command '{}'", cmd)
   print_usage()
   return 2
+}
+
+fn is_server_cmd(cmd: str) bool {
+  return bytes.equal(cmd, "server") || bytes.equal(cmd, "worker") || bytes.equal(cmd, "stack") ||
+    bytes.equal(cmd, "runs") || bytes.equal(cmd, "pipeline") || bytes.equal(cmd, "token") ||
+    bytes.equal(cmd, "identity") || bytes.equal(cmd, "user") || bytes.equal(cmd, "users") ||
+    bytes.equal(cmd, "notify") || bytes.equal(cmd, "audit")
 }
 
 fn print_usage() {
   console.println("deck {} - a recipe runner for your machine and a run service that gates and approves them", core.deck_version())
   console.println("")
   console.println("Recipes (deck.dcf in this directory or a parent; no server needed):")
-  console.println("  deck run [--file F] [--dry-run] [--yes] [--quiet] [--set VAR=VALUE]... [--dam PATH] [RECIPE [ARG...]]")
+  console.println("  deck run | r [--file F] [--dry-run] [--yes] [--quiet] [--set VAR=VALUE]... [--dam PATH] [RECIPE [ARG...]]")
+  console.println("  deck RECIPE [ARG...]               shorthand when RECIPE is not a built-in command")
   console.println("  deck list | deck --list            the recipes, with their arguments")
   console.println("  deck show RECIPE                   a recipe's arguments, deps and steps")
   console.println("  deck init [FILE]                   write a starter deck.dcf")
@@ -805,6 +833,17 @@ fn local_options(arena: *mem.Arena, args: [][]const u8, opts: *core.LocalOptions
   return LocalArgs{ next: i }
 }
 
+fn cmd_run_local(arena: *mem.Arena, args: [][]const u8) i32 {
+  opts := core.LocalOptions{}
+  la := local_options(arena, args, &opts)
+  if la.stop { return la.code }
+  if la.next < args.len {
+    opts.recipe = args[la.next]
+    opts.args = args[la.next + 1..]
+  }
+  return core.run_local(arena, &opts)
+}
+
 /// `deck run`: a local recipe, or (for compatibility) `deck run list|show|...` against the
 /// server when no recipe has that name.
 fn cmd_run_any(arena: *mem.Arena, args: [][]const u8) i32 {
@@ -818,14 +857,7 @@ fn cmd_run_any(arena: *mem.Arena, args: [][]const u8) i32 {
       if !l.ok || core.find_recipe(&l.file, sub) == nil { return cmd_run(arena, args) }
     }
   }
-  opts := core.LocalOptions{}
-  la := local_options(arena, args, &opts)
-  if la.stop { return la.code }
-  if la.next < args.len {
-    opts.recipe = args[la.next]
-    opts.args = args[la.next + 1..]
-  }
-  return core.run_local(arena, &opts)
+  return cmd_run_local(arena, args)
 }
 
 fn cmd_list(arena: *mem.Arena, args: [][]const u8) i32 {
