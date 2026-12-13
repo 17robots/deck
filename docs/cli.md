@@ -1,7 +1,6 @@
 # CLI reference
 
-`deck` with no arguments, or `deck --help`, prints this summary. `deck --version` prints the
-version.
+`deck` with no arguments, or `deck --help`, prints this summary. `deck --version`, `deck -V`, or `deck version` prints the version.
 
 ## Recipes
 
@@ -14,6 +13,7 @@ deck list | deck --list | deck -l
 deck show RECIPE
 deck init [FILE]
 deck schemas [DIR]
+deck completions <bash|zsh|fish>
 ```
 
 | Command | What it does |
@@ -23,6 +23,7 @@ deck schemas [DIR]
 | `deck show RECIPE` | a recipe's arguments, deps and steps, resolved |
 | `deck init [FILE]` | writes a starter `deck.dcf` (refuses to overwrite) |
 | `deck schemas [DIR]` | installs `deck.schema.dcf` (default `~/.deck/schemas`) and registers the `$deck` prefix for `dcf lsp` |
+| `deck completions <bash\|zsh\|fish>` | prints a shell completion script with dynamic tab-completion for recipes in `deck.dcf` (`eval "$(deck completions bash)"`) |
 
 | Flag | Meaning |
 | --- | --- |
@@ -41,7 +42,7 @@ killed it), 1 for an approval answered no, and 2 for a usage error or an invalid
 ## Server
 
 ```
-deck server [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--tls-cert C --tls-key K]
+deck server [--dev] [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--tls-cert C --tls-key K]
             [--github-secret-file F] [--webhook-secret-file F] [--lease-secs 60] [--poll-wait-secs 25]
             [--secure-cookies] [--port-file F] [--audit-anchor F] [--public-url URL] [--outbound-ca F]
             [--github-token-file F] [--github-api URL] [--github-status-details]

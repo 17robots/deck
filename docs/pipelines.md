@@ -1,10 +1,11 @@
 # Pipelines, gates and approvals
 
-A run of a pipeline happens in two phases: a **plan** that anyone with push access can cause,
-and an **apply** that waits for people. For a dam stack the plan is `dam plan` and the apply
-is `dam apply` of exactly that plan. For a recipe pipeline the plan is the steps before the
-recipe's **gate** (its first `approve` step) and the apply is the steps from the gate on,
-with exactly the artifacts the plan produced.
+A run of a pipeline separates **unapproved preparation** from **gated execution** that waits
+for people. For a dam stack the plan is `dam plan` and the apply is `dam apply` of exactly
+that plan. For a recipe pipeline, steps before the first **gate** (`approve` step) run first,
+and each gate pauses the run with SHA-256-bound artifacts until approved; recipes with several
+`approve` steps (for example staging → approve → production → approve) pause and collect
+approvals at **each gate in order**.
 
 ## Recipe pipelines
 
@@ -36,8 +37,11 @@ recipe and its deps into steps and places the gate.
 - The run waits at `unconfirmed` for the larger of the gate's `approvals` and the pipeline's
   `required_approvals`, under the same self-approval and identity-map rules as dam runs.
 - After approval, the worker checks out the same commit, checks the bundle's hash, checks the
-  recipe still flattens to the approved steps, restores the artifacts and runs the steps
-  after the gate. A recipe without a gate finishes in one phase.
+  recipe still flattens to the approved steps, restores the artifacts and runs the steps up to
+  the next gate (or to completion). When another `approve` step follows, the run bundles its
+  updated artifacts and pauses again at `unconfirmed` for that gate's own distinct approvals
+  (shown as `gate N of M` in `deck runs show` and the web UI). A recipe without any gate
+  finishes in one phase.
 - Proposed runs (pull requests) run only the steps before the gate, on the proposed pool
   with `plan_safe` secrets. Drift runs run the steps before the gate; a step that exits with
   its `changes_exit_code` marks the pipeline drifted (and, with `drift_remediate`, queues a
