@@ -22,7 +22,22 @@ git push ──webhook──▶ deck server ◀──long-poll── deck worker
    reviewer ──approve──┘  runs, artifacts, logs, audit           steps after it, with the approved artifacts
 ```
 
-Status: 0.3.4. See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next.
+Status: 0.3.5. See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next, or walk through [`starter-stack`](https://github.com/17robots/starter-stack) (Stages 1–7).
+
+![Deck Web Console](https://17robots.github.io/screenshots/deck.png)
+
+## Install
+
+```bash
+# Homebrew (macOS Apple Silicon & Linux)
+brew tap 17robots/tap && brew install deck
+
+# Or mise (pinned & SLSA-attested)
+mise use -g github:17robots/deck@latest
+
+# Or verified one-shot installer (no brew or mise required)
+curl -fsSL https://17robots.github.io/install.sh | sh -s -- deck
+```
 
 ## Recipes
 
