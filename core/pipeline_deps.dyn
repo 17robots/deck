@@ -98,6 +98,126 @@ pub fn parse_outputs(arena: *mem.Arena, data: []const u8) ParsedOutputs {
   return ParsedOutputs{ vars: vars.items, warnings: warns.items }
 }
 
+/// Normalizes a `dam` output name into an uppercase environment-variable suffix (replacing `-`
+/// with `_`). Returns "" when the result is not a valid output name.
+pub fn normalize_dam_output_name(arena: *mem.Arena, raw: str) str {
+  if raw.len == 0 || raw.len > MaxOutputNameBytes { return "" }
+  out := mem.push_bytes(arena, raw.len)
+  for i in 0..raw.len {
+    c := raw[i]
+    if c == '-' {
+      out[i] = '_'
+    } else {
+      out[i] = bytes.ascii_upper(c)
+    }
+  }
+  if !valid_output_name(out) { return "" }
+  return out
+}
+
+fn dam_scalar_value(v: *const json.Value) str {
+  k := json.kind(v)
+  if k == .String {
+    if v.text.len == 0 || bytes.equal(v.text, "<sensitive>") || bytes.equal(v.text, "<redacted>") { return "" }
+    return v.text
+  }
+  if k == .Number { return v.text }
+  if k == .Bool {
+    if v.boolean { return "true" }
+    return "false"
+  }
+  return ""
+}
+
+fn add_dam_output(arena: *mem.Arena, raw_name: str, val_node: *const json.Value, vars: *array.Array<JobVar>, warns: *array.Array<str>) {
+  val := dam_scalar_value(val_node)
+  if val.len == 0 { return }
+  name := normalize_dam_output_name(arena, raw_name)
+  why: str = ""
+  if name.len == 0 {
+    why = strings.format(arena, "'{}' is not a valid output name", clip(raw_name, 40))
+  } else if !valid_output_value(val) {
+    why = strings.format(arena, "the value of {} is longer than {} bytes or holds a newline/NUL", name, MaxOutputValueBytes)
+  } else if !put_output(vars, name, strings.clone(arena, val)) {
+    why = strings.format(arena, "more than {} outputs", MaxOutputs)
+  }
+  if why.len > 0 && warns.items.len < 5 { array.push(warns, strings.format(arena, "dam output {}: {}; skipped", clip(raw_name, 40), why)) }
+}
+
+fn parse_dam_json_doc(arena: *mem.Arena, raw: []const u8) *const json.Value {
+  t := trim_ascii(raw)
+  if t.len == 0 { return &json.Nil }
+  doc := json.parse(arena, t) catch &json.Nil
+  if json.kind(doc) == .Object { return doc }
+  // Fall back to scanning lines for the last JSON object line (in case a tool printed text before JSON).
+  last: *const json.Value = &json.Nil
+  lines := bytes.splitter(t, "\n")
+  for bytes.next(&lines) {
+    line := trim_ascii(lines.item)
+    if line.len < 2 || line[0] != '{' { continue }
+    cand := json.parse(arena, line) catch &json.Nil
+    if json.kind(cand) == .Object { last = cand }
+  }
+  return last
+}
+
+/// Parses top-level scalar outputs from `dam apply --output json`, `dam project apply --output
+/// json`, or `dam output --json`. Sensitive, empty, non-scalar, invalidly named, or oversized
+/// values are skipped safely while respecting MaxOutputs and MaxOutputValueBytes. Names are
+/// uppercased so downstream `after` pipelines receive `DECK_IN_<UPPERCASE_NAME>`.
+pub fn parse_dam_outputs(arena: *mem.Arena, raw: []const u8) ParsedOutputs {
+  vars := array.make_borrowing<JobVar>(arena)
+  warns := array.make_borrowing<str>(arena)
+  doc := parse_dam_json_doc(arena, raw)
+  if json.kind(doc) != .Object { return ParsedOutputs{} }
+  items := json.object_get(doc, "items")
+  if json.kind(items) == .Array && json.count(items) > 0 {
+    for i in 0..json.count(items) {
+      it := json.at(items, i)
+      if json.kind(it) != .Object { continue }
+      sens := json.object_get(it, "sensitive")
+      if json.kind(sens) == .Bool && sens.boolean { continue }
+      nm := json.object_get(it, "name")
+      if json.kind(nm) != .String { continue }
+      add_dam_output(arena, nm.text, json.object_get(it, "value"), &vars, &warns)
+    }
+    return ParsedOutputs{ vars: vars.items, warnings: warns.items }
+  }
+  outs := json.object_get(doc, "outputs")
+  if json.kind(outs) == .Object {
+    e := outs.first
+    for e != nil {
+      add_dam_output(arena, e.key, e, &vars, &warns)
+      e = e.next
+    }
+    return ParsedOutputs{ vars: vars.items, warnings: warns.items }
+  }
+  stacks := json.object_get(doc, "stacks")
+  if json.kind(stacks) == .Array {
+    n := json.count(stacks)
+    for i in 0..n {
+      st := json.at(stacks, i)
+      if json.kind(st) != .Object { continue }
+      so := json.object_get(st, "outputs")
+      if json.kind(so) != .Object { continue }
+      prefix := ""
+      if n > 1 {
+        kn := json.object_get(st, "key")
+        if json.kind(kn) != .String || kn.text.len == 0 { kn = json.object_get(st, "stack") }
+        if json.kind(kn) == .String && kn.text.len > 0 { prefix = kn.text }
+      }
+      e := so.first
+      for e != nil {
+        key := e.key
+        if prefix.len > 0 { key = strings.format(arena, "{}_{}", prefix, e.key) }
+        add_dam_output(arena, key, e, &vars, &warns)
+        e = e.next
+      }
+    }
+  }
+  return ParsedOutputs{ vars: vars.items, warnings: warns.items }
+}
+
 /// The outputs a worker reported, checked again on the server.
 pub fn clean_outputs(arena: *mem.Arena, given: []const JobVar) []JobVar {
   out := array.make_borrowing<JobVar>(arena)

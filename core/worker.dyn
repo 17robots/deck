@@ -639,6 +639,21 @@ fn collect_outputs(job: *Job, path: str) {
   if p.vars.len > 0 { log_line(job, strings.format(a, "deck: {} output(s) for the pipelines after this one", p.vars.len)) }
 }
 
+/// Parses scalar outputs from `dam apply --output json` / `dam project apply --output json`,
+/// redacting secrets before forwarding them to downstream `after` pipelines.
+fn collect_dam_outputs(job: *Job, raw: []const u8) {
+  a := job.arena
+  p := parse_dam_outputs(a, raw)
+  for w in p.warnings { log_line(job, strings.format(a, "deck: {}", w)) }
+  for *v in p.vars {
+    clean := redact_all(a, job.patterns, v.value)
+    if !bytes.equal(clean, v.value) { log_line(job, strings.format(a, "deck: output {} holds a secret; it is passed on redacted", v.name)) }
+    v.value = clean
+  }
+  job.outputs = p.vars
+  if p.vars.len > 0 { log_line(job, strings.format(a, "deck: {} output(s) from dam for the pipelines after this one", p.vars.len)) }
+}
+
 /// Local refs the checkout fetches the branches into.
 const RunBranchRef: str = "refs/deck/run-branch"
 const StackBranchRef: str = "refs/deck/stack-branch"
@@ -1031,9 +1046,12 @@ fn apply_phase(job: *Job, ws: str, dir: str, project: bool, policies: []const []
     for x in ["apply", plan_path] { array.push(&args, x) }
   }
   push_policies(&args, policies)
-  r := run_step(job, args.items, dir, job.env, .Log, "")
+  array.push(&args, "--output")
+  array.push(&args, "json")
+  r := run_step(job, args.items, dir, job.env, .Capture, "")
   if job.abort.len > 0 || !exited_ok(&r) {
     return job_failed(job, strings.format(a, "dam apply failed ({}); if the plan went stale, trigger a new run to re-plan", exit_text(a, r.exit)))
   }
+  if bytes.equal(spec.run_type, TypeTracked) { collect_dam_outputs(job, r.stdout) }
   return JobOutcome{ outcome: "ok" }
 }

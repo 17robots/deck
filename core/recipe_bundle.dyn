@@ -28,8 +28,12 @@ pub struct ManifestStep {
 pub struct RunManifest {
   recipe: str,
   args: []str,
-  /// Steps [0, gate) ran in the first phase; [gate, total) wait for approval.
+  /// Steps [0, gate) ran so far; [gate, total) wait for approval.
   gate: i64,
+  /// Which gate this is (0 for the first gate, 1 for the second, ...).
+  gate_index: i64,
+  /// The active approve step's question ("" when not at an approve step).
+  gate_question: str,
   total: i64,
   /// The run waits for approval even with no step after the gate (gate == total): a trusted
   /// recipe has a gate this commit's recipe does not reach.
@@ -86,6 +90,7 @@ pub fn read_artifact_bundle(arena: *mem.Arena, data: []const u8) BundleRead {
   if json.kind(json.object_get(json.object_get(doc, "manifest"), "wait")) != .Bool { return BundleRead{ error: "the manifest does not say whether the run waits for approval (wait)" } }
   m := &b.manifest
   if m.total < 0 || m.gate < 0 || m.gate > m.total || m.total > 10000 { return BundleRead{ error: "the manifest's gate is out of range" } }
+  if m.gate_index < 0 || m.gate_index > 1000 { return BundleRead{ error: "the manifest's gate_index is out of range" } }
   if #cast(i64, m.steps.len) != m.total { return BundleRead{ error: "the manifest lists the wrong number of steps" } }
   if m.approvals < 0 || m.approvals > 10 { return BundleRead{ error: "the manifest asks for an impossible number of approvals" } }
   if manifest_waits(m) && m.approvals < 1 { return BundleRead{ error: "the manifest has a gate without approvals" } }
@@ -114,9 +119,23 @@ pub fn manifest_summary(arena: *mem.Arena, b: *const ArtifactBundle) str {
   out := strings.make_builder(arena, 256)
   strings.push(&out, strings.format(arena, "recipe {}: {} of {} step(s) ran", m.recipe, ran, m.total))
   if m.gate < m.total {
-    strings.push(&out, strings.format(arena, "; after approval: {}", strings.join(arena, waiting.items, ", ")))
+    if m.gate_index > 0 {
+      if m.gate_question.len > 0 {
+        strings.push(&out, strings.format(arena, "; gate {}: \"{}\"; after approval: {}", m.gate_index + 1, clip(m.gate_question, 160), strings.join(arena, waiting.items, ", ")))
+      } else {
+        strings.push(&out, strings.format(arena, "; gate {}; after approval: {}", m.gate_index + 1, strings.join(arena, waiting.items, ", ")))
+      }
+    } else if m.gate_question.len > 0 {
+      strings.push(&out, strings.format(arena, "; \"{}\"; after approval: {}", clip(m.gate_question, 160), strings.join(arena, waiting.items, ", ")))
+    } else {
+      strings.push(&out, strings.format(arena, "; after approval: {}", strings.join(arena, waiting.items, ", ")))
+    }
   } else if m.wait {
-    strings.push(&out, "; waits for approval: the recipe stops before a gate the trusted recipe has")
+    if m.gate_index > 0 {
+      strings.push(&out, strings.format(arena, "; gate {}: waits for approval: the recipe stops before a gate the trusted recipe has", m.gate_index + 1))
+    } else {
+      strings.push(&out, "; waits for approval: the recipe stops before a gate the trusted recipe has")
+    }
   }
   if m.changes { strings.push(&out, "; changes found") }
   for *f in b.files {

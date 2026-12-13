@@ -853,6 +853,9 @@ pub fn worker_complete(arena: *mem.Arena, d: *Deck, run_id: str, pool: str, inp:
     return outcome_ok(r.id)
   }
   if applying {
+    if inp.plan_b64.len > 0 {
+      return recipe_apply_gate(arena, d, &r, inp)
+    }
     if !(move_run(arena, d, &r, StateFinished, "") catch false) { return outcome_err(409, "run changed state") }
     mark_applied(arena, d, &r, true)
     record_audit(d.store, worker_actor, "run_apply", r.stack, "ok", strings.format(arena, "run={} sha={}", r.id, r.commit_sha)) catch {}
@@ -992,7 +995,7 @@ fn recipe_plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, s: *
   set_run_plan(d.store, r.id, &f) catch { return outcome_err(500, "cannot store the plan result") }
   approvals := m.approvals
   if approvals < s.required_approvals { approvals = s.required_approvals }
-  if waiting { set_run_gate(d.store, r.id, approvals) catch { return outcome_err(500, "cannot store the gate") } }
+  if waiting { set_run_gate(d.store, r.id, approvals, m.gate_index, clip(m.gate_question, 300)) catch { return outcome_err(500, "cannot store the gate") } }
   if bytes.equal(r.state, StatePreparing) {
     if !(move_run(arena, d, &r, StatePlanning, "") catch false) { return outcome_err(409, "run changed state") }
     r.state = StatePlanning
@@ -1001,7 +1004,7 @@ fn recipe_plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, s: *
   if bytes.equal(r.run_type, TypeTracked) && waiting { next = StateUnconfirmed }
   if !(move_run(arena, d, &r, next, "") catch false) { return outcome_err(409, "run changed state") }
   if bytes.equal(r.run_type, TypeTracked) {
-    record_audit(d.store, "deck", "run_gate", r.stack, "ok", strings.format(arena, "run={} gate={}/{} approvals={} reason={} artifact_sha256={}", r.id, m.gate, m.total, approvals, clip(m.reason, 200), sha)) catch {}
+    record_audit(d.store, "deck", "run_gate", r.stack, "ok", strings.format(arena, "run={} gate_index={} gate={}/{} approvals={} reason={} artifact_sha256={}", r.id, m.gate_index, m.gate, m.total, approvals, clip(m.reason, 200), sha)) catch {}
     if !waiting {
       mark_applied(arena, d, &r, true)
       record_audit(d.store, strings.format(arena, "worker:{}", r.worker), "run_apply", r.stack, "ok", strings.format(arena, "run={} sha={} (no gate)", r.id, r.commit_sha)) catch {}
@@ -1020,6 +1023,55 @@ fn recipe_plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, s: *
       }
     }
   }
+  return outcome_ok(r.id)
+}
+
+/// An apply phase of a multi-gate recipe run reached its next approval gate: verifies the new
+/// artifact bundle against the previous gate's steps (no step mutation, strict forward gate
+/// progress), stores the updated artifact and active gate, and moves the run back to
+/// `unconfirmed` for fresh approvals.
+fn recipe_apply_gate(arena: *mem.Arena, d: *Deck, run: *const RunRecord, inp: *const CompleteIn) Outcome {
+  r := run.*
+  s := get_stack(arena, d.store, r.stack) catch { return outcome_err(404, "stack not found") }
+  if !bytes.equal(s.target_kind, TargetRecipe) || !bytes.equal(r.run_type, TypeTracked) {
+    return outcome_err(400, "only tracked recipe runs may pause at another gate during apply")
+  }
+  data := base64.decode(arena, inp.plan_b64) catch { return outcome_err(400, "plan_b64 is not base64") }
+  if data.len == 0 { return outcome_err(400, "the run's artifact is missing") }
+  if data.len > MaxArtifactBytes { return outcome_err(413, "the run's artifact is too large") }
+  sha := sha256_hex(arena, data)
+  if !bytes.equal(sha, inp.plan_sha256) { return outcome_err(400, "plan_sha256 does not match the artifact") }
+  br := read_artifact_bundle(arena, data)
+  if !br.ok { return outcome_err(400, strings.format(arena, "the run's artifact: {}", br.error)) }
+  m := &br.bundle.manifest
+  if !bytes.equal(m.recipe, s.target) { return outcome_err(400, "the artifact is for another recipe") }
+  if !manifest_args_match(arena, r.args, m.args) { return outcome_err(400, "the artifact was made with other arguments than the run's") }
+  if !manifest_waits(m) { return outcome_err(400, "the artifact does not wait at a gate") }
+  prev_art := get_artifact(arena, d.store, r.id) catch { return outcome_err(409, "previous gate artifact not found") }
+  prev_br := read_artifact_bundle(arena, prev_art.data)
+  if !prev_br.ok { return outcome_err(409, "previous gate artifact is unreadable") }
+  pm := &prev_br.bundle.manifest
+  if m.total != pm.total { return outcome_err(400, "the recipe's steps changed between gates") }
+  for i in 0..m.steps.len {
+    if !bytes.equal(m.steps[i].canon_sha256, pm.steps[i].canon_sha256) {
+      return outcome_err(400, strings.format(arena, "step {} changed between gates", clip(m.steps[i].key, 130)))
+    }
+  }
+  if m.gate_index != r.gate_index + 1 {
+    return outcome_err(400, "the artifact's gate_index does not advance by one")
+  }
+  if m.gate <= pm.gate && !(m.gate == m.total && m.wait) {
+    return outcome_err(400, "the artifact's gate did not advance")
+  }
+  put_artifact(d.store, r.id, sha, data) catch { return outcome_err(500, "cannot store the artifact") }
+  summary := manifest_summary(arena, &br.bundle)
+  f := PlanFields{ has_changes: true, plan_summary: clip(summary, 2000) }
+  set_run_plan(d.store, r.id, &f) catch { return outcome_err(500, "cannot store the plan result") }
+  approvals := m.approvals
+  if approvals < s.required_approvals { approvals = s.required_approvals }
+  set_run_gate(d.store, r.id, approvals, m.gate_index, clip(m.gate_question, 300)) catch { return outcome_err(500, "cannot store the gate") }
+  if !(move_run(arena, d, &r, StateUnconfirmed, "") catch false) { return outcome_err(409, "run changed state") }
+  record_audit(d.store, "deck", "run_gate", r.stack, "ok", strings.format(arena, "run={} gate_index={} gate={}/{} approvals={} reason={} artifact_sha256={}", r.id, m.gate_index, m.gate, m.total, approvals, clip(m.reason, 200), sha)) catch {}
   return outcome_ok(r.id)
 }
 
@@ -1044,17 +1096,17 @@ pub fn decide_run(arena: *mem.Arena, d: *Deck, p: *const Principal, run_id: str,
     }
     decision := "approve"
     if bytes.equal(action, "reject") { decision = "reject" }
-    added := add_approval(d.store, r.id, p.subject, decision, n) catch { return outcome_err(500, "cannot record the decision") }
+    added := add_approval(d.store, r.id, r.gate_index, p.subject, decision, n) catch { return outcome_err(500, "cannot record the decision") }
     if !added { return outcome_err(409, strings.format(arena, "{} already decided on this run; approvals must come from distinct people", p.subject)) }
     if bytes.equal(decision, "reject") {
       _ = move_run(arena, d, &r, StateDiscarded, strings.format(arena, "rejected by {}", p.subject)) catch false
-      record_audit(d.store, actor, "run_reject", r.stack, "ok", strings.format(arena, "run={} note={}", r.id, n)) catch {}
+      record_audit(d.store, actor, "run_reject", r.stack, "ok", strings.format(arena, "run={} gate={} note={}", r.id, r.gate_index + 1, n)) catch {}
       return outcome_ok(r.id)
     }
-    count := count_approvals(d.store, r.id) catch 0
+    count := count_approvals(d.store, r.id, r.gate_index) catch 0
     need := s.required_approvals
     if r.gate_approvals > need { need = r.gate_approvals }
-    record_audit(d.store, actor, "run_approve", r.stack, "ok", strings.format(arena, "run={} approvals={}/{} note={}", r.id, count, need, n)) catch {}
+    record_audit(d.store, actor, "run_approve", r.stack, "ok", strings.format(arena, "run={} gate={} approvals={}/{} note={}", r.id, r.gate_index + 1, count, need, n)) catch {}
     if approvals_met(count, need) {
       _ = move_run(arena, d, &r, StateConfirmed, "") catch false
       return outcome_ok(r.id)

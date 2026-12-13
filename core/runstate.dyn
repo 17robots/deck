@@ -76,7 +76,9 @@ pub fn transition_allowed(t: str, from: str, to: str) bool {
     return bytes.equal(to, StateConfirmed) || bytes.equal(to, StateDiscarded)
   }
   if bytes.equal(from, StateConfirmed) { return bytes.equal(to, StateApplying) }
-  if bytes.equal(from, StateApplying) { return bytes.equal(to, StateFinished) }
+  if bytes.equal(from, StateApplying) {
+    return bytes.equal(to, StateFinished) || (bytes.equal(t, TypeTracked) && bytes.equal(to, StateUnconfirmed))
+  }
   return false
 }
 

@@ -128,3 +128,65 @@ fn test_an_applied_run_queues_its_downstream_with_outputs() {
   pr := run_of(arena, d, prop)
   testing.expect(pr.outputs.len == 0 && (list_runs(arena, d.store, "web", "", 10) catch []).len == 1, "a proposed run neither records outputs nor sets anything off")
 }
+
+fn test_dam_outputs_are_parsed_normalized_and_forwarded() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+
+  // dam apply --output json: scalars uppercased, '-' -> '_', sensitive/empty/non-scalar/bad/oversized skipped.
+  lb := strings.make_builder(arena, MaxOutputValueBytes + 1)
+  for _ in 0..MaxOutputValueBytes + 1 { strings.push(&lb, "x") }
+  long := strings.bytes(&lb)
+  apply_json := strings.format(arena, "{{\"schema\":\"dam.result/v1\",\"command\":\"apply\",\"ok\":true,\"outputs\":{{\"endpoint\":\"https://app.example\",\"port\":8080,\"ready\":true,\"api-url\":\"https://api.example\",\"secret_tok\":\"<sensitive>\",\"redacted_tok\":\"<redacted>\",\"empty\":\"\",\"multiline\":\"a\\nb\",\"nested\":{{\"a\":1}},\"list\":[1,2],\"1bad\":\"nope\",\"huge\":\"{}\"}}}}", long)
+  p := parse_dam_outputs(arena, apply_json)
+  testing.expect(p.vars.len == 4, strings.format(arena, "got {} vars", p.vars.len))
+  testing.expect(bytes.equal(p.vars[0].name, "ENDPOINT") && bytes.equal(p.vars[0].value, "https://app.example"), p.vars[0].name)
+  testing.expect(bytes.equal(p.vars[1].name, "PORT") && bytes.equal(p.vars[1].value, "8080"), p.vars[1].value)
+  testing.expect(bytes.equal(p.vars[2].name, "READY") && bytes.equal(p.vars[2].value, "true"), p.vars[2].value)
+  testing.expect(bytes.equal(p.vars[3].name, "API_URL") && bytes.equal(p.vars[3].value, "https://api.example"), p.vars[3].name)
+  testing.expect(p.warnings.len == 3, strings.format(arena, "expected 3 warnings, got {}", p.warnings.len))
+
+  // dam output --json with items array: sensitive:true skipped even if value looks plain.
+  out_json := "{\"schema\":\"dam.result/v1\",\"command\":\"output\",\"ok\":true,\"items\":[{\"stack\":\"demo\",\"name\":\"vpc_id\",\"value\":\"vpc-123\",\"sensitive\":false},{\"stack\":\"demo\",\"name\":\"db_pass\",\"value\":\"hunter2\",\"sensitive\":true}]}"
+  p2 := parse_dam_outputs(arena, out_json)
+  testing.expect(p2.vars.len == 1 && bytes.equal(p2.vars[0].name, "VPC_ID") && bytes.equal(p2.vars[0].value, "vpc-123"), "sensitive item skipped")
+
+  // dam project apply --output json with multiple stacks: outputs prefixed with STACK_.
+  proj_json := "{\"schema\":\"dam.result/v1\",\"command\":\"project apply\",\"ok\":true,\"stacks\":[{\"key\":\"net\",\"outputs\":{\"vpc-id\":\"vpc-9\"}},{\"key\":\"app\",\"outputs\":{\"url\":\"https://x\"}}]}"
+  p3 := parse_dam_outputs(arena, proj_json)
+  testing.expect(p3.vars.len == 2 && bytes.equal(p3.vars[0].name, "NET_VPC_ID") && bytes.equal(p3.vars[1].name, "APP_URL"), "project outputs prefixed")
+
+  // MaxOutputs cap enforced.
+  mb := strings.make_builder(arena, 4096)
+  strings.push(&mb, "{\"outputs\":{")
+  for i in 0..MaxOutputs + 5 {
+    if i > 0 { strings.push(&mb, ",") }
+    strings.push(&mb, strings.format(arena, "\"k{}\":\"v{}\"", i, i))
+  }
+  strings.push(&mb, "}}")
+  pm := parse_dam_outputs(arena, strings.bytes(&mb))
+  testing.expect(pm.vars.len == MaxOutputs, "capped at MaxOutputs")
+
+  // End-to-end forwarding from an applied dam stack to a downstream `after` pipeline.
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_stack(arena, d, "infra", "")
+  make_recipe_stack(arena, d, "smoke", ",\"after\":[\"infra\"]")
+  id := trigger(arena, d, "infra", TypeTracked, ShaA)
+  lease := claim_expect(arena, d, id)
+  testing.expect(complete_plan(arena, d, id, lease, true, "").ok, "infra plan")
+  al := writer_p("alice", "infra")
+  testing.expect(decide_run(arena, d, &al, id, "approve", "").ok, "infra approve")
+  lease2 := claim_expect(arena, d, id)
+  testing.expect(worker_complete(arena, d, id, pool_of(arena, d, id), &CompleteIn{ lease: lease2, outcome: "ok", outputs: p.vars }).ok, "infra apply with dam outputs")
+  downs := list_runs(arena, d.store, "smoke", "", 10) catch []
+  testing.expect(downs.len == 1, "downstream pipeline triggered by dam stack")
+  dl := claim_expect(arena, d, downs[0].id)
+  spec := spec_of(arena, d, downs[0].id, dl)
+  testing.expect(bytes.equal(env_value(&spec, "DECK_UPSTREAM"), "infra"), "upstream stack")
+  testing.expect(bytes.equal(env_value(&spec, "DECK_IN_ENDPOINT"), "https://app.example"), "DECK_IN_ENDPOINT")
+  testing.expect(bytes.equal(env_value(&spec, "DECK_IN_PORT"), "8080"), "DECK_IN_PORT")
+  testing.expect(bytes.equal(env_value(&spec, "DECK_IN_READY"), "true"), "DECK_IN_READY")
+  testing.expect(bytes.equal(env_value(&spec, "DECK_IN_API_URL"), "https://api.example"), "DECK_IN_API_URL")
+  testing.expect(bytes.equal(env_value(&spec, "DECK_IN_SECRET_TOK"), "(unset)"), "sensitive output never forwarded")
+}

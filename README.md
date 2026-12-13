@@ -26,6 +26,18 @@ Status: 0.3.2. See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next.
 
 ## Recipes
 
+Bare-minimum `deck.dcf` (4 lines):
+
+```dcf
+recipes {
+  test { cmd = [go, test, "./..."] }
+  build { cmd = [go, build, "."] }
+}
+```
+
+Run `deck test` (or `deck r test` / `deck run test`). A fuller example with variables,
+dependencies, artifacts, and an approval gate:
+
 ```dcf
 //@schema $deck/deck.schema.dcf
 shell = [bash, "-euo", pipefail, "-c"]
@@ -69,6 +81,15 @@ field; [Migrating from just](docs/migrating-from-just.md) maps justfile features
 
 ## A server in a minute
 
+For local development, bring up a server, an embedded worker, and the zero-JS web portal in
+one command:
+
+```sh
+deck server --dev
+```
+
+For production (separate server and worker tokens):
+
 ```sh
 openssl rand -hex 24 > admin.tok
 deck server --addr 127.0.0.1:9300 --data-dir ./deck-data --admin-token-file admin.tok
@@ -88,7 +109,10 @@ deck runs approve run-0123abcd --note "reviewed"
 > that deploy) makes the first run wait too.
 
 Open `http://127.0.0.1:9300/ui` and log in with a token to see pipelines, runs, plans and
-logs, and to trigger, approve, reject or cancel runs.
+logs, and to trigger, approve, reject or cancel runs. Use the **Simple | Full** toggle in the
+sidebar footer to switch between focused pipeline/run operations and full administration
+(tokens, users & identities, notifications, audit log). Configure `DIAL_UI_URL`,
+`DOOR_UI_URL`, `DESK_UI_URL`, or `DECK_UI_URL` to show the zero-JS 17robots suite switcher.
 
 ## Verifying a release
 

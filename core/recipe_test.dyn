@@ -467,3 +467,54 @@ fn test_plain_arguments_keep_their_canonical_text() {
   testing.expect(bytes.equal(ca, cb), "a doc is not part of what a step does")
   testing.expect(!bytes.equal(ca, cc), "a type is")
 }
+
+const TwoGate: str = `recipes {
+  deploy {
+    steps {
+      stage  { cmd = [echo, stage], artifacts = ["stage.txt"] }
+      gate1  { approve = "promote to verify?", approvals = 1 }
+      verify { cmd = [echo, verify], artifacts = ["verify.txt"] }
+      gate2  { approve = "ship to prod?", approvals = 2 }
+      prod   { sh = "./prod.sh" }
+    }
+  }
+}
+`
+
+fn test_multiple_gates_advance_and_refuse_gate_removal() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  base := source_of(arena, TwoGate, "last applied")
+  commit := source_of(arena, TwoGate, "commit")
+  trusted: [1]GateSource = [base]
+
+  // Honest 2-gate recipe: gate 1 (index 1, 1 approval) -> gate 2 (index 3, 2 approvals) -> done.
+  g1 := merge_gate_from(arena, &commit, trusted[..], no_protected(), 1, 0, 0)
+  testing.expect(g1.wait && g1.gate == 1 && g1.approvals == 1, g1.reason)
+  g2 := merge_gate_from(arena, &commit, trusted[..], no_protected(), 1, 2, 1)
+  testing.expect(g2.wait && g2.gate == 3 && g2.approvals == 2, g2.reason)
+  g3 := merge_gate_from(arena, &commit, trusted[..], no_protected(), 1, 4, 2)
+  testing.expect(!g3.wait && g3.gate == 5, g3.reason)
+
+  // Commit deletes gate 2: gate 1 passes, then gate 2 STILL blocks before prod with 2 approvals.
+  no_g2 := source_of(arena, "recipes { deploy { steps { stage { cmd = [echo, stage], artifacts = [\"stage.txt\"] }\n gate1 { approve = \"promote to verify?\", approvals = 1 }\n verify { cmd = [echo, verify], artifacts = [\"verify.txt\"] }\n prod { sh = \"./prod.sh\" } } } }", "commit")
+  d1 := merge_gate_from(arena, &no_g2, trusted[..], no_protected(), 1, 0, 0)
+  testing.expect(d1.wait && d1.gate == 1 && d1.approvals == 1, d1.reason)
+  d2 := merge_gate_from(arena, &no_g2, trusted[..], no_protected(), 1, 2, 1)
+  testing.expect(d2.wait && d2.gate == 3 && d2.approvals == 2 && bytes.contains(d2.reason, "gate 2"), d2.reason)
+
+  // Commit tampers with verify between gate 1 and gate 2: stopped BEFORE the changed step with 2 approvals.
+  tampered := source_of(arena, "recipes { deploy { steps { stage { cmd = [echo, stage], artifacts = [\"stage.txt\"] }\n gate1 { approve = \"promote to verify?\", approvals = 1 }\n verify { sh = \"./prod.sh\" }\n gate2 { approve = \"ship to prod?\", approvals = 2 }\n prod { sh = \"./prod.sh\" } } } }", "commit")
+  dt := merge_gate_from(arena, &tampered, trusted[..], no_protected(), 1, 2, 1)
+  testing.expect(dt.wait && dt.gate == 2 && dt.approvals == 2 && bytes.contains(dt.reason, "differs"), dt.reason)
+
+  // Commit cuts short right after gate 1 so it never reaches gate 2: waits after last step with 2 approvals.
+  short := source_of(arena, "recipes { deploy { steps { stage { cmd = [echo, stage], artifacts = [\"stage.txt\"] }\n gate1 { approve = \"promote to verify?\", approvals = 1 } } } }", "commit")
+  ds := merge_gate_from(arena, &short, trusted[..], no_protected(), 1, 2, 1)
+  testing.expect(ds.wait && ds.gate == 2 && ds.approvals == 2 && bytes.contains(ds.reason, "ends before"), ds.reason)
+
+  // Commit deletes BOTH gates and moves prod up: gate 0 escalates to max trusted approvals (2).
+  dropped_both := source_of(arena, "recipes { deploy { steps { stage { cmd = [echo, stage], artifacts = [\"stage.txt\"] }\n prod { sh = \"./prod.sh\" } } } }", "commit")
+  d_both := merge_gate_from(arena, &dropped_both, trusted[..], no_protected(), 1, 0, 0)
+  testing.expect(d_both.wait && d_both.gate == 1 && d_both.approvals == 2, d_both.reason)
+}

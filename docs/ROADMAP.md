@@ -26,15 +26,20 @@ repositories keep using just until a pilot conversion.
   checked TLS: every change serialized by one advisory lock, one leader (with a fencing epoch)
   for leases, drift and the outbox, failover in seconds.
 - **Dependencies between pipelines** (done). `after` queues a tracked run of a pipeline when
-  an upstream applies a change, with the upstream recipe's `DECK_OUTPUT` values as inputs.
-  dam stack outputs as inputs are next (the worker would read them from the stack's state).
+  an upstream applies a change, forwarding both recipe `DECK_OUTPUT` values and `dam` stack
+  outputs (`DECK_IN_<NAME>`) automatically.
+- **Zero-JS portal, Simple | Full UI, `deck server --dev`, and CLI shorthands** (done).
+  `kit/ui` management portal with `Simple | Full` progressive mode and suite switcher,
+  one-command `deck server --dev` local bring-up, and `deck <recipe>` / `deck r` shorthands.
 
 ## Recipes, next
 
-- **A pilot conversion** of one 17robots repository from just to deck.dcf.
-- **Several gates per server run**, each with its own approvals and artifacts.
+- **A pilot conversion** of one 17robots repository from just to `deck.dcf` (done — `deck`
+  itself builds, tests, smokes, and publishes its site from `deck.dcf`).
+- **Several gates per server run** (done). Recipes with multiple `approve` steps pause at
+  each gate with fresh per-gate approvals, carried artifacts, and non-removable gate checks.
+- **Recipe arguments in the UI** trigger form, with each recipe's typed parameters (done).
 - **Per-OS recipes and conditions** (`[linux]`/`[macos]`-like selectors), parallel deps.
-- **Recipe arguments in the UI** trigger form, with each recipe's parameters.
 
 ## Later
 - **Approval policy by path.** Who may approve which stacks, paths or resource kinds (for

@@ -544,14 +544,22 @@ fn sanitize_path_name(arena: *mem.Arena, s: str) str {
 
 // --- The approval gate ---
 
+/// One approve step inside a recipe plan: its step index and approval count.
+pub struct GateStop {
+  index: usize,
+  approvals: i64,
+}
+
 /// A recipe as some trusted source has it (the recipe file at the last applied commit, or at
-/// the head of the tracked branch): its steps' identities and where its first gate is.
+/// the head of the tracked branch): its steps' identities and all of its approve gates.
 pub struct GateSource {
   label: str,
   canons: []str,
   keys: []str,
   /// Index of its first approve step; canons.len when it has none.
   gate: usize,
+  /// All approve steps in order.
+  gates: []GateStop,
   /// The most approvals any of its approve steps asks for (0 without one).
   approvals: i64,
   /// The recipe there exists but cannot be read or resolved: every step is gated.
@@ -561,6 +569,7 @@ pub struct GateSource {
 pub fn gate_source(arena: *mem.Arena, label: str, plan: *const FlatPlan) GateSource {
   canons := array.make_borrowing<str>(arena)
   keys := array.make_borrowing<str>(arena)
+  gates := array.make_borrowing<GateStop>(arena)
   g := plan.steps.len
   approvals: i64 = 0
   for i in 0..plan.steps.len {
@@ -569,10 +578,13 @@ pub fn gate_source(arena: *mem.Arena, label: str, plan: *const FlatPlan) GateSou
     array.push(&keys, st.key)
     if st.step.kind == .Approve {
       if g == plan.steps.len { g = i }
-      if st.step.approvals > approvals { approvals = st.step.approvals }
+      req := st.step.approvals
+      if req < 1 { req = 1 }
+      array.push(&gates, GateStop{ index: i, approvals: req })
+      if req > approvals { approvals = req }
     }
   }
-  return GateSource{ label: label, canons: canons.items, keys: keys.items, gate: g, approvals: approvals }
+  return GateSource{ label: label, canons: canons.items, keys: keys.items, gate: g, gates: gates.items, approvals: approvals }
 }
 
 pub struct GateDecision {
@@ -599,64 +611,127 @@ pub fn protected_match(protected: []const str, key: str) bool {
   return false
 }
 
-/// Where a run of `commit` (the recipe at the run's own commit) must stop for approval.
-/// The gate can only move earlier than the commit's own, and never goes away:
-/// - a trusted source's gate is its first approve step or the first step the pipeline
-///   protects. When a trusted source has one, the run always waits for approval: it may go
-///   on without approval only while its steps are, one for one, the steps that source runs
-///   before its gate; the first step that differs, or that source's gate, whichever comes
-///   first, is gated, and a commit that ends before reaching it waits after its last step;
-/// - a trusted recipe that cannot be read or resolved gates every step;
-/// - a step the pipeline's admin config protects is gated;
-/// - approvals are the most any source or the config asks for, and at least one.
-/// So a commit that deletes an approve step, moves a step in front of it, renames it,
-/// changes what a step before it runs, or cuts the recipe short before it still waits for
-/// approval, and cannot become the last applied commit (the next run's trusted source)
-/// without one.
+/// Where a run of `commit` (the recipe at the run's own commit) must stop for its first
+/// approval gate. Equivalent to `merge_gate_from(..., 0, 0)`.
 pub fn merge_gate(arena: *mem.Arena, commit: *const GateSource, trusted: []const GateSource, protected: []const str, admin_approvals: i64) GateDecision {
+  return merge_gate_from(arena, commit, trusted, protected, admin_approvals, 0, 0)
+}
+
+/// Where a run of `commit` must stop for gate `gate_index` (0 for the first gate, 1 for the
+/// second, ...), scanning steps from `scan` onwards.
+///
+/// The gate can only move earlier than the commit's own, and never goes away:
+/// - for gate 0 (`gate_index == 0`, `scan == 0`), a trusted source's gate is its first approve
+///   step or the first step the pipeline protects; a commit may go on without approval only
+///   while its steps match one-for-one before that gate, and a protected step in the commit is
+///   always gated;
+/// - for gate `k > 0` (after `k` gates were approved, `scan = prev_gate + 1`), any trusted
+///   source with a `(k+1)`-th approve step still enforces that gate: the commit may run steps
+///   between gate `k` and gate `k+1` only while they match the trusted source's steps between
+///   those gates; any differing step, deleted gate, or early end still stops for approval;
+/// - if the commit matches a trusted source right up to and including gate `k`, it needs that
+///   gate's own approvals; if it diverged or removed the gate, it needs the maximum approvals
+///   of all remaining gates in that trusted source so a higher-approval gate cannot be dodged;
+/// - a trusted recipe that cannot be read or resolved gates every step at gate 0;
+/// - approvals are at least `admin_approvals` and at least one whenever `wait` is true.
+pub fn merge_gate_from(arena: *mem.Arena, commit: *const GateSource, trusted: []const GateSource, protected: []const str, admin_approvals: i64, scan: usize, gate_index: usize) GateDecision {
   n := commit.canons.len
-  g := commit.gate
-  approvals := commit.approvals
-  wait := g < n
-  reason: str = "the recipe's own approve step"
-  if g == n { reason = "no gate" }
-  for *src in trusted {
-    if src.approvals > approvals { approvals = src.approvals }
-    if src.closed {
-      wait = true
-      g = 0
-      reason = strings.format(arena, "the recipe at the {} cannot be read or resolved", src.label)
-      continue
-    }
-    sg := src.gate
-    for i in 0..sg {
-      if protected_match(protected, src.keys[i]) {
-        sg = i
+  g := n
+  approvals: i64 = 0
+  wait := false
+  reason: str = "no gate"
+  if gate_index == 0 && commit.gates.len == 0 && commit.gate < n {
+    // Support synthetic GateSource values that only set `gate` and `approvals`.
+    g = commit.gate
+    approvals = commit.approvals
+    wait = true
+    reason = "the recipe's own approve step"
+  } else {
+    for *gs in commit.gates {
+      if gs.index >= scan {
+        g = gs.index
+        approvals = gs.approvals
+        wait = true
+        reason = "the recipe's own approve step"
         break
       }
     }
-    if sg == src.canons.len { continue }
-    wait = true
-    m: usize = 0
-    for m < n && m < sg && bytes.equal(commit.canons[m], src.canons[m]) { m += 1 }
-    if m < g {
-      g = m
-      if m < sg {
-        reason = strings.format(arena, "step {} differs from the {} recipe, which runs it before its gate", commit.keys[m], src.label)
-      } else {
-        reason = strings.format(arena, "the {} recipe has its gate here", src.label)
+  }
+  for *src in trusted {
+    if gate_index == 0 {
+      if src.closed {
+        wait = true
+        g = 0
+        if src.approvals > approvals { approvals = src.approvals }
+        reason = strings.format(arena, "the recipe at the {} cannot be read or resolved", src.label)
+        continue
       }
-    } else if g == n && m == n {
-      reason = strings.format(arena, "the recipe ends before the {} recipe's gate: the run waits for approval after its last step", src.label)
+      sg := src.gate
+      for i in 0..sg {
+        if protected_match(protected, src.keys[i]) {
+          sg = i
+          break
+        }
+      }
+      if sg == src.canons.len { continue }
+      wait = true
+      m: usize = 0
+      for m < n && m < sg && bytes.equal(commit.canons[m], src.canons[m]) { m += 1 }
+      src_need := src.approvals
+      if src.gates.len > 0 && sg == src.gates[0].index && m == sg && m < n && bytes.equal(commit.canons[m], src.canons[m]) {
+        src_need = src.gates[0].approvals
+      }
+      if src_need > approvals { approvals = src_need }
+      if m < g {
+        g = m
+        if m < sg {
+          reason = strings.format(arena, "step {} differs from the {} recipe, which runs it before its gate", commit.keys[m], src.label)
+        } else {
+          reason = strings.format(arena, "the {} recipe has its gate here", src.label)
+        }
+      } else if g == n && m == n {
+        reason = strings.format(arena, "the recipe ends before the {} recipe's gate: the run waits for approval after its last step", src.label)
+      }
+    } else {
+      if src.closed || gate_index >= src.gates.len { continue }
+      tgt := src.gates[gate_index]
+      sg := tgt.index
+      src_start := src.gates[gate_index - 1].index + 1
+      src_len := sg - src_start
+      wait = true
+      off: usize = 0
+      for scan + off < n && off < src_len && bytes.equal(commit.canons[scan + off], src.canons[src_start + off]) { off += 1 }
+      m := scan + off
+      max_rem: i64 = 0
+      for gi in gate_index..src.gates.len {
+        if src.gates[gi].approvals > max_rem { max_rem = src.gates[gi].approvals }
+      }
+      src_need := max_rem
+      if m < n && off == src_len && bytes.equal(commit.canons[m], src.canons[sg]) {
+        src_need = tgt.approvals
+      }
+      if src_need > approvals { approvals = src_need }
+      if m < g {
+        g = m
+        if off < src_len {
+          reason = strings.format(arena, "step {} differs from the {} recipe, which runs it before its gate {}", commit.keys[m], src.label, gate_index + 1)
+        } else {
+          reason = strings.format(arena, "the {} recipe has its gate {} here", src.label, gate_index + 1)
+        }
+      } else if g == n && m == n {
+        reason = strings.format(arena, "the recipe ends before the {} recipe's gate {}: the run waits for approval after its last step", src.label, gate_index + 1)
+      }
     }
   }
-  for i in 0..n {
-    if i >= g { break }
-    if protected_match(protected, commit.keys[i]) {
-      g = i
-      wait = true
-      reason = strings.format(arena, "the pipeline protects step {}", commit.keys[i])
-      break
+  if gate_index == 0 {
+    for i in 0..n {
+      if i >= g { break }
+      if protected_match(protected, commit.keys[i]) {
+        g = i
+        wait = true
+        reason = strings.format(arena, "the pipeline protects step {}", commit.keys[i])
+        break
+      }
     }
   }
   if !wait { return GateDecision{ gate: n, reason: reason } }

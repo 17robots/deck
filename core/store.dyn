@@ -94,6 +94,16 @@ const Migrations: [_]str = [
   ALTER TABLE runs ADD COLUMN handed_at INTEGER NOT NULL DEFAULT 0;
   UPDATE runs SET handed_at = updated_at WHERE state IN ('preparing', 'planning', 'applying');
   `,
+  // 11: multiple approval gates per recipe run: track the active gate index and question on
+  // each run, and scope approvals by gate_index so later gates require fresh approvals.
+  `
+  ALTER TABLE runs ADD COLUMN gate_index INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE runs ADD COLUMN gate_question TEXT NOT NULL DEFAULT '';
+  CREATE TABLE approvals_v2 (run_id TEXT NOT NULL, gate_index INTEGER NOT NULL DEFAULT 0, subject TEXT NOT NULL, decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (run_id, gate_index, subject));
+  INSERT INTO approvals_v2 (run_id, gate_index, subject, decision, note, created_at) SELECT run_id, 0, subject, decision, note, created_at FROM approvals;
+  DROP TABLE approvals;
+  ALTER TABLE approvals_v2 RENAME TO approvals;
+  `,
 ]
 
 /// Largest plan artifact a run may store.
@@ -211,6 +221,10 @@ pub struct RunRecord {
   args: str,
   /// Recipe pipelines: the approvals the run's gate asks for (0: the stack's count).
   gate_approvals: i64,
+  /// Recipe pipelines: which approval gate is active (0 for the first gate, 1 for the second, ...).
+  gate_index: i64,
+  /// Recipe pipelines: the active approve step's question ("" when none).
+  gate_question: str,
   /// A run queued by an upstream run: a JSON RunInputs (the upstream, its run and outputs).
   inputs: str,
   /// What a tracked run's recipe wrote to DECK_OUTPUT: a JSON list of JobVar.
@@ -227,6 +241,7 @@ pub struct LogEntry {
 }
 
 pub struct ApprovalRecord {
+  gate_index: i64,
   subject: str,
   decision: str,
   note: str,
@@ -531,7 +546,7 @@ pub fn list_stack_vars(arena: *mem.Arena, store: *const Store, stack: str) []Sta
 
 // --- Runs ---
 
-const RunCols: str = "id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at"
+const RunCols: str = "id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question"
 
 fn read_run_row(arena: *mem.Arena, st: *const db.Statement) RunRecord {
   return RunRecord{
@@ -568,6 +583,8 @@ fn read_run_row(arena: *mem.Arena, st: *const db.Statement) RunRecord {
     inputs: db.text(arena, st, 30),
     outputs: db.text(arena, st, 31),
     handed_at: db.integer(st, 32),
+    gate_index: db.integer(st, 33),
+    gate_question: db.text(arena, st, 34),
   }
 }
 
@@ -694,11 +711,11 @@ pub fn set_run_plan(store: *const Store, id: str, f: *const PlanFields) !io.IoEr
   try db.run(&p.statement, f.has_changes, f.plan_summary, f.policy_json, f.policy_denies, f.policy_warns, id)
 }
 
-/// The approvals the gate of a recipe run asks for.
-pub fn set_run_gate(store: *const Store, id: str, approvals: i64) !io.IoErr {
-  p := try db.prepare(store.db, "UPDATE runs SET gate_approvals = ? WHERE id = ?")
+/// The active gate of a recipe run: its approval count, gate index and question.
+pub fn set_run_gate(store: *const Store, id: str, approvals: i64, gate_index: i64, question: str) !io.IoErr {
+  p := try db.prepare(store.db, "UPDATE runs SET gate_approvals = ?, gate_index = ?, gate_question = ? WHERE id = ?")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, approvals, id)
+  try db.run(&p.statement, approvals, gate_index, question, id)
 }
 
 // --- Artifacts ---
@@ -750,29 +767,29 @@ pub fn list_logs(arena: *mem.Arena, store: *const Store, run_id: str, after: i64
 
 // --- Approvals ---
 
-/// Records `subject`'s decision on a run. False when that subject already decided.
-pub fn add_approval(store: *const Store, run_id: str, subject: str, decision: str, note: str) bool!io.IoErr {
-  p := try db.prepare(store.db, "INSERT INTO approvals (run_id, subject, decision, note, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id, subject) DO NOTHING")
+/// Records `subject`'s decision on gate `gate_index` of a run. False when that subject already decided on that gate.
+pub fn add_approval(store: *const Store, run_id: str, gate_index: i64, subject: str, decision: str, note: str) bool!io.IoErr {
+  p := try db.prepare(store.db, "INSERT INTO approvals (run_id, gate_index, subject, decision, note, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(run_id, gate_index, subject) DO NOTHING")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, run_id, subject, decision, note, now_unix_secs())
+  try db.run(&p.statement, run_id, gate_index, subject, decision, note, now_unix_secs())
   return db.changes(store.db) > 0
 }
 
 pub fn list_approvals(arena: *mem.Arena, store: *const Store, run_id: str) []ApprovalRecord!io.IoErr {
-  q := try db.prepare(store.db, "SELECT subject, decision, note, created_at FROM approvals WHERE run_id = ? ORDER BY created_at, subject")
+  q := try db.prepare(store.db, "SELECT gate_index, subject, decision, note, created_at FROM approvals WHERE run_id = ? ORDER BY gate_index, created_at, subject")
   defer db.finalize(&q.statement)
   try db.query(&q.statement, run_id)
   rows := array.make_borrowing<ApprovalRecord>(arena)
   for try db.next(&q.statement) {
-    array.push(&rows, ApprovalRecord{ subject: db.text(arena, &q.statement, 0), decision: db.text(arena, &q.statement, 1), note: db.text(arena, &q.statement, 2), created_at: db.integer(&q.statement, 3) })
+    array.push(&rows, ApprovalRecord{ gate_index: db.integer(&q.statement, 0), subject: db.text(arena, &q.statement, 1), decision: db.text(arena, &q.statement, 2), note: db.text(arena, &q.statement, 3), created_at: db.integer(&q.statement, 4) })
   }
   return rows.items
 }
 
-pub fn count_approvals(store: *const Store, run_id: str) i64!io.IoErr {
-  q := try db.prepare(store.db, "SELECT COUNT(*) FROM approvals WHERE run_id = ? AND decision = 'approve'")
+pub fn count_approvals(store: *const Store, run_id: str, gate_index: i64) i64!io.IoErr {
+  q := try db.prepare(store.db, "SELECT COUNT(*) FROM approvals WHERE run_id = ? AND gate_index = ? AND decision = 'approve'")
   defer db.finalize(&q.statement)
-  if !(try db.first(&q.statement, run_id)) { return 0 }
+  if !(try db.first(&q.statement, run_id, gate_index)) { return 0 }
   return db.integer(&q.statement, 0)
 }
 

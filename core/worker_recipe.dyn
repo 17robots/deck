@@ -210,6 +210,39 @@ fn rel_dir_of(dir: str, src: str) str {
   return dir[src.len + 1..]
 }
 
+/// Loads the trusted baseline recipes (last applied commit and head of the tracked branch)
+/// for gate placement.
+fn load_trusted_recipes(job: *Job, ws: str, src: str, dir: str, env: []KV) []GateSource {
+  a := job.arena
+  spec := job.spec
+  trusted := array.make_borrowing<GateSource>(a)
+  if spec.applied_sha.len > 0 && !bytes.equal(spec.applied_sha, job.commit_sha) {
+    t := trusted_recipe(job, ws, src, spec.applied_sha, "last applied commit", dir, env)
+    if t.found { array.push(&trusted, t.source) }
+  }
+  head_ref := RunBranchRef
+  if !bytes.equal(spec.branch, spec.stack_branch) { head_ref = StackBranchRef }
+  head := rev_of(job, ws, src, head_ref)
+  if head.len > 0 && !bytes.equal(head, job.commit_sha) && !bytes.equal(head, spec.applied_sha) {
+    t := trusted_recipe(job, ws, src, head, strings.format(a, "head of {}", spec.stack_branch), dir, env)
+    if t.found { array.push(&trusted, t.source) }
+  }
+  return trusted.items
+}
+
+/// The approve step's question at index `gate`, interpolated without running any `sh` var.
+fn gate_question_at(ctx: *RecipeCtx, plan: *const FlatPlan, gate: usize) str {
+  if gate >= plan.steps.len { return "" }
+  st := &plan.steps[gate]
+  if st.step.kind != .Approve { return "" }
+  shell := ctx.shell
+  ctx.shell = nil
+  rs := resolve_step(ctx, st)
+  ctx.shell = shell
+  if rs.ok { return rs.approve }
+  return st.step.approve
+}
+
 /// Runs a recipe pipeline's job. `dir` is the recipe's directory in the checkout `src`.
 fn recipe_job(job: *Job, ws: str, src: str, dir: str, policies: []const []const u8) JobOutcome {
   a := job.arena
@@ -234,23 +267,11 @@ fn recipe_job(job: *Job, ws: str, src: str, dir: str, policies: []const []const 
   plan := flatten_for_gate(&ctx, spec.target, spec.args)
   if !plan.ok { return job_failed(job, plan.error) }
   if !bytes.equal(spec.phase, "plan") {
-    ctx.shell = &shell
-    return recipe_apply(job, src, &ctx, &plan, policies)
+    return recipe_apply(job, ws, src, dir, env, &shell, &ctx, &plan, policies)
   }
   commit_src := gate_source(a, "run's commit", &plan)
-  trusted := array.make_borrowing<GateSource>(a)
-  if spec.applied_sha.len > 0 && !bytes.equal(spec.applied_sha, job.commit_sha) {
-    t := trusted_recipe(job, ws, src, spec.applied_sha, "last applied commit", dir, env)
-    if t.found { array.push(&trusted, t.source) }
-  }
-  head_ref := RunBranchRef
-  if !bytes.equal(spec.branch, spec.stack_branch) { head_ref = StackBranchRef }
-  head := rev_of(job, ws, src, head_ref)
-  if head.len > 0 && !bytes.equal(head, job.commit_sha) && !bytes.equal(head, spec.applied_sha) {
-    t := trusted_recipe(job, ws, src, head, strings.format(a, "head of {}", spec.stack_branch), dir, env)
-    if t.found { array.push(&trusted, t.source) }
-  }
-  dec := merge_gate(a, &commit_src, trusted.items, spec.protected_steps, spec.required_approvals)
+  trusted := load_trusted_recipes(job, ws, src, dir, env)
+  dec := merge_gate(a, &commit_src, trusted, spec.protected_steps, spec.required_approvals)
   total := plan.steps.len
   if dec.gate < total {
     log_line(job, strings.format(a, "deck: gate before step {} ({} approval(s)): {}", plan.steps[dec.gate].key, dec.approvals, dec.reason))
@@ -259,6 +280,7 @@ fn recipe_job(job: *Job, ws: str, src: str, dir: str, policies: []const []const 
   } else {
     log_line(job, strings.format(a, "deck: no gate: all {} step(s) run now", total))
   }
+  question := gate_question_at(&ctx, &plan, dec.gate)
   ctx.shell = &shell
   heartbeat(job, StatePlanning, true)
   plans := array.make_borrowing<RunPlan>(a)
@@ -293,7 +315,7 @@ fn recipe_job(job: *Job, ws: str, src: str, dir: str, policies: []const []const 
   }
   b := ArtifactBundle{
     format: ArtifactFormat,
-    manifest: RunManifest{ recipe: spec.target, args: spec.args, gate: #cast(i64, dec.gate), total: #cast(i64, total), wait: dec.wait, approvals: dec.approvals, reason: dec.reason, changes: changed, steps: steps.items },
+    manifest: RunManifest{ recipe: spec.target, args: spec.args, gate: #cast(i64, dec.gate), gate_index: 0, gate_question: question, total: #cast(i64, total), wait: dec.wait, approvals: dec.approvals, reason: dec.reason, changes: changed, steps: steps.items },
     files: files.items,
   }
   out := json.marshal<ArtifactBundle>(a, b) catch { return job_failed(job, "cannot encode the run's artifact") }
@@ -309,9 +331,11 @@ fn same_args(a: []const str, b: []const str) bool {
   return true
 }
 
-/// The steps after the gate, once approved: only if the recipe at the run's commit still
-/// resolves to exactly the steps that were reviewed, with the reviewed artifacts in place.
-fn recipe_apply(job: *Job, src: str, ctx: *RecipeCtx, plan: *const FlatPlan, policies: []const []const u8) JobOutcome {
+/// The steps after an approved gate: only if the recipe at the run's commit still resolves
+/// to exactly the steps that were reviewed, with the reviewed artifacts in place. If another
+/// gate lies ahead (either in the commit's recipe or in a trusted baseline), runs only up to
+/// that gate and returns a new artifact bundle so the server pauses for fresh approval.
+fn recipe_apply(job: *Job, ws: str, src: str, dir: str, env: []KV, shell: *const VarShell, ctx: *RecipeCtx, plan: *const FlatPlan, policies: []const []const u8) JobOutcome {
   a := job.arena
   spec := job.spec
   data := base64.decode(a, spec.plan_b64) catch { return job_failed(job, "the reviewed artifact is not base64") }
@@ -327,15 +351,33 @@ fn recipe_apply(job: *Job, src: str, ctx: *RecipeCtx, plan: *const FlatPlan, pol
       return job_failed(job, strings.format(a, "step {} no longer matches what was approved", plan.steps[i].key))
     }
   }
-  log_line(job, strings.format(a, "deck: running the steps after the gate with the reviewed artifact sha256:{}", spec.plan_sha256))
   if !inside(ctx.file.dir, src) { return job_failed(job, "the recipe's directory is outside the checkout") }
+  prev_gate := #cast(usize, m.gate)
+  if prev_gate >= plan.steps.len {
+    log_line(job, strings.format(a, "deck: gate {} approved with no steps remaining (reviewed artifact sha256:{})", m.gate_index + 1, spec.plan_sha256))
+    return JobOutcome{ outcome: "ok" }
+  }
+  // Place any subsequent gate before enabling `sh` vars or running steps.
+  commit_src := gate_source(a, "run's commit", plan)
+  trusted := load_trusted_recipes(job, ws, src, dir, env)
+  next_gate_idx := #cast(usize, m.gate_index) + 1
+  dec := merge_gate_from(a, &commit_src, trusted, spec.protected_steps, spec.required_approvals, prev_gate + 1, next_gate_idx)
+  question := gate_question_at(ctx, plan, dec.gate)
+  if dec.gate < plan.steps.len {
+    log_line(job, strings.format(a, "deck: running steps after gate {} up to gate {} before step {} ({} approval(s)): {}", m.gate_index + 1, next_gate_idx + 1, plan.steps[dec.gate].key, dec.approvals, dec.reason))
+  } else if dec.wait {
+    log_line(job, strings.format(a, "deck: running steps after gate {}; gate {} waits after the last step ({} approval(s)): {}", m.gate_index + 1, next_gate_idx + 1, dec.approvals, dec.reason))
+  } else {
+    log_line(job, strings.format(a, "deck: running the remaining steps after gate {} with the reviewed artifact sha256:{}", m.gate_index + 1, spec.plan_sha256))
+  }
   for *fl in br.bundle.files {
     content := base64.decode(a, fl.data_b64) catch { return job_failed(job, "the reviewed artifact is damaged") }
     why := restore_artifact(a, src, rel_dir_of(ctx.file.dir, src), fl.path, content)
     if why.len > 0 { return job_failed(job, why) }
   }
+  ctx.shell = shell
   plans := array.make_borrowing<RunPlan>(a)
-  for i in 0..#cast(usize, m.gate) {
+  for i in 0..prev_gate {
     st := &plan.steps[i]
     if st.step.kind != .Dam || !bytes.equal(st.step.dam.action, "plan") { continue }
     rs := resolve_step(ctx, st)
@@ -348,9 +390,70 @@ fn recipe_apply(job: *Job, src: str, ctx: *RecipeCtx, plan: *const FlatPlan, pol
       p.changed = m.steps[i].changes
     }
   }
-  for i in #cast(usize, m.gate)..plan.steps.len {
-    sr := run_recipe_step(job, ctx, &plan.steps[i], src, &plans, policies, "")
+  steps := array.make_borrowing<ManifestStep>(a)
+  for *ms in m.steps { array.push(&steps, ms.*) }
+  changed := m.changes
+  files := array.make_borrowing<ArtifactFile>(a)
+  size: usize = 0
+  for i in prev_gate..dec.gate {
+    st := &plan.steps[i]
+    sr := run_recipe_step(job, ctx, st, src, &plans, policies, "")
     if !sr.ok { return job_failed(job, sr.error) }
+    steps.items[i].ran = true
+    steps.items[i].changes = sr.changes
+    if sr.changes { changed = true }
+    if dec.wait {
+      rs := resolve_step(ctx, st)
+      for p in rs.artifacts {
+        why := collect_artifact(a, src, rel_dir_of(dir, src), p, &files, &size, MaxArtifactBytes)
+        if why.len > 0 { return job_failed(job, strings.format(a, "{}: {}", st.key, why)) }
+      }
+      if rs.kind == .Dam && bytes.equal(rs.dam.action, "plan") {
+        rel := dam_plan_path(a, &rs.dam)
+        if fs.exists(join_dir(a, dir, rel)) || is_link(join_dir(a, dir, rel)) {
+          why := collect_artifact(a, src, rel_dir_of(dir, src), rel, &files, &size, MaxArtifactBytes)
+          if why.len > 0 { return job_failed(job, strings.format(a, "{}: {}", st.key, why)) }
+        }
+      }
+    }
   }
-  return JobOutcome{ outcome: "ok" }
+  if !dec.wait { return JobOutcome{ outcome: "ok" } }
+  // Carry forward earlier artifacts that this phase did not overwrite.
+  merged := array.make_borrowing<ArtifactFile>(a)
+  total_size := size
+  for *old in br.bundle.files {
+    replaced := false
+    for *nf in files.items {
+      if bytes.equal(old.path, nf.path) {
+        replaced = true
+        break
+      }
+    }
+    if replaced { continue }
+    raw_old := base64.decode(a, old.data_b64) catch { return job_failed(job, "the reviewed artifact is damaged") }
+    if total_size + raw_old.len > MaxArtifactBytes { return job_failed(job, "the run's artifacts are larger than 8 MiB") }
+    total_size += raw_old.len
+    array.push(&merged, old.*)
+  }
+  for *nf in files.items { array.push(&merged, nf.*) }
+  b := ArtifactBundle{
+    format: ArtifactFormat,
+    manifest: RunManifest{
+      recipe: spec.target,
+      args: spec.args,
+      gate: #cast(i64, dec.gate),
+      gate_index: #cast(i64, next_gate_idx),
+      gate_question: question,
+      total: #cast(i64, plan.steps.len),
+      wait: true,
+      approvals: dec.approvals,
+      reason: dec.reason,
+      changes: changed,
+      steps: steps.items,
+    },
+    files: merged.items,
+  }
+  out := json.marshal<ArtifactBundle>(a, b) catch { return job_failed(job, "cannot encode the run's artifact") }
+  if out.len > MaxArtifactBytes { return job_failed(job, "the run's artifacts are larger than 8 MiB") }
+  return JobOutcome{ outcome: "ok", plan: out }
 }

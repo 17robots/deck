@@ -75,11 +75,13 @@ const PageHeaders: [5]http.Header = [
 ]
 
 struct Page {
+  arena: *mem.Arena,
   w: html.Writer,
 }
 
 fn new_page(arena: *mem.Arena) *Page {
   pg := mem.push<Page>(arena)
+  pg.arena = arena
   pg.w = html.writer(mem.push_bytes(arena, PageBytes))
   return pg
 }
@@ -131,6 +133,9 @@ fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i
     }
     next_path := safe_ui_next(current_path)
     html.print(&pg.w, "<div class=\"sidebar-foot\">")
+    suite := kit.suite_links_from_env(pg.arena)
+    suite_html := kit.suite_links_html(pg.arena, "deck", &suite)
+    if suite_html.len > 0 { html.print(&pg.w, "{}", html.trusted(suite_html)) }
     html.print(&pg.w, "<form class=\"theme-row\" method=\"post\" action=\"/ui/mode\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"next\" value=\"{}\"><button type=\"submit\" name=\"mode\" value=\"simple\" class=\"{}\">Simple</button><button type=\"submit\" name=\"mode\" value=\"full\" class=\"{}\">Full</button></form>", p.csrf, next_path, simple_cls, full_cls)
     html.print(&pg.w, "<div class=\"user-box\"><span class=\"muted\">{} ({})</span><form method=\"post\" action=\"/ui/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn sm\">Log out</button></form></div>", p.subject, p.role, p.csrf)
     html.print(&pg.w, "</div>")
@@ -1240,7 +1245,7 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
   }
   refresh: i64 = 0
   if !terminal_state(r.state) && !bytes.equal(r.state, StateUnconfirmed) { refresh = 3 }
-  approved := count_approved(dt.approvals)
+  approved := count_approved_for_gate(dt.approvals, r.gate_index)
   change_count: i64 = 0
   for *pa in dt.actions {
     if !bytes.equal(pa.action, "noop") && !bytes.equal(pa.action, "unchanged") { change_count += 1 }
@@ -1257,7 +1262,11 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
 
   if can_operate(&p, r.stack) && !terminal_state(r.state) {
     if bytes.equal(r.state, StateUnconfirmed) {
-      html.print(&pg.w, "<div class=\"banner\"><div><div class=\"banner-title\">Approval gate ({} of {} approvals)</div><div class=\"banner-sub\">Review the planned changes and commits below, then approve, reject, or discard this run.</div></div><div class=\"row\">", approved, dt.required_approvals)
+      gate_title := strings.format(arena, "Approval gate ({} of {} approvals)", approved, dt.required_approvals)
+      if r.gate_index > 0 { gate_title = strings.format(arena, "Approval gate {} ({} of {} approvals)", r.gate_index + 1, approved, dt.required_approvals) }
+      gate_sub := "Review the planned changes and commits below, then approve, reject, or discard this run."
+      if r.gate_question.len > 0 { gate_sub = strings.format(arena, "\"{}\" — review the planned changes and commits below, then approve, reject, or discard this run.", r.gate_question) }
+      html.print(&pg.w, "<div class=\"banner\"><div><div class=\"banner-title\">{}</div><div class=\"banner-sub\">{}</div></div><div class=\"row\">", gate_title, gate_sub)
       action_form(pg, &p, r.id, "approve", "Approve", "success", true)
       action_form(pg, &p, r.id, "reject", "Reject", "danger", true)
       action_form(pg, &p, r.id, "discard", "Discard", "", false)
@@ -1301,7 +1310,11 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
   for *a in dt.approvals {
     dec_cls := "badge ok"
     if !bytes.equal(a.decision, "approve") { dec_cls = "badge bad" }
-    html.print(&pg.w, "<br><span class=\"{}\">{}</span> {} <span class=\"faint\">at {}</span>", dec_cls, a.decision, a.subject, when(arena, a.created_at))
+    if r.gate_index > 0 || a.gate_index > 0 {
+      html.print(&pg.w, "<br><span class=\"badge\">gate {}</span> <span class=\"{}\">{}</span> {} <span class=\"faint\">at {}</span>", a.gate_index + 1, dec_cls, a.decision, a.subject, when(arena, a.created_at))
+    } else {
+      html.print(&pg.w, "<br><span class=\"{}\">{}</span> {} <span class=\"faint\">at {}</span>", dec_cls, a.decision, a.subject, when(arena, a.created_at))
+    }
     if a.note.len > 0 { html.print(&pg.w, " — {}", a.note) }
   }
   html.print(&pg.w, "</dd></dl></div></section>")
@@ -1404,10 +1417,10 @@ fn ui_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) 
   try http.respond(res, art.data, http.ResponseOptions{ status: 200, content_type: "application/octet-stream", headers: hdrs[..] })
 }
 
-fn count_approved(apps: []const ApprovalRecord) i64 {
+fn count_approved_for_gate(apps: []const ApprovalRecord, gate_index: i64) i64 {
   n: i64 = 0
   for *a in apps {
-    if bytes.equal(a.decision, "approve") { n += 1 }
+    if a.gate_index == gate_index && bytes.equal(a.decision, "approve") { n += 1 }
   }
   return n
 }

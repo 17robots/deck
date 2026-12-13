@@ -11,6 +11,22 @@ it under `~/.deck/schemas` and registers the `$deck` prefix with dcf, so a file 
 tables on this page are checked against that schema (`deck run site-check`), so they list every
 field it has.
 
+## Quickstart
+
+A bare-minimum `deck.dcf` is four lines:
+
+```dcf
+recipes {
+  test { cmd = [go, test, "./..."] }
+  build { cmd = [go, build, "."] }
+}
+```
+
+Run it locally with `deck test` (shorthand for `deck run test` / `deck r test`), or bring up a
+local server, worker, and zero-JS web portal in one command with `deck server --dev` (toggle
+**Simple | Full** in the sidebar footer to switch between everyday run controls and full admin
+views).
+
 ## The file
 
 ```dcf

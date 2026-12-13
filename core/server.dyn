@@ -343,6 +343,10 @@ pub struct RunView {
   finished_at: i64,
   /// Recipe pipelines: the recipe's arguments as a JSON array ("" for none).
   args: str,
+  /// Recipe pipelines: which approval gate is active (0-based).
+  gate_index: i64,
+  /// Recipe pipelines: the active approve step's question ("" when none).
+  gate_question: str,
 }
 
 pub fn run_view(r: *const RunRecord) RunView {
@@ -351,7 +355,7 @@ pub fn run_view(r: *const RunRecord) RunView {
     author: r.author, rollback: r.rollback, pool: r.pool, branch: r.branch, commit_sha: r.commit_sha, pr_number: r.pr_number, message: r.message, has_changes: r.has_changes,
     plan_summary: r.plan_summary, policy_denies: r.policy_denies, policy_warns: r.policy_warns, error: r.error,
     worker: r.worker, cancel_requested: r.cancel_requested, created_at: r.created_at, updated_at: r.updated_at,
-    started_at: r.started_at, finished_at: r.finished_at, args: r.args,
+    started_at: r.started_at, finished_at: r.finished_at, args: r.args, gate_index: r.gate_index, gate_question: r.gate_question,
   }
 }
 

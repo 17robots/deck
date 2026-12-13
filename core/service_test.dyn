@@ -1080,3 +1080,96 @@ fn test_trigger_form_arguments() {
   f4 := form_args(arena, tps[..], v4[..])
   testing.expect(!f4.ok && bytes.contains(f4.error, "computed by the recipe"), f4.error)
 }
+
+fn two_gate_bundle(arena: *mem.Arena, gate: i64, gate_index: i64, question: str, approvals: i64, with_verify_art: bool, tamper_step: bool) str {
+  keys: [5]str = ["deploy/stage", "deploy/gate1", "deploy/verify", "deploy/gate2", "deploy/prod"]
+  kinds: [5]str = ["cmd", "approve", "cmd", "approve", "sh"]
+  steps := strings.make_builder(arena, 512)
+  for i in 0..5 {
+    if i > 0 { strings.push(&steps, ",") }
+    ran := "false"
+    if #cast(i64, i) < gate { ran = "true" }
+    canon_src := keys[i]
+    if tamper_step && i == 4 { canon_src = "deploy/tampered" }
+    strings.push(&steps, strings.format(arena, "{{\"key\":\"{}\",\"kind\":\"{}\",\"canon_sha256\":\"{}\",\"ran\":{},\"changes\":false}}", keys[i], kinds[i], sha256_hex(arena, canon_src), ran))
+  }
+  files := strings.format(arena, "{{\"path\":\"stage.txt\",\"data_b64\":\"{}\"}}", base64.encode(arena, "staged-v1"))
+  if with_verify_art {
+    files = strings.format(arena, "{},{{\"path\":\"verify.txt\",\"data_b64\":\"{}\"}}", files, base64.encode(arena, "verified-v1"))
+  }
+  return strings.format(arena, "{{\"format\":\"deck-artifacts/v2\",\"manifest\":{{\"recipe\":\"deploy\",\"args\":[],\"gate\":{},\"gate_index\":{},\"gate_question\":{},\"total\":5,\"wait\":true,\"approvals\":{},\"reason\":\"the recipe's own approve step\",\"changes\":false,\"steps\":[{}]}},\"files\":[{}]}}", gate, gate_index, json_str(arena, question), approvals, strings.bytes(&steps), files)
+}
+
+fn test_multi_gate_recipe_pauses_twice_requires_fresh_approval_and_passes_artifacts() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  make_recipe_stack(arena, d, "app", "")
+  o := trigger_args(arena, d, "app", TypeTracked, [])
+  testing.expect(o.ok, o.error)
+
+  // Phase 1 (plan): runs stage, pauses at gate 1 ("promote to verify?", 1 approval) with stage.txt.
+  l1 := claim_expect(arena, d, o.id)
+  b1 := two_gate_bundle(arena, 1, 0, "promote to verify?", 1, false, false)
+  c1 := complete_bundle(arena, d, o.id, l1, b1)
+  testing.expect(c1.ok, c1.error)
+  r1 := run_of(arena, d, o.id)
+  testing.expect(bytes.equal(r1.state, StateUnconfirmed) && r1.gate_index == 0 && r1.gate_approvals == 1, r1.state)
+  testing.expect(bytes.equal(r1.gate_question, "promote to verify?"), r1.gate_question)
+  testing.expect(bytes.contains(r1.plan_summary, "promote to verify?") && bytes.contains(r1.plan_summary, "deploy/verify, deploy/prod"), r1.plan_summary)
+  testing.expect(stack_of(arena, d, "app").last_applied_sha.len == 0, "not applied after gate 1")
+
+  // Alice approves gate 1 -> confirmed.
+  alice := writer_p("alice", "app")
+  a1 := decide_run(arena, d, &alice, o.id, "approve", "stage ok")
+  testing.expect(a1.ok && bytes.equal(state_of(arena, d, o.id), StateConfirmed), a1.error)
+
+  // Phase 2 (apply after gate 1): worker receives gate 1's artifact (stage.txt).
+  l2 := claim_expect(arena, d, o.id)
+  spec2 := spec_of(arena, d, o.id, l2)
+  empty_b: []u8
+  got1 := base64.decode(arena, spec2.plan_b64) catch empty_b
+  testing.expect(bytes.equal(spec2.phase, "apply") && bytes.equal(got1, b1), "gate 1 artifact delivered")
+
+  // Security checks on intermediate gate transitions: tampered steps, stale gate_index, or non-advancing gate are refused.
+  tampered := two_gate_bundle(arena, 3, 1, "ship to prod?", 2, true, true)
+  bad_tamper := worker_complete(arena, d, o.id, pool_of(arena, d, o.id), &CompleteIn{ lease: l2, outcome: "ok", plan_b64: base64.encode(arena, tampered), plan_sha256: sha256_hex(arena, tampered) })
+  testing.expect(!bad_tamper.ok && bad_tamper.status == 400 && bytes.contains(bad_tamper.error, "changed between gates"), bad_tamper.error)
+  bad_idx_doc := two_gate_bundle(arena, 3, 0, "ship to prod?", 2, true, false)
+  bad_idx := worker_complete(arena, d, o.id, pool_of(arena, d, o.id), &CompleteIn{ lease: l2, outcome: "ok", plan_b64: base64.encode(arena, bad_idx_doc), plan_sha256: sha256_hex(arena, bad_idx_doc) })
+  testing.expect(!bad_idx.ok && bad_idx.status == 400 && bytes.contains(bad_idx.error, "gate_index"), bad_idx.error)
+  bad_cursor_doc := two_gate_bundle(arena, 1, 1, "ship to prod?", 2, true, false)
+  bad_cursor := worker_complete(arena, d, o.id, pool_of(arena, d, o.id), &CompleteIn{ lease: l2, outcome: "ok", plan_b64: base64.encode(arena, bad_cursor_doc), plan_sha256: sha256_hex(arena, bad_cursor_doc) })
+  testing.expect(!bad_cursor.ok && bad_cursor.status == 400 && bytes.contains(bad_cursor.error, "did not advance"), bad_cursor.error)
+
+  // Worker completes verify and pauses at gate 2 ("ship to prod?", 2 approvals) with BOTH stage.txt and verify.txt.
+  b2 := two_gate_bundle(arena, 3, 1, "ship to prod?", 2, true, false)
+  c2 := worker_complete(arena, d, o.id, pool_of(arena, d, o.id), &CompleteIn{ lease: l2, outcome: "ok", log: "verified\n", plan_b64: base64.encode(arena, b2), plan_sha256: sha256_hex(arena, b2) })
+  testing.expect(c2.ok, c2.error)
+  r2 := run_of(arena, d, o.id)
+  testing.expect(bytes.equal(r2.state, StateUnconfirmed) && r2.gate_index == 1 && r2.gate_approvals == 2, r2.state)
+  testing.expect(bytes.equal(r2.gate_question, "ship to prod?"), r2.gate_question)
+  testing.expect(bytes.contains(r2.plan_summary, "gate 2") && bytes.contains(r2.plan_summary, "ship to prod?") && bytes.contains(r2.plan_summary, "deploy/prod"), r2.plan_summary)
+  testing.expect(stack_of(arena, d, "app").last_applied_sha.len == 0, "still not applied before gate 2")
+
+  // Gate 2 requires FRESH approvals (alice's gate 1 approval does not count for gate 2, and alice can approve gate 2 once).
+  a2_1 := decide_run(arena, d, &alice, o.id, "approve", "prod ok 1")
+  testing.expect(a2_1.ok && bytes.equal(state_of(arena, d, o.id), StateUnconfirmed), "gate 2 needs 2 fresh approvals")
+  dup := decide_run(arena, d, &alice, o.id, "approve", "twice")
+  testing.expect(!dup.ok && dup.status == 409, "alice cannot approve gate 2 twice")
+  bob := writer_p("bob", "app")
+  a2_2 := decide_run(arena, d, &bob, o.id, "approve", "prod ok 2")
+  testing.expect(a2_2.ok && bytes.equal(state_of(arena, d, o.id), StateConfirmed), a2_2.error)
+  apps := list_approvals(arena, d.store, o.id) catch []
+  testing.expect(apps.len == 3 && apps[0].gate_index == 0 && apps[1].gate_index == 1 && apps[2].gate_index == 1, "per-gate approval history kept")
+
+  // Phase 3 (apply after gate 2): worker receives BOTH artifacts and finishes the run.
+  l3 := claim_expect(arena, d, o.id)
+  spec3 := spec_of(arena, d, o.id, l3)
+  got2 := base64.decode(arena, spec3.plan_b64) catch empty_b
+  testing.expect(bytes.equal(spec3.phase, "apply") && bytes.equal(got2, b2) && bytes.contains(got2, "stage.txt") && bytes.contains(got2, "verify.txt"), "artifacts carried across both gates")
+  c3 := worker_complete(arena, d, o.id, pool_of(arena, d, o.id), &CompleteIn{ lease: l3, outcome: "ok", log: "shipped to prod\n" })
+  testing.expect(c3.ok && bytes.equal(state_of(arena, d, o.id), StateFinished), c3.error)
+  testing.expect(bytes.equal(stack_of(arena, d, "app").last_applied_sha, ShaA), "applied after final gate")
+}
