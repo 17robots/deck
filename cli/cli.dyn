@@ -112,12 +112,15 @@ pub fn run(arena: *mem.Arena, args: [][]const u8) i32 {
     print_usage()
     return 0
   }
-  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") {
+  if bytes.equal(cmd, "version") || bytes.equal(cmd, "--version") || bytes.equal(cmd, "-V") {
     console.println("deck {}", core.deck_version())
     return 0
   }
   if bytes.equal(cmd, "self-update") {
     return kit.run_self_update(arena, "17robots/deck", "deck", core.deck_version(), SelfUpdateMinSigned, rest, "Restart running deck servers and workers to pick up the new binary.")
+  }
+  if bytes.equal(cmd, "completions") {
+    return cmd_completions(arena, rest)
   }
   if is_server_cmd(cmd) {
     if has_flag(rest, "--help") || has_flag(rest, "-h") {
@@ -211,7 +214,8 @@ fn print_usage() {
   console.println("              [--stacks GLOBS] [--secret-file F | --secret-env VAR] [--from ADDR --to ADDR,...]")
   console.println("  deck audit [--limit N] | --verify [--data-dir DIR [--anchor F]]")
   console.println("  deck self-update [VERSION] [--check] [--force]")
-  console.println("  deck --version")
+  console.println("  deck completions <bash|zsh|fish>")
+  console.println("  deck --version | -V | version")
   console.println("")
   console.println("Client commands read --server (DECK_SERVER, default {}), --token or --token-file (DECK_TOKEN)", DefaultServer)
   console.println("and --ca (DECK_CA); --json prints the server's JSON answer.")
@@ -926,6 +930,47 @@ fn cmd_schemas(arena: *mem.Arena, args: [][]const u8) i32 {
     kit.SchemaFile{ rel_path: "deck.schema.dcf", content: core.recipe_schema_source() },
   ]
   return kit.run_schemas_cmd(arena, "deck", core.deck_version(), "deck", "deck.schema.dcf", files[..], args)
+}
+
+fn cmd_completions(arena: *mem.Arena, args: [][]const u8) i32 {
+  cmds: [20]kit.CompletionCmd = [
+    kit.CompletionCmd{ name: "run", desc: "Run a recipe from deck.dcf" },
+    kit.CompletionCmd{ name: "r", desc: "Short alias for run" },
+    kit.CompletionCmd{ name: "list", desc: "List recipes in deck.dcf" },
+    kit.CompletionCmd{ name: "show", desc: "Show a recipe's arguments, deps and steps" },
+    kit.CompletionCmd{ name: "init", desc: "Write a starter deck.dcf" },
+    kit.CompletionCmd{ name: "schemas", desc: "Install deck.schema.dcf for dcf lsp" },
+    kit.CompletionCmd{ name: "server", desc: "Run the deck pipeline server" },
+    kit.CompletionCmd{ name: "worker", desc: "Run a deck pipeline worker" },
+    kit.CompletionCmd{ name: "stack", desc: "Manage stacks and pipelines" },
+    kit.CompletionCmd{ name: "pipeline", desc: "Alias for stack" },
+    kit.CompletionCmd{ name: "runs", desc: "List, trigger, inspect, or approve server runs" },
+    kit.CompletionCmd{ name: "token", desc: "Create, list, or revoke API tokens" },
+    kit.CompletionCmd{ name: "identity", desc: "Map external identities to deck subjects" },
+    kit.CompletionCmd{ name: "user", desc: "Manage OpenID Connect user role grants" },
+    kit.CompletionCmd{ name: "notify", desc: "Manage notification channels and deliveries" },
+    kit.CompletionCmd{ name: "audit", desc: "Inspect or verify the audit log" },
+    kit.CompletionCmd{ name: "self-update", desc: "Update deck to the latest release" },
+    kit.CompletionCmd{ name: "completions", desc: "Print shell completion script (bash, zsh, fish)" },
+    kit.CompletionCmd{ name: "version", desc: "Show deck version" },
+    kit.CompletionCmd{ name: "help", desc: "Show usage information" },
+  ]
+  flags: [21]str = [
+    "--help", "-h", "--version", "-V", "--list", "-l",
+    "--file", "-f", "--dry-run", "-n", "--yes", "-y", "--quiet", "-q",
+    "--set", "--dam", "--server", "--token", "--token-file", "--ca", "--json",
+  ]
+  subcmds: [3]str = ["r", "run", "show"]
+  spec := kit.CompletionSpec{
+    tool: "deck",
+    commands: cmds[..],
+    flags: flags[..],
+    dynamic_bash: "extra=$(deck list 2>/dev/null | awk '/^    [^ ]/ { print $1 }')",
+    dynamic_zsh: "dynamic_items=(${(f)\"$(deck list 2>/dev/null | awk '/^    [^ ]/ { n=$1; i=index($0, \"# \"); if (i>0) { d=substr($0, i+2); gsub(/:/, \"\\\\:\", d); print n \":\" d } else { print n } }')\"})",
+    dynamic_fish: "deck list 2>/dev/null | string match -r \"^    [^ ]+\" | string trim",
+    dynamic_subcmds: subcmds[..],
+  }
+  return kit.run_completions_cmd(arena, &spec, args)
 }
 
 fn cmd_run(arena: *mem.Arena, args: [][]const u8) i32 {
