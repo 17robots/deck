@@ -430,18 +430,21 @@ fn test_cookies_under_tls_are_host_cookies() {
   d := new_deck(arena)
   defer close_store(d.store)
   tls_st := ServerState{ deck: d, secure_cookies: true }
-  for name in [SessionCookie, LoginCsrfCookie, UiModeCookie, OidcCookie] {
+  for name in [SessionCookie, LoginCsrfCookie, UiModeCookie, ThemeCookie, OidcCookie] {
     c := ui_cookie(&tls_st, name, "v", "/ui", 60, .Strict)
     testing.expect(bytes.starts_with(c.name, "__Host-") && bytes.equal(cookie_name(&tls_st, name), c.name), c.name)
     testing.expect(c.secure && c.http_only && bytes.equal(c.path, "/") && c.domain.len == 0, "Secure, Path=/, no Domain")
   }
   testing.expect(!bytes.equal(cookie_name(&tls_st, SessionCookie), cookie_name(&tls_st, OidcCookie)), "distinct names")
   testing.expect(bytes.equal(cookie_name(&tls_st, UiModeCookie), "__Host-deck_ui_mode"), "mode host cookie")
+  testing.expect(bytes.equal(cookie_name(&tls_st, ThemeCookie), "__Host-deck_theme"), "theme host cookie")
   plain := ServerState{ deck: d }
   c := ui_cookie(&plain, OidcCookie, "v", OidcCookiePath, 60, .Lax)
   testing.expect(bytes.equal(c.name, "deck_oidc") && bytes.equal(c.path, "/ui/oidc") && !c.secure, "without TLS: the narrow path")
   mc := ui_cookie(&plain, UiModeCookie, "full", "/ui", UiModeTtlSecs, .Strict)
   testing.expect(bytes.equal(mc.name, "deck_ui_mode") && bytes.equal(mc.path, "/ui") && !mc.secure && mc.http_only, "mode plain cookie")
+  tc := ui_cookie(&plain, ThemeCookie, "dark", "/", ThemeTtlSecs, .Lax)
+  testing.expect(bytes.equal(tc.name, "deck_theme") && bytes.equal(tc.path, "/") && tc.max_age == 31536000 && tc.same_site == .Lax && !tc.secure, "theme plain cookie")
 }
 
 fn test_safe_ui_next() {

@@ -166,26 +166,26 @@ fn ui_stack_create(res: *http.Response, req: *const http.Request, st: *ServerSta
   p := try ui_post_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Creating a stack requires an admin role.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "Creating a stack requires an admin role.", "/ui")
     return
   }
   name := trim_ascii(form_value(arena, req, "name", 128))
   built := build_stack_json_from_form(arena, req, true)
   if !built.ok {
-    try error_page(arena, res, &p, 400, built.error, "/ui")
+    try error_page(arena, res, req, st, &p, 400, built.error, "/ui")
     return
   }
   empty_obj: *const json.Value = nil
   obj := json.parse(arena, built.body) catch empty_obj
   if obj == nil {
-    try error_page(arena, res, &p, 400, "could not parse stack form", "/ui")
+    try error_page(arena, res, req, st, &p, 400, "could not parse stack form", "/ui")
     return
   }
   lock_deck(st.deck)
   o := save_stack(arena, st.deck, &p, name, obj, true)
   if !unlock_deck(st.deck) { o = outcome_err(503, UnavailableText) }
   if !o.ok {
-    try error_page(arena, res, &p, o.status, o.error, "/ui")
+    try error_page(arena, res, req, st, &p, o.status, o.error, "/ui")
     return
   }
   try http.redirect(res, strings.format(arena, "/ui/stacks/{}", o.id), [])
@@ -199,25 +199,25 @@ fn ui_stack_edit(res: *http.Response, req: *const http.Request, st: *ServerState
   name := http.param(req, "name") catch ""
   back := strings.format(arena, "/ui/stacks/{}", name)
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Editing a stack requires an admin role.", back)
+    try error_page(arena, res, req, st, &p, 403, "Editing a stack requires an admin role.", back)
     return
   }
   built := build_stack_json_from_form(arena, req, false)
   if !built.ok {
-    try error_page(arena, res, &p, 400, built.error, back)
+    try error_page(arena, res, req, st, &p, 400, built.error, back)
     return
   }
   empty_obj: *const json.Value = nil
   obj := json.parse(arena, built.body) catch empty_obj
   if obj == nil {
-    try error_page(arena, res, &p, 400, "could not parse stack form", back)
+    try error_page(arena, res, req, st, &p, 400, "could not parse stack form", back)
     return
   }
   lock_deck(st.deck)
   o := save_stack(arena, st.deck, &p, name, obj, false)
   if !unlock_deck(st.deck) { o = outcome_err(503, UnavailableText) }
   if !o.ok {
-    try error_page(arena, res, &p, o.status, o.error, back)
+    try error_page(arena, res, req, st, &p, o.status, o.error, back)
     return
   }
   try http.redirect(res, back, [])
@@ -231,14 +231,14 @@ fn ui_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerSta
   name := http.param(req, "name") catch ""
   back := strings.format(arena, "/ui/stacks/{}", name)
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Deleting a stack requires an admin role.", back)
+    try error_page(arena, res, req, st, &p, 403, "Deleting a stack requires an admin role.", back)
     return
   }
   lock_deck(st.deck)
   o := remove_stack(arena, st.deck, &p, name)
   if !unlock_deck(st.deck) { o = outcome_err(503, UnavailableText) }
   if !o.ok {
-    try error_page(arena, res, &p, o.status, o.error, back)
+    try error_page(arena, res, req, st, &p, o.status, o.error, back)
     return
   }
   try http.redirect(res, "/ui", [])
@@ -246,11 +246,11 @@ fn ui_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerSta
 
 // --- Tokens (admin) ---
 
-fn render_tokens_page(arena: *mem.Arena, res: *http.Response, st: *ServerState, p: *const Principal, created: *const NewToken, full_mode: bool) !io.IoErr {
+fn render_tokens_page(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState, p: *const Principal, created: *const NewToken, full_mode: bool) !io.IoErr {
   lock_deck(st.deck)
   toks := list_tokens(arena, st.deck.store) catch []
   pending := pending_gates_locked(arena, st.deck.store)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   now := now_unix_secs()
   active: i64 = 0
   inactive: i64 = 0
@@ -261,8 +261,9 @@ fn render_tokens_page(arena: *mem.Arena, res: *http.Response, st: *ServerState, 
       active += 1
     }
   }
+  theme := ui_theme(arena, req, st)
   pg := new_page(arena)
-  shell_head(pg, "Tokens", "API Tokens", "tokens", pending, p, 0, full_mode, "/ui/tokens")
+  shell_head(pg, "Tokens", "API Tokens", "tokens", pending, p, 0, full_mode, "/ui/tokens", theme)
   html.print(&pg.w, "<span class=\"badge\">{} active</span>", active)
   topbar_actions(pg)
   topbar_end(pg)
@@ -293,7 +294,7 @@ fn render_tokens_page(arena: *mem.Arena, res: *http.Response, st: *ServerState, 
   if toks.len == 0 {
     html.print(&pg.w, "<div class=\"empty\">No API tokens issued yet. Create a token above for a human user, CI workflow, or <code>deck worker</code>.</div>")
   } else {
-    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>ID</th><th>Subject</th><th>Role</th><th>Stacks</th><th>Pool</th><th>Expires</th><th>Status</th><th>Actions</th></tr>")
+    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>ID</th><th>Subject</th><th>Role</th><th>Stacks</th><th>Pool</th><th>Expires</th><th>Status</th><th class=\"actions-th\">Actions</th></tr>")
     for *t in toks {
       exp := "never"
       if t.expires_at > 0 { exp = when(arena, t.expires_at) }
@@ -310,10 +311,10 @@ fn render_tokens_page(arena: *mem.Arena, res: *http.Response, st: *ServerState, 
       if st_val.len == 0 { st_val = "-" }
       pl_val := t.pool
       if pl_val.len == 0 { pl_val = "-" }
-      html.print(&pg.w, "<tr><td><code>{}</code></td><td>{}</td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td><code>{}</code></td><td class=\"faint\">{}</td><td><span class=\"{}\">{}</span></td><td>",
+      html.print(&pg.w, "<tr><td><code>{}</code></td><td>{}</td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td><code>{}</code></td><td class=\"faint\">{}</td><td><span class=\"{}\">{}</span></td><td class=\"actions-td\">",
         t.id, t.subject, role_badge_class(t.role), t.role, st_val, pl_val, exp, st_cls, st_lbl)
       if !t.revoked {
-        html.print(&pg.w, "<form method=\"post\" action=\"/ui/tokens/{}/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn danger sm\">Revoke</button></form>", t.id, p.csrf)
+        html.print(&pg.w, "<div class=\"actions-cell\"><form method=\"post\" action=\"/ui/tokens/{}/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs ghost-danger\">Revoke</button></form></div>", t.id, p.csrf)
       } else {
         html.print(&pg.w, "<span class=\"faint\">-</span>")
       }
@@ -332,10 +333,10 @@ fn ui_tokens(res: *http.Response, req: *const http.Request, st: *ServerState) !i
   p := try ui_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Managing tokens needs an admin token.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "Managing tokens needs an admin token.", "/ui")
     return
   }
-  try render_tokens_page(arena, res, st, &p, nil, ui_is_full(req, st))
+  try render_tokens_page(arena, res, req, st, &p, nil, ui_is_full(req, st))
 }
 
 fn ui_token_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -344,7 +345,7 @@ fn ui_token_create(res: *http.Response, req: *const http.Request, st: *ServerSta
   p := try ui_post_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Creating tokens needs an admin token.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "Creating tokens needs an admin token.", "/ui")
     return
   }
   subject := trim_ascii(form_value(arena, req, "subject", 200))
@@ -355,18 +356,18 @@ fn ui_token_create(res: *http.Response, req: *const http.Request, st: *ServerSta
   ttl: i64 = 0
   if ttl_raw.len > 0 {
     ttl = parse.value<i64>(ttl_raw) catch {
-      try error_page(arena, res, &p, 400, "ttl_secs must be a whole number of seconds", "/ui/tokens")
+      try error_page(arena, res, req, st, &p, 400, "ttl_secs must be a whole number of seconds", "/ui/tokens")
       return
     }
   }
   lock_deck(st.deck)
   nt := create_token(arena, st.deck, &p, subject, role, stacks, pool, ttl)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   if !nt.ok {
-    try error_page(arena, res, &p, nt.status, nt.error, "/ui/tokens")
+    try error_page(arena, res, req, st, &p, nt.status, nt.error, "/ui/tokens")
     return
   }
-  try render_tokens_page(arena, res, st, &p, &nt, ui_is_full(req, st))
+  try render_tokens_page(arena, res, req, st, &p, &nt, ui_is_full(req, st))
 }
 
 fn ui_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -375,15 +376,15 @@ fn ui_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerSta
   p := try ui_post_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Revoking tokens needs an admin token.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "Revoking tokens needs an admin token.", "/ui")
     return
   }
   id := http.param(req, "id") catch ""
   lock_deck(st.deck)
   o := revoke_token_by(arena, st.deck, &p, id)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
-    try error_page(arena, res, &p, o.status, o.error, "/ui/tokens")
+    try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/tokens")
     return
   }
   try http.redirect(res, "/ui/tokens", [])
@@ -397,21 +398,22 @@ fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   p := try ui_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Managing users and identities needs an admin token.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "Managing users and identities needs an admin token.", "/ui")
     return
   }
   lock_deck(st.deck)
   grants := list_grants(arena, st.deck.store) catch []
   idents := list_identities(arena, st.deck.store) catch []
   pending := pending_gates_locked(arena, st.deck.store)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
 
   oidc_status := "off"
   if st.deck.oidc != nil { oidc_status = st.deck.oidc.cfg.label }
 
   full_mode := ui_is_full(req, st)
+  theme := ui_theme(arena, req, st)
   pg := new_page(arena)
-  shell_head(pg, "Users & Identities", "Users & Identities", "users", pending, &p, 0, full_mode, "/ui/users")
+  shell_head(pg, "Users & Identities", "Users & Identities", "users", pending, &p, 0, full_mode, "/ui/users", theme)
   html.print(&pg.w, "<span class=\"badge\">{} grants</span><span class=\"badge\">{} mappings</span>", grants.len, idents.len)
   topbar_actions(pg)
   topbar_end(pg)
@@ -434,18 +436,18 @@ fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Map external identity</h2></div><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/identities/map\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
   html.print(&pg.w, "<label class=\"field\">External identity<input type=\"text\" name=\"identity\" placeholder=\"github:alice, email:alice@co.io, or oidc:sub\" required maxlength=\"512\"></label>")
   html.print(&pg.w, "<label class=\"field\">Deck subject<input type=\"text\" name=\"subject\" placeholder=\"alice\" required maxlength=\"200\"></label>")
-  html.print(&pg.w, "<div><button class=\"btn primary\">Map identity</button></div></form></div></section>")
+  html.print(&pg.w, "<div><button class=\"btn soft\">Map identity</button></div></form></div></section>")
   html.print(&pg.w, "</div>")
 
   html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>User role grants</h2><span class=\"faint\">{} total</span></div>", grants.len)
   if grants.len == 0 {
     html.print(&pg.w, "<div class=\"empty\">No user role grants yet. Grant a role above so an SSO user can sign in to deck.</div>")
   } else {
-    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>Subject</th><th>Role</th><th>Stacks</th><th>Granted by</th><th>Updated</th><th>Actions</th></tr>")
+    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>Subject</th><th>Role</th><th>Stacks</th><th>Granted by</th><th>Updated</th><th class=\"actions-th\">Actions</th></tr>")
     for *g in grants {
       st_val := g.stacks
       if st_val.len == 0 { st_val = "-" }
-      html.print(&pg.w, "<tr><td><strong>{}</strong></td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td>{}</td><td class=\"faint\">{}</td><td><form method=\"post\" action=\"/ui/users/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"subject\" value=\"{}\"><button class=\"btn danger sm\">Revoke</button></form></td></tr>",
+      html.print(&pg.w, "<tr><td><strong>{}</strong></td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td>{}</td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\"><form method=\"post\" action=\"/ui/users/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"subject\" value=\"{}\"><button class=\"btn xs ghost-danger\">Revoke</button></form></div></td></tr>",
         g.subject, role_badge_class(g.role), g.role, st_val, g.created_by, when(arena, g.updated_at), p.csrf, g.subject)
     }
     html.print(&pg.w, "</table></div>")
@@ -456,9 +458,9 @@ fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   if idents.len == 0 {
     html.print(&pg.w, "<div class=\"empty\">No external identity mappings yet. Map a GitHub login, email address, or OIDC subject above to link commit authors and SSO accounts.</div>")
   } else {
-    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>External identity</th><th>Deck subject</th><th>Mapped by</th><th>Created</th><th>Actions</th></tr>")
+    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>External identity</th><th>Deck subject</th><th>Mapped by</th><th>Created</th><th class=\"actions-th\">Actions</th></tr>")
     for *m in idents {
-      html.print(&pg.w, "<tr><td class=\"wrap\"><code>{}</code></td><td><strong>{}</strong></td><td>{}</td><td class=\"faint\">{}</td><td><form method=\"post\" action=\"/ui/identities/unmap\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"identity\" value=\"{}\"><button class=\"btn danger sm\">Unmap</button></form></td></tr>",
+      html.print(&pg.w, "<tr><td class=\"wrap\"><code>{}</code></td><td><strong>{}</strong></td><td>{}</td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\"><form method=\"post\" action=\"/ui/identities/unmap\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"identity\" value=\"{}\"><button class=\"btn xs ghost-danger\">Unmap</button></form></div></td></tr>",
         m.external, m.subject, m.created_by, when(arena, m.created_at), p.csrf, m.external)
     }
     html.print(&pg.w, "</table></div>")
@@ -475,16 +477,16 @@ fn ui_identity_map(res: *http.Response, req: *const http.Request, st: *ServerSta
   p := try ui_post_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Mapping identities needs an admin token.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "Mapping identities needs an admin token.", "/ui")
     return
   }
   ext := form_value(arena, req, "identity", 1024)
   subject := form_value(arena, req, "subject", 300)
   lock_deck(st.deck)
   o := map_identity(arena, st.deck, &p, ext, subject)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
-    try error_page(arena, res, &p, o.status, o.error, "/ui/users")
+    try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/users")
     return
   }
   try http.redirect(res, "/ui/users", [])
@@ -496,15 +498,15 @@ fn ui_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerS
   p := try ui_post_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Unmapping identities needs an admin token.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "Unmapping identities needs an admin token.", "/ui")
     return
   }
   ext := form_value(arena, req, "identity", 1024)
   lock_deck(st.deck)
   o := unmap_identity(arena, st.deck, &p, ext)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
-    try error_page(arena, res, &p, o.status, o.error, "/ui/users")
+    try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/users")
     return
   }
   try http.redirect(res, "/ui/users", [])
@@ -516,7 +518,7 @@ fn ui_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState
   p := try ui_post_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Granting user roles needs an admin token.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "Granting user roles needs an admin token.", "/ui")
     return
   }
   subject := trim_ascii(form_value(arena, req, "subject", 200))
@@ -524,9 +526,9 @@ fn ui_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState
   stacks := trim_ascii(form_value(arena, req, "stacks", 1024))
   lock_deck(st.deck)
   o := grant_user(arena, st.deck, &p, subject, role, stacks)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
-    try error_page(arena, res, &p, o.status, o.error, "/ui/users")
+    try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/users")
     return
   }
   try http.redirect(res, "/ui/users", [])
@@ -538,15 +540,15 @@ fn ui_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerStat
   p := try ui_post_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Revoking user roles needs an admin token.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "Revoking user roles needs an admin token.", "/ui")
     return
   }
   subject := form_value(arena, req, "subject", 200)
   lock_deck(st.deck)
   o := revoke_user(arena, st.deck, &p, subject)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
-    try error_page(arena, res, &p, o.status, o.error, "/ui/users")
+    try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/users")
     return
   }
   try http.redirect(res, "/ui/users", [])
@@ -560,14 +562,14 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
   p := try ui_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Managing notifications needs an admin token.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "Managing notifications needs an admin token.", "/ui")
     return
   }
   lock_deck(st.deck)
   chans := list_channels(arena, st.deck.store) catch []
   deliveries := list_outbox(arena, st.deck.store, "", 100) catch []
   pending_gates := pending_gates_locked(arena, st.deck.store)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
 
   d_pending: i64 = 0
   d_ok: i64 = 0
@@ -583,8 +585,9 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
   }
 
   full_mode := ui_is_full(req, st)
+  theme := ui_theme(arena, req, st)
   pg := new_page(arena)
-  shell_head(pg, "Notifications", "Notifications", "notifications", pending_gates, &p, 0, full_mode, "/ui/notifications")
+  shell_head(pg, "Notifications", "Notifications", "notifications", pending_gates, &p, 0, full_mode, "/ui/notifications", theme)
   html.print(&pg.w, "<span class=\"badge\">{} channels</span>", chans.len)
   topbar_actions(pg)
   topbar_end(pg)
@@ -614,15 +617,15 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
   if chans.len == 0 {
     html.print(&pg.w, "<div class=\"empty\">No notification channels configured yet. Add a webhook, Slack, or email target above to get alerted on approvals, failures, and drift.</div>")
   } else {
-    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>Name</th><th>Kind</th><th>Target</th><th>Events</th><th>Stacks</th><th>Updated</th><th>Actions</th></tr>")
+    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>Name</th><th>Kind</th><th>Target</th><th>Events</th><th>Stacks</th><th>Updated</th><th class=\"actions-th\">Actions</th></tr>")
     for *c in chans {
       v := channel_view(arena, c)
       html.print(&pg.w, "<tr><td><strong>{}</strong></td><td><span class=\"badge\">{}</span></td><td class=\"wrap\"><code>{}</code>", v.name, v.kind, v.target)
       if v.has_secret { html.print(&pg.w, " <span class=\"badge info\">secret</span>") }
       if v.from.len > 0 { html.print(&pg.w, "<br><span class=\"faint\">{} &rarr; {}</span>", v.from, c.email_to) }
-      html.print(&pg.w, "</td><td class=\"wrap\"><code>{}</code></td><td><code>{}</code></td><td class=\"faint\">{}</td><td><div class=\"row\">", c.events, v.stacks, when(arena, v.updated_at))
-      html.print(&pg.w, "<form method=\"post\" action=\"/ui/notifications/{}/test\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn sm\">Test</button></form>", v.name, p.csrf)
-      html.print(&pg.w, "<form method=\"post\" action=\"/ui/notifications/{}/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn danger sm\">Delete</button></form>", v.name, p.csrf)
+      html.print(&pg.w, "</td><td class=\"wrap\"><code>{}</code></td><td><code>{}</code></td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\">", c.events, v.stacks, when(arena, v.updated_at))
+      html.print(&pg.w, "<form method=\"post\" action=\"/ui/notifications/{}/test\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs soft\">Test</button></form>", v.name, p.csrf)
+      html.print(&pg.w, "<form method=\"post\" action=\"/ui/notifications/{}/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs ghost-danger\">Delete</button></form>", v.name, p.csrf)
       html.print(&pg.w, "</div></td></tr>")
     }
     html.print(&pg.w, "</table></div>")
@@ -660,7 +663,7 @@ fn ui_channel_save(res: *http.Response, req: *const http.Request, st: *ServerSta
   p := try ui_post_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Saving notification channels needs an admin token.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "Saving notification channels needs an admin token.", "/ui")
     return
   }
   name := trim_ascii(form_value(arena, req, "name", 128))
@@ -683,14 +686,14 @@ fn ui_channel_save(res: *http.Response, req: *const http.Request, st: *ServerSta
   empty_obj: *const json.Value = nil
   obj := json.parse(arena, strings.bytes(&b)) catch empty_obj
   if obj == nil {
-    try error_page(arena, res, &p, 400, "bad channel form", "/ui/notifications")
+    try error_page(arena, res, req, st, &p, 400, "bad channel form", "/ui/notifications")
     return
   }
   lock_deck(st.deck)
   o := save_channel(arena, st.deck, &p, obj)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
-    try error_page(arena, res, &p, o.status, o.error, "/ui/notifications")
+    try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/notifications")
     return
   }
   try http.redirect(res, "/ui/notifications", [])
@@ -702,15 +705,15 @@ fn ui_channel_test(res: *http.Response, req: *const http.Request, st: *ServerSta
   p := try ui_post_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Testing notification channels needs an admin token.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "Testing notification channels needs an admin token.", "/ui")
     return
   }
   name := http.param(req, "name") catch ""
   lock_deck(st.deck)
   o := queue_test_notification(arena, st.deck, &p, name)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
-    try error_page(arena, res, &p, o.status, o.error, "/ui/notifications")
+    try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/notifications")
     return
   }
   try http.redirect(res, "/ui/notifications", [])
@@ -722,15 +725,15 @@ fn ui_channel_delete(res: *http.Response, req: *const http.Request, st: *ServerS
   p := try ui_post_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "Deleting notification channels needs an admin token.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "Deleting notification channels needs an admin token.", "/ui")
     return
   }
   name := http.param(req, "name") catch ""
   lock_deck(st.deck)
   o := remove_channel(arena, st.deck, &p, name)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
-    try error_page(arena, res, &p, o.status, o.error, "/ui/notifications")
+    try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/notifications")
     return
   }
   try http.redirect(res, "/ui/notifications", [])
@@ -744,17 +747,18 @@ fn ui_audit(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   p := try ui_principal(arena, res, req, st)
   if !p.ok { return }
   if !is_admin(&p) {
-    try error_page(arena, res, &p, 403, "The audit log needs an admin token.", "/ui")
+    try error_page(arena, res, req, st, &p, 403, "The audit log needs an admin token.", "/ui")
     return
   }
   lock_deck(st.deck)
   rows := list_audit(arena, st.deck.store, 300) catch []
   pending := pending_gates_locked(arena, st.deck.store)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   v := verify_audit_in_steps(arena, st.deck)
   full_mode := ui_is_full(req, st)
+  theme := ui_theme(arena, req, st)
   pg := new_page(arena)
-  shell_head(pg, "Audit", "Audit Log", "audit", pending, &p, 0, full_mode, "/ui/audit")
+  shell_head(pg, "Audit", "Audit Log", "audit", pending, &p, 0, full_mode, "/ui/audit", theme)
   if v.ok {
     html.print(&pg.w, "<span class=\"badge ok\">chain valid</span>")
   } else {

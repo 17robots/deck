@@ -108,6 +108,7 @@ server_routes: [_]http.Route<ServerState> = [
   http.post("/ui/login", ui_login),
   http.post("/ui/logout", ui_logout),
   http.post("/ui/mode", ui_mode_set),
+  http.get("/ui/theme", ui_theme_set),
   http.get("/ui/oidc/start", ui_oidc_start),
   http.get("/ui/oidc/callback", ui_oidc_callback),
   http.post("/ui/stacks/create", ui_stack_create),

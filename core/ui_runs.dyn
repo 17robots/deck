@@ -9,23 +9,33 @@ use "heap/mem"
 use "heap/strings"
 use "std/net/http"
 
-fn run_rows(arena: *mem.Arena, pg: *Page, runs: []const RunRecord, with_stack: bool) {
+fn run_rows(arena: *mem.Arena, pg: *Page, runs: []const RunRecord, with_stack: bool, can_cta: bool) {
   if runs.len == 0 {
     if with_stack {
-      html.print(&pg.w, "<div class=\"empty\">No runs yet. Open a stack and click <strong>Queue run</strong>, or run <code>deck runs trigger &lt;stack&gt;</code> from the CLI.</div>")
+      html.print(&pg.w, "<div class=\"empty-cta\"><div>No runs yet. Open a stack and click <strong>Queue run</strong>, or run <code>deck runs trigger &lt;stack&gt;</code> from the CLI.</div>")
+      if can_cta { html.print(&pg.w, "<a class=\"btn sm soft\" href=\"#stacks\">Browse stacks</a>") }
+      html.print(&pg.w, "</div>")
     } else {
-      html.print(&pg.w, "<div class=\"empty\">No runs for this stack yet. Queue a run above to preview planned changes and stream worker logs here.</div>")
+      html.print(&pg.w, "<div class=\"empty-cta\"><div>No runs for this stack yet. Queue a run above to preview planned changes and stream worker logs here.</div>")
+      if can_cta { html.print(&pg.w, "<a class=\"btn sm soft\" href=\"#trigger-run\">Queue a run</a>") }
+      html.print(&pg.w, "</div>")
     }
     return
   }
   html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>Run</th>")
   if with_stack { html.print(&pg.w, "<th>Stack</th>") }
-  html.print(&pg.w, "<th>Type</th><th>State</th><th>Commit</th><th>Trigger</th><th>Created</th><th>Summary</th></tr>")
+  html.print(&pg.w, "<th>Type</th><th>State</th><th>Commit</th><th>Trigger</th><th>Created</th><th>Summary</th><th class=\"actions-th\">Actions</th></tr>")
   for *r in runs {
     html.print(&pg.w, "<tr><td><a class=\"mono\" href=\"/ui/runs/{}\">{}</a></td>", r.id, r.id)
     if with_stack { html.print(&pg.w, "<td><a href=\"/ui/stacks/{}\">{}</a></td>", r.stack, r.stack) }
-    html.print(&pg.w, "<td><span class=\"badge\">{}</span></td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td>{}</td><td class=\"faint\">{}</td><td class=\"wrap\">{}</td></tr>",
-      r.run_type, state_badge_class(r.state), r.state, short_sha(r.commit_sha), r.trigger, when(arena, r.created_at), clip(r.plan_summary, 120))
+    act_cls := "btn xs ghost"
+    act_lbl := "View"
+    if bytes.equal(r.state, StateUnconfirmed) {
+      act_cls = "btn xs soft"
+      act_lbl = "Review"
+    }
+    html.print(&pg.w, "<td><span class=\"badge\">{}</span></td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td>{}</td><td class=\"faint\">{}</td><td class=\"wrap\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\"><a class=\"{}\" href=\"/ui/runs/{}\">{}</a></div></td></tr>",
+      r.run_type, state_badge_class(r.state), r.state, short_sha(r.commit_sha), r.trigger, when(arena, r.created_at), clip(r.plan_summary, 120), act_cls, r.id, act_lbl)
   }
   html.print(&pg.w, "</table></div>")
 }
@@ -42,14 +52,15 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   vars := list_stack_vars(arena, st.deck.store, name) catch []
   runs := list_runs(arena, st.deck.store, name, "", 50) catch []
   pending := pending_gates_locked(arena, st.deck.store)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   if s.name.len == 0 {
-    try not_found_page(arena, res, &p, "There is no such stack.")
+    try not_found_page(arena, res, req, st, &p, "There is no such stack.")
     return
   }
   full_mode := ui_is_full(req, st)
+  theme := ui_theme(arena, req, st)
   pg := new_page(arena)
-  shell_head(pg, s.name, strings.format(arena, "Stack {}", s.name), "stacks", pending, &p, 0, full_mode, strings.format(arena, "/ui/stacks/{}", s.name))
+  shell_head(pg, s.name, strings.format(arena, "Stack {}", s.name), "stacks", pending, &p, 0, full_mode, strings.format(arena, "/ui/stacks/{}", s.name), theme)
   html.print(&pg.w, "<span class=\"badge\">{}</span>", s.target_kind)
   if s.drifted {
     html.print(&pg.w, "<span class=\"badge drifted\">drifted</span>")
@@ -111,7 +122,7 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   html.print(&pg.w, "</dd></dl></div></section>")
 
   if can_operate(&p, s.name) {
-    html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Trigger a run</h2><span class=\"faint\">Plan, review, then approve before apply</span></div><div class=\"card-bd\"><p class=\"muted\">Queue a tracked run (plan and apply after approval), a proposed dry run (plan only), or a drift check against this repository.</p><form class=\"stack\" method=\"post\" action=\"/ui/stacks/{}/trigger\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", s.name, p.csrf)
+    html.print(&pg.w, "<section class=\"card\" id=\"trigger-run\"><div class=\"card-hd\"><h2>Trigger a run</h2><span class=\"faint\">Plan, review, then approve before apply</span></div><div class=\"card-bd\"><p class=\"muted\">Queue a tracked run (plan and apply after approval), a proposed dry run (plan only), or a drift check against this repository.</p><form class=\"stack\" method=\"post\" action=\"/ui/stacks/{}/trigger\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", s.name, p.csrf)
     html.print(&pg.w, "<div class=\"form-grid\"><label class=\"field\">Type<select name=\"type\"><option value=\"tracked\">tracked (plan, then apply)</option><option value=\"proposed\">proposed (plan only)</option><option value=\"drift\">drift check</option><option value=\"destroy\">destroy</option></select></label>")
     html.print(&pg.w, "<label class=\"field\">Branch<input type=\"text\" name=\"branch\" value=\"{}\"></label><label class=\"field\">Commit (empty: branch head)<input type=\"text\" name=\"commit_sha\" pattern=\"[0-9a-f]{{40}}|[0-9a-f]{{64}}\"></label><label class=\"field\">Message<input type=\"text\" name=\"message\" maxlength=\"200\"></label></div>", s.branch)
     if is_admin(&p) { html.print(&pg.w, "<label class=\"check-lbl\"><input type=\"checkbox\" name=\"rollback\" value=\"1\"> Rollback (tracked: apply an older commit)</label>") }
@@ -122,13 +133,13 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   if is_admin(&p) {
     html.print(&pg.w, "<details class=\"panel\"><summary><span>Edit stack configuration</span><span class=\"faint\">Admin</span></summary><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/stacks/{}/edit\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", s.name, p.csrf)
     stack_form_fields(arena, pg, &s, false, full_mode)
-    html.print(&pg.w, "<div><button class=\"btn primary\">Save changes</button></div></form></div></details>")
+    html.print(&pg.w, "<div><button class=\"btn soft\">Save changes</button></div></form></div></details>")
 
     html.print(&pg.w, "<details class=\"panel\"><summary><span>Delete stack</span><span class=\"faint\">Danger zone</span></summary><div class=\"card-bd\"><div class=\"banner bad\"><div><div class=\"banner-title\">Delete {}</div><div class=\"banner-sub\">Removes this stack and its configuration. Active runs or downstream dependencies must be cleared first.</div></div><form method=\"post\" action=\"/ui/stacks/{}/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn danger\">Delete stack</button></form></div></div></details>", s.name, s.name, p.csrf)
   }
 
   html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Runs</h2><span class=\"faint\">{} shown</span></div>", runs.len)
-  run_rows(arena, pg, runs, false)
+  run_rows(arena, pg, runs, false, can_operate(&p, s.name))
   html.print(&pg.w, "</section>")
   page_end(pg)
   try send_page(res, 200, pg)
@@ -210,12 +221,12 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
   lock_deck(st.deck)
   empty_s := StackRecord{}
   s := get_stack(arena, st.deck.store, name) catch empty_s
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   args_json: str = "[]"
   if bytes.equal(s.target_kind, TargetRecipe) {
     fa := posted_args(arena, req, &s)
     if !fa.ok {
-      try error_page(arena, res, &p, 400, fa.error, strings.format(arena, "/ui/stacks/{}", name))
+      try error_page(arena, res, req, st, &p, 400, fa.error, strings.format(arena, "/ui/stacks/{}", name))
       return
     }
     args_json = json.marshal<[]str>(arena, fa.args) catch "[]"
@@ -232,7 +243,7 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
     if !unlock_deck(st.deck) { o = outcome_err(503, UnavailableText) }
   }
   if !o.ok {
-    try error_page(arena, res, &p, o.status, o.error, strings.format(arena, "/ui/stacks/{}", name))
+    try error_page(arena, res, req, st, &p, o.status, o.error, strings.format(arena, "/ui/stacks/{}", name))
     return
   }
   try http.redirect(res, strings.format(arena, "/ui/runs/{}", o.id), [])
@@ -286,10 +297,10 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
   // The log's tail: skip whole entries until what is left fits the page.
   logs := list_logs(arena, st.deck.store, id, 0, 100000) catch []
   pending := pending_gates_locked(arena, st.deck.store)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   r := &dt.run
   if r.id.len == 0 {
-    try not_found_page(arena, res, &p, "There is no such run.")
+    try not_found_page(arena, res, req, st, &p, "There is no such run.")
     return
   }
   refresh: i64 = 0
@@ -301,8 +312,9 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
   }
 
   full_mode := ui_is_full(req, st)
+  theme := ui_theme(arena, req, st)
   pg := new_page(arena)
-  shell_head(pg, r.id, strings.format(arena, "Run {}", r.id), "stacks", pending, &p, refresh, full_mode, strings.format(arena, "/ui/runs/{}", r.id))
+  shell_head(pg, r.id, strings.format(arena, "Run {}", r.id), "stacks", pending, &p, refresh, full_mode, strings.format(arena, "/ui/runs/{}", r.id), theme)
   html.print(&pg.w, "<span class=\"{}\">{}</span><span class=\"badge\">{}</span>", state_badge_class(r.state), r.state, r.run_type)
   topbar_actions(pg)
   if dt.plan_sha256.len > 0 { html.print(&pg.w, "<a class=\"btn sm\" href=\"/ui/runs/{}/plan\">Download plan</a>", r.id) }
@@ -316,9 +328,9 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
       gate_sub := "Review the planned changes and commits below, then approve, reject, or discard this run."
       if r.gate_question.len > 0 { gate_sub = strings.format(arena, "\"{}\" — review the planned changes and commits below, then approve, reject, or discard this run.", r.gate_question) }
       html.print(&pg.w, "<div class=\"banner\"><div><div class=\"banner-title\">{}</div><div class=\"banner-sub\">{}</div></div><div class=\"row\">", gate_title, gate_sub)
-      action_form(pg, &p, r.id, "approve", "Approve", "success", true)
+      action_form(pg, &p, r.id, "approve", "Approve", "primary", true)
       action_form(pg, &p, r.id, "reject", "Reject", "danger", true)
-      action_form(pg, &p, r.id, "discard", "Discard", "", false)
+      action_form(pg, &p, r.id, "discard", "Discard", "ghost", false)
       html.print(&pg.w, "</div></div>")
     } else {
       sub := "Run in progress. Auto-refreshing every 3 seconds."
@@ -451,9 +463,9 @@ fn ui_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) 
   r := get_run(arena, st.deck.store, id) catch empty_r
   empty_a := ArtifactRecord{}
   art := get_artifact(arena, st.deck.store, id) catch empty_a
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   if r.id.len == 0 || art.sha256.len == 0 {
-    try not_found_page(arena, res, &p, "This run has no stored plan artifact.")
+    try not_found_page(arena, res, req, st, &p, "This run has no stored plan artifact.")
     return
   }
   disp := strings.format(arena, "attachment; filename=\"{}.plan\"", r.id)
@@ -500,16 +512,16 @@ fn ui_run_action(res: *http.Response, req: *const http.Request, st: *ServerState
   id := http.param(req, "id") catch ""
   action := http.param(req, "action") catch ""
   if !bytes.equal(action, "approve") && !bytes.equal(action, "reject") && !bytes.equal(action, "cancel") && !bytes.equal(action, "discard") {
-    try error_page(arena, res, &p, 404, "unknown action", "/ui")
+    try error_page(arena, res, req, st, &p, 404, "unknown action", "/ui")
     return
   }
   note := form_value(arena, req, "note", 2048)
   lock_deck(st.deck)
   o := decide_run(arena, st.deck, &p, id, action, note)
-  if !(try ui_end_section(arena, res, st)) { return }
+  if !(try ui_end_section(arena, res, req, st)) { return }
   back := strings.format(arena, "/ui/runs/{}", id)
   if !o.ok {
-    try error_page(arena, res, &p, o.status, o.error, back)
+    try error_page(arena, res, req, st, &p, o.status, o.error, back)
     return
   }
   try http.redirect(res, back, [])
