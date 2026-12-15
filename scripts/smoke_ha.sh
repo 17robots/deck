@@ -193,10 +193,14 @@ start_worker() {
 start_worker "$FOLLOWER"
 wait_run() { # wait_run SERVER RUN STATE
   i=0
+  s=""
   while [ "$i" -lt 300 ]; do
-    s=$(jget "$(dk "$1" run show "$2" --json)" run.state)
-    [ "$s" = "$3" ] && return 0
-    case "$s" in failed|discarded|canceled) fail "run $2 ended $s";; esac
+    out=$(dk "$1" run show "$2" --json 2>/dev/null) || out=""
+    if [ -n "$out" ]; then
+      s=$(jget "$out" run.state)
+      [ "$s" = "$3" ] && return 0
+      case "$s" in failed|discarded|canceled) fail "run $2 ended $s: $(jget "$out" run.error)";; esac
+    fi
     sleep 0.2
     i=$((i + 1))
   done

@@ -1005,6 +1005,7 @@ pub fn lock_begin(d: Database, lock_id: i64) bool {
     d.in_tx = false
     d.depth = 0
   }
+  was_ready := d.pg.connected && !d.broken
   if !pg_ready(d) {
     d.section_failed = true
     return false
@@ -1012,7 +1013,16 @@ pub fn lock_begin(d: Database, lock_id: i64) bool {
   a := db_scratch(d)
   mark := mem.arena_mark(a)
   defer mem.arena_rewind(a, mark)
-  if !pg_simple(d, strings.format(a, "BEGIN; SELECT pg_advisory_xact_lock({})", lock_id)) {
+  lock_sql := strings.format(a, "BEGIN; SELECT pg_advisory_xact_lock({})", lock_id)
+  if !pg_simple(d, lock_sql) {
+    // An idle session dropped by a database restart fails on the first write before any
+    // transaction starts; dial a fresh session once rather than answering 503 on a healthy DB.
+    if was_ready && d.broken && pg_ready(d) && pg_simple(d, lock_sql) {
+      d.in_tx = true
+      d.depth = 0
+      pg_measure_clock(d)
+      return true
+    }
     _ = pg_simple(d, "ROLLBACK")
     d.section_failed = true
     return false

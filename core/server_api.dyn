@@ -882,7 +882,10 @@ fn poll_work(job: *PollJob) {
     gen := d.work_gen
     sync.unlock(&d.work_lock)
     lock_deck(d)
-    stopping := job.st.stopping
+    // If acquiring the lock stalled well past the poll's wait window (e.g. a long DB lock wait),
+    // the worker's HTTP request may already have timed out: return 204 instead of claiming a run
+    // that could never reach the worker.
+    stopping := job.st.stopping || time.monotonic_ns() > deadline + 5 * time.Second
     c := if !stopping { claim_next(a, d, #cast(str, job.pool[..job.pool_len]), #cast(str, job.worker[..job.worker_len]), now_unix_secs()) } else { Claim{} }
     // A claim whose transaction did not commit was not won: the run is still queued.
     if !unlock_deck(d) { c = .{} }
