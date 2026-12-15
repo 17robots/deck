@@ -22,7 +22,7 @@ const TestIss: str = "https://id.example"
 const TestClient: str = "deck-client"
 
 fn test_cfg() OidcConfig {
-  return OidcConfig{ issuer: TestIss, client_id: TestClient, client_secret: "s", scopes: "openid email" }
+  return .{ issuer: TestIss, client_id: TestClient, client_secret: "s", scopes: "openid email" }
 }
 
 fn ec_private(arena: *mem.Arena) []u8 {
@@ -34,12 +34,11 @@ fn ec_private(arena: *mem.Arena) []u8 {
 fn ec_jwk(arena: *mem.Arena, kid: str) Jwk {
   pubkey := mem.push_bytes(arena, 65)
   p256.public_key(pubkey, ec_private(arena)) catch { testing.expect(false, "public key") }
-  return Jwk{ kid: kid, kty: "EC", alg: "ES256", usage: "sig", x: pubkey[1..33], y: pubkey[33..65] }
+  return .{ kid: kid, kty: "EC", alg: "ES256", usage: "sig", x: pubkey[1..33], y: pubkey[33..65] }
 }
 
 fn unhex(arena: *mem.Arena, h: str) []u8 {
-  empty_b: []u8
-  return hex_decode(arena, h) catch empty_b
+  return hex_decode(arena, h) catch []
 }
 
 fn rsa_jwk(arena: *mem.Arena, kid: str, n: str) Jwk {
@@ -47,7 +46,7 @@ fn rsa_jwk(arena: *mem.Arena, kid: str, n: str) Jwk {
   e[0] = 1
   e[1] = 0
   e[2] = 1
-  return Jwk{ kid: kid, kty: "RSA", alg: "RS256", usage: "sig", n: unhex(arena, n), e: e }
+  return .{ kid: kid, kty: "RSA", alg: "RS256", usage: "sig", n: unhex(arena, n), e: e }
 }
 
 /// RSASSA-PKCS1-v1_5 with SHA-256, by hand (deck only verifies).
@@ -76,13 +75,18 @@ fn rsa_sign(arena: *mem.Arena, msg: []const u8, nh: str, dh: str) []u8 {
 fn jws(arena: *mem.Arena, header: str, claims: str, alg: str) str {
   input := strings.format(arena, "{}.{}", b64url_encode(arena, header), b64url_encode(arena, claims))
   sig: []u8 = mem.push_bytes(arena, 0)
-  if bytes.equal(alg, "ES256") {
-    sig = mem.push_bytes(arena, 64)
-    p256.sign(sig, input, ec_private(arena)) catch { testing.expect(false, "sign") }
-  } else if bytes.equal(alg, "RS256") {
-    sig = rsa_sign(arena, input, TestN2048, TestD2048)
-  } else if bytes.equal(alg, "RS1024") {
-    sig = rsa_sign(arena, input, TestN1024, TestD1024)
+  case alg {
+    "ES256" => {
+      sig = mem.push_bytes(arena, 64)
+      p256.sign(sig, input, ec_private(arena)) catch { testing.expect(false, "sign") }
+    }
+    "RS256" => {
+      sig = rsa_sign(arena, input, TestN2048, TestD2048)
+    }
+    "RS1024" => {
+      sig = rsa_sign(arena, input, TestN1024, TestD1024)
+    }
+    _ => {}
   }
   return strings.format(arena, "{}.{}", input, b64url_encode(arena, sig))
 }
@@ -108,7 +112,7 @@ fn expect_refused(arena: *mem.Arena, token: str, nonce: str, why: str, label: st
   r := verify_id_token(arena, &cfg, test_keys(arena), token, nonce, TestNow)
   testing.expect(!r.ok, label)
   if r.ok { return }
-  if !bytes.contains(r.error, why) {
+  if !strings.contains(r.error, why) {
     testing.expect(false, strings.format(arena, "{}: said '{}', expected '{}'", label, r.error, why))
   }
 }
@@ -121,7 +125,7 @@ fn test_signed_id_tokens_verify() {
   es := jws(arena, "{\"alg\":\"ES256\",\"kid\":\"ec\"}", claims(arena, ""), "ES256")
   r := verify_id_token(arena, &cfg, keys, es, "n1", TestNow)
   testing.expect(r.ok, r.error)
-  testing.expect(bytes.equal(r.sub, "u-123") && bytes.equal(r.email, "alice@example.com") && r.email_verified, "ES256 claims")
+  testing.expect(r.sub == "u-123" && r.email == "alice@example.com" && r.email_verified, "ES256 claims")
   rs := jws(arena, "{\"alg\":\"RS256\",\"kid\":\"rsa\",\"typ\":\"JWT\"}", claims(arena, ""), "RS256")
   r2 := verify_id_token(arena, &cfg, keys, rs, "n1", TestNow)
   testing.expect(r2.ok, r2.error)
@@ -160,7 +164,7 @@ fn test_id_tokens_are_refused_when_anything_is_off() {
   testing.expect(!e.ok, "a key for encryption does not sign")
   // The signature.
   t := jws(arena, ec, good, "ES256")
-  forged := strings.format(arena, "{}.{}.{}", b64url_encode(arena, ec), b64url_encode(arena, claims(arena, ",\"x\":1")), t[(bytes.find_last(t, ".") catch 0) + 1..])
+  forged := strings.format(arena, "{}.{}.{}", b64url_encode(arena, ec), b64url_encode(arena, claims(arena, ",\"x\":1")), t[(strings.find_last_byte(t, '.') catch 0) + 1..])
   expect_refused(arena, forged, "n1", "does not verify", "claims changed after signing")
   // The claims.
   expect_refused(arena, jws(arena, ec, claims_with(arena, strings.format(arena, "\"iss\":\"{}/\",\"aud\":\"{}\",\"sub\":\"u\",\"exp\":{},\"iat\":{}", TestIss, TestClient, TestNow + 60, TestNow)), "ES256"), "", "another issuer", "iss with a trailing slash")
@@ -187,7 +191,7 @@ fn test_id_tokens_are_refused_when_anything_is_off() {
   expect_refused(arena, "", "n1", "missing", "empty")
   big := mem.push_bytes(arena, 17000)
   for i in 0..big.len { big[i] = 'a' }
-  expect_refused(arena, big, "n1", "too large", "too large")
+  expect_refused(arena, #cast(str, big), "n1", "too large", "too large")
   expect_refused(arena, strings.format(arena, "{}.{}.", b64url_encode(arena, "[1]"), b64url_encode(arena, good)), "n1", "JSON object", "header not an object")
 }
 
@@ -199,23 +203,23 @@ fn decodes(arena: *mem.Arena, s: str) bool {
 fn test_encodings_are_strict() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  raw := "\xfb\xff\x00deck?>"
+  raw: []const u8 = "\xfb\xff\x00deck?>"
   enc := b64url_encode(arena, raw)
-  testing.expect(!bytes.contains(enc, "+") && !bytes.contains(enc, "/") && !bytes.contains(enc, "="), "url alphabet, no padding")
+  testing.expect(!strings.contains(enc, "+") && !strings.contains(enc, "/") && !strings.contains(enc, "="), "url alphabet, no padding")
   back := b64url_decode(arena, enc) catch mem.push_bytes(arena, 0)
   testing.expect(bytes.equal(back, raw), "round trip")
   testing.expect(!decodes(arena, "YQ=="), "padding refused")
   testing.expect(!decodes(arena, "a+b/"), "standard alphabet refused")
   testing.expect(!decodes(arena, "abcde"), "a leftover character refused")
   // RFC 7636 appendix B.
-  testing.expect(bytes.equal(pkce_challenge(arena, "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"), "PKCE S256")
+  testing.expect(pkce_challenge(arena, "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "PKCE S256")
   testing.expect(oidc_url_ok("https://id.example") && oidc_url_ok("http://127.0.0.1:5556/dex") && oidc_url_ok("http://localhost:8080"), "https, or http to loopback")
   testing.expect(!oidc_url_ok("http://id.example") && !oidc_url_ok("http://localhost.evil.example") && !oidc_url_ok("ftp://id.example") && !oidc_url_ok("http://127.0.0.1.evil.example"), "plain http elsewhere refused")
   testing.expect(scopes_include("openid email", "openid") && scopes_include("  email  openid ", "openid") && !scopes_include("openidx email", "openid") && !scopes_include("", "openid"), "scopes")
   cfg := test_cfg()
   u := authorize_url(arena, "https://id.example/auth?tenant=1", &cfg, "https://deck.example/ui/oidc/callback", "st", "no", "ch", "a&b=c")
-  testing.expect(bytes.starts_with(u, "https://id.example/auth?tenant=1&response_type=code&client_id=deck-client&redirect_uri=https%3A%2F%2Fdeck.example%2Fui%2Foidc%2Fcallback&scope=openid%20email&state=st&nonce=no&code_challenge=ch&code_challenge_method=S256"), u)
-  testing.expect(bytes.ends_with(u, "&login_hint=a%26b%3Dc"), "the hint is encoded")
+  testing.expect(strings.starts_with(u, "https://id.example/auth?tenant=1&response_type=code&client_id=deck-client&redirect_uri=https%3A%2F%2Fdeck.example%2Fui%2Foidc%2Fcallback&scope=openid%20email&state=st&nonce=no&code_challenge=ch&code_challenge_method=S256"), u)
+  testing.expect(strings.ends_with(u, "&login_hint=a%26b%3Dc"), "the hint is encoded")
 }
 
 fn test_jwks_keep_only_usable_keys() {
@@ -224,7 +228,7 @@ fn test_jwks_keep_only_usable_keys() {
   ec := ec_jwk(arena, "ec")
   doc := strings.format(arena, "{{\"keys\":[{{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"a\",\"x\":\"{}\",\"y\":\"{}\"}},{{\"kty\":\"EC\",\"crv\":\"P-384\",\"kid\":\"b\",\"x\":\"AA\",\"y\":\"AA\"}},{{\"kty\":\"RSA\",\"kid\":\"c\",\"n\":\"{}\",\"e\":\"AQAB\",\"use\":\"sig\"}},7]}}", b64url_encode(arena, ec.x), b64url_encode(arena, ec.y), b64url_encode(arena, unhex(arena, TestN2048)))
   keys := parse_jwks(arena, doc)
-  testing.expect(keys.len == 2 && bytes.equal(keys[0].kid, "a") && bytes.equal(keys[1].kid, "c"), "P-384 and junk dropped")
+  testing.expect(keys.len == 2 && keys[0].kid == "a" && keys[1].kid == "c", "P-384 and junk dropped")
   testing.expect(keys[1].n.len == 256 && keys[1].e.len == 3, "RSA decoded")
   testing.expect(parse_jwks(arena, "not json").len == 0 && parse_jwks(arena, "{\"keys\":{}}").len == 0, "garbage")
   cfg := test_cfg()
@@ -234,7 +238,7 @@ fn test_jwks_keep_only_usable_keys() {
 
 fn oidc_deck(arena: *mem.Arena, issuer: str) *Deck {
   d := new_deck(arena)
-  d.oidc = new_oidc(arena, OidcConfig{ issuer: issuer, client_id: "deck" })
+  d.oidc = new_oidc(arena, .{ issuer: issuer, client_id: "deck" })
   return d
 }
 
@@ -245,11 +249,11 @@ fn test_people_need_a_mapping_and_a_grant() {
   defer close_store(d.store)
   admin := admin_p()
   a := person_access(arena, d, "u-123")
-  testing.expect(!a.principal.ok && bytes.contains(a.why, "not mapped"), a.why)
+  testing.expect(!a.principal.ok && strings.contains(a.why, "not mapped"), a.why)
   testing.expect(!person_access(arena, d, "a b").principal.ok, "an unusable sub")
   testing.expect(map_identity(arena, d, &admin, "oidc:u-123", "alice").ok, "map")
   b := person_access(arena, d, "u-123")
-  testing.expect(!b.principal.ok && bytes.equal(b.subject, "alice") && bytes.contains(b.why, "no role"), b.why)
+  testing.expect(!b.principal.ok && b.subject == "alice" && strings.contains(b.why, "no role"), b.why)
   testing.expect(person_access(arena, d, "U-123").why.len > 0, "subs are case-sensitive")
   w := writer_p("w", "*")
   testing.expect(grant_user(arena, d, &w, "alice", RoleAdmin, "").status == 403, "only an admin grants")
@@ -259,13 +263,13 @@ fn test_people_need_a_mapping_and_a_grant() {
   testing.expect(grant_user(arena, d, &admin, "worker:x", RoleReader, "").status == 400, "reserved subject")
   testing.expect(grant_user(arena, d, &admin, "alice", RoleWriter, "web-*").ok, "grant")
   c := person_access(arena, d, "u-123")
-  testing.expect(c.principal.ok && bytes.equal(c.principal.role, RoleWriter) && bytes.equal(c.principal.stacks, "web-*"), c.why)
-  testing.expect(bytes.equal(actor_name(arena, &c.principal), "alice (oidc)"), "audited as a person")
+  testing.expect(c.principal.ok && c.principal.role == RoleWriter && c.principal.stacks == "web-*", c.why)
+  testing.expect(actor_name(arena, &c.principal) == "alice (oidc)", "audited as a person")
   testing.expect(grant_user(arena, d, &admin, "alice", RoleReader, "ignored").ok, "regrant")
   r := person_access(arena, d, "u-123")
-  testing.expect(bytes.equal(r.principal.role, RoleReader) && r.principal.stacks.len == 0, "the new role")
+  testing.expect(r.principal.role == RoleReader && r.principal.stacks.len == 0, "the new role")
   rows := list_grants(arena, d.store) catch []
-  testing.expect(rows.len == 1 && bytes.equal(rows[0].created_by, "root (admin)"), "listed")
+  testing.expect(rows.len == 1 && rows[0].created_by == "root (admin)", "listed")
   testing.expect(revoke_user(arena, d, &w, "alice").status == 403, "only an admin revokes")
   testing.expect(revoke_user(arena, d, &admin, "alice").ok, "revoke")
   testing.expect(!person_access(arena, d, "u-123").principal.ok, "revoked")
@@ -282,14 +286,13 @@ fn test_person_sessions_end_with_their_grant_or_mapping() {
   _ = grant_user(arena, d, &admin, "bob", RoleReader, "")
   key := "oidc:https://id.example#u-1"
   create_session(arena, d.store, "sid-1", "", key, "c", now_unix_secs() + 600) catch { testing.expect(false, "session") }
-  empty_s := SessionRecord{}
-  testing.expect(bytes.equal((get_session(arena, d.store, "sid-1") catch empty_s).subject, key), "a person's session")
+  testing.expect((get_session(arena, d.store, "sid-1") catch .{}).subject == key, "a person's session")
   _ = revoke_user(arena, d, &admin, "bob")
-  testing.expect((get_session(arena, d.store, "sid-1") catch empty_s).subject.len == 0, "revoking ends the session")
+  testing.expect((get_session(arena, d.store, "sid-1") catch .{}).subject.len == 0, "revoking ends the session")
   _ = grant_user(arena, d, &admin, "bob", RoleReader, "")
   create_session(arena, d.store, "sid-2", "", key, "c", now_unix_secs() + 600) catch {}
   testing.expect(unmap_identity(arena, d, &admin, "oidc:u-1").ok, "unmap")
-  testing.expect((get_session(arena, d.store, "sid-2") catch empty_s).subject.len == 0, "unmapping ends the session")
+  testing.expect((get_session(arena, d.store, "sid-2") catch .{}).subject.len == 0, "unmapping ends the session")
 }
 
 fn test_identities_are_scoped_to_their_issuer() {
@@ -299,10 +302,10 @@ fn test_identities_are_scoped_to_their_issuer() {
   defer close_store(d.store)
   admin := admin_p()
   m := map_identity(arena, d, &admin, "oidc:u-1", "alice")
-  testing.expect(m.ok && bytes.equal(m.id, "oidc:https://id.example#u-1"), "oidc:<sub> takes this server's issuer")
+  testing.expect(m.ok && m.id == "oidc:https://id.example#u-1", "oidc:<sub> takes this server's issuer")
   testing.expect(map_identity(arena, d, &admin, "oidc:https://id.example#u-2", "bob").ok, "the full form, for this issuer")
   other := map_identity(arena, d, &admin, "oidc:https://other.example#u-3", "carol")
-  testing.expect(!other.ok && other.status == 400 && bytes.contains(other.error, "https://other.example"), other.error)
+  testing.expect(!other.ok && other.status == 400 && strings.contains(other.error, "https://other.example"), other.error)
   testing.expect(!map_identity(arena, d, &admin, "oidc:https://id.example/#u-3", "carol").ok, "the issuer must match exactly")
   testing.expect(!map_identity(arena, d, &admin, "oidc:https://id.example#", "carol").ok, "no sub")
   testing.expect(!map_identity(arena, d, &admin, "oidc:https://evil example#x", "carol").ok, "a bad issuer")
@@ -313,7 +316,7 @@ fn test_identities_are_scoped_to_their_issuer() {
   testing.expect(!person_access_key(arena, d, "oidc:u-1").principal.ok, "nor an identity that names no issuer")
 
   // The server moves to another issuer: the same sub there is someone else.
-  d.oidc = new_oidc(arena, OidcConfig{ issuer: "https://other.example", client_id: "deck" })
+  d.oidc = new_oidc(arena, .{ issuer: "https://other.example", client_id: "deck" })
   testing.expect(!person_access(arena, d, "u-1").principal.ok, "a mapping does not follow a sub to another issuer")
   testing.expect(unmap_identity(arena, d, &admin, "oidc:https://id.example#u-1").ok, "a mapping for another issuer can be removed")
   d.oidc = nil
@@ -336,20 +339,19 @@ fn test_old_identities_move_to_the_issuer() {
   create_session(arena, d.store, "new", "", "oidc:https://id.example#u-2", "c", now_unix_secs() + 600) catch {}
   create_session(arena, d.store, "tok", "tok-1", "", "c", now_unix_secs() + 600) catch {}
   testing.expect((rescope_oidc_identities(arena, d) catch -1) == 2, "two old mappings")
-  testing.expect(bytes.equal(identity_subject(arena, d.store, "oidc:https://id.example#u-1") catch "", "alice"), "moved")
-  testing.expect(bytes.equal(identity_subject(arena, d.store, "oidc:https://id.example#u-2") catch "", "bob2"), "a scoped mapping already there wins")
+  testing.expect((identity_subject(arena, d.store, "oidc:https://id.example#u-1") catch "") == "alice", "moved")
+  testing.expect((identity_subject(arena, d.store, "oidc:https://id.example#u-2") catch "") == "bob2", "a scoped mapping already there wins")
   testing.expect((identity_subject(arena, d.store, "oidc:u-1") catch "x").len == 0 && (identity_subject(arena, d.store, "oidc:u-2") catch "x").len == 0, "no old keys left")
-  testing.expect(bytes.equal(identity_subject(arena, d.store, "github:alice") catch "", "alice"), "other identities untouched")
-  empty_s := SessionRecord{}
-  testing.expect((get_session(arena, d.store, "old") catch empty_s).subject.len == 0, "a session under an old key ends")
-  testing.expect((get_session(arena, d.store, "stray") catch empty_s).subject.len == 0, "so does one under an old key nobody mapped")
-  testing.expect(bytes.equal((get_session(arena, d.store, "new") catch empty_s).subject, "oidc:https://id.example#u-2"), "a scoped session stays")
-  testing.expect(bytes.equal((get_session(arena, d.store, "tok") catch empty_s).token_id, "tok-1"), "token sessions stay")
+  testing.expect((identity_subject(arena, d.store, "github:alice") catch "") == "alice", "other identities untouched")
+  testing.expect((get_session(arena, d.store, "old") catch .{}).subject.len == 0, "a session under an old key ends")
+  testing.expect((get_session(arena, d.store, "stray") catch .{}).subject.len == 0, "so does one under an old key nobody mapped")
+  testing.expect((get_session(arena, d.store, "new") catch .{}).subject == "oidc:https://id.example#u-2", "a scoped session stays")
+  testing.expect((get_session(arena, d.store, "tok") catch .{}).token_id == "tok-1", "token sessions stay")
   testing.expect((rescope_oidc_identities(arena, d) catch -1) == 0, "once")
   audit := list_audit(arena, d.store, 10) catch []
   ended := false
   for *a in audit {
-    if bytes.equal(a.action, "session_end") && bytes.contains(a.detail, "1 sessions") { ended = true }
+    if a.action == "session_end" && strings.contains(a.detail, "1 sessions") { ended = true }
   }
   testing.expect(ended, "ending the old sessions is audited")
 }
@@ -363,17 +365,17 @@ fn test_sign_ins_under_way_are_sealed_single_use_and_expire() {
   now := now_unix_secs()
   l := OidcLogin{ state: "s1", nonce: "n1", verifier: "v1", expires_at: now + OidcLoginTtlSecs }
   sealed := seal_oidc_login(arena, &d.store.master_key, &cfg, &l) catch ""
-  testing.expect(sealed.len > 0 && !bytes.contains(sealed, "v1\"") && !bytes.contains(sealed, "n1"), "the cookie hides the verifier and nonce")
+  testing.expect(sealed.len > 0 && !strings.contains(sealed, "v1\"") && !strings.contains(sealed, "n1"), "the cookie hides the verifier and nonce")
   for c in sealed { testing.expect(c > ' ' && c != ';' && c != ',' && c != '"' && c != '\\', "a valid cookie value") }
   back := open_oidc_login(arena, &d.store.master_key, &cfg, sealed, now)
-  testing.expect(bytes.equal(back.state, "s1") && bytes.equal(back.nonce, "n1") && bytes.equal(back.verifier, "v1"), "it opens")
+  testing.expect(back.state == "s1" && back.nonce == "n1" && back.verifier == "v1", "it opens")
   testing.expect(open_oidc_login(arena, &d.store.master_key, &cfg, sealed, now + OidcLoginTtlSecs).verifier.len == 0, "not once expired")
   // Every byte changed in turn: none opens.
   for i in 0..sealed.len {
     t := mem.push_bytes(arena, sealed.len)
     for j in 0..sealed.len { t[j] = sealed[j] }
-    if t[i] == '0' { t[i] = '1' } else if t[i] == ':' { t[i] = ';' } else { t[i] = '0' }
-    testing.expect(open_oidc_login(arena, &d.store.master_key, &cfg, t, now).verifier.len == 0, "a changed cookie")
+    t[i] = if t[i] == '0' { '1' } else if t[i] == ':' { ';' } else { '0' }
+    testing.expect(open_oidc_login(arena, &d.store.master_key, &cfg, #cast(str, t), now).verifier.len == 0, "a changed cookie")
   }
   testing.expect(open_oidc_login(arena, &d.store.master_key, &cfg, "0000000000000000000000000000000000000000000000000000000000000000", now).verifier.len == 0, "a bare state")
   testing.expect(open_oidc_login(arena, &d.store.master_key, &cfg, "", now).verifier.len == 0, "no cookie")
@@ -406,14 +408,14 @@ fn test_a_provider_that_is_down_is_asked_once_per_failure_window() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   // Nothing listens on port 1: every fetch fails at once.
-  o := new_oidc(arena, OidcConfig{ issuer: "http://127.0.0.1:1", client_id: "deck" })
+  o := new_oidc(arena, .{ issuer: "http://127.0.0.1:1", client_id: "deck" })
   ob := Outbound{ timeout_secs: 1 }
   e := oidc_endpoints(arena, o, &ob)
-  testing.expect(!e.ok && bytes.contains(e.error, "discovery"), e.error)
+  testing.expect(!e.ok && strings.contains(e.error, "discovery"), e.error)
   testing.expect(o.fetches == 1 && !o.fetching, "one fetch, finished")
   for _ in 0..50 {
     again := oidc_endpoints(arena, o, &ob)
-    testing.expect(!again.ok && bytes.equal(again.error, e.error), "the same failure, remembered")
+    testing.expect(!again.ok && again.error == e.error, "the same failure, remembered")
     testing.expect(!oidc_verify(arena, o, &ob, "eyJx.eyJ4.x", "").ok, "a token cannot be checked either")
   }
   testing.expect(o.fetches == 1, "no more fetches within the failure window")
@@ -434,32 +436,32 @@ fn test_cookies_under_tls_are_host_cookies() {
   tls_st := ServerState{ deck: d, secure_cookies: true }
   for name in [SessionCookie, LoginCsrfCookie, UiModeCookie, ThemeCookie, OidcCookie] {
     c := ui_cookie(&tls_st, name, "v", "/ui", 60, .Strict)
-    testing.expect(bytes.starts_with(c.name, "__Host-") && bytes.equal(cookie_name(&tls_st, name), c.name), c.name)
-    testing.expect(c.secure && c.http_only && bytes.equal(c.path, "/") && c.domain.len == 0, "Secure, Path=/, no Domain")
+    testing.expect(strings.starts_with(c.name, "__Host-") && cookie_name(&tls_st, name) == c.name, c.name)
+    testing.expect(c.secure && c.http_only && c.path == "/" && c.domain.len == 0, "Secure, Path=/, no Domain")
   }
-  testing.expect(!bytes.equal(cookie_name(&tls_st, SessionCookie), cookie_name(&tls_st, OidcCookie)), "distinct names")
-  testing.expect(bytes.equal(cookie_name(&tls_st, UiModeCookie), "__Host-deck_ui_mode"), "mode host cookie")
-  testing.expect(bytes.equal(cookie_name(&tls_st, ThemeCookie), "__Host-deck_theme"), "theme host cookie")
+  testing.expect(cookie_name(&tls_st, SessionCookie) != cookie_name(&tls_st, OidcCookie), "distinct names")
+  testing.expect(cookie_name(&tls_st, UiModeCookie) == "__Host-deck_ui_mode", "mode host cookie")
+  testing.expect(cookie_name(&tls_st, ThemeCookie) == "__Host-deck_theme", "theme host cookie")
   plain := ServerState{ deck: d }
   c := ui_cookie(&plain, OidcCookie, "v", OidcCookiePath, 60, .Lax)
-  testing.expect(bytes.equal(c.name, "deck_oidc") && bytes.equal(c.path, "/ui/oidc") && !c.secure, "without TLS: the narrow path")
+  testing.expect(c.name == "deck_oidc" && c.path == "/ui/oidc" && !c.secure, "without TLS: the narrow path")
   mc := ui_cookie(&plain, UiModeCookie, "full", "/ui", UiModeTtlSecs, .Strict)
-  testing.expect(bytes.equal(mc.name, "deck_ui_mode") && bytes.equal(mc.path, "/ui") && !mc.secure && mc.http_only, "mode plain cookie")
+  testing.expect(mc.name == "deck_ui_mode" && mc.path == "/ui" && !mc.secure && mc.http_only, "mode plain cookie")
   tc := ui_cookie(&plain, ThemeCookie, "dark", "/", ThemeTtlSecs, .Lax)
-  testing.expect(bytes.equal(tc.name, "deck_theme") && bytes.equal(tc.path, "/") && tc.max_age == 31536000 && tc.same_site == .Lax && !tc.secure, "theme plain cookie")
+  testing.expect(tc.name == "deck_theme" && tc.path == "/" && tc.max_age == 31536000 && tc.same_site == .Lax && !tc.secure, "theme plain cookie")
 }
 
 fn test_safe_ui_next() {
-  testing.expect(bytes.equal(safe_ui_next("/ui"), "/ui"), "root ui")
-  testing.expect(bytes.equal(safe_ui_next("/ui/stacks/app"), "/ui/stacks/app"), "stack path")
-  testing.expect(bytes.equal(safe_ui_next("/ui/audit"), "/ui/audit"), "audit path")
-  testing.expect(bytes.equal(safe_ui_next(""), "/ui"), "empty")
-  testing.expect(bytes.equal(safe_ui_next("//evil.example/ui"), "/ui"), "protocol-relative")
-  testing.expect(bytes.equal(safe_ui_next("/ui//evil"), "/ui"), "double slash")
-  testing.expect(bytes.equal(safe_ui_next("/ui.evil.com"), "/ui"), "prefix spoof")
-  testing.expect(bytes.equal(safe_ui_next("https://evil.example"), "/ui"), "absolute url")
-  testing.expect(bytes.equal(safe_ui_next("/ui/stacks/a\r\nSet-Cookie: x"), "/ui"), "crlf")
-  testing.expect(bytes.equal(safe_ui_next("/ui\\evil"), "/ui"), "backslash")
+  testing.expect(safe_ui_next("/ui") == "/ui", "root ui")
+  testing.expect(safe_ui_next("/ui/stacks/app") == "/ui/stacks/app", "stack path")
+  testing.expect(safe_ui_next("/ui/audit") == "/ui/audit", "audit path")
+  testing.expect(safe_ui_next("") == "/ui", "empty")
+  testing.expect(safe_ui_next("//evil.example/ui") == "/ui", "protocol-relative")
+  testing.expect(safe_ui_next("/ui//evil") == "/ui", "double slash")
+  testing.expect(safe_ui_next("/ui.evil.com") == "/ui", "prefix spoof")
+  testing.expect(safe_ui_next("https://evil.example") == "/ui", "absolute url")
+  testing.expect(safe_ui_next("/ui/stacks/a\r\nSet-Cookie: x") == "/ui", "crlf")
+  testing.expect(safe_ui_next("/ui\\evil") == "/ui", "backslash")
 }
 
 fn test_moving_old_identities_is_all_or_nothing() {
@@ -478,7 +480,7 @@ fn test_moving_old_identities_is_all_or_nothing() {
   }
   _ = unlock_deck(d)
   testing.expect(failed, "the move fails (and the server would not start)")
-  testing.expect(bytes.equal(identity_subject(arena, d.store, "oidc:u-1") catch "", "alice"), "nothing moved")
+  testing.expect((identity_subject(arena, d.store, "oidc:u-1") catch "") == "alice", "nothing moved")
   testing.expect((identity_subject(arena, d.store, "oidc:https://id.example#u-1") catch "x").len == 0, "no half-moved mapping")
   rows := list_audit(arena, d.store, 5) catch []
   testing.expect(rows.len == 0, "no audit row for a move that did not happen")
@@ -496,7 +498,7 @@ fn test_junk_callbacks_cannot_grow_the_audit_log_without_bound() {
   testing.expect(w.dropped == 500 - RefusalsAuditedPerMinute, "the rest counted")
   flush_refusals(arena, d.store, &w, 1061)
   rows2 := list_audit(arena, d.store, 1000) catch []
-  testing.expect(rows2.len == RefusalsAuditedPerMinute + 1 && bytes.contains(rows2[0].detail, "480 more refused"), rows2[0].detail)
+  testing.expect(rows2.len == RefusalsAuditedPerMinute + 1 && strings.contains(rows2[0].detail, "480 more refused"), rows2[0].detail)
   testing.expect(w.dropped == 0 && w.audited == 0, "a new minute")
   audit_refusal(arena, d.store, &w, 1062, "next")
   testing.expect((list_audit(arena, d.store, 1000) catch []).len == RefusalsAuditedPerMinute + 2, "audited again in the new minute")

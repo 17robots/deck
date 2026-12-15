@@ -1,6 +1,5 @@
 // `deck server --addr`: the address the API listens on. Adapted from door's core/bind.dyn.
 
-use "core/bytes"
 use "core/io"
 use "core/parse"
 use "heap/mem"
@@ -20,16 +19,8 @@ pub struct BindAddr {
 /// Parses `HOST:PORT`, where HOST is `localhost` (127.0.0.1), an IPv4 literal or a bracketed
 /// IPv6 literal (`[::1]:8470`). PORT 0 asks the kernel for a free port.
 pub fn parse_listen_addr(text: str) BindAddr! {
-  colon := text.len
-  i := text.len
-  for i > 0 {
-    i -= 1
-    if text[i] == ':' {
-      colon = i
-      break
-    }
-  }
-  if colon == text.len || colon == 0 { fail }
+  colon := strings.find_last_byte(text, ':') catch { fail }
+  if colon == 0 { fail }
   host := text[..colon]
   port := parse.value<u16>(text[colon + 1..]) catch { fail }
   if host.len >= 2 && host[0] == '[' && host[host.len - 1] == ']' { host = host[1..host.len - 1] }
@@ -40,14 +31,14 @@ pub fn parse_listen_addr(text: str) BindAddr! {
 
 fn parse_bind_host(text: str) BindAddr! {
   b := BindAddr{}
-  if bytes.equal(text, "localhost") {
+  if text == "localhost" {
     b.ip.bytes[0] = 127
     b.ip.bytes[3] = 1
     b.ip.length = 4
     return b
   }
-  if bytes.contains(text, "%") { fail }
-  if bytes.contains(text, ":") {
+  if strings.contains(text, "%") { fail }
+  if strings.contains(text, ":") {
     v6 := try dns.parse_ipv6_literal(text)
     b.ipv6 = true
     for i in 0..16 { b.ip.bytes[i] = v6.bytes[i] }

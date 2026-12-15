@@ -76,7 +76,7 @@ pub fn run_worker(arena: *mem.Arena, cfg: *const WorkerConfig) i32 {
   if !harden_process() {
     console.eprintln("deck worker: note: jobs running as this user could read this process's memory and environment; run jobs as a separate user (SECURITY.md)")
   }
-  signals := signal.watch(signal.Set{ interrupt: true, terminate: true }) catch {
+  signals := signal.watch(.{ interrupt: true, terminate: true }) catch {
     console.eprintln("deck worker: cannot watch signals")
     return 1
   }
@@ -90,7 +90,7 @@ pub fn run_worker(arena: *mem.Arena, cfg: *const WorkerConfig) i32 {
     console.eprintln("deck worker: cannot create --work-dir '{}'", cfg.work_dir)
     return 1
   }
-  ps := process.find_executable(arena, "ps") catch no_body()
+  ps := process.find_executable(arena, "ps") catch ""
   w := Worker{ cfg: cfg, client: client, signals: &signals, ps: ps }
   // Containment: orphans of a job are reparented to the worker (subreaper) and every
   // leftover process is killed after each step; with cgroup v2 delegated, each job also runs
@@ -114,8 +114,7 @@ pub fn run_worker(arena: *mem.Arena, cfg: *const WorkerConfig) i32 {
   for !stop_requested(&w) {
     mem.arena_reset(a)
     body := strings.format(a, "{{\"name\":{},\"wait_secs\":{}}}", json_str(a, cfg.name), cfg.poll_wait_secs)
-    empty_r := Reply{}
-    rep := call(a, client, "POST", "/v1/worker/poll", body) catch empty_r
+    rep := call(a, client, "POST", "/v1/worker/poll", body) catch .{}
     if rep.status == 0 || rep.status >= 500 {
       console.eprintln("deck worker: server unreachable or busy; retrying in {}s", backoff)
       sleep_unless_stopped(&w, backoff)
@@ -124,16 +123,16 @@ pub fn run_worker(arena: *mem.Arena, cfg: *const WorkerConfig) i32 {
     }
     backoff = 1
     if rep.status == 401 || rep.status == 403 {
-      console.eprintln("deck worker: the server refused this worker token ({}): {}", rep.status, rep.body)
+      console.eprintln("deck worker: the server refused this worker token ({}): {}", rep.status, #cast(str, rep.body))
       return 2
     }
     if rep.status == 204 { continue }
     if rep.status != 200 {
-      console.eprintln("deck worker: poll answered {}: {}", rep.status, rep.body)
+      console.eprintln("deck worker: poll answered {}: {}", rep.status, #cast(str, rep.body))
       sleep_unless_stopped(&w, 2)
       continue
     }
-    spec := json.unmarshal<JobSpec>(a, rep.body) catch {
+    spec := json.unmarshal_bytes<JobSpec>(a, rep.body) catch {
       console.eprintln("deck worker: cannot read the job the server sent")
       continue
     }
@@ -169,8 +168,8 @@ struct Job {
   abort: str,
   /// The environment of dam (the stack's variables and secrets) and of git (no stack
   /// secrets; the git credentials only).
-  env: [][]const u8,
-  git_env: [][]const u8,
+  env: []str,
+  git_env: []str,
   /// What redaction removes: every secret, in its likely encodings.
   patterns: []str,
   commit_sha: str,
@@ -193,16 +192,6 @@ fn log_line(job: *Job, text: str) {
   strings.push(&job.pending, "\n")
 }
 
-fn no_body() []u8 {
-  empty: []u8
-  return empty
-}
-
-fn contains(hay: []const u8, needle: []const u8) bool {
-  _ = bytes.find(hay, needle) catch { return false }
-  return true
-}
-
 /// Output at most this large is held back until a newline ends it.
 const MaxHeldLog: usize = 256 * 1024
 
@@ -210,20 +199,12 @@ const MaxHeldLog: usize = 256 * 1024
 /// came for MaxHeldLog bytes), copying the taken chunk into `out_arena` and shifting any
 /// trailing partial line in place so streaming logs never accumulate in `job.arena`.
 fn take_log_into(out_arena: *mem.Arena, job: *Job, all: bool) str {
-  data := strings.bytes(&job.pending)
+  data := strings.text(&job.pending)
   if data.len == 0 { return "" }
   cut := data.len
   if !all {
-    cut = 0
-    i := data.len
-    for i > 0 {
-      if data[i - 1] == '\n' {
-        cut = i
-        break
-      }
-      i -= 1
-    }
-    if cut == 0 && data.len >= MaxHeldLog { cut = data.len }
+    nl := strings.find_last_byte(data, '\n') catch data.len
+    cut = if nl < data.len { nl + 1 } else if data.len >= MaxHeldLog { data.len } else { 0 }
   }
   if cut == 0 { return "" }
   out := strings.clone(out_arena, data[..cut])
@@ -252,17 +233,17 @@ fn heartbeat(job: *Job, state: str, force: bool) {
     a = mem.arena_alloc(0)
   }
   defer if job.beat_arena == nil { mem.arena_release(a) }
-  body := json.marshal<ProgressIn>(a, ProgressIn{ lease: job.spec.lease, state: state, commit_sha: job.commit_sha, log: take_log_into(a, job, false) }) catch no_body()
+  body := json.marshal<ProgressIn>(a, .{ lease: job.spec.lease, state: state, commit_sha: job.commit_sha, log: take_log_into(a, job, false) }) catch ""
   rep := call(a, job.w.client, "POST", strings.format(a, "/v1/worker/runs/{}/progress", job.spec.run_id), body) catch {
     // The server is unreachable: keep going; the lease runs out if it stays that way.
     return
   }
   if rep.status == 200 {
-    if contains(rep.body, "\"cancel\":true") && job.abort.len == 0 { job.abort = "canceled" }
+    if bytes.contains(rep.body, "\"cancel\":true") && job.abort.len == 0 { job.abort = "canceled" }
     return
   }
   if rep.status == 403 || rep.status == 404 || rep.status == 409 {
-    if job.abort.len == 0 { job.abort = strings.format(job.arena, "lost the run: {}", clip(rep.body, 300)) }
+    if job.abort.len == 0 { job.abort = strings.format(job.arena, "lost the run: {}", clip(#cast(str, rep.body), 300)) }
   }
 }
 
@@ -279,7 +260,7 @@ enum Out { Log, Capture, Both }
 /// Runs one command of the job with environment `env`: output into the log (redacted per
 /// stream), heartbeats while it runs, and the whole process tree killed when the job must
 /// stop.
-fn run_step(job: *Job, argv: [][]const u8, dir: str, env: [][]const u8, mode: Out, state: str) StepResult {
+fn run_step(job: *Job, argv: []const str, dir: str, env: []const str, mode: Out, state: str) StepResult {
   r := run_step_raw(job, argv, dir, env, mode, state)
   step_cleanup(job)
   return r
@@ -293,30 +274,30 @@ fn step_cleanup(job: *Job) {
   if n > 0 { log_line(job, strings.format(job.arena, "deck: killed {} process(es) the step left running", n)) }
 }
 
-fn run_step_raw(job: *Job, argv: [][]const u8, dir: str, env: [][]const u8, mode: Out, state: str) StepResult {
+fn run_step_raw(job: *Job, argv: []const str, dir: str, env: []const str, mode: Out, state: str) StepResult {
   a := job.arena
   shown := strings.make_builder(a, 128)
   for i in 0..argv.len {
     if i > 0 { strings.push(&shown, " ") }
     strings.push(&shown, argv[i])
   }
-  log_line(job, strings.format(a, "$ {}", strings.bytes(&shown)))
-  outp := process.open_pipe(process.PipeOptions{ nonblocking_input: true }) catch {
+  log_line(job, strings.format(a, "$ {}", strings.text(&shown)))
+  outp := process.open_pipe(.{ nonblocking_input: true }) catch {
     log_line(job, "deck: cannot open a pipe")
-    return StepResult{}
+    return .{}
   }
   defer process.close_pipe(outp.input)
-  errp := process.open_pipe(process.PipeOptions{ nonblocking_input: true }) catch {
+  errp := process.open_pipe(.{ nonblocking_input: true }) catch {
     process.close_pipe(outp.output)
     log_line(job, "deck: cannot open a pipe")
-    return StepResult{}
+    return .{}
   }
   defer process.close_pipe(errp.input)
   devnull := fs.open("/dev/null") catch {
     process.close_pipe(outp.output)
     process.close_pipe(errp.output)
     log_line(job, "deck: cannot open /dev/null")
-    return StepResult{}
+    return .{}
   }
   defer fs.close(&devnull)
   opts := process.Options{
@@ -331,7 +312,7 @@ fn run_step_raw(job: *Job, argv: [][]const u8, dir: str, env: [][]const u8, mode
     process.close_pipe(outp.output)
     process.close_pipe(errp.output)
     log_line(job, strings.format(a, "deck: cannot start {}", argv[0]))
-    return StepResult{}
+    return .{}
   }
   _ = job_cgroup_add(a, &job.cg, child.handle)
   process.close_pipe(outp.output)
@@ -344,21 +325,19 @@ fn run_step_raw(job: *Job, argv: [][]const u8, dir: str, env: [][]const u8, mode
   for {
     got := false
     for idx in 0..2 {
-      h := outp.input
-      if idx == 1 { h = errp.input }
+      h := if idx == 1 { errp.input } else { outp.input }
       n := process.read_pipe(h, buf[..]) catch 0
       if n > 0 {
         got = true
         step_output(job, &redactors[idx], &captured, idx == 0, mode, buf[..n])
       }
     }
-    ex := process.wait(child, true) catch process.Exit{ finished: true, code: 255 }
+    ex := process.wait(child, true) catch .{ finished: true, code: 255 }
     if ex.finished {
       // Drain what is left without waiting for end of stream: a grandchild that holds the
       // pipe open must not hold the job.
       for idx in 0..2 {
-        h := outp.input
-        if idx == 1 { h = errp.input }
+        h := if idx == 1 { errp.input } else { outp.input }
         for k in 0..64 {
           n := process.read_pipe(h, buf[..]) catch 0
           if n == 0 { break }
@@ -375,11 +354,11 @@ fn run_step_raw(job: *Job, argv: [][]const u8, dir: str, env: [][]const u8, mode
     if job.abort.len > 0 {
       kill_process_tree(child.handle, job.w.ps)
       process.terminate_tree(child) catch {}
-      res.exit = process.wait(child, false) catch process.Exit{ finished: true, code: 255 }
+      res.exit = process.wait(child, false) catch .{ finished: true, code: 255 }
       redact_flush(&redactors[0], &job.pending)
       redact_flush(&redactors[1], &job.pending)
       log_line(job, strings.format(a, "deck: killed the step: {}", job.abort))
-      res.stdout = strings.bytes(&captured)
+      res.stdout = strings.text(&captured)
       return res
     }
     heartbeat(job, state, false)
@@ -387,13 +366,13 @@ fn run_step_raw(job: *Job, argv: [][]const u8, dir: str, env: [][]const u8, mode
   }
   redact_flush(&redactors[0], &job.pending)
   redact_flush(&redactors[1], &job.pending)
-  res.stdout = strings.bytes(&captured)
+  res.stdout = strings.text(&captured)
   return res
 }
 
 fn step_output(job: *Job, r: *Redactor, captured: *strings.Builder, is_stdout: bool, mode: Out, data: []const u8) {
   if is_stdout && mode != .Log {
-    if strings.len(captured) < 8 * mem.MiB { strings.push(captured, data) }
+    if strings.len(captured) < 8 * mem.MiB { strings.push_bytes(captured, data) }
     if mode == .Capture { return }
   }
   redact_feed(r, data, &job.pending)
@@ -411,7 +390,7 @@ fn exited_ok(r: *const StepResult) bool {
 /// The variables every step gets: a PATH, a private HOME and TMPDIR in the workspace, git
 /// locked down, the run's identity, and the names --inherit-env lists. Nothing else of the
 /// worker's own environment (its token included) reaches a job.
-fn base_env(arena: *mem.Arena, w: *Worker, spec: *const JobSpec, ws: str, env: *array.Array<[]const u8>) {
+fn base_env(arena: *mem.Arena, w: *Worker, spec: *const JobSpec, ws: str, env: *array.Array<str>) {
   path := process.environment_or(arena, "PATH", "/usr/local/bin:/usr/bin:/bin")
   array.push(env, strings.format(arena, "PATH={}", path))
   array.push(env, strings.format(arena, "HOME={}/home", ws))
@@ -437,32 +416,31 @@ fn base_env(arena: *mem.Arena, w: *Worker, spec: *const JobSpec, ws: str, env: *
 
 /// Variables of the worker itself that --inherit-env never passes on.
 pub fn worker_only_env(name: str) bool {
-  return bytes.starts_with(name, "DECK_WORKER_") || bytes.equal(name, "DECK_TOKEN") || bytes.starts_with(name, "DECK_GIT_")
+  return strings.starts_with(name, "DECK_WORKER_") || name == "DECK_TOKEN" || strings.starts_with(name, "DECK_GIT_")
 }
 
 /// dam's environment: the base, then the stack's variables and secrets (so they win).
-fn job_env(arena: *mem.Arena, w: *Worker, spec: *const JobSpec, ws: str) [][]const u8 {
-  env := array.make_borrowing<[]const u8>(arena)
+fn job_env(arena: *mem.Arena, w: *Worker, spec: *const JobSpec, ws: str) []str {
+  env := array.make_borrowing<str>(arena)
   base_env(arena, w, spec, ws, &env)
   for *v in spec.env { array.push(&env, strings.format(arena, "{}={}", v.name, v.value)) }
   for *v in spec.secrets { array.push(&env, strings.format(arena, "{}={}", v.name, v.value)) }
-  return finish_array<[]const u8>(arena, &env)
+  return finish_array<str>(arena, &env)
 }
 
 /// git's environment: the base and, with a git_token, an askpass helper that answers git's
 /// credential prompts from DECK_GIT_USERNAME and DECK_GIT_TOKEN. The token is never in a URL
 /// or an argument, and never in dam's environment.
-fn git_env(arena: *mem.Arena, w: *Worker, spec: *const JobSpec, ws: str, askpass: str) [][]const u8 {
-  env := array.make_borrowing<[]const u8>(arena)
+fn git_env(arena: *mem.Arena, w: *Worker, spec: *const JobSpec, ws: str, askpass: str) []str {
+  env := array.make_borrowing<str>(arena)
   base_env(arena, w, spec, ws, &env)
   if askpass.len > 0 {
-    user := spec.git_username
-    if user.len == 0 { user = "x-access-token" }
+    user := if spec.git_username.len > 0 { spec.git_username } else { "x-access-token" }
     array.push(&env, strings.format(arena, "GIT_ASKPASS={}", askpass))
     array.push(&env, strings.format(arena, "DECK_GIT_USERNAME={}", user))
     array.push(&env, strings.format(arena, "DECK_GIT_TOKEN={}", spec.git_token))
   }
-  return finish_array<[]const u8>(arena, &env)
+  return finish_array<str>(arena, &env)
 }
 
 pub const AskpassScript: str = "#!/bin/sh\n# deck: answers git's credential prompts from the environment.\ncase \"$1\" in\n  Username*) printf '%s\\n' \"$DECK_GIT_USERNAME\" ;;\n  *) printf '%s\\n' \"$DECK_GIT_TOKEN\" ;;\nesac\n"
@@ -472,12 +450,12 @@ fn write_askpass(arena: *mem.Arena, ws: str) str!io.IoErr {
   path := strings.format(arena, "{}/askpass.sh", ws)
   f := try fs.create_private_executable(path)
   defer fs.close(&f)
-  try fs.write(&f, AskpassScript)
+  try io.write_str(fs.writer(&f), AskpassScript)
   return path
 }
 
 fn join_path(arena: *mem.Arena, a: str, b: str) str {
-  if b.len == 0 || bytes.equal(b, ".") { return a }
+  if b.len == 0 || b == "." { return a }
   return strings.format(arena, "{}/{}", a, b)
 }
 
@@ -489,15 +467,15 @@ fn bundle_dir(arena: *mem.Arena, dir: str) str!io.IoErr {
   if fs.exists(dir) {
     entries := try fs.list(arena, dir)
     for *e in entries {
-      if !bytes.ends_with(e.name, ".json") { continue }
+      if !strings.ends_with(e.name, ".json") { continue }
       // Never through a link: one a job made could point at the worker's own environment.
       rd := read_no_follow(arena, strings.format(arena, "{}/{}", dir, e.name), MaxArtifactBytes)
       if !rd.ok { fail .InvalidInput }
       data := rd.data
-      array.push(&files, BundleFile{ name: strings.clone(arena, e.name), data_b64: base64.encode(arena, data) })
+      array.push(&files, .{ name: strings.clone(arena, e.name), data_b64: base64.encode_str(arena, data) })
     }
   }
-  return try json.marshal<Bundle>(arena, Bundle{ format: BundleFormat, files: files.items })
+  return try json.marshal<Bundle>(arena, .{ format: BundleFormat, files: files.items })
 }
 
 fn safe_bundle_name(n: str) bool {
@@ -509,12 +487,12 @@ fn safe_bundle_name(n: str) bool {
 }
 
 fn unbundle(arena: *mem.Arena, data: []const u8, dir: str) bool {
-  b := json.unmarshal<Bundle>(arena, data) catch { return false }
-  if !bytes.equal(b.format, BundleFormat) || b.files.len == 0 { return false }
+  b := json.unmarshal_bytes<Bundle>(arena, data) catch { return false }
+  if b.format != BundleFormat || b.files.len == 0 { return false }
   fs.make_directory_mode(dir, 448) catch { return false }
   for *f in b.files {
     if !safe_bundle_name(f.name) { return false }
-    content := base64.decode(arena, f.data_b64) catch { return false }
+    content := base64.decode_str(arena, f.data_b64) catch { return false }
     fs.write_all(strings.format(arena, "{}/{}", dir, f.name), content) catch { return false }
   }
   return true
@@ -529,10 +507,10 @@ struct JobOutcome {
 
 fn job_failed(job: *Job, msg: str) JobOutcome {
   if job.abort.len > 0 {
-    if bytes.equal(job.abort, "canceled") { return JobOutcome{ outcome: "canceled", error: "canceled" } }
-    return JobOutcome{ outcome: "failed", error: job.abort }
+    if job.abort == "canceled" { return .{ outcome: "canceled", error: "canceled" } }
+    return .{ outcome: "failed", error: job.abort }
   }
-  return JobOutcome{ outcome: "failed", error: msg }
+  return .{ outcome: "failed", error: msg }
 }
 
 /// Every secret of the job, for redaction: the stack's secrets and the git token.
@@ -561,12 +539,12 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
     patterns: redaction_patterns(arena, job_secrets(arena, spec)),
   }
   job.env = job_env(arena, w, spec, ws)
-  recipe := bytes.equal(spec.target_kind, TargetRecipe)
+  recipe := spec.target_kind == TargetRecipe
   out_file := strings.format(arena, "{}/deck-output", ws)
   if recipe {
     // A recipe hands values to the pipelines that run after it by writing NAME=value lines
     // to this file (outside the checkout, so never an artifact).
-    with_out := mem.push_array<[]const u8>(arena, job.env.len + 1)
+    with_out := mem.push_array<str>(arena, job.env.len + 1)
     for i in 0..job.env.len { with_out[i] = job.env[i] }
     with_out[job.env.len] = strings.format(arena, "DECK_OUTPUT={}", out_file)
     job.env = with_out
@@ -584,14 +562,14 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
       askpass = write_askpass(arena, ws) catch ""
     }
     if spec.git_token.len > 0 && askpass.len == 0 {
-      out = JobOutcome{ outcome: "failed", error: "cannot write the git credential helper" }
+      out = .{ outcome: "failed", error: "cannot write the git credential helper" }
     } else {
       job.git_env = git_env(arena, w, spec, ws, askpass)
       out = job_steps(&job, ws)
-      if recipe && bytes.equal(out.outcome, "ok") && bytes.equal(spec.run_type, TypeTracked) { collect_outputs(&job, out_file) }
+      if recipe && out.outcome == "ok" && spec.run_type == TypeTracked { collect_outputs(&job, out_file) }
     }
   } else {
-    out = JobOutcome{ outcome: "failed", error: strings.format(arena, "cannot create the workspace {}", ws) }
+    out = .{ outcome: "failed", error: strings.format(arena, "cannot create the workspace {}", ws) }
   }
   job_cgroup_close(arena, &job.cg)
   _ = sweep_descendants(w.ps)
@@ -599,19 +577,18 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
     fs.remove_tree_in(arena, ws) catch {}
   }
   if out.error.len > 0 { log_line(&job, strings.format(arena, "deck: {}", out.error)) }
-  if job.abort.len > 0 && bytes.starts_with(job.abort, "lost the run") {
+  if job.abort.len > 0 && strings.starts_with(job.abort, "lost the run") {
     // Another worker or the reaper owns the run now: report nothing.
     return job.abort
   }
-  sha := ""
-  if out.plan.len > 0 { sha = sha256_hex(arena, out.plan) }
+  sha := if out.plan.len > 0 { sha256_hex(arena, out.plan) } else { "" }
   inp := CompleteIn{
     lease: spec.lease,
     outcome: out.outcome,
     error: redact_all(arena, job.patterns, out.error),
     log: take_log(&job, true),
     commit_sha: job.commit_sha,
-    plan_b64: base64.encode(arena, out.plan),
+    plan_b64: base64.encode_str(arena, out.plan),
     plan_sha256: sha,
     policy_json: redact_all(arena, job.patterns, out.policy_json),
     commits: job.commits,
@@ -620,13 +597,12 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
     recipe_params: job.recipe_params,
     outputs: job.outputs,
   }
-  body := json.marshal<CompleteIn>(arena, inp) catch no_body()
+  body := json.marshal<CompleteIn>(arena, inp) catch ""
   for attempt in 0..10 {
-    empty_r := Reply{}
-    rep := call(arena, w.client, "POST", strings.format(arena, "/v1/worker/runs/{}/complete", spec.run_id), body) catch empty_r
+    rep := call(arena, w.client, "POST", strings.format(arena, "/v1/worker/runs/{}/complete", spec.run_id), body) catch .{}
     if rep.status == 200 { return out.outcome }
     if rep.status != 0 && rep.status < 500 {
-      console.eprintln("deck worker: the server refused the result of {} ({}): {}", spec.run_id, rep.status, clip(rep.body, 300))
+      console.eprintln("deck worker: the server refused the result of {} ({}): {}", spec.run_id, rep.status, clip(#cast(str, rep.body), 300))
       return "refused"
     }
     time.sleep(2 * time.Second)
@@ -648,7 +624,7 @@ fn collect_outputs(job: *Job, path: str) {
   for w in p.warnings { log_line(job, strings.format(a, "deck: {}", w)) }
   for *v in p.vars {
     clean := redact_all(a, job.patterns, v.value)
-    if !bytes.equal(clean, v.value) { log_line(job, strings.format(a, "deck: output {} holds a secret; it is passed on redacted", v.name)) }
+    if clean != v.value { log_line(job, strings.format(a, "deck: output {} holds a secret; it is passed on redacted", v.name)) }
     v.value = clean
   }
   job.outputs = p.vars
@@ -663,7 +639,7 @@ fn collect_dam_outputs(job: *Job, raw: []const u8) {
   for w in p.warnings { log_line(job, strings.format(a, "deck: {}", w)) }
   for *v in p.vars {
     clean := redact_all(a, job.patterns, v.value)
-    if !bytes.equal(clean, v.value) { log_line(job, strings.format(a, "deck: output {} holds a secret; it is passed on redacted", v.name)) }
+    if clean != v.value { log_line(job, strings.format(a, "deck: output {} holds a secret; it is passed on redacted", v.name)) }
     v.value = clean
   }
   job.outputs = p.vars
@@ -674,8 +650,8 @@ fn collect_dam_outputs(job: *Job, raw: []const u8) {
 const RunBranchRef: str = "refs/deck/run-branch"
 const StackBranchRef: str = "refs/deck/stack-branch"
 
-fn git_ok(job: *Job, src: str, ws: str, args: []const []const u8, mode: Out) StepResult {
-  argv := array.make_borrowing<[]const u8>(job.arena)
+fn git_ok(job: *Job, src: str, ws: str, args: []const str, mode: Out) StepResult {
+  argv := array.make_borrowing<str>(job.arena)
   defer array.release(&argv)
   array.push(&argv, job.w.cfg.git)
   array.push(&argv, "-C")
@@ -687,8 +663,7 @@ fn git_ok(job: *Job, src: str, ws: str, args: []const []const u8, mode: Out) Ste
 /// Whether `ancestor` is an ancestor of (or is) `rev` in the checkout. Fails closed: a commit
 /// the fetch did not bring in is not an ancestor.
 fn is_ancestor(job: *Job, src: str, ws: str, ancestor: str, rev: str) bool {
-  args: [4][]const u8 = ["merge-base", "--is-ancestor", ancestor, rev]
-  r := git_ok(job, src, ws, args[..], .Log)
+  r := git_ok(job, src, ws, ["merge-base", "--is-ancestor", ancestor, rev], .Log)
   return exited_ok(&r)
 }
 
@@ -702,15 +677,14 @@ fn checkout(job: *Job, ws: str, src: str) str {
   a := job.arena
   spec := job.spec
   cfg := job.w.cfg
-  init_argv: [4][]const u8 = [cfg.git, "init", "-q", src]
-  r := run_step(job, init_argv[..], ws, job.git_env, .Log, "")
+  r := run_step(job, [cfg.git, "init", "-q", src], ws, job.git_env, .Log, "")
   if !exited_ok(&r) { return "git init failed" }
   if !valid_branch(spec.branch) || !valid_branch(spec.stack_branch) { return "the run's branch name is not valid" }
-  fetch := array.make_borrowing<[]const u8>(a)
+  fetch := array.make_borrowing<str>(a)
   defer array.release(&fetch)
   for x in ["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--", spec.repo_url] { array.push(&fetch, x) }
   array.push(&fetch, strings.format(a, "+refs/heads/{}:{}", spec.branch, RunBranchRef))
-  if !bytes.equal(spec.branch, spec.stack_branch) {
+  if spec.branch != spec.stack_branch {
     array.push(&fetch, strings.format(a, "+refs/heads/{}:{}", spec.stack_branch, StackBranchRef))
   }
   r = git_ok(job, src, ws, fetch.items, .Log)
@@ -718,8 +692,7 @@ fn checkout(job: *Job, ws: str, src: str) str {
   if !exited_ok(&r) { return strings.format(a, "cannot fetch branch {} from {}", spec.branch, display_url(a, spec.repo_url)) }
   want := spec.commit_sha
   if want.len == 0 {
-    head_argv: [2][]const u8 = ["rev-parse", RunBranchRef]
-    h := git_ok(job, src, ws, head_argv[..], .Capture)
+    h := git_ok(job, src, ws, ["rev-parse", RunBranchRef], .Capture)
     want = strings.clone(a, trim_ascii(h.stdout))
   }
   if !valid_commit_sha(want) { return "cannot read the head of the run's branch" }
@@ -727,7 +700,7 @@ fn checkout(job: *Job, ws: str, src: str) str {
     if job.abort.len > 0 { return "" }
     return strings.format(a, "commit {} is not on branch {} of the stack's repository; refusing to run it", want, spec.branch)
   }
-  if bytes.equal(spec.run_type, TypeTracked) && spec.base_sha.len > 0 {
+  if spec.run_type == TypeTracked && spec.base_sha.len > 0 {
     if spec.rollback {
       log_line(job, strings.format(a, "deck: rollback run: {} need not descend from the last applied commit {}", want, spec.base_sha))
     } else if !is_ancestor(job, src, ws, spec.base_sha, want) {
@@ -735,22 +708,19 @@ fn checkout(job: *Job, ws: str, src: str) str {
       return strings.format(a, "commit {} does not descend from the last applied commit {}; an admin can trigger a rollback run to apply an older commit", want, spec.base_sha)
     }
   }
-  co_argv: [4][]const u8 = ["checkout", "-q", "--detach", want]
-  r = git_ok(job, src, ws, co_argv[..], .Log)
+  r = git_ok(job, src, ws, ["checkout", "-q", "--detach", want], .Log)
   if !exited_ok(&r) { return strings.format(a, "cannot check out {}", want) }
-  verify_argv: [2][]const u8 = ["rev-parse", "HEAD"]
-  r = git_ok(job, src, ws, verify_argv[..], .Capture)
+  r = git_ok(job, src, ws, ["rev-parse", "HEAD"], .Capture)
   head := trim_ascii(r.stdout)
-  if !bytes.equal(head, want) { return strings.format(a, "checked out {} but the run is pinned to {}", head, want) }
+  if head != want { return strings.format(a, "checked out {} but the run is pinned to {}", head, want) }
   job.commit_sha = strings.clone(a, head)
   log_line(job, strings.format(a, "deck: checked out {} (on {})", head, spec.branch))
-  if bytes.equal(spec.phase, "plan") && bytes.equal(spec.run_type, TypeTracked) {
+  if spec.phase == "plan" && spec.run_type == TypeTracked {
     why := commit_range(job, ws, src, want)
     if why.len > 0 { return why }
   }
-  if bytes.equal(spec.run_type, TypeDrift) {
-    bh_argv: [2][]const u8 = ["rev-parse", RunBranchRef]
-    bh := git_ok(job, src, ws, bh_argv[..], .Capture)
+  if spec.run_type == TypeDrift {
+    bh := git_ok(job, src, ws, ["rev-parse", RunBranchRef], .Capture)
     if exited_ok(&bh) && valid_commit_sha(trim_ascii(bh.stdout)) { job.branch_head = strings.clone(a, trim_ascii(bh.stdout)) }
   }
   return ""
@@ -762,12 +732,12 @@ fn checkout(job: *Job, ws: str, src: str) str {
 fn commit_range(job: *Job, ws: str, src: str, want: str) str {
   a := job.arena
   spec := job.spec
-  args := array.make_borrowing<[]const u8>(a)
+  args := array.make_borrowing<str>(a)
   defer array.release(&args)
-  for x in ["log", "--no-mailmap", "--format=%H%x09%ae%x09%ce", strings.format(a, "--max-count={}", MaxRangeCommits + 1), want] { array.push(&args, x) }
+  max_count := strings.format(a, "--max-count={}", MaxRangeCommits + 1)
+  for x in ["log", "--no-mailmap", "--format=%H%x09%ae%x09%ce", max_count, want] { array.push(&args, x) }
   if spec.base_sha.len > 0 {
-    probe: [4][]const u8 = ["rev-parse", "--verify", "--quiet", strings.format(a, "{}^{{commit}}", spec.base_sha)]
-    pr := git_ok(job, src, ws, probe[..], .Capture)
+    pr := git_ok(job, src, ws, ["rev-parse", "--verify", "--quiet", strings.format(a, "{}^{{commit}}", spec.base_sha)], .Capture)
     if exited_ok(&pr) { array.push(&args, strings.format(a, "^{}", spec.base_sha)) }
   }
   array.push(&args, "--")
@@ -780,13 +750,12 @@ fn commit_range(job: *Job, ws: str, src: str, want: str) str {
   }
   found := false
   for *c in list {
-    if bytes.equal(c.sha, want) { found = true }
+    if c.sha == want { found = true }
   }
   if !found {
     // A rollback's commit is an ancestor of the applied one: the range is empty, the commit
     // itself still counts.
-    one: [5][]const u8 = ["log", "--no-mailmap", "-1", "--format=%H%x09%ae%x09%ce", want]
-    h := git_ok(job, src, ws, one[..], .Capture)
+    h := git_ok(job, src, ws, ["log", "--no-mailmap", "-1", "--format=%H%x09%ae%x09%ce", want], .Capture)
     head := parse_commit_log(a, h.stdout)
     if head.len != 1 { return "cannot read the planned commit's author" }
     merged := mem.push_array<RunCommit>(a, list.len + 1)
@@ -804,7 +773,7 @@ fn commit_range(job: *Job, ws: str, src: str, want: str) str {
 }
 
 /// Lines of `git log --format=%H%x09%ae%x09%ce`.
-pub fn parse_commit_log(arena: *mem.Arena, out: []const u8) []RunCommit {
+pub fn parse_commit_log(arena: *mem.Arena, out: str) []RunCommit {
   list := array.make_borrowing<RunCommit>(arena)
   start: usize = 0
   for i in 0..out.len + 1 {
@@ -818,7 +787,7 @@ pub fn parse_commit_log(arena: *mem.Arena, out: []const u8) []RunCommit {
     if t2 >= rest.len { continue }
     sha := line[..t1]
     if !valid_commit_sha(sha) { continue }
-    array.push(&list, RunCommit{ sha: strings.clone(arena, sha), author: strings.clone(arena, rest[..t2]), committer: strings.clone(arena, trim_ascii(rest[t2 + 1..])) })
+    array.push(&list, .{ sha: strings.clone(arena, sha), author: strings.clone(arena, rest[..t2]), committer: strings.clone(arena, trim_ascii(rest[t2 + 1..])) })
   }
   return finish_array<RunCommit>(arena, &list)
 }
@@ -826,28 +795,26 @@ pub fn parse_commit_log(arena: *mem.Arena, out: []const u8) []RunCommit {
 /// The policy files to pass to dam, written into the workspace: deck's own copy of the
 /// stack's policy, and the stack's policy_file read from the head of its tracked branch (never
 /// from the run's commit, which a pull request controls).
-fn policy_paths(job: *Job, ws: str, src: str, out: *array.Array<[]const u8>) str {
+fn policy_paths(job: *Job, ws: str, src: str, out: *array.Array<str>) str {
   a := job.arena
   spec := job.spec
   if spec.policy.len > 0 {
     p := strings.format(a, "{}/policy-deck.dcf", ws)
-    fs.write_all(p, spec.policy) catch { return "cannot write the stack's policy" }
+    fs.write_text(p, spec.policy) catch { return "cannot write the stack's policy" }
     array.push(out, p)
   }
   if spec.policy_file.len > 0 {
     if !valid_rel_path(spec.policy_file) { return "the stack's policy_file is not a relative path" }
-    ref := RunBranchRef
-    if !bytes.equal(spec.branch, spec.stack_branch) { ref = StackBranchRef }
-    show_argv: [2][]const u8 = ["show", strings.format(a, "{}:{}", ref, spec.policy_file)]
-    r := git_ok(job, src, ws, show_argv[..], .Capture)
+    ref := if spec.branch != spec.stack_branch { StackBranchRef } else { RunBranchRef }
+    r := git_ok(job, src, ws, ["show", strings.format(a, "{}:{}", ref, spec.policy_file)], .Capture)
     if !exited_ok(&r) {
       if job.abort.len > 0 { return "" }
       return strings.format(a, "cannot read policy file {} at the head of branch {}", spec.policy_file, spec.stack_branch)
     }
     p := strings.format(a, "{}/policy-repo.dcf", ws)
-    fs.write_all(p, r.stdout) catch { return "cannot write the policy file" }
+    fs.write_text(p, r.stdout) catch { return "cannot write the policy file" }
     array.push(out, p)
-    log_line(job, strings.format(a, "deck: policy {} read from the head of {} (sha256:{})", spec.policy_file, spec.stack_branch, sha256_hex(a, r.stdout)))
+    log_line(job, strings.format(a, "deck: policy {} read from the head of {} (sha256:{})", spec.policy_file, spec.stack_branch, sha256_str(a, r.stdout)))
   }
   return ""
 }
@@ -856,30 +823,29 @@ fn job_steps(job: *Job, ws: str) JobOutcome {
   a := job.arena
   spec := job.spec
   src := strings.format(a, "{}/src", ws)
-  plan_phase := bytes.equal(spec.phase, "plan")
+  plan_phase := spec.phase == "plan"
   why := checkout(job, ws, src)
   if why.len > 0 || job.abort.len > 0 { return job_failed(job, why) }
-  policies := array.make_borrowing<[]const u8>(a)
+  policies := array.make_borrowing<str>(a)
   defer array.release(&policies)
   why = policy_paths(job, ws, src, &policies)
   if why.len > 0 || job.abort.len > 0 { return job_failed(job, why) }
-  state: str = ""
-  if plan_phase { state = StatePlanning }
+  state := if plan_phase { StatePlanning } else { "" }
   heartbeat(job, state, true)
   if job.abort.len > 0 { return job_failed(job, "") }
   dir := join_path(a, src, spec.path)
   if !fs.exists(dir) { return job_failed(job, strings.format(a, "the stack path '{}' does not exist at {}", spec.path, job.commit_sha)) }
-  if bytes.equal(spec.target_kind, TargetRecipe) { return recipe_job(job, ws, src, dir, policies.items) }
-  project := bytes.equal(spec.target_kind, TargetProject)
+  if spec.target_kind == TargetRecipe { return recipe_job(job, ws, src, dir, policies.items) }
+  project := spec.target_kind == TargetProject
   if plan_phase {
-    if bytes.equal(spec.run_type, TypeDestroy) { return destroy_check(job, dir, project) }
+    if spec.run_type == TypeDestroy { return destroy_check(job, dir, project) }
     if project { return project_plan(job, ws, dir, policies.items) }
     return stack_plan(job, ws, dir, policies.items)
   }
   return apply_phase(job, ws, dir, project, policies.items)
 }
 
-fn push_policies(args: *array.Array<[]const u8>, policies: []const []const u8) {
+fn push_policies(args: *array.Array<str>, policies: []const str) {
   for p in policies {
     array.push(args, "--policy")
     array.push(args, p)
@@ -891,24 +857,20 @@ fn push_policies(args: *array.Array<[]const u8>, policies: []const []const u8) {
 fn destroy_check(job: *Job, dir: str, project: bool) JobOutcome {
   a := job.arena
   cfg := job.w.cfg
-  r: StepResult
-  if project {
-    argv: [5][]const u8 = [cfg.dam, "project", "validate", "--project", job.spec.target]
-    r = run_step(job, argv[..], dir, job.env, .Log, StatePlanning)
+  r := if project {
+    run_step(job, [cfg.dam, "project", "validate", "--project", job.spec.target], dir, job.env, .Log, StatePlanning)
   } else {
-    argv: [3][]const u8 = [cfg.dam, "validate", job.spec.target]
-    r = run_step(job, argv[..], dir, job.env, .Log, StatePlanning)
+    run_step(job, [cfg.dam, "validate", job.spec.target], dir, job.env, .Log, StatePlanning)
   }
   if !exited_ok(&r) { return job_failed(job, strings.format(a, "dam validate failed ({})", exit_text(a, r.exit))) }
-  return JobOutcome{ outcome: "ok" }
+  return .{ outcome: "ok" }
 }
 
-fn stack_plan(job: *Job, ws: str, dir: str, policies: []const []const u8) JobOutcome {
+fn stack_plan(job: *Job, ws: str, dir: str, policies: []const str) JobOutcome {
   a := job.arena
   cfg := job.w.cfg
   plan_path := strings.format(a, "{}/plan.json", ws)
-  argv: [6][]const u8 = [cfg.dam, "plan", job.spec.target, "--out", plan_path, "--detailed-exitcode"]
-  r := run_step(job, argv[..], dir, job.env, .Log, StatePlanning)
+  r := run_step(job, [cfg.dam, "plan", job.spec.target, "--out", plan_path, "--detailed-exitcode"], dir, job.env, .Log, StatePlanning)
   if job.abort.len > 0 || !r.started || r.exit.signal != 0 || (r.exit.code != 0 && r.exit.code != 2) {
     return job_failed(job, strings.format(a, "dam plan failed ({})", exit_text(a, r.exit)))
   }
@@ -917,7 +879,7 @@ fn stack_plan(job: *Job, ws: str, dir: str, policies: []const []const u8) JobOut
   data := rd.data
   out := JobOutcome{ outcome: "ok", plan: data }
   if policies.len > 0 {
-    pargs := array.make_borrowing<[]const u8>(a)
+    pargs := array.make_borrowing<str>(a)
     defer array.release(&pargs)
     for x in [cfg.dam, "policy", "check", job.spec.target] { array.push(&pargs, x) }
     push_policies(&pargs, policies)
@@ -933,7 +895,7 @@ fn stack_plan(job: *Job, ws: str, dir: str, policies: []const []const u8) JobOut
 }
 
 fn policy_lines(arena: *mem.Arena, raw: str) str {
-  v := json.parse(arena, raw) catch { return "unreadable report" }
+  v := json.parse_borrowed(arena, raw) catch { return "unreadable report" }
   d := json.get<i64>(v, "denies") catch 0
   wn := json.get<i64>(v, "warns") catch 0
   b := strings.make_builder(arena, 256)
@@ -945,7 +907,7 @@ fn policy_lines(arena: *mem.Arena, raw: str) str {
       strings.push_format(&b, "\n  [{}] {} ({}): {}", json.get<str>(e, "severity") catch "", json.get<str>(e, "rule") catch "", json.get<str>(e, "address") catch "", json.get<str>(e, "message") catch "")
     }
   }
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
 
 pub struct PolicyViolation {
@@ -976,7 +938,7 @@ pub struct PolicyReport {
 
 /// One policy report for a project, merged from the per-stack JSON lines `dam project plan
 /// --policy-json` prints among its other output. "" when it printed none.
-pub fn merge_policy_reports(arena: *mem.Arena, stdout: []const u8) str {
+pub fn merge_policy_reports(arena: *mem.Arena, stdout: str) str {
   all := array.make_borrowing<PolicyViolation>(arena)
   defer array.release(&all)
   total := PolicyReport{ ok: true }
@@ -986,7 +948,7 @@ pub fn merge_policy_reports(arena: *mem.Arena, stdout: []const u8) str {
     if i < stdout.len && stdout[i] != '\n' { continue }
     line := trim_ascii(stdout[start..i])
     start = i + 1
-    if !bytes.starts_with(line, "{\"ok\":") { continue }
+    if !strings.starts_with(line, "{\"ok\":") { continue }
     rep := json.unmarshal<StackPolicyReport>(arena, line) catch { continue }
     found = true
     if !rep.ok { total.ok = false }
@@ -1004,11 +966,11 @@ pub fn merge_policy_reports(arena: *mem.Arena, stdout: []const u8) str {
   return json.marshal<PolicyReport>(arena, total) catch ""
 }
 
-fn project_plan(job: *Job, ws: str, dir: str, policies: []const []const u8) JobOutcome {
+fn project_plan(job: *Job, ws: str, dir: str, policies: []const str) JobOutcome {
   a := job.arena
   cfg := job.w.cfg
   out_dir := strings.format(a, "{}/plans", ws)
-  args := array.make_borrowing<[]const u8>(a)
+  args := array.make_borrowing<str>(a)
   defer array.release(&args)
   for x in [cfg.dam, "project", "plan", "--project", job.spec.target, "--out", out_dir, "--detailed-exitcode"] { array.push(&args, x) }
   mode := Out.Log
@@ -1036,14 +998,14 @@ fn project_plan(job: *Job, ws: str, dir: str, policies: []const []const u8) JobO
   return out
 }
 
-fn apply_phase(job: *Job, ws: str, dir: str, project: bool, policies: []const []const u8) JobOutcome {
+fn apply_phase(job: *Job, ws: str, dir: str, project: bool, policies: []const str) JobOutcome {
   a := job.arena
   cfg := job.w.cfg
   spec := job.spec
-  args := array.make_borrowing<[]const u8>(a)
+  args := array.make_borrowing<str>(a)
   defer array.release(&args)
   array.push(&args, cfg.dam)
-  if bytes.equal(spec.run_type, TypeDestroy) {
+  if spec.run_type == TypeDestroy {
     if project {
       for x in ["project", "destroy", "--project", spec.target] { array.push(&args, x) }
     } else {
@@ -1052,10 +1014,10 @@ fn apply_phase(job: *Job, ws: str, dir: str, project: bool, policies: []const []
     push_policies(&args, policies)
     r := run_step(job, args.items, dir, job.env, .Log, "")
     if !exited_ok(&r) || job.abort.len > 0 { return job_failed(job, strings.format(a, "dam destroy failed ({})", exit_text(a, r.exit))) }
-    return JobOutcome{ outcome: "ok" }
+    return .{ outcome: "ok" }
   }
-  data := base64.decode(a, spec.plan_b64) catch { return job_failed(job, "the reviewed plan is not base64") }
-  if data.len == 0 || !bytes.equal(sha256_hex(a, data), spec.plan_sha256) { return job_failed(job, "the reviewed plan does not match its SHA-256") }
+  data := base64.decode_str(a, spec.plan_b64) catch { return job_failed(job, "the reviewed plan is not base64") }
+  if data.len == 0 || sha256_hex(a, data) != spec.plan_sha256 { return job_failed(job, "the reviewed plan does not match its SHA-256") }
   log_line(job, strings.format(a, "deck: applying the reviewed plan sha256:{}", spec.plan_sha256))
   if project {
     plans := strings.format(a, "{}/plans", ws)
@@ -1073,6 +1035,6 @@ fn apply_phase(job: *Job, ws: str, dir: str, project: bool, policies: []const []
   if job.abort.len > 0 || !exited_ok(&r) {
     return job_failed(job, strings.format(a, "dam apply failed ({}); if the plan went stale, trigger a new run to re-plan", exit_text(a, r.exit)))
   }
-  if bytes.equal(spec.run_type, TypeTracked) { collect_dam_outputs(job, r.stdout) }
-  return JobOutcome{ outcome: "ok" }
+  if spec.run_type == TypeTracked { collect_dam_outputs(job, r.stdout) }
+  return .{ outcome: "ok" }
 }

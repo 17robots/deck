@@ -7,7 +7,6 @@
 // Every function expects the caller to serialize access (the server holds one mutex around
 // the store).
 
-use "core/bytes"
 use "core/io"
 use "heap/container/array"
 use "heap/mem"
@@ -288,9 +287,9 @@ fn parent_dir_of(path: str) str {
 /// Opens (creating) the database at `db_path` (":memory:" for tests) and brings its schema
 /// up to date.
 pub fn open_store(arena: *mem.Arena, db_path: str, master_key: [32]u8) Store!io.IoErr {
-  if !bytes.equal(db_path, ":memory:") {
+  if db_path != ":memory:" {
     dir := parent_dir_of(db_path)
-    if !bytes.equal(dir, ".") { try fs.make_directory_all(dir) }
+    if dir != "." { try fs.make_directory_all(dir) }
   }
   conn := try db.open_sqlite(arena, db_path)
   store := Store{ db: conn, open: true, master_key: master_key }
@@ -404,7 +403,7 @@ fn check_master_key(store: *const Store) !io.IoErr {
 const StackCols: str = "name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, drifted, drift_checked_at, last_applied_sha, config_version, created_at, updated_at, proposed_pool, allow_self_approval, policy, allow_unmapped_authors, protected_steps, recipe_params, upstreams, github_repo, github_comments"
 
 fn read_stack_row(arena: *mem.Arena, st: *const db.Statement) StackRecord {
-  return StackRecord{
+  return .{
     name: db.text(arena, st, 0),
     repo_url: db.text(arena, st, 1),
     branch: db.text(arena, st, 2),
@@ -551,7 +550,7 @@ pub fn list_stack_vars(arena: *mem.Arena, store: *const Store, stack: str) []Sta
   rows := array.make_borrowing<StackVar>(arena)
   errdefer array.release(&rows)
   for try db.next(&q.statement) {
-    array.push(&rows, StackVar{ name: db.text(arena, &q.statement, 0), value: db.text(arena, &q.statement, 1), secret: db.integer(&q.statement, 2) != 0, plan_safe: db.integer(&q.statement, 3) != 0 })
+    array.push(&rows, .{ name: db.text(arena, &q.statement, 0), value: db.text(arena, &q.statement, 1), secret: db.integer(&q.statement, 2) != 0, plan_safe: db.integer(&q.statement, 3) != 0 })
   }
   return finish_array<StackVar>(arena, &rows)
 }
@@ -561,7 +560,7 @@ pub fn list_stack_vars(arena: *mem.Arena, store: *const Store, stack: str) []Sta
 const RunCols: str = "id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes"
 
 fn read_run_row(arena: *mem.Arena, st: *const db.Statement) RunRecord {
-  return RunRecord{
+  return .{
     id: db.text(arena, st, 0),
     stack: db.text(arena, st, 1),
     run_type: db.text(arena, st, 2),
@@ -677,7 +676,7 @@ pub fn list_claimable_runs(arena: *mem.Arena, store: *const Store, pool: str) []
   rows := array.make_borrowing<ClaimCandidate>(arena)
   errdefer array.release(&rows)
   for try db.next(&q.statement) {
-    array.push(&rows, ClaimCandidate{
+    array.push(&rows, .{
       id: db.text(arena, &q.statement, 0),
       stack: db.text(arena, &q.statement, 1),
       run_type: db.text(arena, &q.statement, 2),
@@ -727,8 +726,7 @@ pub fn run_exists_for_commit(store: *const Store, stack: str, run_type: str, sha
 pub fn transition_run(store: *const Store, r: *const RunRecord, to: str, err_text: str) bool!io.IoErr {
   if !transition_allowed(r.run_type, r.state, to) { return false }
   now := now_unix_secs()
-  fin: i64 = 0
-  if terminal_state(to) { fin = now }
+  fin: i64 = if terminal_state(to) { now } else { 0 }
   p := try db.prepare(store.db, "UPDATE runs SET state = ?, updated_at = ?, finished_at = CASE WHEN ? > 0 THEN ? ELSE finished_at END, error = CASE WHEN ? != '' THEN ? ELSE error END, lease_hash = CASE WHEN ? > 0 THEN '' ELSE lease_hash END WHERE id = ? AND state = ?")
   defer db.finalize(&p.statement)
   try db.run(&p.statement, to, now, fin, fin, err_text, err_text, fin, r.id, r.state)
@@ -825,7 +823,7 @@ pub fn get_artifact(arena: *mem.Arena, store: *const Store, run_id: str) Artifac
   raw := db.blob(&q.statement, 1)
   copy := mem.push_bytes(arena, raw.len)
   for b, i in raw { copy[i] = b }
-  return ArtifactRecord{ sha256: db.text(arena, &q.statement, 0), data: copy }
+  return .{ sha256: db.text(arena, &q.statement, 0), data: copy }
 }
 
 // --- Logs ---
@@ -855,7 +853,7 @@ pub fn list_logs(arena: *mem.Arena, store: *const Store, run_id: str, after: i64
   rows := array.make_borrowing<LogEntry>(arena)
   errdefer array.release(&rows)
   for try db.next(&q.statement) {
-    array.push(&rows, LogEntry{ id: db.integer(&q.statement, 0), phase: db.text(arena, &q.statement, 1), data: db.text(arena, &q.statement, 2), created_at: db.integer(&q.statement, 3) })
+    array.push(&rows, .{ id: db.integer(&q.statement, 0), phase: db.text(arena, &q.statement, 1), data: db.text(arena, &q.statement, 2), created_at: db.integer(&q.statement, 3) })
   }
   return finish_array<LogEntry>(arena, &rows)
 }
@@ -909,7 +907,7 @@ pub fn list_log_tail(arena: *mem.Arena, store: *const Store, run_id: str, max_by
   n := tmp.items.len
   out := mem.push_array<LogEntry>(arena, n)
   for i in 0..n { out[i] = tmp.items[n - 1 - i] }
-  return LogTail{ entries: out, bytes: total, truncated: truncated }
+  return .{ entries: out, bytes: total, truncated: truncated }
 }
 
 // --- Approvals ---
@@ -929,7 +927,7 @@ pub fn list_approvals(arena: *mem.Arena, store: *const Store, run_id: str) []App
   rows := array.make_borrowing<ApprovalRecord>(arena)
   errdefer array.release(&rows)
   for try db.next(&q.statement) {
-    array.push(&rows, ApprovalRecord{ gate_index: db.integer(&q.statement, 0), subject: db.text(arena, &q.statement, 1), decision: db.text(arena, &q.statement, 2), note: db.text(arena, &q.statement, 3), created_at: db.integer(&q.statement, 4) })
+    array.push(&rows, .{ gate_index: db.integer(&q.statement, 0), subject: db.text(arena, &q.statement, 1), decision: db.text(arena, &q.statement, 2), note: db.text(arena, &q.statement, 3), created_at: db.integer(&q.statement, 4) })
   }
   return finish_array<ApprovalRecord>(arena, &rows)
 }
@@ -946,7 +944,7 @@ pub fn count_approvals(store: *const Store, run_id: str, gate_index: i64) i64!io
 const TokenCols: str = "id, subject, role, stacks, pool, token_hash, expires_at, revoked, created_at"
 
 fn read_token_row(arena: *mem.Arena, st: *const db.Statement) TokenRecord {
-  return TokenRecord{
+  return .{
     id: db.text(arena, st, 0),
     subject: db.text(arena, st, 1),
     role: db.text(arena, st, 2),
@@ -964,7 +962,7 @@ fn read_token_row(arena: *mem.Arena, st: *const db.Statement) TokenRecord {
 pub fn upsert_token(arena: *mem.Arena, store: *const Store, t: *const TokenRecord, raw: str) !io.IoErr {
   p := try db.prepare(store.db, "INSERT INTO tokens (id, subject, role, stacks, pool, token_hash, expires_at, revoked, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET subject = excluded.subject, role = excluded.role, stacks = excluded.stacks, pool = excluded.pool, token_hash = excluded.token_hash, expires_at = excluded.expires_at, revoked = CASE WHEN tokens.token_hash = excluded.token_hash THEN tokens.revoked ELSE 0 END")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, t.id, t.subject, t.role, t.stacks, t.pool, sha256_hex(arena, raw), t.expires_at, now_unix_secs())
+  try db.run(&p.statement, t.id, t.subject, t.role, t.stacks, t.pool, sha256_str(arena, raw), t.expires_at, now_unix_secs())
 }
 
 fn token_usable(t: *const TokenRecord, now: i64) bool {
@@ -978,7 +976,7 @@ pub fn lookup_token(arena: *mem.Arena, store: *const Store, raw: str) TokenRecor
   if raw.len == 0 { fail .PermissionDenied }
   q := try db.prepare(store.db, strings.format(arena, "SELECT {} FROM tokens WHERE token_hash = ?", TokenCols))
   defer db.finalize(&q.statement)
-  if !(try db.first(&q.statement, sha256_hex(arena, raw))) { fail .PermissionDenied }
+  if !(try db.first(&q.statement, sha256_str(arena, raw))) { fail .PermissionDenied }
   t := read_token_row(arena, &q.statement)
   if !token_usable(&t, now_unix_secs()) { fail .PermissionDenied }
   return t
@@ -997,7 +995,7 @@ pub fn token_value_revoked(arena: *mem.Arena, store: *const Store, id: str, raw:
   q := try db.prepare(store.db, "SELECT token_hash, revoked FROM tokens WHERE id = ?")
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, id)) { return false }
-  return db.integer(&q.statement, 1) != 0 && bytes.equal(db.text(arena, &q.statement, 0), sha256_hex(arena, raw))
+  return db.integer(&q.statement, 1) != 0 && db.text(arena, &q.statement, 0) == sha256_str(arena, raw)
 }
 
 pub fn list_tokens(arena: *mem.Arena, store: *const Store) []TokenRecord!io.IoErr {
@@ -1029,7 +1027,7 @@ pub fn revoke_token(store: *const Store, id: str) bool!io.IoErr {
 pub fn create_session(arena: *mem.Arena, store: *const Store, raw_id: str, token_id: str, subject: str, csrf: str, expires_at: i64) !io.IoErr {
   p := try db.prepare(store.db, "INSERT INTO sessions (id_hash, token_id, subject, csrf, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, sha256_hex(arena, raw_id), token_id, subject, csrf, expires_at, now_unix_secs())
+  try db.run(&p.statement, sha256_str(arena, raw_id), token_id, subject, csrf, expires_at, now_unix_secs())
 }
 
 pub struct SessionRecord {
@@ -1044,7 +1042,7 @@ pub struct SessionRecord {
 pub fn get_session(arena: *mem.Arena, store: *const Store, raw_id: str) SessionRecord!io.IoErr {
   q := try db.prepare(store.db, "SELECT token_id, csrf, expires_at, subject FROM sessions WHERE id_hash = ?")
   defer db.finalize(&q.statement)
-  if !(try db.first(&q.statement, sha256_hex(arena, raw_id))) { fail .NotFound }
+  if !(try db.first(&q.statement, sha256_str(arena, raw_id))) { fail .NotFound }
   s := SessionRecord{ token_id: db.text(arena, &q.statement, 0), csrf: db.text(arena, &q.statement, 1), expires_at: db.integer(&q.statement, 2), subject: db.text(arena, &q.statement, 3) }
   if now_unix_secs() >= s.expires_at { fail .NotFound }
   return s
@@ -1053,7 +1051,7 @@ pub fn get_session(arena: *mem.Arena, store: *const Store, raw_id: str) SessionR
 pub fn delete_session(arena: *mem.Arena, store: *const Store, raw_id: str) !io.IoErr {
   p := try db.prepare(store.db, "DELETE FROM sessions WHERE id_hash = ? OR expires_at < ?")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, sha256_hex(arena, raw_id), now_unix_secs())
+  try db.run(&p.statement, sha256_str(arena, raw_id), now_unix_secs())
 }
 
 // --- Webhook deliveries ---
@@ -1123,7 +1121,7 @@ pub fn list_identities(arena: *mem.Arena, store: *const Store) []IdentityRecord!
   rows := array.make_borrowing<IdentityRecord>(arena)
   errdefer array.release(&rows)
   for try db.next(&q.statement) {
-    array.push(&rows, IdentityRecord{ external: db.text(arena, &q.statement, 0), subject: db.text(arena, &q.statement, 1), created_by: db.text(arena, &q.statement, 2), created_at: db.integer(&q.statement, 3) })
+    array.push(&rows, .{ external: db.text(arena, &q.statement, 0), subject: db.text(arena, &q.statement, 1), created_by: db.text(arena, &q.statement, 2), created_at: db.integer(&q.statement, 3) })
   }
   return finish_array<IdentityRecord>(arena, &rows)
 }
@@ -1202,7 +1200,7 @@ pub fn get_run_range(arena: *mem.Arena, store: *const Store, run_id: str) RunRan
   rows := array.make_borrowing<RunCommit>(arena)
   errdefer array.release(&rows)
   for try db.next(&c.statement) {
-    array.push(&rows, RunCommit{ sha: db.text(arena, &c.statement, 0), author: db.text(arena, &c.statement, 1), committer: db.text(arena, &c.statement, 2) })
+    array.push(&rows, .{ sha: db.text(arena, &c.statement, 0), author: db.text(arena, &c.statement, 1), committer: db.text(arena, &c.statement, 2) })
   }
   out.commits = finish_array<RunCommit>(arena, &rows)
   return out
@@ -1235,7 +1233,7 @@ pub struct ChannelRecord {
 const ChannelCols: str = "name, kind, target, secret, display, events, stacks, email_from, email_to, created_by, created_at, updated_at"
 
 fn read_channel_row(arena: *mem.Arena, st: *const db.Statement) ChannelRecord {
-  return ChannelRecord{
+  return .{
     name: db.text(arena, st, 0), kind: db.text(arena, st, 1), target: db.text(arena, st, 2), secret: db.text(arena, st, 3),
     display: db.text(arena, st, 4), events: db.text(arena, st, 5), stacks: db.text(arena, st, 6), email_from: db.text(arena, st, 7),
     email_to: db.text(arena, st, 8), created_by: db.text(arena, st, 9), created_at: db.integer(st, 10), updated_at: db.integer(st, 11),
@@ -1299,7 +1297,7 @@ pub struct OutboxRecord {
 const OutboxCols: str = "id, kind, channel, event, stack, run_id, payload, attempts, next_at, state, last_error, created_at, updated_at, claim"
 
 fn read_outbox_row(arena: *mem.Arena, st: *const db.Statement) OutboxRecord {
-  return OutboxRecord{
+  return .{
     id: db.integer(st, 0), kind: db.text(arena, st, 1), channel: db.text(arena, st, 2), event: db.text(arena, st, 3),
     stack: db.text(arena, st, 4), run_id: db.text(arena, st, 5), payload: db.text(arena, st, 6), attempts: db.integer(st, 7),
     next_at: db.integer(st, 8), state: db.text(arena, st, 9), last_error: db.text(arena, st, 10), created_at: db.integer(st, 11),
@@ -1433,7 +1431,7 @@ pub fn get_grant(arena: *mem.Arena, store: *const Store, subject: str) GrantReco
   q := try db.prepare(store.db, "SELECT subject, role, stacks, created_by, created_at, updated_at FROM user_grants WHERE subject = ?")
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, subject)) { fail .NotFound }
-  return GrantRecord{ subject: db.text(arena, &q.statement, 0), role: db.text(arena, &q.statement, 1), stacks: db.text(arena, &q.statement, 2), created_by: db.text(arena, &q.statement, 3), created_at: db.integer(&q.statement, 4), updated_at: db.integer(&q.statement, 5) }
+  return .{ subject: db.text(arena, &q.statement, 0), role: db.text(arena, &q.statement, 1), stacks: db.text(arena, &q.statement, 2), created_by: db.text(arena, &q.statement, 3), created_at: db.integer(&q.statement, 4), updated_at: db.integer(&q.statement, 5) }
 }
 
 pub fn list_grants(arena: *mem.Arena, store: *const Store) []GrantRecord!io.IoErr {
@@ -1443,7 +1441,7 @@ pub fn list_grants(arena: *mem.Arena, store: *const Store) []GrantRecord!io.IoEr
   rows := array.make_borrowing<GrantRecord>(arena)
   errdefer array.release(&rows)
   for try db.next(&q.statement) {
-    array.push(&rows, GrantRecord{ subject: db.text(arena, &q.statement, 0), role: db.text(arena, &q.statement, 1), stacks: db.text(arena, &q.statement, 2), created_by: db.text(arena, &q.statement, 3), created_at: db.integer(&q.statement, 4), updated_at: db.integer(&q.statement, 5) })
+    array.push(&rows, .{ subject: db.text(arena, &q.statement, 0), role: db.text(arena, &q.statement, 1), stacks: db.text(arena, &q.statement, 2), created_by: db.text(arena, &q.statement, 3), created_at: db.integer(&q.statement, 4), updated_at: db.integer(&q.statement, 5) })
   }
   return finish_array<GrantRecord>(arena, &rows)
 }
@@ -1468,6 +1466,6 @@ pub fn use_oidc_state(arena: *mem.Arena, store: *const Store, state: str, expire
   try db.run(&old.statement, now_unix_secs())
   p := try db.prepare(store.db, "INSERT INTO oidc_used (state_hash, expires_at) VALUES (?, ?) ON CONFLICT (state_hash) DO NOTHING")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, sha256_hex(arena, state), expires_at)
+  try db.run(&p.statement, sha256_str(arena, state), expires_at)
   return db.changes(store.db) > 0
 }

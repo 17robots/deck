@@ -6,7 +6,6 @@
 // - Webhook bodies are checked with HMAC-SHA256 in constant time.
 // - API tokens are 160 random bits; only their SHA-256 is stored.
 
-use "core/bytes"
 use aead "core/crypto/chacha20poly1305"
 use "core/crypto/hmac"
 use "core/io"
@@ -33,14 +32,14 @@ pub fn ensure_master_key(arena: *mem.Arena, data_dir: str, env_key: str) [32]u8!
   try fs.make_directory_all(data_dir)
   path := strings.format(arena, "{}/master.key", data_dir)
   if fs.exists(path) {
-    raw := try fs.read_all(arena, path, 256)
+    raw := try fs.read_text_bounded(arena, path, 256)
     return try parse_master_key(arena, raw)
   }
   key: [32]u8
   random.fill(key[..]) catch { fail .InvalidInput }
   f := try fs.create_private(path)
   defer fs.close(&f)
-  try fs.write(&f, strings.format(arena, "{}\n", hex_encode(arena, key[..])))
+  try io.write_str(fs.writer(&f), strings.format(arena, "{}\n", hex_encode(arena, key[..])))
   return key
 }
 
@@ -86,20 +85,18 @@ pub fn open_secret(arena: *mem.Arena, master: *const [32]u8, stack: str, name: s
 /// Opens a value from seal_with under the same key and aad; PermissionDenied when anything
 /// differs or was changed.
 pub fn open_with(arena: *mem.Arena, key: *const [32]u8, aad: str, sealed: str) str!io.IoErr {
-  if !bytes.starts_with(sealed, "v1:") { fail .InvalidInput }
-  rest := sealed[3..]
-  c1 := find_byte(rest, ':')
-  if c1 == rest.len { fail .InvalidInput }
-  rest2 := rest[c1 + 1..]
-  c2 := find_byte(rest2, ':')
-  if c2 == rest2.len { fail .InvalidInput }
-  nonce := try hex_decode(arena, rest[..c1])
-  tag := try hex_decode(arena, rest2[..c2])
-  cipher := try hex_decode(arena, rest2[c2 + 1..])
+  if !strings.starts_with(sealed, "v1:") { fail .InvalidInput }
+  p1 := strings.cut(sealed[3..], ":")
+  if !p1.found { fail .InvalidInput }
+  p2 := strings.cut(p1.after, ":")
+  if !p2.found { fail .InvalidInput }
+  nonce := try hex_decode(arena, p1.before)
+  tag := try hex_decode(arena, p2.before)
+  cipher := try hex_decode(arena, p2.after)
   if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
   plain := mem.push_bytes(arena, cipher.len)
   aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
-  return plain
+  return #cast(str, plain)
 }
 
 pub fn hmac_sha256_hex(arena: *mem.Arena, key: []const u8, message: []const u8) str {
@@ -113,11 +110,10 @@ pub fn hmac_sha256_hex(arena: *mem.Arena, key: []const u8, message: []const u8) 
 pub fn verify_hmac_signature(arena: *mem.Arena, secret: str, message: []const u8, header: str) bool {
   if secret.len == 0 { return false }
   h := trim_ascii(header)
-  if !bytes.starts_with(h, "sha256=") { return false }
+  if !strings.starts_with(h, "sha256=") { return false }
   given := h[7..]
   if given.len != 64 { return false }
-  lower := mem.push_bytes(arena, given.len)
-  for c, i in given { lower[i] = bytes.ascii_lower(c) }
+  lower := strings.ascii_lower(arena, given)
   want := hmac_sha256_hex(arena, secret, message)
   return ct_equal(want, lower)
 }

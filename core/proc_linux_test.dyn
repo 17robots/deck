@@ -11,7 +11,7 @@ use "std/testing"
 
 fn test_proc_stat_parses_odd_command_names() {
   // The command name may hold spaces and parentheses: fields are counted from its last ')'.
-  line := "4242 (a) b (c d)) S 100 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 987654 1 2 3\n"
+  line: []const u8 = "4242 (a) b (c d)) S 100 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 987654 1 2 3\n"
   st := parse_proc_stat(line)
   testing.expect(st.ok && st.state == 'S' && st.pid == 4242 && st.ppid == 100 && st.pgrp == 4242 && st.start == 987654, "fields")
   testing.expect(!parse_proc_stat("").ok, "empty")
@@ -23,12 +23,12 @@ fn test_descendants_walks_the_tree_only() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   procs: [6]ProcStat = [
-    ProcStat{ ok: true, pid: 10, ppid: 1, pgrp: 10, start: 1 },
-    ProcStat{ ok: true, pid: 11, ppid: 10, pgrp: 10, start: 2 },
-    ProcStat{ ok: true, pid: 12, ppid: 11, pgrp: 12, start: 3 },
-    ProcStat{ ok: true, pid: 13, ppid: 12, pgrp: 12, start: 4 },
-    ProcStat{ ok: true, pid: 20, ppid: 1, pgrp: 20, start: 5 },
-    ProcStat{ ok: true, pid: 21, ppid: 20, pgrp: 20, start: 6 },
+    .{ ok: true, pid: 10, ppid: 1, pgrp: 10, start: 1 },
+    .{ ok: true, pid: 11, ppid: 10, pgrp: 10, start: 2 },
+    .{ ok: true, pid: 12, ppid: 11, pgrp: 12, start: 3 },
+    .{ ok: true, pid: 13, ppid: 12, pgrp: 12, start: 4 },
+    .{ ok: true, pid: 20, ppid: 1, pgrp: 20, start: 5 },
+    .{ ok: true, pid: 21, ppid: 20, pgrp: 20, start: 6 },
   ]
   tree := descendants(arena, procs[..], 10)
   testing.expect(tree.len == 3 && tree[0].pid == 11 && tree[1].pid == 12 && tree[2].pid == 13, "children and grandchildren, not the root or strangers")
@@ -50,12 +50,11 @@ fn test_subreaper_sweep_kills_escaped_daemons() {
   defer mem.arena_release(arena)
   testing.expect(become_subreaper(), "subreaper")
   // A job step that leaves a daemon in a session of its own and exits.
-  argv: [3][]const u8 = ["/bin/sh", "-c", "setsid sleep 60 </dev/null >/dev/null 2>&1 &"]
-  child := process.spawn(arena, argv[0], argv[..], process.Options{}) catch {
+  child := process.spawn(arena, "/bin/sh", ["/bin/sh", "-c", "setsid sleep 60 </dev/null >/dev/null 2>&1 &"], .{}) catch {
     testing.expect(false, "spawn")
     return
   }
-  _ = process.wait(child, false) catch process.Exit{}
+  _ = process.wait(child, false) catch .{}
   process.close(child)
   found: isize = 0
   for i in 0..100 {
@@ -100,8 +99,7 @@ fn test_own_environment_block_is_found() {
   defer mem.arena_release(arena)
   // The block /proc/self/stat points at is this process's environment: scanning it for a
   // name nobody sets changes nothing and reports success.
-  names: [1]str = ["DECK_TEST_NEVER_SET_0d1e"]
-  testing.expect(scrub_own_environment(arena, names[..]), "env_start..env_end of /proc/self/stat")
+  testing.expect(scrub_own_environment(arena, ["DECK_TEST_NEVER_SET_0d1e"]), "env_start..env_end of /proc/self/stat")
   data := fs.read_all(arena, "/proc/self/environ", 64 * mem.MiB) catch { return }
   testing.expect(data.len > 0, "the environment is intact")
 }

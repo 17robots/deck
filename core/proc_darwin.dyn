@@ -12,7 +12,6 @@
 // remaining descendants, which does not reach such orphans. Run production workers on Linux.
 
 use "core/bytes"
-use "core/io"
 use "heap/container/array"
 use "heap/mem"
 use "std/process"
@@ -53,8 +52,7 @@ pub fn kill_process_tree(root: isize, ps: str) {
   if ps.len == 0 { return }
   for round in 0..2 {
     a := mem.arena_alloc(0)
-    argv: [4][]const u8 = [ps, "-A", "-o", "pid=,ppid="]
-    cap := process.capture(a, ps, argv[..], process.Options{}, process.CaptureOptions{ timeout: 5 * time.Second }) catch process.Captured{}
+    cap := process.capture(a, ps, [ps, "-A", "-o", "pid=,ppid="], .{}, .{ timeout: 5 * time.Second }) catch .{}
     pids := array.make_borrowing<isize>(a)
     parents := array.make_borrowing<isize>(a)
     line_start: usize = 0
@@ -104,8 +102,7 @@ pub fn sweep_descendants(ps: str) usize {
   me := process.process_id()
   a := mem.arena_alloc(0)
   defer mem.arena_release(a)
-  argv: [4][]const u8 = [ps, "-A", "-o", "pid=,ppid=,comm="]
-  cap := process.capture(a, ps, argv[..], process.Options{}, process.CaptureOptions{ timeout: 5 * time.Second }) catch process.Captured{}
+  cap := process.capture(a, ps, [ps, "-A", "-o", "pid=,ppid=,comm="], .{}, .{ timeout: 5 * time.Second }) catch .{}
   pids := array.make_borrowing<isize>(a)
   parents := array.make_borrowing<isize>(a)
   out := cap.output
@@ -146,7 +143,7 @@ pub fn cgroup_base(arena: *mem.Arena) str {
 }
 
 pub fn job_cgroup_open(arena: *mem.Arena, base: str, name: str) JobCgroup {
-  return JobCgroup{}
+  return .{}
 }
 
 pub fn job_cgroup_add(arena: *mem.Arena, cg: *const JobCgroup, pid: isize) bool {

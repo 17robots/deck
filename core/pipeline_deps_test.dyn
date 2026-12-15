@@ -1,6 +1,5 @@
 // Dependencies between pipelines: the cycle check, downstream runs, and outputs.
 
-use "core/bytes"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
@@ -17,7 +16,7 @@ fn set_after(arena: *mem.Arena, d: *Deck, name: str, list: str) Outcome {
 
 fn env_value(spec: *const JobSpec, name: str) str {
   for *v in spec.env {
-    if bytes.equal(v.name, name) { return v.value }
+    if v.name == name { return v.value }
   }
   return "(unset)"
 }
@@ -30,18 +29,18 @@ fn test_pipeline_dependencies_are_checked_for_cycles() {
   make_stack(arena, d, "a", "")
   make_stack(arena, d, "b", ",\"after\":[\"a\"]")
   make_stack(arena, d, "c", ",\"after\":[\"b\"]")
-  testing.expect(bytes.equal(stack_of(arena, d, "c").upstreams, "b"), "after is stored")
+  testing.expect(stack_of(arena, d, "c").upstreams == "b", "after is stored")
   cyc := set_after(arena, d, "a", "\"c\"")
-  testing.expect(!cyc.ok && cyc.status == 400 && bytes.contains(cyc.error, "a -> b -> c -> a"), cyc.error)
+  testing.expect(!cyc.ok && cyc.status == 400 && strings.contains(cyc.error, "a -> b -> c -> a"), cyc.error)
   testing.expect(stack_of(arena, d, "a").upstreams.len == 0, "a refused change is not saved")
   self := set_after(arena, d, "a", "\"a\"")
-  testing.expect(!self.ok && bytes.contains(self.error, "itself"), self.error)
+  testing.expect(!self.ok && strings.contains(self.error, "itself"), self.error)
   unknown := set_after(arena, d, "a", "\"nope\"")
-  testing.expect(!unknown.ok && bytes.contains(unknown.error, "no pipeline 'nope'"), unknown.error)
+  testing.expect(!unknown.ok && strings.contains(unknown.error, "no pipeline 'nope'"), unknown.error)
   twice := set_after(arena, d, "c", "\"a\",\"a\"")
-  testing.expect(!twice.ok && bytes.contains(twice.error, "twice"), twice.error)
+  testing.expect(!twice.ok && strings.contains(twice.error, "twice"), twice.error)
   bad := set_after(arena, d, "c", "\"../x\"")
-  testing.expect(!bad.ok && bytes.contains(bad.error, "pipeline names"), bad.error)
+  testing.expect(!bad.ok && strings.contains(bad.error, "pipeline names"), bad.error)
   w := writer_p("alice", "*")
   denied := save_stack(arena, d, &w, "c", body(arena, after_body(arena, "\"a\"")), false)
   testing.expect(!denied.ok && denied.status == 403, "only admins set dependencies")
@@ -49,7 +48,7 @@ fn test_pipeline_dependencies_are_checked_for_cycles() {
   testing.expect(diamond.ok, "two upstreams that share one are not a cycle")
   a := admin_p()
   gone := remove_stack(arena, d, &a, "a")
-  testing.expect(!gone.ok && gone.status == 409 && bytes.contains(gone.error, "b, c"), gone.error)
+  testing.expect(!gone.ok && gone.status == 409 && strings.contains(gone.error, "b, c"), gone.error)
   testing.expect(set_after(arena, d, "c", "").ok && set_after(arena, d, "b", "").ok, "after [] clears")
   testing.expect(remove_stack(arena, d, &a, "a").ok, "then the upstream can go")
 }
@@ -59,24 +58,24 @@ fn test_outputs_are_parsed_and_bounded() {
   defer mem.arena_release(arena)
   lb := strings.make_builder(arena, MaxOutputValueBytes + 1)
   for _ in 0..MaxOutputValueBytes + 1 { strings.push(&lb, "x") }
-  long := strings.bytes(&lb)
+  long := strings.text(&lb)
   text := strings.format(arena, "# a comment\n\nURL=https://app.example/v2\r\nVERSION = 1\nVERSION=2\nEMPTY=\nbad-name=1\n1ST=no\nnoequals\nLONG={}\n", long)
   p := parse_outputs(arena, text)
   testing.expect(p.vars.len == 3, strings.format(arena, "{} outputs", p.vars.len))
-  testing.expect(bytes.equal(p.vars[0].name, "URL") && bytes.equal(p.vars[0].value, "https://app.example/v2"), "a CR is not part of the value")
-  testing.expect(bytes.equal(p.vars[1].name, "VERSION") && bytes.equal(p.vars[1].value, "2"), "a later value wins; spaces around the name are dropped")
-  testing.expect(bytes.equal(p.vars[2].name, "EMPTY") && p.vars[2].value.len == 0, "an empty value")
+  testing.expect(p.vars[0].name == "URL" && p.vars[0].value == "https://app.example/v2", "a CR is not part of the value")
+  testing.expect(p.vars[1].name == "VERSION" && p.vars[1].value == "2", "a later value wins; spaces around the name are dropped")
+  testing.expect(p.vars[2].name == "EMPTY" && p.vars[2].value.len == 0, "an empty value")
   testing.expect(p.warnings.len == 4, strings.format(arena, "{} warnings", p.warnings.len))
   b := strings.make_builder(arena, 4096)
   for i in 0..MaxOutputs + 5 { strings.push_format(&b, "K{}=v\n", i) }
   many := parse_outputs(arena, strings.bytes(&b))
   testing.expect(many.vars.len == MaxOutputs, "at most 64 outputs")
-  given := array.make_borrowing<JobVar>(arena)
-  array.push(&given, JobVar{ name: "OK", value: "1" })
-  array.push(&given, JobVar{ name: "PATH=/evil", value: "1" })
-  array.push(&given, JobVar{ name: "NL", value: "a\nb" })
-  clean := clean_outputs(arena, given.items)
-  testing.expect(clean.len == 1 && bytes.equal(clean[0].name, "OK"), "the server checks a worker's outputs again")
+  clean := clean_outputs(arena, [
+    .{ name: "OK", value: "1" },
+    .{ name: "PATH=/evil", value: "1" },
+    .{ name: "NL", value: "a\nb" },
+  ])
+  testing.expect(clean.len == 1 && clean[0].name == "OK", "the server checks a worker's outputs again")
 }
 
 fn test_an_applied_run_queues_its_downstream_with_outputs() {
@@ -91,8 +90,8 @@ fn test_an_applied_run_queues_its_downstream_with_outputs() {
   lease := claim_expect(arena, d, id)
   inp := plan_ok(arena, lease, true, "")
   outs := array.make_borrowing<JobVar>(arena)
-  array.push(&outs, JobVar{ name: "URL", value: "https://app.example" })
-  array.push(&outs, JobVar{ name: "VERSION", value: "1" })
+  array.push(&outs, .{ name: "URL", value: "https://app.example" })
+  array.push(&outs, .{ name: "VERSION", value: "1" })
   inp.outputs = outs.items
   testing.expect(worker_complete(arena, d, id, pool_of(arena, d, id), &inp).ok, "plan")
   testing.expect((list_runs(arena, d.store, "web", "", 10) catch []).len == 0, "nothing downstream before the apply")
@@ -100,25 +99,25 @@ fn test_an_applied_run_queues_its_downstream_with_outputs() {
   testing.expect(decide_run(arena, d, &al, id, "approve", "").ok, "approve")
   lease2 := claim_expect(arena, d, id)
   later := array.make_borrowing<JobVar>(arena)
-  array.push(&later, JobVar{ name: "VERSION", value: "2" })
+  array.push(&later, .{ name: "VERSION", value: "2" })
   testing.expect(worker_complete(arena, d, id, pool_of(arena, d, id), &CompleteIn{ lease: lease2, outcome: "ok", outputs: later.items }).ok, "apply")
   downs := list_runs(arena, d.store, "web", "", 10) catch []
   testing.expect(downs.len == 1, "the downstream pipeline got a run")
   testing.expect((list_runs(arena, d.store, "other", "", 10) catch []).len == 0, "and only it")
   dr := downs[0]
-  testing.expect(bytes.equal(dr.trigger, TriggerUpstream) && bytes.equal(dr.run_type, TypeTracked) && bytes.equal(dr.triggered_by, "upstream:app"), dr.triggered_by)
+  testing.expect(dr.trigger == TriggerUpstream && dr.run_type == TypeTracked && dr.triggered_by == "upstream:app", dr.triggered_by)
   ri := run_inputs(arena, &dr)
-  testing.expect(bytes.equal(ri.upstream, "app") && bytes.equal(ri.run, id) && bytes.equal(ri.commit_sha, ShaA) && ri.outputs.len == 2, dr.inputs)
+  testing.expect(ri.upstream == "app" && ri.run == id && ri.commit_sha == ShaA && ri.outputs.len == 2, dr.inputs)
   dl := claim_expect(arena, d, dr.id)
   spec := spec_of(arena, d, dr.id, dl)
-  testing.expect(bytes.equal(env_value(&spec, "DECK_UPSTREAM"), "app") && bytes.equal(env_value(&spec, "DECK_UPSTREAM_RUN"), id), "who queued it")
-  testing.expect(bytes.equal(env_value(&spec, "DECK_IN_URL"), "https://app.example") && bytes.equal(env_value(&spec, "DECK_IN_VERSION"), "2"), "outputs, the apply's winning over the plan's")
+  testing.expect(env_value(&spec, "DECK_UPSTREAM") == "app" && env_value(&spec, "DECK_UPSTREAM_RUN") == id, "who queued it")
+  testing.expect(env_value(&spec, "DECK_IN_URL") == "https://app.example" && env_value(&spec, "DECK_IN_VERSION") == "2", "outputs, the apply's winning over the plan's")
 
   // A run that changes nothing sets nothing off; nor does a proposed run.
   quiet := trigger(arena, d, "app", TypeTracked, ShaB)
   ql := claim_expect(arena, d, quiet)
   testing.expect(complete_plan(arena, d, quiet, ql, false, "").ok, "no-change plan")
-  testing.expect(bytes.equal(state_of(arena, d, quiet), StateFinished), state_of(arena, d, quiet))
+  testing.expect(state_of(arena, d, quiet) == StateFinished, state_of(arena, d, quiet))
   testing.expect((list_runs(arena, d.store, "web", "", 10) catch []).len == 1, "no downstream run for a run without changes")
   prop := trigger(arena, d, "app", TypeProposed, ShaB)
   pl := claim_expect(arena, d, prop)
@@ -136,25 +135,25 @@ fn test_dam_outputs_are_parsed_normalized_and_forwarded() {
   // dam apply --output json: scalars uppercased, '-' -> '_', sensitive/empty/non-scalar/bad/oversized skipped.
   lb := strings.make_builder(arena, MaxOutputValueBytes + 1)
   for _ in 0..MaxOutputValueBytes + 1 { strings.push(&lb, "x") }
-  long := strings.bytes(&lb)
+  long := strings.text(&lb)
   apply_json := strings.format(arena, "{{\"schema\":\"dam.result/v1\",\"command\":\"apply\",\"ok\":true,\"outputs\":{{\"endpoint\":\"https://app.example\",\"port\":8080,\"ready\":true,\"api-url\":\"https://api.example\",\"secret_tok\":\"<sensitive>\",\"redacted_tok\":\"<redacted>\",\"empty\":\"\",\"multiline\":\"a\\nb\",\"nested\":{{\"a\":1}},\"list\":[1,2],\"1bad\":\"nope\",\"huge\":\"{}\"}}}}", long)
   p := parse_dam_outputs(arena, apply_json)
   testing.expect(p.vars.len == 4, strings.format(arena, "got {} vars", p.vars.len))
-  testing.expect(bytes.equal(p.vars[0].name, "ENDPOINT") && bytes.equal(p.vars[0].value, "https://app.example"), p.vars[0].name)
-  testing.expect(bytes.equal(p.vars[1].name, "PORT") && bytes.equal(p.vars[1].value, "8080"), p.vars[1].value)
-  testing.expect(bytes.equal(p.vars[2].name, "READY") && bytes.equal(p.vars[2].value, "true"), p.vars[2].value)
-  testing.expect(bytes.equal(p.vars[3].name, "API_URL") && bytes.equal(p.vars[3].value, "https://api.example"), p.vars[3].name)
+  testing.expect(p.vars[0].name == "ENDPOINT" && p.vars[0].value == "https://app.example", p.vars[0].name)
+  testing.expect(p.vars[1].name == "PORT" && p.vars[1].value == "8080", p.vars[1].value)
+  testing.expect(p.vars[2].name == "READY" && p.vars[2].value == "true", p.vars[2].value)
+  testing.expect(p.vars[3].name == "API_URL" && p.vars[3].value == "https://api.example", p.vars[3].name)
   testing.expect(p.warnings.len == 3, strings.format(arena, "expected 3 warnings, got {}", p.warnings.len))
 
   // dam output --json with items array: sensitive:true skipped even if value looks plain.
-  out_json := "{\"schema\":\"dam.result/v1\",\"command\":\"output\",\"ok\":true,\"items\":[{\"stack\":\"demo\",\"name\":\"vpc_id\",\"value\":\"vpc-123\",\"sensitive\":false},{\"stack\":\"demo\",\"name\":\"db_pass\",\"value\":\"hunter2\",\"sensitive\":true}]}"
+  out_json: []const u8 = "{\"schema\":\"dam.result/v1\",\"command\":\"output\",\"ok\":true,\"items\":[{\"stack\":\"demo\",\"name\":\"vpc_id\",\"value\":\"vpc-123\",\"sensitive\":false},{\"stack\":\"demo\",\"name\":\"db_pass\",\"value\":\"hunter2\",\"sensitive\":true}]}"
   p2 := parse_dam_outputs(arena, out_json)
-  testing.expect(p2.vars.len == 1 && bytes.equal(p2.vars[0].name, "VPC_ID") && bytes.equal(p2.vars[0].value, "vpc-123"), "sensitive item skipped")
+  testing.expect(p2.vars.len == 1 && p2.vars[0].name == "VPC_ID" && p2.vars[0].value == "vpc-123", "sensitive item skipped")
 
   // dam project apply --output json with multiple stacks: outputs prefixed with STACK_.
-  proj_json := "{\"schema\":\"dam.result/v1\",\"command\":\"project apply\",\"ok\":true,\"stacks\":[{\"key\":\"net\",\"outputs\":{\"vpc-id\":\"vpc-9\"}},{\"key\":\"app\",\"outputs\":{\"url\":\"https://x\"}}]}"
+  proj_json: []const u8 = "{\"schema\":\"dam.result/v1\",\"command\":\"project apply\",\"ok\":true,\"stacks\":[{\"key\":\"net\",\"outputs\":{\"vpc-id\":\"vpc-9\"}},{\"key\":\"app\",\"outputs\":{\"url\":\"https://x\"}}]}"
   p3 := parse_dam_outputs(arena, proj_json)
-  testing.expect(p3.vars.len == 2 && bytes.equal(p3.vars[0].name, "NET_VPC_ID") && bytes.equal(p3.vars[1].name, "APP_URL"), "project outputs prefixed")
+  testing.expect(p3.vars.len == 2 && p3.vars[0].name == "NET_VPC_ID" && p3.vars[1].name == "APP_URL", "project outputs prefixed")
 
   // MaxOutputs cap enforced.
   mb := strings.make_builder(arena, 4096)
@@ -183,10 +182,10 @@ fn test_dam_outputs_are_parsed_normalized_and_forwarded() {
   testing.expect(downs.len == 1, "downstream pipeline triggered by dam stack")
   dl := claim_expect(arena, d, downs[0].id)
   spec := spec_of(arena, d, downs[0].id, dl)
-  testing.expect(bytes.equal(env_value(&spec, "DECK_UPSTREAM"), "infra"), "upstream stack")
-  testing.expect(bytes.equal(env_value(&spec, "DECK_IN_ENDPOINT"), "https://app.example"), "DECK_IN_ENDPOINT")
-  testing.expect(bytes.equal(env_value(&spec, "DECK_IN_PORT"), "8080"), "DECK_IN_PORT")
-  testing.expect(bytes.equal(env_value(&spec, "DECK_IN_READY"), "true"), "DECK_IN_READY")
-  testing.expect(bytes.equal(env_value(&spec, "DECK_IN_API_URL"), "https://api.example"), "DECK_IN_API_URL")
-  testing.expect(bytes.equal(env_value(&spec, "DECK_IN_SECRET_TOK"), "(unset)"), "sensitive output never forwarded")
+  testing.expect(env_value(&spec, "DECK_UPSTREAM") == "infra", "upstream stack")
+  testing.expect(env_value(&spec, "DECK_IN_ENDPOINT") == "https://app.example", "DECK_IN_ENDPOINT")
+  testing.expect(env_value(&spec, "DECK_IN_PORT") == "8080", "DECK_IN_PORT")
+  testing.expect(env_value(&spec, "DECK_IN_READY") == "true", "DECK_IN_READY")
+  testing.expect(env_value(&spec, "DECK_IN_API_URL") == "https://api.example", "DECK_IN_API_URL")
+  testing.expect(env_value(&spec, "DECK_IN_SECRET_TOK") == "(unset)", "sensitive output never forwarded")
 }

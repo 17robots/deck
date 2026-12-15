@@ -1,6 +1,5 @@
 // The HTTP client the CLI and `deck worker` use to talk to a deck server.
 
-use "core/bytes"
 use "core/io"
 use "heap/container/array"
 use "heap/mem"
@@ -26,7 +25,7 @@ pub struct Reply {
 pub fn new_client(arena: *mem.Arena, base: str, token: str, ca_file: str, timeout_secs: i64) *Client!io.IoErr {
   b := trim_ascii(base)
   for b.len > 0 && b[b.len - 1] == '/' { b = b[..b.len - 1] }
-  if !bytes.starts_with(b, "http://") && !bytes.starts_with(b, "https://") { fail .InvalidInput }
+  if !strings.starts_with(b, "http://") && !strings.starts_with(b, "https://") { fail .InvalidInput }
   c := mem.push<Client>(arena)
   c.base = strings.clone(arena, b)
   c.auth = strings.format(arena, "Bearer {}", token)
@@ -47,10 +46,10 @@ pub fn close_client(c: *Client) {
 /// One request; `body` goes out as JSON when not empty. Redirects are not followed.
 pub fn call(arena: *mem.Arena, c: *Client, method: str, path: str, body: []const u8) Reply!io.IoErr {
   hdrs := array.make_borrowing<http.Header>(arena)
-  array.push(&hdrs, http.Header{ name: "Authorization", value: c.auth })
-  array.push(&hdrs, http.Header{ name: "Accept", value: "application/json" })
-  if body.len > 0 || bytes.equal(method, "POST") { array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" }) }
+  array.push(&hdrs, .{ name: "Authorization", value: c.auth })
+  array.push(&hdrs, .{ name: "Accept", value: "application/json" })
+  if body.len > 0 || method == "POST" { array.push(&hdrs, .{ name: "Content-Type", value: "application/json" }) }
   url := strings.format(arena, "{}{}", c.base, path)
   r := try http.client_fetch(arena, &c.pool, url, strings.clone(arena, method), hdrs.items, body, 0)
-  return Reply{ status: r.status, body: r.body }
+  return .{ status: r.status, body: r.body }
 }

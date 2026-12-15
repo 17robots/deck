@@ -2,7 +2,6 @@
 // on (whether a plan changes anything, its counts, its actions) come from the stored artifact
 // itself, never from what a worker says about it.
 
-use "core/bytes"
 use base64 "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/container/array"
@@ -70,8 +69,8 @@ pub fn counts_text(arena: *mem.Arena, c: *const PlanCounts) str {
 }
 
 fn add_plan(arena: *mem.Arena, data: []const u8, f: *PlanFacts, actions: *array.Array<PlanAction>) str {
-  p := json.unmarshal<SavedPlan>(arena, data) catch { return "a plan file is not JSON" }
-  if !bytes.equal(p.format, DamPlanFormat) { return strings.format(arena, "a plan file has format '{}', not {}", clip(p.format, 40), DamPlanFormat) }
+  p := json.unmarshal_bytes<SavedPlan>(arena, data) catch { return "a plan file is not JSON" }
+  if p.format != DamPlanFormat { return strings.format(arena, "a plan file has format '{}', not {}", clip(p.format, 40), DamPlanFormat) }
   c := &f.counts
   if p.summary.creates < 0 || p.summary.updates < 0 || p.summary.moves < 0 || p.summary.drifts < 0 || p.summary.destroys < 0 || p.summary.unchanged < 0 { return "a plan file has negative counts" }
   c.creates += p.summary.creates
@@ -81,8 +80,8 @@ fn add_plan(arena: *mem.Arena, data: []const u8, f: *PlanFacts, actions: *array.
   c.destroys += p.summary.destroys
   c.unchanged += p.summary.unchanged
   for *a in p.actions {
-    array.push(actions, PlanAction{ stack: p.stack_name, address: a.address, action: a.action, kind: a.kind, summary: a.summary })
-    if !bytes.equal(a.action, "noop") && !bytes.equal(a.action, "unchanged") { f.has_changes = true }
+    array.push(actions, .{ stack: p.stack_name, address: a.address, action: a.action, kind: a.kind, summary: a.summary })
+    if a.action != "noop" && a.action != "unchanged" { f.has_changes = true }
   }
   return ""
 }
@@ -92,18 +91,18 @@ pub fn plan_facts(arena: *mem.Arena, data: []const u8) PlanFacts {
   f := PlanFacts{}
   actions := array.make_borrowing<PlanAction>(arena)
   defer array.release(&actions)
-  probe := json.parse(arena, data) catch { return PlanFacts{ error: "the plan artifact is not JSON" } }
+  probe := json.parse_borrowed_bytes(arena, data) catch { return .{ error: "the plan artifact is not JSON" } }
   format := json.get<str>(probe, "format") catch ""
-  if bytes.equal(format, BundleFormat) {
-    b := json.unmarshal<Bundle>(arena, data) catch { return PlanFacts{ error: "the plan bundle is malformed" } }
+  if format == BundleFormat {
+    b := json.unmarshal_bytes<Bundle>(arena, data) catch { return .{ error: "the plan bundle is malformed" } }
     for *file in b.files {
-      raw := base64.decode(arena, file.data_b64) catch { return PlanFacts{ error: "a bundled plan is not base64" } }
+      raw := base64.decode_str(arena, file.data_b64) catch { return .{ error: "a bundled plan is not base64" } }
       why := add_plan(arena, raw, &f, &actions)
-      if why.len > 0 { return PlanFacts{ error: why } }
+      if why.len > 0 { return .{ error: why } }
     }
   } else {
     why := add_plan(arena, data, &f, &actions)
-    if why.len > 0 { return PlanFacts{ error: why } }
+    if why.len > 0 { return .{ error: why } }
   }
   c := &f.counts
   if c.creates + c.updates + c.moves + c.drifts + c.destroys > 0 { f.has_changes = true }
@@ -123,8 +122,8 @@ pub struct PolicyCounts {
 /// merge of a project's reports): the larger of the report's own totals and its violations by
 /// severity, so a report cannot under-count what it lists.
 pub fn policy_counts(arena: *mem.Arena, raw: str) PolicyCounts {
-  v := json.parse(arena, raw) catch { return PolicyCounts{} }
-  if json.kind(v) != .Object { return PolicyCounts{} }
+  v := json.parse_borrowed(arena, raw) catch { return .{} }
+  if json.kind(v) != .Object { return .{} }
   r := PolicyCounts{ ok: true }
   r.denies = json.get<i64>(v, "denies") catch 0
   r.warns = json.get<i64>(v, "warns") catch 0
@@ -134,11 +133,11 @@ pub fn policy_counts(arena: *mem.Arena, raw: str) PolicyCounts {
     w: i64 = 0
     for i in 0..json.count(list) {
       sev := json.get<str>(json.at(list, i), "severity") catch ""
-      if bytes.equal(sev, "deny") { d += 1 } else if bytes.equal(sev, "warn") { w += 1 }
+      if sev == "deny" { d += 1 } else if sev == "warn" { w += 1 }
     }
     if d > r.denies { r.denies = d }
     if w > r.warns { r.warns = w }
   }
-  if r.denies < 0 || r.warns < 0 { return PolicyCounts{} }
+  if r.denies < 0 || r.warns < 0 { return .{} }
   return r
 }

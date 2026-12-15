@@ -13,7 +13,6 @@
 // there (its session died and another server took over, even if it has not noticed yet)
 // does nothing, steps down and lets go of the leader lock.
 
-use "core/bytes"
 use "heap/mem"
 use "heap/strings"
 use "std/console"
@@ -38,7 +37,7 @@ pub struct Ha {
 
 pub fn new_ha(arena: *mem.Arena, url: db.PgUrl, ca_file: str, name: str) *Ha {
   h := mem.push<Ha>(arena)
-  h.* = Ha{ name: name, url: url, ca_file: ca_file, lock: sync.mutex() }
+  h.* = .{ name: name, url: url, ca_file: ca_file, lock: sync.mutex() }
   return h
 }
 
@@ -67,8 +66,7 @@ fn ha_warn(d: *Deck, what: str) {
 /// false. It never runs without the lock.
 pub fn lock_deck(d: *Deck) {
   sync.lock(&d.lock)
-  lid := d.store.state_lock
-  if lid == 0 { lid = StateLockId }
+  lid := if d.store.state_lock == 0 { StateLockId } else { d.store.state_lock }
   if !db.lock_begin(d.store.db, lid) {
     ha_warn(d, "a critical section did not get the database lock (unreachable, or held too long elsewhere)")
     return
@@ -101,7 +99,7 @@ fn run_audit_walk(arena: *mem.Arena, d: *Deck, w: *AuditWalk) AuditVerifyResult 
       lock_deck(d)
       rows := audit_walk_rows(a, d.store, w)
       if !unlock_deck(d) {
-        return AuditVerifyResult{ ok: false, checked: w.checked, last_id: w.last_id, error: AuditUnavailable }
+        return .{ ok: false, checked: w.checked, last_id: w.last_id, error: AuditUnavailable }
       }
       audit_walk_check(a, d.store, w, rows)
     }
@@ -120,7 +118,7 @@ pub fn verify_audit_in_steps(arena: *mem.Arena, d: *Deck) AuditVerifyResult {
   w := AuditWalk{}
   lock_deck(d)
   _ = audit_walk_start(arena, d.store, &w)
-  if !unlock_deck(d) { return AuditVerifyResult{ ok: false, error: AuditUnavailable } }
+  if !unlock_deck(d) { return .{ ok: false, error: AuditUnavailable } }
   return run_audit_walk(arena, d, &w)
 }
 
@@ -133,19 +131,19 @@ pub fn verify_audit_cached(arena: *mem.Arena, d: *Deck) AuditVerifyResult {
   cache := d.audit_cache
   ck := read_checkpoint(arena, d.store) catch {
     _ = unlock_deck(d)
-    return AuditVerifyResult{ ok: false, error: "cannot read the audit checkpoint" }
+    return .{ ok: false, error: "cannot read the audit checkpoint" }
   }
   tip := read_tip(arena, d.store) catch {
     _ = unlock_deck(d)
-    return AuditVerifyResult{ ok: false, error: "cannot read the audit log" }
+    return .{ ok: false, error: "cannot read the audit log" }
   }
-  if !unlock_deck(d) { return AuditVerifyResult{ ok: false, error: AuditUnavailable } }
+  if !unlock_deck(d) { return .{ ok: false, error: AuditUnavailable } }
   if cache.valid {
     if !tip.present && cache.checked == 0 && !ck.present && !ck.forged {
-      return AuditVerifyResult{ ok: true, checked: 0, last_id: 0, head_hash: "" }
+      return .{ ok: true, checked: 0, last_id: 0, head_hash: "" }
     }
-    if tip.present && tip.last_id == cache.last_id && bytes.equal(tip.head_hash, cache.head_hash[..cache.head_len]) && ck.present && !ck.forged && ck.last_id == tip.last_id && ck.count == cache.checked && bytes.equal(ck.head_hash, tip.head_hash) {
-      return AuditVerifyResult{ ok: true, checked: cache.checked, last_id: cache.last_id, head_hash: tip.head_hash }
+    if tip.present && tip.last_id == cache.last_id && tip.head_hash == #cast(str, cache.head_hash[..cache.head_len]) && ck.present && !ck.forged && ck.last_id == tip.last_id && ck.count == cache.checked && ck.head_hash == tip.head_hash {
+      return .{ ok: true, checked: cache.checked, last_id: cache.last_id, head_hash: tip.head_hash }
     }
     if tip.present && tip.last_id > cache.last_id && ck.present && !ck.forged && ck.last_id > cache.last_id {
       w := AuditWalk{}
@@ -261,10 +259,9 @@ pub fn ha_loop(d: *Deck) {
         }
       } else {
         got := false
-        empty_q := db.Prepared{}
-        q := db.prepare(conn, strings.format(a, "SELECT pg_try_advisory_lock({})", LeaderLockId)) catch empty_q
+        q := db.prepare(conn, strings.format(a, "SELECT pg_try_advisory_lock({})", LeaderLockId)) catch .{}
         if q.statement.conn != nil {
-          if db.first(&q.statement) catch false { got = bytes.equal(db.text(a, &q.statement, 0), "t") }
+          if db.first(&q.statement) catch false { got = db.text(a, &q.statement, 0) == "t" }
           db.finalize(&q.statement)
         }
         if got {

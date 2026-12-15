@@ -3,7 +3,6 @@
 // and queues scheduled drift runs.
 
 
-use "core/bytes"
 use "core/io"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -134,14 +133,14 @@ server_routes: [_]http.Route<ServerState> = [
 ]
 
 const SecurityHeaders: [4]http.Header = [
-  http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-  http.Header{ name: "Cache-Control", value: "no-store" },
-  http.Header{ name: "Referrer-Policy", value: "no-referrer" },
-  http.Header{ name: "X-Frame-Options", value: "DENY" },
+  .{ name: "X-Content-Type-Options", value: "nosniff" },
+  .{ name: "Cache-Control", value: "no-store" },
+  .{ name: "Referrer-Policy", value: "no-referrer" },
+  .{ name: "X-Frame-Options", value: "DENY" },
 ]
 
-fn send_json(res: *http.Response, status: u16, body: []const u8) !io.IoErr {
-  try http.respond(res, body, http.ResponseOptions{ status: status, content_type: "application/json", headers: SecurityHeaders[..] })
+fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
+  try http.respond_str(res, body, .{ status: status, content_type: "application/json", headers: SecurityHeaders[..] })
 }
 
 fn send_err(arena: *mem.Arena, res: *http.Response, status: u16, msg: str) !io.IoErr {
@@ -153,8 +152,7 @@ fn send_outcome(arena: *mem.Arena, res: *http.Response, o: *const Outcome, key: 
     try send_err(arena, res, o.status, o.error)
     return
   }
-  note: str = ""
-  if o.note.len > 0 { note = strings.format(arena, ",\"note\":{}", json_str(arena, o.note)) }
+  note := if o.note.len > 0 { strings.format(arena, ",\"note\":{}", json_str(arena, o.note)) } else { "" }
   try send_json(res, 200, strings.format(arena, "{{\"{}\":{}{}}}", key, json_str(arena, o.id), note))
 }
 
@@ -179,16 +177,16 @@ struct RequestArena {
 
 fn request_arena(res: *http.Response) RequestArena {
   a := evented.arena(res)
-  if a != nil { return RequestArena{ arena: a, owned: false } }
-  return RequestArena{ arena: mem.arena_alloc(0), owned: true }
+  if a != nil { return .{ arena: a, owned: false } }
+  return .{ arena: mem.arena_alloc(0), owned: true }
 }
 
 fn request_arena_for(res: *http.Response, req: *const http.Request) RequestArena {
   if req.body.len <= 256 * mem.KiB {
     a := evented.arena(res)
-    if a != nil { return RequestArena{ arena: a, owned: false } }
+    if a != nil { return .{ arena: a, owned: false } }
   }
-  return RequestArena{ arena: mem.arena_alloc(0), owned: true }
+  return .{ arena: mem.arena_alloc(0), owned: true }
 }
 
 fn request_arena_release(ra: RequestArena) {
@@ -206,24 +204,24 @@ struct BearerPreAuth {
 /// `deck.lock` (so JWKS fetches never stall the lock).
 fn prepare_bearer(arena: *mem.Arena, req: *const http.Request, st: *ServerState) BearerPreAuth {
   auth := http.header(req.raw, "Authorization") catch ""
-  if !bytes.starts_with(auth, "Bearer ") && !bytes.starts_with(auth, "bearer ") { return BearerPreAuth{} }
+  if !strings.starts_with(auth, "Bearer ") && !strings.starts_with(auth, "bearer ") { return .{} }
   raw := trim_ascii(auth[7..])
-  if raw.len == 0 { return BearerPreAuth{} }
+  if raw.len == 0 { return .{} }
   o := st.deck.oidc
-  if o != nil && o.cfg.api_tokens && bytes.starts_with(raw, "eyJ") {
+  if o != nil && o.cfg.api_tokens && strings.starts_with(raw, "eyJ") {
     idt := oidc_verify(arena, o, &st.deck.outbound, raw, "")
-    if !idt.ok { return BearerPreAuth{} }
-    return BearerPreAuth{ present: true, is_oidc: true, oidc_sub: idt.sub }
+    if !idt.ok { return .{} }
+    return .{ present: true, is_oidc: true, oidc_sub: idt.sub }
   }
-  return BearerPreAuth{ present: true, raw: raw }
+  return .{ present: true, raw: raw }
 }
 
 /// Resolves a prepared bearer credential inside the handler's `deck.lock` section.
 fn bearer_principal_locked(arena: *mem.Arena, st: *ServerState, pre: *const BearerPreAuth) Principal {
-  if !pre.present { return Principal{} }
+  if !pre.present { return .{} }
   if pre.is_oidc {
     acc := person_access(arena, st.deck, pre.oidc_sub)
-    if acc.why.len > 0 { return Principal{} }
+    if acc.why.len > 0 { return .{} }
     return acc.principal
   }
   return authenticate_token(arena, st.deck, pre.raw)
@@ -238,13 +236,12 @@ struct ParsedObject {
 }
 
 fn try_parse_object(arena: *mem.Arena, req: *const http.Request) ParsedObject {
-  text := req.body
-  if text.len == 0 { text = "{}" }
-  v := json.parse(arena, text) catch {
-    return ParsedObject{ error: "the body is not JSON" }
+  text: []const u8 = if req.body.len == 0 { "{}" } else { req.body }
+  v := json.parse_borrowed_bytes(arena, text) catch {
+    return .{ error: "the body is not JSON" }
   }
-  if json.kind(v) != .Object { return ParsedObject{ error: "the body must be a JSON object" } }
-  return ParsedObject{ ok: true, value: v }
+  if json.kind(v) != .Object { return .{ error: "the body must be a JSON object" } }
+  return .{ ok: true, value: v }
 }
 
 fn query_param(arena: *mem.Arena, req: *const http.Request, name: str) str {
@@ -330,13 +327,12 @@ pub fn stack_view(arena: *mem.Arena, s: *const StackRecord, vars: []const StackV
         fi += 1
       }
     } else {
-      env[ei] = VarView{ name: v.name, value: v.value }
+      env[ei] = .{ name: v.name, value: v.value }
       ei += 1
     }
   }
-  policy_sha := ""
-  if s.policy.len > 0 { policy_sha = sha256_hex(arena, s.policy) }
-  return StackView{
+  policy_sha := if s.policy.len > 0 { sha256_str(arena, s.policy) } else { "" }
+  return .{
     name: s.name, repo: display_url(arena, s.repo_url), branch: s.branch, path: s.path, target_kind: s.target_kind, target: s.target,
     policy_file: s.policy_file, policy_sha256: policy_sha, autodeploy: s.autodeploy, required_approvals: s.required_approvals,
     allow_self_approval: s.allow_self_approval, allow_unmapped_authors: s.allow_unmapped_authors,
@@ -390,7 +386,7 @@ pub struct RunView {
 }
 
 pub fn run_view(r: *const RunRecord) RunView {
-  return RunView{
+  return .{
     id: r.id, stack: r.stack, run_type: r.run_type, state: r.state, trigger: r.trigger, triggered_by: r.triggered_by,
     author: r.author, rollback: r.rollback, pool: r.pool, branch: r.branch, commit_sha: r.commit_sha, pr_number: r.pr_number, message: r.message, has_changes: r.has_changes,
     plan_summary: r.plan_summary, policy_denies: r.policy_denies, policy_warns: r.policy_warns, error: r.error,
@@ -418,18 +414,15 @@ pub struct RunDetail {
 
 /// A run with its approvals and plan hash (empty run id when there is no such run).
 pub fn run_detail(arena: *mem.Arena, d: *Deck, id: str) RunDetail {
-  r := get_run(arena, d.store, id) catch { return RunDetail{} }
-  fallback := StackRecord{ required_approvals: 1 }
-  s := get_stack(arena, d.store, r.stack) catch fallback
-  required := s.required_approvals
-  if r.gate_approvals > required { required = r.gate_approvals }
+  r := get_run(arena, d.store, id) catch { return .{} }
+  s := get_stack(arena, d.store, r.stack) catch .{ required_approvals: 1 }
+  required := if r.gate_approvals > s.required_approvals { r.gate_approvals } else { s.required_approvals }
   apps := list_approvals(arena, d.store, r.id) catch []
   plan_sha := ""
   actions: []PlanAction
   art_size := artifact_size(d.store, r.id) catch 0
   if art_size > 0 && art_size <= 128 * 1024 {
-    empty_a := ArtifactRecord{}
-    art := get_artifact(arena, d.store, r.id) catch empty_a
+    art := get_artifact(arena, d.store, r.id) catch .{}
     plan_sha = art.sha256
     if art.data.len > 0 {
       facts := plan_facts(arena, art.data)
@@ -440,8 +433,7 @@ pub fn run_detail(arena: *mem.Arena, d: *Deck, id: str) RunDetail {
     // a fixed-size evented request arena; only the extracted sha256 and actions live in `arena`.
     aa := mem.arena_alloc(0)
     defer mem.arena_release(aa)
-    empty_a := ArtifactRecord{}
-    art := get_artifact(aa, d.store, r.id) catch empty_a
+    art := get_artifact(aa, d.store, r.id) catch .{}
     if art.sha256.len > 0 {
       plan_sha = strings.clone(arena, art.sha256)
       if art.data.len > 0 {
@@ -450,7 +442,7 @@ pub fn run_detail(arena: *mem.Arena, d: *Deck, id: str) RunDetail {
           actions = mem.push_array<PlanAction>(arena, facts.actions.len)
           for i in 0..facts.actions.len {
             a := &facts.actions[i]
-            actions[i] = PlanAction{
+            actions[i] = .{
               stack: strings.clone(arena, a.stack),
               address: strings.clone(arena, a.address),
               action: strings.clone(arena, a.action),
@@ -462,9 +454,8 @@ pub fn run_detail(arena: *mem.Arena, d: *Deck, id: str) RunDetail {
       }
     }
   }
-  empty_rng := RunRange{}
-  rng := get_run_range(arena, d.store, r.id) catch empty_rng
-  return RunDetail{ run: run_view(&r), approvals: apps, required_approvals: required, plan_sha256: plan_sha, policy: r.policy_json, actions: actions, commits: rng.commits, commits_truncated: rng.truncated, inputs: run_inputs(arena, &r), outputs: run_outputs(arena, &r) }
+  rng := get_run_range(arena, d.store, r.id) catch .{}
+  return .{ run: run_view(&r), approvals: apps, required_approvals: required, plan_sha256: plan_sha, policy: r.policy_json, actions: actions, commits: rng.commits, commits_truncated: rng.truncated, inputs: run_inputs(arena, &r), outputs: run_outputs(arena, &r) }
 }
 
 pub struct TokenView {
@@ -492,8 +483,7 @@ fn h_health(res: *http.Response, _req: *const http.Request, st: *ServerState) !i
   ra := request_arena(res)
   defer request_arena_release(ra)
   arena := ra.arena
-  store := "sqlite"
-  if st.deck.ha != nil { store = "postgres" }
+  store := if st.deck.ha != nil { "postgres" } else { "sqlite" }
   try send_json(res, 200, strings.format(arena, "{{\"status\":\"ok\",\"version\":{},\"tls\":{},\"store\":\"{}\",\"leader\":{}}}", json_str(arena, deck_version()), bool_text(st.tls_on), store, bool_text(ha_leading(st.deck.ha))))
 }
 
@@ -645,7 +635,7 @@ fn dispatcher_loop(t: *Dispatcher) {
 
 /// Sends one outbox row (outside the lock).
 fn deliver(arena: *mem.Arena, d: *Deck, p: *const Prepared) Delivered {
-  if bytes.starts_with(p.kind, "github_") { return deliver_github(arena, &d.outbound, &d.github, p) }
+  if strings.starts_with(p.kind, "github_") { return deliver_github(arena, &d.outbound, &d.github, p) }
   return deliver_notification(arena, &d.outbound, p)
 }
 
@@ -663,7 +653,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
     fail .InvalidInput
   }
   st := mem.push<ServerState>(arena)
-  st.* = ServerState{
+  st.* = .{
     deck: deck,
     github_secret: cfg.github_secret,
     webhook_secret: cfg.webhook_secret,
@@ -688,7 +678,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
     console.eprintln("WARNING: session cookies cross the network in clear text. Pass --tls-cert and --tls-key.")
   }
 
-  signals := try signal.watch(signal.Set{ interrupt: true, terminate: true })
+  signals := try signal.watch(.{ interrupt: true, terminate: true })
   defer signal.close(&signals)
 
   spawner := posix.spawner()
@@ -737,8 +727,8 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
   port := evented.local_port(workers[..])
 
   disp := mem.push<Dispatcher>(arena)
-  disp.* = Dispatcher{ st: st, lock: sync.mutex() }
-  dt := posix.spawn<Dispatcher>(arena, dispatcher_loop, disp, thread.SpawnOptions{ stack_size: 1024 * mem.KiB }) catch {
+  disp.* = .{ st: st, lock: sync.mutex() }
+  dt := posix.spawn<Dispatcher>(arena, dispatcher_loop, disp, .{ stack_size: 1024 * mem.KiB }) catch {
     evented.stop(workers[..])
     evented.join(workers[..]) catch {}
     console.eprintln("deck: cannot start the dispatcher thread")
@@ -747,7 +737,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
 
   ht: *posix.Thread = nil
   if deck.ha != nil {
-    ht = posix.spawn<Deck>(arena, ha_loop, deck, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch {
+    ht = posix.spawn<Deck>(arena, ha_loop, deck, .{ stack_size: 512 * mem.KiB }) catch {
       evented.stop(workers[..])
       evented.join(workers[..]) catch {}
       console.eprintln("deck: cannot start the leader election thread")
@@ -756,8 +746,8 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
   }
 
   ticker := mem.push<Ticker>(arena)
-  ticker.* = Ticker{ st: st, lock: sync.mutex() }
-  tt := posix.spawn<Ticker>(arena, ticker_loop, ticker, thread.SpawnOptions{ stack_size: 512 * mem.KiB }) catch {
+  ticker.* = .{ st: st, lock: sync.mutex() }
+  tt := posix.spawn<Ticker>(arena, ticker_loop, ticker, .{ stack_size: 512 * mem.KiB }) catch {
     evented.stop(workers[..])
     evented.join(workers[..]) catch {}
     console.eprintln("deck: cannot start the scheduler thread")
@@ -785,7 +775,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
     mem.arena_release(wa)
   }
   if cfg.port_file.len > 0 {
-    fs.write_all(cfg.port_file, strings.format(arena, "{}\n", port)) catch {
+    fs.write_text(cfg.port_file, strings.format(arena, "{}\n", port)) catch {
       console.eprintln("deck: cannot write --port-file '{}'", cfg.port_file)
     }
   }

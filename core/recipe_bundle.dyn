@@ -4,7 +4,6 @@
 // bytes back, checks the hash, puts the files back in place and checks the recipe still
 // resolves to the steps that were approved.
 
-use "core/bytes"
 use "heap/container/array"
 use base64 "heap/encoding/base64"
 use json "heap/encoding/json"
@@ -70,7 +69,7 @@ pub fn safe_artifact_path(p: str) bool {
       if c != '/' { continue }
     }
     seg := p[start..i]
-    if seg.len == 0 || bytes.equal(seg, ".") || bytes.equal(seg, "..") { return false }
+    if seg.len == 0 || seg == "." || seg == ".." { return false }
     start = i + 1
   }
   return true
@@ -84,20 +83,20 @@ pub struct BundleRead {
 
 /// Parses and checks a recipe run's artifact.
 pub fn read_artifact_bundle(arena: *mem.Arena, data: []const u8) BundleRead {
-  b := json.unmarshal<ArtifactBundle>(arena, data) catch { return BundleRead{ error: "not a deck artifact bundle" } }
-  if !bytes.equal(b.format, ArtifactFormat) { return BundleRead{ error: strings.format(arena, "artifact format '{}' is not {}", clip(b.format, 40), ArtifactFormat) } }
-  doc := json.parse(arena, data) catch { return BundleRead{ error: "not a deck artifact bundle" } }
-  if json.kind(json.object_get(json.object_get(doc, "manifest"), "wait")) != .Bool { return BundleRead{ error: "the manifest does not say whether the run waits for approval (wait)" } }
+  b := json.unmarshal_bytes<ArtifactBundle>(arena, data) catch { return .{ error: "not a deck artifact bundle" } }
+  if b.format != ArtifactFormat { return .{ error: strings.format(arena, "artifact format '{}' is not {}", clip(b.format, 40), ArtifactFormat) } }
+  doc := json.parse_borrowed_bytes(arena, data) catch { return .{ error: "not a deck artifact bundle" } }
+  if json.kind(json.object_get(json.object_get(doc, "manifest"), "wait")) != .Bool { return .{ error: "the manifest does not say whether the run waits for approval (wait)" } }
   m := &b.manifest
-  if m.total < 0 || m.gate < 0 || m.gate > m.total || m.total > 10000 { return BundleRead{ error: "the manifest's gate is out of range" } }
-  if m.gate_index < 0 || m.gate_index > 1000 { return BundleRead{ error: "the manifest's gate_index is out of range" } }
-  if #cast(i64, m.steps.len) != m.total { return BundleRead{ error: "the manifest lists the wrong number of steps" } }
-  if m.approvals < 0 || m.approvals > 10 { return BundleRead{ error: "the manifest asks for an impossible number of approvals" } }
-  if manifest_waits(m) && m.approvals < 1 { return BundleRead{ error: "the manifest has a gate without approvals" } }
+  if m.total < 0 || m.gate < 0 || m.gate > m.total || m.total > 10000 { return .{ error: "the manifest's gate is out of range" } }
+  if m.gate_index < 0 || m.gate_index > 1000 { return .{ error: "the manifest's gate_index is out of range" } }
+  if #cast(i64, m.steps.len) != m.total { return .{ error: "the manifest lists the wrong number of steps" } }
+  if m.approvals < 0 || m.approvals > 10 { return .{ error: "the manifest asks for an impossible number of approvals" } }
+  if manifest_waits(m) && m.approvals < 1 { return .{ error: "the manifest has a gate without approvals" } }
   for *f in b.files {
-    if !safe_artifact_path(f.path) { return BundleRead{ error: strings.format(arena, "artifact path '{}' is not a relative path inside the recipe's directory", clip(f.path, 80)) } }
+    if !safe_artifact_path(f.path) { return .{ error: strings.format(arena, "artifact path '{}' is not a relative path inside the recipe's directory", clip(f.path, 80)) } }
   }
-  return BundleRead{ ok: true, bundle: b }
+  return .{ ok: true, bundle: b }
 }
 
 /// Whether a run with this manifest waits for approval.
@@ -115,7 +114,7 @@ pub fn manifest_summary(arena: *mem.Arena, b: *const ArtifactBundle) str {
   waiting := array.make_borrowing<str>(arena)
   defer array.release(&waiting)
   for i in 0..m.steps.len {
-    if #cast(i64, i) >= m.gate && !bytes.equal(m.steps[i].kind, "approve") { array.push(&waiting, m.steps[i].key) }
+    if #cast(i64, i) >= m.gate && m.steps[i].kind != "approve" { array.push(&waiting, m.steps[i].key) }
   }
   out := strings.make_builder(arena, 256)
   strings.push_format(&out, "recipe {}: {} of {} step(s) ran", m.recipe, ran, m.total)
@@ -140,10 +139,10 @@ pub fn manifest_summary(arena: *mem.Arena, b: *const ArtifactBundle) str {
   }
   if m.changes { strings.push(&out, "; changes found") }
   for *f in b.files {
-    if !bytes.starts_with(f.path, ".deck/plans/") || !bytes.ends_with(f.path, ".plan") { continue }
-    data := base64.decode(arena, f.data_b64) catch { continue }
+    if !strings.starts_with(f.path, ".deck/plans/") || !strings.ends_with(f.path, ".plan") { continue }
+    data := base64.decode_str(arena, f.data_b64) catch { continue }
     facts := plan_facts(arena, data)
     if facts.ok { strings.push_format(&out, "; {}: {}", f.path[12..], facts.summary) }
   }
-  return strings.bytes(&out)
+  return strings.text(&out)
 }

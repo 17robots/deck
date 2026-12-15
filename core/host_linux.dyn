@@ -2,6 +2,7 @@
 // Linux: the host's name for {{deck.os}}, and this process's environment for the steps
 // `deck run` starts.
 
+use "core/bytes"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
@@ -25,9 +26,9 @@ pub fn process_env(arena: *mem.Arena) []KV {
     if i < data.len && data[i] != 0 { continue }
     entry := data[start..i]
     start = i + 1
-    eq := find_byte(entry, '=')
-    if eq == 0 || eq >= entry.len { continue }
-    array.push(&out, KV{ name: strings.clone(arena, entry[..eq]), value: strings.clone(arena, entry[eq + 1..]) })
+    eq := bytes.find_byte(entry, '=') catch { continue }
+    if eq == 0 { continue }
+    array.push(&out, .{ name: strings.clone(arena, #cast(str, entry[..eq])), value: strings.clone(arena, #cast(str, entry[eq + 1..])) })
   }
   return out.items
 }

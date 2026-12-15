@@ -35,8 +35,7 @@ fn token_found(arena: *mem.Arena, st: *const Store, raw: str) bool {
 /// database (so every query also runs on PostgreSQL).
 fn open_test_store(arena: *mem.Arena) *Store {
   s := mem.push<Store>(arena)
-  empty_b: []u8
-  pg := process.environment(arena, "DECK_TEST_PG_URL") catch empty_b
+  pg := process.environment(arena, "DECK_TEST_PG_URL") catch ""
   if pg.len > 0 {
     url := db.parse_pg_url(arena, pg)
     testing.expect(url.ok, url.error)
@@ -79,12 +78,12 @@ fn test_normalize_repo_url() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   want := "github.com/acme/infra"
-  testing.expect(bytes.equal(normalize_repo_url(arena, "https://github.com/acme/infra.git"), want), "clone url")
-  testing.expect(bytes.equal(normalize_repo_url(arena, "git@GitHub.com:acme/infra.git"), want), "ssh url")
-  testing.expect(bytes.equal(normalize_repo_url(arena, "https://x-token@github.com/acme/infra/"), want), "user and slash")
-  testing.expect(bytes.equal(normalize_repo_url(arena, "ssh://git@github.com/acme/infra"), want), "ssh scheme")
-  testing.expect(bytes.equal(normalize_repo_url(arena, "file:///srv/Git/r.git"), "/srv/Git/r"), "local path keeps case")
-  testing.expect(!bytes.equal(normalize_repo_url(arena, "https://github.com/acme/Infra"), want), "path case matters")
+  testing.expect(normalize_repo_url(arena, "https://github.com/acme/infra.git") == want, "clone url")
+  testing.expect(normalize_repo_url(arena, "git@GitHub.com:acme/infra.git") == want, "ssh url")
+  testing.expect(normalize_repo_url(arena, "https://x-token@github.com/acme/infra/") == want, "user and slash")
+  testing.expect(normalize_repo_url(arena, "ssh://git@github.com/acme/infra") == want, "ssh scheme")
+  testing.expect(normalize_repo_url(arena, "file:///srv/Git/r.git") == "/srv/Git/r", "local path keeps case")
+  testing.expect(normalize_repo_url(arena, "https://github.com/acme/Infra") != want, "path case matters")
 }
 
 fn test_csv_globs() {
@@ -97,11 +96,11 @@ fn test_secret_sealing() {
   defer mem.arena_release(arena)
   k := fixed_key()
   sealed := seal_secret(arena, &k, "app", "TOKEN", "s3cr3t") catch ""
-  testing.expect(bytes.starts_with(sealed, "v1:") && !bytes.contains(sealed, "s3cr3t"), "sealed form")
+  testing.expect(strings.starts_with(sealed, "v1:") && !strings.contains(sealed, "s3cr3t"), "sealed form")
   back := open_secret(arena, &k, "app", "TOKEN", sealed) catch ""
-  testing.expect(bytes.equal(back, "s3cr3t"), "round trip")
+  testing.expect(back == "s3cr3t", "round trip")
   again := seal_secret(arena, &k, "app", "TOKEN", "s3cr3t") catch ""
-  testing.expect(!bytes.equal(sealed, again), "fresh nonce per seal")
+  testing.expect(sealed != again, "fresh nonce per seal")
   moved_ok := opens(arena, &k, "other", "TOKEN", sealed)
   testing.expect(!moved_ok, "a secret cannot move to another stack")
   renamed_ok := opens(arena, &k, "app", "OTHER", sealed)
@@ -110,10 +109,11 @@ fn test_secret_sealing() {
   k2[0] ^= 1
   wrong_ok := opens(arena, &k2, "app", "TOKEN", sealed)
   testing.expect(!wrong_ok, "the wrong master key fails")
-  flipped := strings.clone(arena, sealed)
+  flipped := mem.push_bytes(arena, sealed.len)
+  for i in 0..sealed.len { flipped[i] = sealed[i] }
   last := flipped.len - 1
-  if flipped[last] == '0' { flipped[last] = '1' } else { flipped[last] = '0' }
-  tamper_ok := opens(arena, &k, "app", "TOKEN", flipped)
+  flipped[last] = if flipped[last] == '0' { '1' } else { '0' }
+  tamper_ok := opens(arena, &k, "app", "TOKEN", #cast(str, flipped))
   testing.expect(!tamper_ok, "tampered ciphertext fails")
 }
 
@@ -133,14 +133,14 @@ fn test_hmac_signatures() {
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
   // RFC 4231 test case 2.
-  testing.expect(bytes.equal(hmac_sha256_hex(arena, "Jefe", "what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"), "RFC 4231 vector")
-  body := "{\"ref\":\"refs/heads/main\"}"
+  testing.expect(hmac_sha256_hex(arena, "Jefe", "what do ya want for nothing?") == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "RFC 4231 vector")
+  body: []const u8 = "{\"ref\":\"refs/heads/main\"}"
   sig := strings.format(arena, "sha256={}", hmac_sha256_hex(arena, "hook-secret", body))
   testing.expect(verify_hmac_signature(arena, "hook-secret", body, sig), "valid signature")
   upper := mem.push_bytes(arena, sig.len)
   for c, i in sig { upper[i] = c }
   for i in 7..upper.len { upper[i] = bytes.ascii_upper(upper[i]) }
-  testing.expect(verify_hmac_signature(arena, "hook-secret", body, upper), "hex case does not matter")
+  testing.expect(verify_hmac_signature(arena, "hook-secret", body, #cast(str, upper)), "hex case does not matter")
   testing.expect(!verify_hmac_signature(arena, "other", body, sig), "wrong secret")
   testing.expect(!verify_hmac_signature(arena, "hook-secret", "{\"ref\":\"refs/heads/evil\"}", sig), "changed body")
   testing.expect(!verify_hmac_signature(arena, "", body, sig), "no secret never verifies")
@@ -154,8 +154,8 @@ fn test_tokens_are_random() {
   defer mem.arena_release(arena)
   a := new_token(arena)
   b := new_token(arena)
-  testing.expect(bytes.starts_with(a, "deck_") && a.len == 45, "token shape")
-  testing.expect(!bytes.equal(a, b), "tokens differ")
+  testing.expect(strings.starts_with(a, "deck_") && a.len == 45, "token shape")
+  testing.expect(a != b, "tokens differ")
   testing.expect(ct_equal("abc", "abc") && !ct_equal("abc", "abd") && !ct_equal("abc", "ab"), "ct_equal")
 }
 
@@ -167,10 +167,10 @@ fn test_cron() {
   testing.expect(cron_valid("*/15 * * * *") && cron_valid("0 3 * * 1-5") && cron_valid("5,35 0-23/2 1 1,6 7"), "valid expressions")
   testing.expect(!cron_valid("* * * *") && !cron_valid("* * * * * *") && !cron_valid("60 * * * *") && !cron_valid("*/0 * * * *") && !cron_valid("5-1 * * * *") && !cron_valid("a * * * *") && !cron_valid(""), "invalid expressions")
   // 2026-01-05 is a Monday.
-  mon := time.date_time(time.Instant{ seconds: unix_at(2026, 1, 5, 3, 0) }, 0)
+  mon := time.date_time(.{ seconds: unix_at(2026, 1, 5, 3, 0) }, 0)
   testing.expect(cron_matches("0 3 * * 1", &mon), "Monday 03:00")
   testing.expect(!cron_matches("0 3 * * 0", &mon), "not Sunday")
-  sun := time.date_time(time.Instant{ seconds: unix_at(2026, 1, 4, 3, 0) }, 0)
+  sun := time.date_time(.{ seconds: unix_at(2026, 1, 4, 3, 0) }, 0)
   testing.expect(cron_matches("0 3 * * 7", &sun) && cron_matches("0 3 * * 0", &sun) && cron_matches("0 3 * * 5-7", &sun), "Sunday is 0 and 7")
   at := unix_at(2026, 1, 5, 3, 20) + 30
   testing.expect(latest_cron_minute("0 3 * * *", at - 3600, at) == unix_at(2026, 1, 5, 3, 0), "latest daily minute")
@@ -196,14 +196,14 @@ fn test_state_machine() {
   testing.expect(transition_allowed(TypeTracked, StateApplying, StateCanceled) && transition_allowed(TypeTracked, StateQueued, StateCanceled), "cancel")
   testing.expect(transition_allowed(TypeTracked, StateApplying, StateFailed), "fail")
   clean := PlanOutcome{ has_changes: true }
-  testing.expect(bytes.equal(state_after_plan(TypeTracked, clean, false), StateUnconfirmed), "changes need approval")
-  testing.expect(bytes.equal(state_after_plan(TypeTracked, clean, true), StateConfirmed), "autodeploy")
-  testing.expect(bytes.equal(state_after_plan(TypeTracked, PlanOutcome{ has_changes: true, policy_warns: 1 }, true), StateUnconfirmed), "a warning stops autodeploy")
-  testing.expect(bytes.equal(state_after_plan(TypeTracked, PlanOutcome{ has_changes: true, policy_denies: 1 }, true), StateFailed), "deny fails")
-  testing.expect(bytes.equal(state_after_plan(TypeProposed, PlanOutcome{ has_changes: true, policy_denies: 2 }, false), StateFailed), "deny fails a proposed run")
-  testing.expect(bytes.equal(state_after_plan(TypeTracked, PlanOutcome{}, false), StateFinished), "no changes finish")
-  testing.expect(bytes.equal(state_after_plan(TypeProposed, clean, true), StateFinished), "proposed finishes")
-  testing.expect(bytes.equal(state_after_plan(TypeDestroy, clean, true), StateUnconfirmed), "destroy always needs approval")
+  testing.expect(state_after_plan(TypeTracked, clean, false) == StateUnconfirmed, "changes need approval")
+  testing.expect(state_after_plan(TypeTracked, clean, true) == StateConfirmed, "autodeploy")
+  testing.expect(state_after_plan(TypeTracked, .{ has_changes: true, policy_warns: 1 }, true) == StateUnconfirmed, "a warning stops autodeploy")
+  testing.expect(state_after_plan(TypeTracked, .{ has_changes: true, policy_denies: 1 }, true) == StateFailed, "deny fails")
+  testing.expect(state_after_plan(TypeProposed, .{ has_changes: true, policy_denies: 2 }, false) == StateFailed, "deny fails a proposed run")
+  testing.expect(state_after_plan(TypeTracked, .{}, false) == StateFinished, "no changes finish")
+  testing.expect(state_after_plan(TypeProposed, clean, true) == StateFinished, "proposed finishes")
+  testing.expect(state_after_plan(TypeDestroy, clean, true) == StateUnconfirmed, "destroy always needs approval")
   testing.expect(approvals_met(2, 2) && !approvals_met(1, 2) && approvals_met(1, 0), "approval counts")
 }
 
@@ -249,7 +249,7 @@ fn test_audit_chain_detects_tampering() {
   testing.expect(good.ok && good.checked == 5, good.error)
   exec_sql(st, "UPDATE audit_log SET detail = 'run=forged' WHERE id = 3") catch {}
   bad := verify_audit_chain(arena, st)
-  testing.expect(!bad.ok && bad.broken_id == 3 && bytes.contains(bad.error, "tampered"), bad.error)
+  testing.expect(!bad.ok && bad.broken_id == 3 && strings.contains(bad.error, "tampered"), bad.error)
 }
 
 fn test_audit_chain_detects_truncation_and_deletion() {
@@ -262,7 +262,7 @@ fn test_audit_chain_detects_truncation_and_deletion() {
   }
   exec_sql(st, "DELETE FROM audit_log WHERE id = 4") catch {}
   tr := verify_audit_chain(arena, st)
-  testing.expect(!tr.ok && bytes.contains(tr.error, "truncated"), tr.error)
+  testing.expect(!tr.ok && strings.contains(tr.error, "truncated"), tr.error)
   // Later rows do not silently re-anchor over the truncation.
   record_audit(arena, st, "bob", "stack_update", "app", "ok", "after") catch {}
   still := verify_audit_chain(arena, st)
@@ -285,11 +285,10 @@ fn test_tokens_in_store() {
   defer close_store(st)
   rec := TokenRecord{ id: "t1", subject: "alice", role: RoleWriter, stacks: "app-*" }
   upsert_token(arena, st, &rec, "deck_raw1") catch {}
-  empty_t := TokenRecord{}
-  got := lookup_token(arena, st, "deck_raw1") catch empty_t
-  testing.expect(bytes.equal(got.subject, "alice") && bytes.equal(got.role, RoleWriter), "lookup by value")
+  got := lookup_token(arena, st, "deck_raw1") catch .{}
+  testing.expect(got.subject == "alice" && got.role == RoleWriter, "lookup by value")
   rows := list_tokens(arena, st) catch []
-  testing.expect(rows.len == 1 && !bytes.contains(rows[0].token_hash, "deck_raw1"), "only the hash is stored")
+  testing.expect(rows.len == 1 && !strings.contains(rows[0].token_hash, "deck_raw1"), "only the hash is stored")
   _ = revoke_token(st, "t1") catch false
   gone := token_found(arena, st, "deck_raw1")
   testing.expect(!gone, "revoked token is refused")
@@ -297,8 +296,8 @@ fn test_tokens_in_store() {
   still_ok := token_found(arena, st, "deck_raw1")
   testing.expect(!still_ok, "re-storing the same value keeps the revocation")
   upsert_token(arena, st, &rec, "deck_raw2") catch {}
-  rotated := lookup_token(arena, st, "deck_raw2") catch empty_t
-  testing.expect(bytes.equal(rotated.id, "t1"), "a rotation is usable")
+  rotated := lookup_token(arena, st, "deck_raw2") catch .{}
+  testing.expect(rotated.id == "t1", "a rotation is usable")
   exp := TokenRecord{ id: "t2", subject: "old", role: RoleReader, stacks: "*", expires_at: 1 }
   upsert_token(arena, st, &exp, "deck_old") catch {}
   expired_ok := token_found(arena, st, "deck_old")
@@ -346,11 +345,11 @@ fn test_audit_chain_is_keyed() {
   r2 := rows[2]
   testing.expect(r2.id == 2, "row 2")
   pre := audit_preimage(arena, r2.id, r2.prev_hash, r2.created_at, r2.subject, "run_approve", r2.target, r2.outcome, "run=forged")
-  forged_hash := sha256_hex(arena, pre)
+  forged_hash := sha256_str(arena, pre)
   exec_sql(st, strings.format(arena, "UPDATE audit_log SET detail = 'run=forged', entry_hash = '{}' WHERE id = 2", forged_hash)) catch {}
   v := verify_audit_chain(arena, st)
-  testing.expect(!v.ok && v.broken_id == 2 && bytes.contains(v.error, "tampered"), v.error)
-  testing.expect(!bytes.equal(audit_entry_mac(arena, st, pre), forged_hash), "entry hashes are MACs, not plain hashes")
+  testing.expect(!v.ok && v.broken_id == 2 && strings.contains(v.error, "tampered"), v.error)
+  testing.expect(audit_entry_mac(arena, st, pre) != forged_hash, "entry hashes are MACs, not plain hashes")
 }
 
 fn test_audit_checkpoint_forgery_is_detected() {
@@ -367,7 +366,7 @@ fn test_audit_checkpoint_forgery_is_detected() {
   exec_sql(st, "DELETE FROM audit_log WHERE id = 3") catch {}
   exec_sql(st, strings.format(arena, "UPDATE meta SET value = '2 2 {} 00ff' WHERE key = 'audit_checkpoint'", rows[1].entry_hash)) catch {}
   v := verify_audit_chain(arena, st)
-  testing.expect(!v.ok && bytes.contains(v.error, "forged"), v.error)
+  testing.expect(!v.ok && strings.contains(v.error, "forged"), v.error)
   // And a forged checkpoint is never advanced over by new rows.
   record_audit(arena, st, "bob", "x", "y", "ok", "later") catch {}
   again := verify_audit_chain(arena, st)
@@ -388,8 +387,7 @@ fn test_audit_anchor_detects_a_restored_database() {
   for i in 0..3 {
     record_audit(arena, st, "carol", "x", "y", "ok", strings.format(arena, "n={}", i)) catch {}
   }
-  empty_ck := AuditCheckpoint{}
-  q_old := read_checkpoint(arena, st) catch empty_ck
+  q_old := read_checkpoint(arena, st) catch .{}
   old_line := format_checkpoint(arena, st, &q_old)
   for i in 0..2 {
     record_audit(arena, st, "carol", "x", "y", "ok", strings.format(arena, "m={}", i)) catch {}
@@ -402,7 +400,7 @@ fn test_audit_anchor_detects_a_restored_database() {
   v := verify_audit_chain(arena, st)
   testing.expect(v.ok, v.error)
   why := check_audit_anchor(arena, st, st.audit_anchor)
-  testing.expect(bytes.contains(why, "no row 5"), why)
-  fs.write_all(st.audit_anchor, "5 5 abc 00") catch {}
-  testing.expect(bytes.contains(check_audit_anchor(arena, st, st.audit_anchor), "MAC"), "an edited anchor")
+  testing.expect(strings.contains(why, "no row 5"), why)
+  fs.write_text(st.audit_anchor, "5 5 abc 00") catch {}
+  testing.expect(strings.contains(check_audit_anchor(arena, st, st.audit_anchor), "MAC"), "an edited anchor")
 }

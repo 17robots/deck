@@ -1,6 +1,5 @@
 // Small helpers shared by the server, the worker and the CLI: text, hex, hashing, validation.
 
-use "core/bytes"
 use "core/io"
 use "heap/container/array"
 use json "heap/encoding/json"
@@ -16,9 +15,9 @@ use kit "../deps/kit"
 /// stepped wall clock here (NTP correcting it by minutes) moves deck's time: live leases are
 /// not reaped and holds do not end early. 0 until measured, and always on SQLite: then this
 /// machine's wall clock.
-clock_base: atomic.AtomicU64 = atomic.AtomicU64{}
+clock_base: atomic.AtomicU64 = .{}
 /// Seconds added to the wall clock (tests: a clock step).
-wall_step: atomic.AtomicU64 = atomic.AtomicU64{ value: 1099511627776 }
+wall_step: atomic.AtomicU64 = .{ value: 1099511627776 }
 const StepBias: i64 = 1099511627776
 
 /// Unix seconds by the database's clock (this machine's own on SQLite).
@@ -38,8 +37,7 @@ fn wall_secs() i64 {
 
 /// Anchors deck's time to the database's (see clock_base); 0 goes back to the wall clock.
 pub fn set_clock_base(base_ns: i64) {
-  b := base_ns
-  if b < 0 { b = 0 }
+  b := if base_ns < 0 { 0 } else { base_ns }
   atomic.store_u64(&clock_base, #cast(u64, b), atomic.Relaxed)
 }
 
@@ -56,27 +54,28 @@ pub fn is_space(c: u8) bool {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
-pub fn trim_ascii(s: []const u8) []const u8 {
-  return kit.trim_ascii(s)
+pub fn trim_ascii(s: str) str {
+  return strings.trim(s)
 }
 
-pub fn find_byte(s: []const u8, needle: u8) usize {
-  for i in 0..s.len {
-    if s[i] == needle { return i }
-  }
-  return s.len
+pub fn find_byte(s: str, needle: u8) usize {
+  return strings.find_byte(s, needle) catch s.len
 }
 
 pub fn hex_encode(arena: *mem.Arena, data: []const u8) str {
   return kit.hex_encode(arena, data)
 }
 
-pub fn hex_decode(arena: *mem.Arena, text: []const u8) []u8!io.IoErr {
+pub fn hex_decode(arena: *mem.Arena, text: str) []u8!io.IoErr {
   return try kit.hex_decode(arena, text)
 }
 
 pub fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
   return kit.sha256_hex(arena, data)
+}
+
+pub fn sha256_str(arena: *mem.Arena, s: str) str {
+  return kit.sha256_hex(arena, s)
 }
 
 /// `nbytes` random bytes as lowercase hex. Panics when the system has no randomness: deck
@@ -85,8 +84,8 @@ pub fn random_hex(arena: *mem.Arena, nbytes: usize) str {
   return kit.random_hex(arena, nbytes) catch { #panic("deck: the system random source failed") }
 }
 
-/// Compares two byte strings in time that depends only on their lengths.
-pub fn ct_equal(a: []const u8, b: []const u8) bool {
+/// Compares two strings in time that depends only on their lengths.
+pub fn ct_equal(a: str, b: str) bool {
   return kit.constant_time_equal(a, b)
 }
 
@@ -99,8 +98,7 @@ pub fn json_err(arena: *mem.Arena, msg: str) str {
 }
 
 pub fn bool_text(b: bool) str {
-  if b { return "true" }
-  return "false"
+  return if b { "true" } else { "false" }
 }
 
 /// Names of stacks, tokens and worker pools: 1-63 of [a-z0-9._-], starting with a letter or
@@ -128,7 +126,7 @@ pub fn valid_env_name(s: str) bool {
 
 /// Variables the worker sets itself; a stack may not override them.
 pub fn reserved_env_name(s: str) bool {
-  return bytes.equal(s, "PATH") || bytes.equal(s, "HOME") || bytes.equal(s, "TMPDIR") || bytes.starts_with(s, "DECK_")
+  return s == "PATH" || s == "HOME" || s == "TMPDIR" || strings.starts_with(s, "DECK_")
 }
 
 /// A path inside a checkout: relative, no `..` component, no NUL or backslash, at most 512
@@ -144,7 +142,7 @@ pub fn valid_rel_path(s: str) bool {
       if c == 0 || c == '\\' || c == '\n' || c == '\r' { return false }
       if c != '/' { continue }
     }
-    if bytes.equal(s[start..i], "..") { return false }
+    if s[start..i] == ".." { return false }
     start = i + 1
   }
   return true
@@ -154,7 +152,7 @@ pub fn valid_rel_path(s: str) bool {
 /// `-`, at most 255 bytes.
 pub fn valid_branch(s: str) bool {
   if s.len == 0 || s.len > 255 || s[0] == '-' || s[0] == '/' { return false }
-  if bytes.contains(s, "..") || bytes.contains(s, "@{") { return false }
+  if strings.contains(s, "..") || strings.contains(s, "@{") { return false }
   for c in s {
     if c <= ' ' || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' { return false }
   }
@@ -178,24 +176,24 @@ pub fn valid_repo_url(s: str) bool {
   for c in s {
     if c <= ' ' || c == 127 { return false }
   }
-  if bytes.starts_with(s, "https://") || bytes.starts_with(s, "http://") {
+  if strings.starts_with(s, "https://") || strings.starts_with(s, "http://") {
     // Credentials never go in the URL (it is shown, logged and audited): use the stack's
     // git_token secret.
     return url_userinfo(s).len == 0
   }
-  if bytes.starts_with(s, "ssh://") {
+  if strings.starts_with(s, "ssh://") {
     // A user name is fine (ssh://git@host/...), a password is not.
-    return !bytes.contains(url_userinfo(s), ":")
+    return !strings.contains(url_userinfo(s), ":")
   }
-  if bytes.starts_with(s, "file://") { return true }
+  if strings.starts_with(s, "file://") { return true }
   if s[0] == '/' { return true }
-  if bytes.starts_with(s, "git@") && bytes.contains(s, ":") { return true }
+  if strings.starts_with(s, "git@") && strings.contains(s, ":") { return true }
   return false
 }
 
 /// The user[:password] part of a scheme://user[:password]@host/... URL, or "".
 pub fn url_userinfo(s: str) str {
-  scheme := bytes.find(s, "://") catch { return "" }
+  scheme := strings.find(s, "://") catch { return "" }
   rest := s[scheme + 3..]
   end := rest.len
   for c, i in rest {
@@ -205,16 +203,7 @@ pub fn url_userinfo(s: str) str {
     }
   }
   authority := rest[..end]
-  at := authority.len
-  i := authority.len
-  for i > 0 {
-    if authority[i - 1] == '@' {
-      at = i - 1
-      break
-    }
-    i -= 1
-  }
-  if at == authority.len { return "" }
+  at := strings.find_last_byte(authority, '@') catch { return "" }
   return authority[..at]
 }
 
@@ -222,8 +211,8 @@ pub fn url_userinfo(s: str) str {
 pub fn display_url(arena: *mem.Arena, s: str) str {
   ui := url_userinfo(s)
   if ui.len == 0 { return s }
-  scheme := bytes.find(s, "://") catch { return s }
-  keep_user := bytes.starts_with(s, "ssh://") && !bytes.contains(ui, ":")
+  scheme := strings.find(s, "://") catch { return s }
+  keep_user := strings.starts_with(s, "ssh://") && !strings.contains(ui, ":")
   if keep_user { return s }
   return strings.format(arena, "{}://[redacted]@{}", s[..scheme], s[scheme + 3 + ui.len + 1..])
 }
@@ -232,18 +221,17 @@ pub fn display_url(arena: *mem.Arena, s: str) str {
 /// with the one a stack was given: scheme, user, trailing `/` and `.git` dropped, host
 /// lowercased, `git@host:org/repo` read as `host/org/repo`.
 pub fn normalize_repo_url(arena: *mem.Arena, url: str) str {
-  u := trim_ascii(url)
-  if bytes.starts_with(u, "file://") { u = u[7..] }
+  u := strings.strip_prefix(trim_ascii(url), "file://")
   is_local := u.len > 0 && u[0] == '/'
   if !is_local {
-    scheme := bytes.find(u, "://") catch u.len
+    scheme := strings.find(u, "://") catch u.len
     if scheme < u.len { u = u[scheme + 3..] }
     at := find_byte(u, '@')
     slash := find_byte(u, '/')
     if at < slash { u = u[at + 1..] }
   }
   for u.len > 0 && u[u.len - 1] == '/' { u = u[..u.len - 1] }
-  if bytes.ends_with(u, ".git") { u = u[..u.len - 4] }
+  u = strings.strip_suffix(u, ".git")
   for u.len > 0 && u[u.len - 1] == '/' { u = u[..u.len - 1] }
   if is_local { return strings.clone(arena, u) }
   out := mem.push_bytes(arena, u.len)
@@ -257,7 +245,7 @@ pub fn normalize_repo_url(arena: *mem.Arena, url: str) str {
     }
     if in_host && c >= 'A' && c <= 'Z' { out[i] = c + 32 }
   }
-  return out
+  return #cast(str, out)
 }
 
 /// Whether `name` matches one entry of a comma-separated list of names and globs (`*` any
@@ -269,7 +257,7 @@ pub fn csv_glob_match(list: str, name: str) bool {
     item := trim_ascii(list[start..i])
     start = i + 1
     if item.len == 0 { continue }
-    if bytes.glob_match(item, name) { return true }
+    if strings.glob_match(item, name) { return true }
   }
   return false
 }

@@ -1,7 +1,6 @@
 // Unit tests for the zero-JS web console: theme cookie route, open-redirect protection,
 // server-rendered data-theme attribute, sidebar footer order, topbar Refresh, and zero-JS guarantee.
 
-use "core/bytes"
 use "heap/mem"
 use "heap/strings"
 use "std/net/http"
@@ -21,11 +20,11 @@ fn ui_dispatch(arena: *mem.Arena, st: *ServerState, raw_req: str) str {
   http.dispatch(&router, &res, &framed.request) catch {
     testing.expect(false, "http.dispatch succeeded")
   }
-  return strings.bytes(&out)
+  return strings.text(&out)
 }
 
 fn find_substr(haystack: str, needle: str) usize {
-  return bytes.find(haystack, needle) catch haystack.len
+  return strings.find(haystack, needle) catch haystack.len
 }
 
 fn make_admin_session(arena: *mem.Arena, d: *Deck) str {
@@ -41,9 +40,9 @@ fn make_admin_session(arena: *mem.Arena, d: *Deck) str {
 }
 
 fn test_valid_ui_theme() {
-  testing.expect(bytes.equal(valid_ui_theme("dark"), "dark"), "dark")
-  testing.expect(bytes.equal(valid_ui_theme("light"), "light"), "light")
-  testing.expect(bytes.equal(valid_ui_theme("warm"), "warm"), "warm")
+  testing.expect(valid_ui_theme("dark") == "dark", "dark")
+  testing.expect(valid_ui_theme("light") == "light", "light")
+  testing.expect(valid_ui_theme("warm") == "warm", "warm")
   testing.expect(valid_ui_theme("").len == 0, "empty rejected")
   testing.expect(valid_ui_theme("neon").len == 0, "unknown rejected")
   testing.expect(valid_ui_theme("DARK").len == 0, "uppercase rejected")
@@ -61,22 +60,22 @@ fn test_ui_theme_route_sets_cookie_and_redirects() {
   for theme in ["dark", "light", "warm"] {
     raw := strings.format(arena, "GET /ui/theme?t={}&next=/ui/stacks/app HTTP/1.1\r\nHost: localhost\r\n\r\n", theme)
     resp := ui_dispatch(arena, &st, raw)
-    testing.expect(bytes.starts_with(resp, "HTTP/1.1 302 Found\r\n"), resp)
-    testing.expect(bytes.contains(resp, "Location: /ui/stacks/app\r\n"), resp)
+    testing.expect(strings.starts_with(resp, "HTTP/1.1 302 Found\r\n"), resp)
+    testing.expect(strings.contains(resp, "Location: /ui/stacks/app\r\n"), resp)
     want_cookie := strings.format(arena, "Set-Cookie: deck_theme={};", theme)
-    testing.expect(bytes.contains(resp, want_cookie), resp)
-    testing.expect(bytes.contains(resp, "Path=/"), resp)
-    testing.expect(bytes.contains(resp, "SameSite=Lax"), resp)
-    testing.expect(bytes.contains(resp, "Max-Age=31536000"), resp)
+    testing.expect(strings.contains(resp, want_cookie), resp)
+    testing.expect(strings.contains(resp, "Path=/"), resp)
+    testing.expect(strings.contains(resp, "SameSite=Lax"), resp)
+    testing.expect(strings.contains(resp, "Max-Age=31536000"), resp)
   }
 
   // Under TLS, theme cookie uses the __Host- prefix and Secure attribute.
   tls_st := ServerState{ deck: d, secure_cookies: true }
   tls_resp := ui_dispatch(arena, &tls_st, "GET /ui/theme?t=warm&next=/ui/audit HTTP/1.1\r\nHost: deck.example\r\n\r\n")
-  testing.expect(bytes.starts_with(tls_resp, "HTTP/1.1 302 Found\r\n"), tls_resp)
-  testing.expect(bytes.contains(tls_resp, "Location: /ui/audit\r\n"), tls_resp)
-  testing.expect(bytes.contains(tls_resp, "Set-Cookie: __Host-deck_theme=warm;"), tls_resp)
-  testing.expect(bytes.contains(tls_resp, "Secure"), tls_resp)
+  testing.expect(strings.starts_with(tls_resp, "HTTP/1.1 302 Found\r\n"), tls_resp)
+  testing.expect(strings.contains(tls_resp, "Location: /ui/audit\r\n"), tls_resp)
+  testing.expect(strings.contains(tls_resp, "Set-Cookie: __Host-deck_theme=warm;"), tls_resp)
+  testing.expect(strings.contains(tls_resp, "Secure"), tls_resp)
 }
 
 fn test_ui_theme_route_rejects_invalid_theme() {
@@ -89,9 +88,9 @@ fn test_ui_theme_route_rejects_invalid_theme() {
   for path in ["/ui/theme?t=neon&next=/ui", "/ui/theme?next=/ui", "/ui/theme?t=DARK&next=/ui", "/ui/theme"] {
     raw := strings.format(arena, "GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", path)
     resp := ui_dispatch(arena, &st, raw)
-    testing.expect(bytes.starts_with(resp, "HTTP/1.1 400 Bad Request\r\n"), resp)
-    testing.expect(!bytes.contains(resp, "Set-Cookie:"), resp)
-    testing.expect(!bytes.contains(resp, "Location:"), resp)
+    testing.expect(strings.starts_with(resp, "HTTP/1.1 400 Bad Request\r\n"), resp)
+    testing.expect(!strings.contains(resp, "Set-Cookie:"), resp)
+    testing.expect(!strings.contains(resp, "Location:"), resp)
   }
 }
 
@@ -102,20 +101,13 @@ fn test_ui_theme_route_rejects_open_redirect() {
   defer close_store(d.store)
   st := ServerState{ deck: d }
 
-  bad_nexts: [5]str = [
-    "https://evil.com",
-    "//evil.com/ui",
-    "/ui//evil",
-    "/ui.evil.com",
-    "/ui/a%0d%0aX-Injected:1",
-  ]
-  for bad in bad_nexts {
+  for bad in ["https://evil.com", "//evil.com/ui", "/ui//evil", "/ui.evil.com", "/ui/a%0d%0aX-Injected:1"] {
     raw := strings.format(arena, "GET /ui/theme?t=dark&next={} HTTP/1.1\r\nHost: localhost\r\n\r\n", bad)
     resp := ui_dispatch(arena, &st, raw)
-    testing.expect(bytes.starts_with(resp, "HTTP/1.1 302 Found\r\n"), resp)
-    testing.expect(bytes.contains(resp, "Location: /ui\r\n"), resp)
-    testing.expect(!bytes.contains(resp, "evil.com"), resp)
-    testing.expect(!bytes.contains(resp, "X-Injected:"), resp)
+    testing.expect(strings.starts_with(resp, "HTTP/1.1 302 Found\r\n"), resp)
+    testing.expect(strings.contains(resp, "Location: /ui\r\n"), resp)
+    testing.expect(!strings.contains(resp, "evil.com"), resp)
+    testing.expect(!strings.contains(resp, "X-Injected:"), resp)
   }
 }
 
@@ -130,17 +122,17 @@ fn test_ui_renders_theme_cookie_and_zero_js_shell() {
   // 1. Default render without theme cookie: omits data-theme so OS prefers-color-scheme applies.
   req_default := strings.format(arena, "GET /ui HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}\r\n\r\n", sid)
   html_default := ui_dispatch(arena, &st, req_default)
-  testing.expect(bytes.starts_with(html_default, "HTTP/1.1 200 OK\r\n"), "default 200")
-  testing.expect(bytes.contains(html_default, "<html lang=\"en\" data-app=\"deck\"><head>"), "no data-theme when unset")
-  testing.expect(!bytes.contains(html_default, "data-theme="), "no data-theme attr when unset")
-  testing.expect(!bytes.contains(html_default, "<script"), "deck stays 100% zero-JS")
-  testing.expect(bytes.contains(html_default, ">Sign out</button>"), "Sign out label")
-  testing.expect(!bytes.contains(html_default, ">Log out</button>"), "no old Log out label")
-  testing.expect(bytes.contains(html_default, "<a class=\"btn sm\" href=\"/ui\">Refresh</a>"), "topbar Refresh link")
-  testing.expect(bytes.contains(html_default, "/ui/theme?t=dark&amp;next=/ui"), "Dark theme link")
-  testing.expect(bytes.contains(html_default, "/ui/theme?t=light&amp;next=/ui"), "Light theme link")
-  testing.expect(bytes.contains(html_default, "/ui/theme?t=warm&amp;next=/ui"), "Warm theme link")
-  testing.expect(bytes.contains(html_default, "class=\"empty-cta\""), "empty-cta polish")
+  testing.expect(strings.starts_with(html_default, "HTTP/1.1 200 OK\r\n"), "default 200")
+  testing.expect(strings.contains(html_default, "<html lang=\"en\" data-app=\"deck\"><head>"), "no data-theme when unset")
+  testing.expect(!strings.contains(html_default, "data-theme="), "no data-theme attr when unset")
+  testing.expect(!strings.contains(html_default, "<script"), "deck stays 100% zero-JS")
+  testing.expect(strings.contains(html_default, ">Sign out</button>"), "Sign out label")
+  testing.expect(!strings.contains(html_default, ">Log out</button>"), "no old Log out label")
+  testing.expect(strings.contains(html_default, "<a class=\"btn sm\" href=\"/ui\">Refresh</a>"), "topbar Refresh link")
+  testing.expect(strings.contains(html_default, "/ui/theme?t=dark&amp;next=/ui"), "Dark theme link")
+  testing.expect(strings.contains(html_default, "/ui/theme?t=light&amp;next=/ui"), "Light theme link")
+  testing.expect(strings.contains(html_default, "/ui/theme?t=warm&amp;next=/ui"), "Warm theme link")
+  testing.expect(strings.contains(html_default, "class=\"empty-cta\""), "empty-cta polish")
 
   // Sidebar footer order: Simple|Full -> Dark|Light|Warm -> .user-box (Sign out).
   pos_mode := find_substr(html_default, "action=\"/ui/mode\"")
@@ -151,27 +143,27 @@ fn test_ui_renders_theme_cookie_and_zero_js_shell() {
   // 2. With deck_theme=dark cookie: emits data-theme="dark" and highlights Dark as active.
   req_dark := strings.format(arena, "GET /ui HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}; deck_theme=dark\r\n\r\n", sid)
   html_dark := ui_dispatch(arena, &st, req_dark)
-  testing.expect(bytes.starts_with(html_dark, "HTTP/1.1 200 OK\r\n"), "dark 200")
-  testing.expect(bytes.contains(html_dark, "<html lang=\"en\" data-app=\"deck\" data-theme=\"dark\"><head>"), "data-theme=dark rendered")
-  testing.expect(bytes.contains(html_dark, "<a href=\"/ui/theme?t=dark&amp;next=/ui\" class=\"active\">Dark</a>"), "Dark link active")
-  testing.expect(!bytes.contains(html_dark, "<script"), "still zero-JS")
+  testing.expect(strings.starts_with(html_dark, "HTTP/1.1 200 OK\r\n"), "dark 200")
+  testing.expect(strings.contains(html_dark, "<html lang=\"en\" data-app=\"deck\" data-theme=\"dark\"><head>"), "data-theme=dark rendered")
+  testing.expect(strings.contains(html_dark, "<a href=\"/ui/theme?t=dark&amp;next=/ui\" class=\"active\">Dark</a>"), "Dark link active")
+  testing.expect(!strings.contains(html_dark, "<script"), "still zero-JS")
 
   // 3. With invalid deck_theme cookie: ignored cleanly (omits data-theme).
   req_bad := strings.format(arena, "GET /ui HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}; deck_theme=bogus\r\n\r\n", sid)
   html_bad := ui_dispatch(arena, &st, req_bad)
-  testing.expect(bytes.contains(html_bad, "<html lang=\"en\" data-app=\"deck\"><head>"), "invalid theme cookie ignored")
+  testing.expect(strings.contains(html_bad, "<html lang=\"en\" data-app=\"deck\"><head>"), "invalid theme cookie ignored")
 
   // 4. Query param ?theme=warm preview override takes precedence over cookie.
   req_preview := strings.format(arena, "GET /ui?theme=warm HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}; deck_theme=dark\r\n\r\n", sid)
   html_preview := ui_dispatch(arena, &st, req_preview)
-  testing.expect(bytes.contains(html_preview, "<html lang=\"en\" data-app=\"deck\" data-theme=\"warm\"><head>"), "query preview overrides cookie")
-  testing.expect(bytes.contains(html_preview, "<a href=\"/ui/theme?t=warm&amp;next=/ui\" class=\"active\">Warm</a>"), "Warm link active")
+  testing.expect(strings.contains(html_preview, "<html lang=\"en\" data-app=\"deck\" data-theme=\"warm\"><head>"), "query preview overrides cookie")
+  testing.expect(strings.contains(html_preview, "<a href=\"/ui/theme?t=warm&amp;next=/ui\" class=\"active\">Warm</a>"), "Warm link active")
 
   // 5. Login page also honors deck_theme cookie and stays zero-JS.
   html_login := ui_dispatch(arena, &st, "GET /ui/login HTTP/1.1\r\nHost: localhost\r\nCookie: deck_theme=dark\r\n\r\n")
-  testing.expect(bytes.starts_with(html_login, "HTTP/1.1 200 OK\r\n"), "login 200")
-  testing.expect(bytes.contains(html_login, "<html lang=\"en\" data-app=\"deck\" data-theme=\"dark\"><head>"), "login honors data-theme")
-  testing.expect(!bytes.contains(html_login, "<script"), "login stays zero-JS")
+  testing.expect(strings.starts_with(html_login, "HTTP/1.1 200 OK\r\n"), "login 200")
+  testing.expect(strings.contains(html_login, "<html lang=\"en\" data-app=\"deck\" data-theme=\"dark\"><head>"), "login honors data-theme")
+  testing.expect(!strings.contains(html_login, "<script"), "login stays zero-JS")
 }
 
 fn test_ui_audit_cache_and_run_log_tail() {
@@ -189,24 +181,24 @@ fn test_ui_audit_cache_and_run_log_tail() {
   }
   req_audit := strings.format(arena, "GET /ui/audit HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}\r\n\r\n", sid)
   r1 := ui_dispatch(arena, &st, req_audit)
-  testing.expect(bytes.starts_with(r1, "HTTP/1.1 200 OK\r\n"), "audit 200")
-  testing.expect(bytes.contains(r1, "4 entries verified"), "initial verify")
+  testing.expect(strings.starts_with(r1, "HTTP/1.1 200 OK\r\n"), "audit 200")
+  testing.expect(strings.contains(r1, "4 entries verified"), "initial verify")
   testing.expect(d.audit_cache.valid && d.audit_cache.checked == 4, "cache primed")
 
   // Second request hits the O(1) cache directly.
   r2 := ui_dispatch(arena, &st, req_audit)
-  testing.expect(bytes.contains(r2, "4 entries verified"), "cached verify")
+  testing.expect(strings.contains(r2, "4 entries verified"), "cached verify")
 
   // Appending a new row verifies incrementally without rescanning from row 1.
   record_audit(arena, d.store, "admin", "test_ev", "app", "ok", "n=4") catch {}
   r3 := ui_dispatch(arena, &st, req_audit)
-  testing.expect(bytes.contains(r3, "5 entries verified"), "incremental verify")
+  testing.expect(strings.contains(r3, "5 entries verified"), "incremental verify")
   testing.expect(d.audit_cache.valid && d.audit_cache.checked == 5, "cache advanced")
 
   // Truncation or checkpoint tampering is still detected on /ui/audit and /v1/audit/verify.
   exec_sql(d.store, "DELETE FROM audit_log WHERE id = 5") catch {}
   r4 := ui_dispatch(arena, &st, req_audit)
-  testing.expect(bytes.contains(r4, "Audit chain verification FAILED"), "truncation caught on /ui/audit")
+  testing.expect(strings.contains(r4, "Audit chain verification FAILED"), "truncation caught on /ui/audit")
   testing.expect(!d.audit_cache.valid, "cache invalidated on failure")
 
   // Incremental run_log_size and list_log_tail on /ui/runs/:id.
@@ -216,11 +208,10 @@ fn test_ui_audit_cache_and_run_log_tail() {
   append_log(d.store, run_id, "plan", "line-two\n") catch {}
   append_log(d.store, run_id, "plan", "line-three\n") catch {}
   testing.expect((run_log_size(d.store, run_id) catch -1) == 29, "incremental log_bytes matches")
-  empty_tail := LogTail{}
-  tail := list_log_tail(arena, d.store, run_id, 20) catch empty_tail
-  testing.expect(tail.truncated && tail.entries.len == 2 && bytes.equal(tail.entries[0].data, "line-two\n") && bytes.equal(tail.entries[1].data, "line-three\n"), "log tail order and bound")
+  tail := list_log_tail(arena, d.store, run_id, 20) catch .{}
+  testing.expect(tail.truncated && tail.entries.len == 2 && tail.entries[0].data == "line-two\n" && tail.entries[1].data == "line-three\n", "log tail order and bound")
   req_run := strings.format(arena, "GET /ui/runs/{} HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}\r\n\r\n", run_id, sid)
   rr := ui_dispatch(arena, &st, req_run)
-  testing.expect(bytes.starts_with(rr, "HTTP/1.1 200 OK\r\n"), "ui_run 200")
-  testing.expect(bytes.contains(rr, "line-one") && bytes.contains(rr, "line-three") && bytes.contains(rr, "29 bytes"), "ui_run renders logs and size")
+  testing.expect(strings.starts_with(rr, "HTTP/1.1 200 OK\r\n"), "ui_run 200")
+  testing.expect(strings.contains(rr, "line-one") && strings.contains(rr, "line-three") && strings.contains(rr, "29 bytes"), "ui_run renders logs and size")
 }

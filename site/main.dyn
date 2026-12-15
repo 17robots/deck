@@ -1,16 +1,16 @@
 // Pure-Dyn static documentation site generator for deck, built on kit/site.
 // Usage: deck-site ROOT OUTPUT
 
-use "core/bytes"
+use "heap/strings"
 use kitsite "../deps/kit/site"
 
-const Tagline: []const u8 = "Recipes in typed DCF that run like just on your machine and become gated pipelines on a server: approve steps a commit cannot remove, artifacts bound to the approval, dial-out workers and a tamper-evident audit log."
+const Tagline: str = "Recipes in typed DCF that run like just on your machine and become gated pipelines on a server: approve steps a commit cannot remove, artifacts bound to the approval, dial-out workers and a tamper-evident audit log."
 
-const Logo: []const u8 = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"6\"/><path d=\"M7 11h18M7 16h18M7 21h11M21 19l3 2.5-3 2.5\"/></svg>"
+const Logo: str = "<svg class=\"logo\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><rect width=\"32\" height=\"32\" rx=\"6\"/><path d=\"M7 11h18M7 16h18M7 21h11M21 19l3 2.5-3 2.5\"/></svg>"
 
-const HeroRecipeSample: []const u8 = "//@schema $deck/deck.schema.dcf\nshell = [bash, \"-euo\", pipefail, \"-c\"]\nvars { version { sh = \"git describe --tags --always\" } }\n\nrecipes {\n  test {\n    doc = \"Run the tests\"\n    args = [\"*pkgs\"]\n    cmd = [go, test, \"{{pkgs}}\"]\n  }\n  release {\n    args = [target]\n    steps {\n      package { cmd = [tar, czf, \"app.tgz\", \"build/app\"], artifacts = [\"app.tgz\"] }\n      ok      { approve = \"Ship app.tgz to {{target}}?\", approvals = 2 }\n      ship    { sh = \"scp app.tgz \\\"$1\\\":/srv/app/\" }\n    }\n  }\n}\n"
+const HeroRecipeSample: str = "//@schema $deck/deck.schema.dcf\nshell = [bash, \"-euo\", pipefail, \"-c\"]\nvars { version { sh = \"git describe --tags --always\" } }\n\nrecipes {\n  test {\n    doc = \"Run the tests\"\n    args = [\"*pkgs\"]\n    cmd = [go, test, \"{{pkgs}}\"]\n  }\n  release {\n    args = [target]\n    steps {\n      package { cmd = [tar, czf, \"app.tgz\", \"build/app\"], artifacts = [\"app.tgz\"] }\n      ok      { approve = \"Ship app.tgz to {{target}}?\", approvals = 2 }\n      ship    { sh = \"scp app.tgz \\\"$1\\\":/srv/app/\" }\n    }\n  }\n}\n"
 
-const HeroServerSample: []const u8 = "# The same recipe as a pipeline: deck queues it on every push,\n# runs the steps before the gate, then waits for two people.\ndeck pipeline create app --repo https://github.com/acme/app.git \\\n  --recipe release --protect release/ship --approvals 2\n\n# Workers dial out to the server, so they run anywhere.\nDECK_WORKER_TOKEN=deck_... deck worker --server https://deck.acme.example\n\ndeck runs trigger app --arg prod\ndeck runs approve run-0123abcd --note \"reviewed\"\n"
+const HeroServerSample: str = "# The same recipe as a pipeline: deck queues it on every push,\n# runs the steps before the gate, then waits for two people.\ndeck pipeline create app --repo https://github.com/acme/app.git \\\n  --recipe release --protect release/ship --approvals 2\n\n# Workers dial out to the server, so they run anywhere.\nDECK_WORKER_TOKEN=deck_... deck worker --server https://deck.acme.example\n\ndeck runs trigger app --arg prod\ndeck runs approve run-0123abcd --note \"reviewed\"\n"
 
 fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
   kitsite.head(o, "", "deck — recipes on your machine, gated pipelines on a server", Tagline)
@@ -29,10 +29,10 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
 
   kitsite.raw(o, "<div class=\"hero-code\">\n<div class=\"hero-window\">\n<div class=\"hero-chrome\"><span class=\"dots\" aria-hidden=\"true\"><i></i><i></i><i></i></span><div class=\"hero-tabs\" role=\"tablist\" aria-label=\"deck examples\"><button type=\"button\" role=\"tab\" aria-selected=\"true\" class=\"hero-tab active\" data-tab=\"recipe\">deck.dcf</button><button type=\"button\" role=\"tab\" aria-selected=\"false\" class=\"hero-tab\" data-tab=\"server\">on a server</button></div><span class=\"chrome-tag\">Recipes</span></div>\n")
   kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"recipe\"><div class=\"code\" data-lang=\"dcf\"><pre><code>")
-  kitsite.highlight_dcf(o, bytes.trim_right(HeroRecipeSample))
+  kitsite.highlight_dcf(o, strings.trim_right(HeroRecipeSample))
   kitsite.raw(o, "</code></pre></div></div>\n")
   kitsite.raw(o, "<div class=\"hero-pane\" data-pane=\"server\" hidden><div class=\"code\" data-lang=\"sh\"><pre><code>")
-  kitsite.highlight(o, "sh", bytes.trim_right(HeroServerSample))
+  kitsite.highlight(o, "sh", strings.trim_right(HeroServerSample))
   kitsite.raw(o, "</code></pre></div></div>\n")
   kitsite.raw(o, "<div class=\"hero-term\"><span class=\"t-prompt\">$</span> <span class=\"t-cmd\">deck run release prod</span><span class=\"t-out\">deck: release/ok  Ship app.tgz to prod? [y/N]</span></div>\n</div>\n</div>\n</div>\n")
 
@@ -79,23 +79,23 @@ fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
 
 fn main() i32 {
   tabs: [4]kitsite.NavLink = [
-    kitsite.NavLink{ href: "docs/getting-started.html#install", label: "Install" },
-    kitsite.NavLink{ href: "docs/getting-started.html", label: "Guide", section: "guide" },
-    kitsite.NavLink{ href: "docs/pipelines.html", label: "Pipelines" },
-    kitsite.NavLink{ href: "docs/recipes.html", label: "Reference", section: "reference" },
+    .{ href: "docs/getting-started.html#install", label: "Install" },
+    .{ href: "docs/getting-started.html", label: "Guide", section: "guide" },
+    .{ href: "docs/pipelines.html", label: "Pipelines" },
+    .{ href: "docs/recipes.html", label: "Reference", section: "reference" },
   ]
   side: [6]kitsite.NavLink = [
-    kitsite.NavLink{ href: "https://17robots.github.io/", label: "17robots Hub" },
-    kitsite.NavLink{ href: "https://17robots.github.io/dcf/", label: "DCF Config" },
-    kitsite.NavLink{ href: "https://17robots.github.io/dam/", label: "Dam IaC" },
-    kitsite.NavLink{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator" },
-    kitsite.NavLink{ href: "https://17robots.github.io/dial/", label: "Dial Secrets" },
-    kitsite.NavLink{ href: "https://17robots.github.io/door/", label: "Door Access" },
+    .{ href: "https://17robots.github.io/", label: "17robots Hub" },
+    .{ href: "https://17robots.github.io/dcf/", label: "DCF Config" },
+    .{ href: "https://17robots.github.io/dam/", label: "Dam IaC" },
+    .{ href: "https://17robots.github.io/desk/", label: "Desk Orchestrator" },
+    .{ href: "https://17robots.github.io/dial/", label: "Dial Secrets" },
+    .{ href: "https://17robots.github.io/door/", label: "Door Access" },
   ]
   overrides: [1]kitsite.PathRule = [
-    kitsite.PathRule{ source: "SECURITY.md", output: "security.html" },
+    .{ source: "SECURITY.md", output: "security.html" },
   ]
-  cfg := kitsite.Config{
+  cfg: kitsite.Config = .{
     tool: "deck",
     brand: "deck",
     repository: "https://github.com/17robots/deck",

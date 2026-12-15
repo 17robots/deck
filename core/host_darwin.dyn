@@ -3,25 +3,26 @@
 // `deck run` starts (read through _NSGetEnviron, as libSystem keeps it). Dyn links against a
 // fixed libSystem surface without _NSGetEnviron, so it is looked up through the loader.
 
+use "core/bytes"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
 use unix "std/os/unix"
-use cstr "heap/c"
+use heap_c "heap/c"
 
 extern fn native_dlopen "dlopen"(path: *const u8, flags: i32) rawptr
 extern fn native_dlsym "dlsym"(handle: rawptr, name: *const u8) rawptr
 
-fn ns_get_environ() *const *const cstr.string {
+fn ns_get_environ() *const *const heap_c.string {
   path: [64 + mem.ArenaBufferOverhead]u8
   name: [32 + mem.ArenaBufferOverhead]u8
-  lib_path := cstr.string_into(path[..], "/usr/lib/libSystem.B.dylib") catch { return nil }
+  lib_path := heap_c.string_into(path[..], "/usr/lib/libSystem.B.dylib") catch { return nil }
   lib := native_dlopen(lib_path, 2)
   if lib == nil { return nil }
-  sym_name := cstr.string_into(name[..], "_NSGetEnviron") catch { return nil }
+  sym_name := heap_c.string_into(name[..], "_NSGetEnviron") catch { return nil }
   sym := native_dlsym(lib, sym_name)
   if sym == nil { return nil }
-  get := #cast(fn() *const *const cstr.string, sym)
+  get := #cast(fn() *const *const heap_c.string, sym)
   return get()
 }
 
@@ -40,16 +41,16 @@ pub fn process_env(arena: *mem.Arena) []KV {
   if envp == nil { return out.items }
   count: usize = 0
   for count < 100000 {
-    view := cstr.array(envp, count + 1)
+    view := heap_c.array(envp, count + 1)
     if view[count] == nil { break }
     count += 1
   }
-  entries := cstr.array(envp, count)
+  entries := heap_c.array(envp, count)
   for p in entries {
-    entry := cstr.bytes_from_string(p, 1024 * 1024) catch { continue }
-    eq := find_byte(entry, '=')
-    if eq == 0 || eq >= entry.len { continue }
-    array.push(&out, KV{ name: strings.clone(arena, entry[..eq]), value: strings.clone(arena, entry[eq + 1..]) })
+    entry := heap_c.bytes_from_string(p, 1024 * 1024) catch { continue }
+    eq := bytes.find_byte(entry, '=') catch { continue }
+    if eq == 0 { continue }
+    array.push(&out, .{ name: strings.clone(arena, #cast(str, entry[..eq])), value: strings.clone(arena, #cast(str, entry[eq + 1..])) })
   }
   return out.items
 }
@@ -70,15 +71,15 @@ pub fn scrub_own_environment(arena: *mem.Arena, names: []const str) bool {
   if envp == nil { return false }
   count: usize = 0
   for count < 100000 {
-    view := cstr.array(envp, count + 1)
+    view := heap_c.array(envp, count + 1)
     if view[count] == nil { break }
     count += 1
   }
-  entries := cstr.array(envp, count)
+  entries := heap_c.array(envp, count)
   left := false
   for p in entries {
-    entry := cstr.bytes_from_string(p, 1024 * 1024) catch { continue }
-    block := cstr.array_mut(#cast(*u8, p), entry.len)
+    entry := heap_c.bytes_from_string(p, 1024 * 1024) catch { continue }
+    block := heap_c.array_mut(#cast(*u8, p), entry.len)
     _ = scrub_env_block(block, names)
     if env_block_holds(block, names) { left = true }
   }

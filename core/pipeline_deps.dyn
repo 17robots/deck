@@ -50,13 +50,13 @@ fn valid_output_value(v: str) bool {
 
 fn put_output(list: *array.Array<JobVar>, name: str, value: str) bool {
   for *v in list.items {
-    if bytes.equal(v.name, name) {
+    if v.name == name {
       v.value = value
       return true
     }
   }
   if list.items.len >= MaxOutputs { return false }
-  array.push(list, JobVar{ name: name, value: value })
+  array.push(list, .{ name: name, value: value })
   return true
 }
 
@@ -71,15 +71,15 @@ pub struct ParsedOutputs {
 pub fn parse_outputs(arena: *mem.Arena, data: []const u8) ParsedOutputs {
   vars := array.make_borrowing<JobVar>(arena)
   warns := array.make_borrowing<str>(arena)
-  lines := bytes.splitter(data, "\n")
+  lines := strings.splitter(#cast(str, data), "\n")
   n := 0
-  for bytes.next(&lines) {
+  for strings.next(&lines) {
     n += 1
     line := lines.item
     if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
     if trim_ascii(line).len == 0 || line[0] == '#' { continue }
     why: str = ""
-    eq := bytes.find(line, "=") catch line.len
+    eq := strings.find(line, "=") catch line.len
     if eq == line.len {
       why = "not NAME=value"
     } else {
@@ -95,67 +95,59 @@ pub fn parse_outputs(arena: *mem.Arena, data: []const u8) ParsedOutputs {
     }
     if why.len > 0 && warns.items.len < 5 { array.push(&warns, strings.format(arena, "DECK_OUTPUT line {}: {}; skipped", n, why)) }
   }
-  return ParsedOutputs{ vars: vars.items, warnings: warns.items }
+  return .{ vars: vars.items, warnings: warns.items }
 }
 
 /// Normalizes a `dam` output name into an uppercase environment-variable suffix (replacing `-`
 /// with `_`). Returns "" when the result is not a valid output name.
 pub fn normalize_dam_output_name(arena: *mem.Arena, raw: str) str {
   if raw.len == 0 || raw.len > MaxOutputNameBytes { return "" }
-  out := mem.push_bytes(arena, raw.len)
-  for i in 0..raw.len {
-    c := raw[i]
-    if c == '-' {
-      out[i] = '_'
-    } else {
-      out[i] = bytes.ascii_upper(c)
-    }
+  out := strings.make_builder(arena, raw.len)
+  for c in raw {
+    strings.push_byte(&out, if c == '-' { '_' } else { bytes.ascii_upper(c) })
   }
-  if !valid_output_name(out) { return "" }
-  return out
+  res := strings.text(&out)
+  if !valid_output_name(res) { return "" }
+  return res
 }
 
 fn dam_scalar_value(v: *const json.Value) str {
-  k := json.kind(v)
-  if k == .String {
-    if v.text.len == 0 || bytes.equal(v.text, "<sensitive>") || bytes.equal(v.text, "<redacted>") { return "" }
-    return v.text
+  return case json.kind(v) {
+    .String => if v.text.len == 0 || v.text == "<sensitive>" || v.text == "<redacted>" { "" } else { v.text }
+    .Number => v.text
+    .Bool => if v.boolean { "true" } else { "false" }
+    _ => ""
   }
-  if k == .Number { return v.text }
-  if k == .Bool {
-    if v.boolean { return "true" }
-    return "false"
-  }
-  return ""
 }
 
 fn add_dam_output(arena: *mem.Arena, raw_name: str, val_node: *const json.Value, vars: *array.Array<JobVar>, warns: *array.Array<str>) {
   val := dam_scalar_value(val_node)
   if val.len == 0 { return }
   name := normalize_dam_output_name(arena, raw_name)
-  why: str = ""
-  if name.len == 0 {
-    why = strings.format(arena, "'{}' is not a valid output name", clip(raw_name, 40))
+  why := if name.len == 0 {
+    strings.format(arena, "'{}' is not a valid output name", clip(raw_name, 40))
   } else if !valid_output_value(val) {
-    why = strings.format(arena, "the value of {} is longer than {} bytes or holds a newline/NUL", name, MaxOutputValueBytes)
+    strings.format(arena, "the value of {} is longer than {} bytes or holds a newline/NUL", name, MaxOutputValueBytes)
   } else if !put_output(vars, name, strings.clone(arena, val)) {
-    why = strings.format(arena, "more than {} outputs", MaxOutputs)
+    strings.format(arena, "more than {} outputs", MaxOutputs)
+  } else {
+    ""
   }
   if why.len > 0 && warns.items.len < 5 { array.push(warns, strings.format(arena, "dam output {}: {}; skipped", clip(raw_name, 40), why)) }
 }
 
 fn parse_dam_json_doc(arena: *mem.Arena, raw: []const u8) *const json.Value {
-  t := trim_ascii(raw)
+  t := trim_ascii(#cast(str, raw))
   if t.len == 0 { return &json.Nil }
-  doc := json.parse(arena, t) catch &json.Nil
+  doc := json.parse_borrowed(arena, t) catch &json.Nil
   if json.kind(doc) == .Object { return doc }
   // Fall back to scanning lines for the last JSON object line (in case a tool printed text before JSON).
   last: *const json.Value = &json.Nil
-  lines := bytes.splitter(t, "\n")
-  for bytes.next(&lines) {
+  lines := strings.splitter(t, "\n")
+  for strings.next(&lines) {
     line := trim_ascii(lines.item)
     if line.len < 2 || line[0] != '{' { continue }
-    cand := json.parse(arena, line) catch &json.Nil
+    cand := json.parse_borrowed(arena, line) catch &json.Nil
     if json.kind(cand) == .Object { last = cand }
   }
   return last
@@ -169,7 +161,7 @@ pub fn parse_dam_outputs(arena: *mem.Arena, raw: []const u8) ParsedOutputs {
   vars := array.make_borrowing<JobVar>(arena)
   warns := array.make_borrowing<str>(arena)
   doc := parse_dam_json_doc(arena, raw)
-  if json.kind(doc) != .Object { return ParsedOutputs{} }
+  if json.kind(doc) != .Object { return .{} }
   items := json.object_get(doc, "items")
   if json.kind(items) == .Array && json.count(items) > 0 {
     for i in 0..json.count(items) {
@@ -181,7 +173,7 @@ pub fn parse_dam_outputs(arena: *mem.Arena, raw: []const u8) ParsedOutputs {
       if json.kind(nm) != .String { continue }
       add_dam_output(arena, nm.text, json.object_get(it, "value"), &vars, &warns)
     }
-    return ParsedOutputs{ vars: vars.items, warnings: warns.items }
+    return .{ vars: vars.items, warnings: warns.items }
   }
   outs := json.object_get(doc, "outputs")
   if json.kind(outs) == .Object {
@@ -190,7 +182,7 @@ pub fn parse_dam_outputs(arena: *mem.Arena, raw: []const u8) ParsedOutputs {
       add_dam_output(arena, e.key, e, &vars, &warns)
       e = e.next
     }
-    return ParsedOutputs{ vars: vars.items, warnings: warns.items }
+    return .{ vars: vars.items, warnings: warns.items }
   }
   stacks := json.object_get(doc, "stacks")
   if json.kind(stacks) == .Array {
@@ -208,14 +200,13 @@ pub fn parse_dam_outputs(arena: *mem.Arena, raw: []const u8) ParsedOutputs {
       }
       e := so.first
       for e != nil {
-        key := e.key
-        if prefix.len > 0 { key = strings.format(arena, "{}_{}", prefix, e.key) }
+        key := if prefix.len > 0 { strings.format(arena, "{}_{}", prefix, e.key) } else { e.key }
         add_dam_output(arena, key, e, &vars, &warns)
         e = e.next
       }
     }
   }
-  return ParsedOutputs{ vars: vars.items, warnings: warns.items }
+  return .{ vars: vars.items, warnings: warns.items }
 }
 
 /// The outputs a worker reported, checked again on the server.
@@ -237,9 +228,8 @@ pub fn run_outputs(arena: *mem.Arena, r: *const RunRecord) []JobVar {
 
 /// A run's stored inputs (all empty for a run no upstream queued).
 pub fn run_inputs(arena: *mem.Arena, r: *const RunRecord) RunInputs {
-  empty_i := RunInputs{}
-  if r.inputs.len == 0 { return empty_i }
-  return json.unmarshal<RunInputs>(arena, r.inputs) catch empty_i
+  if r.inputs.len == 0 { return .{} }
+  return json.unmarshal<RunInputs>(arena, r.inputs) catch .{}
 }
 
 /// Adds `more` to the run's outputs (a gated recipe reports some before its gate and the
@@ -258,12 +248,12 @@ pub fn record_outputs(arena: *mem.Arena, d: *Deck, r: *const RunRecord, more: []
 pub fn input_env(arena: *mem.Arena, inp: *const RunInputs) []JobVar {
   env := array.make_borrowing<JobVar>(arena)
   if inp.upstream.len == 0 { return env.items }
-  array.push(&env, JobVar{ name: "DECK_UPSTREAM", value: inp.upstream })
-  array.push(&env, JobVar{ name: "DECK_UPSTREAM_RUN", value: inp.run })
-  array.push(&env, JobVar{ name: "DECK_UPSTREAM_SHA", value: inp.commit_sha })
+  array.push(&env, .{ name: "DECK_UPSTREAM", value: inp.upstream })
+  array.push(&env, .{ name: "DECK_UPSTREAM_RUN", value: inp.run })
+  array.push(&env, .{ name: "DECK_UPSTREAM_SHA", value: inp.commit_sha })
   for *v in inp.outputs {
     if !valid_output_name(v.name) { continue }
-    array.push(&env, JobVar{ name: strings.format(arena, "{}{}", InputEnvPrefix, v.name), value: v.value })
+    array.push(&env, .{ name: strings.format(arena, "{}{}", InputEnvPrefix, v.name), value: v.value })
   }
   return env.items
 }
@@ -272,8 +262,8 @@ pub fn input_env(arena: *mem.Arena, inp: *const RunInputs) []JobVar {
 
 pub fn upstream_list(arena: *mem.Arena, csv: str) []str {
   out := array.make_borrowing<str>(arena)
-  parts := bytes.splitter(csv, ",")
-  for bytes.next(&parts) {
+  parts := strings.splitter(csv, ",")
+  for strings.next(&parts) {
     n := trim_ascii(parts.item)
     if n.len > 0 { array.push(&out, n) }
   }
@@ -282,7 +272,7 @@ pub fn upstream_list(arena: *mem.Arena, csv: str) []str {
 
 fn has_name(list: []const str, n: str) bool {
   for x in list {
-    if bytes.equal(x, n) { return true }
+    if x == n { return true }
   }
   return false
 }
@@ -294,7 +284,7 @@ struct Node {
 
 fn node_ups(nodes: []const Node, name: str) []const str {
   for *n in nodes {
-    if bytes.equal(n.name, name) { return n.ups }
+    if n.name == name { return n.ups }
   }
   return []
 }
@@ -304,7 +294,7 @@ fn node_ups(nodes: []const Node, name: str) []const str {
 fn reaches(nodes: []const Node, at: str, target: str, path: *array.Array<str>, seen: *array.Array<str>, depth: usize) bool {
   if depth > nodes.len + 1 { return false }
   for u in node_ups(nodes, at) {
-    if bytes.equal(u, target) {
+    if u == target {
       array.push(path, u)
       return true
     }
@@ -324,20 +314,20 @@ pub fn check_upstreams(arena: *mem.Arena, d: *Deck, name: str, ups: []const str)
   all := list_stacks(arena, d.store) catch { return "cannot read the pipelines" }
   nodes := array.make_borrowing<Node>(arena)
   for *s in all {
-    if bytes.equal(s.name, name) { continue }
-    array.push(&nodes, Node{ name: s.name, ups: upstream_list(arena, s.upstreams) })
+    if s.name == name { continue }
+    array.push(&nodes, .{ name: s.name, ups: upstream_list(arena, s.upstreams) })
   }
   for i in 0..ups.len {
     u := ups[i]
-    if bytes.equal(u, name) { return "after: a pipeline cannot run after itself" }
+    if u == name { return "after: a pipeline cannot run after itself" }
     if has_name(ups[..i], u) { return strings.format(arena, "after: '{}' is listed twice", clip(u, 80)) }
     found := false
     for *s in all {
-      if bytes.equal(s.name, u) { found = true }
+      if s.name == u { found = true }
     }
     if !found { return strings.format(arena, "after: no pipeline '{}'", clip(u, 80)) }
   }
-  array.push(&nodes, Node{ name: name, ups: ups })
+  array.push(&nodes, .{ name: name, ups: ups })
   path := array.make_borrowing<str>(arena)
   seen := array.make_borrowing<str>(arena)
   array.push(&path, name)
@@ -370,7 +360,7 @@ pub fn downstream_of(arena: *mem.Arena, d: *Deck, name: str) []str {
 /// be queued is recorded in the audit log.
 pub fn trigger_downstream(arena: *mem.Arena, d: *Deck, run_id: str) {
   r := get_run(arena, d.store, run_id) catch { return }
-  if !bytes.equal(r.run_type, TypeTracked) { return }
+  if r.run_type != TypeTracked { return }
   downs := downstream_of(arena, d, r.stack)
   if downs.len == 0 { return }
   inp := RunInputs{ upstream: r.stack, run: r.id, commit_sha: r.commit_sha, outputs: run_outputs(arena, &r) }

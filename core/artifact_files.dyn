@@ -4,7 +4,6 @@
 // read, and that would land in a bundle any reader of the run can download; on restore it
 // could point a write outside the checkout.
 
-use "core/bytes"
 use "heap/container/array"
 use base64 "heap/encoding/base64"
 use "heap/mem"
@@ -51,7 +50,7 @@ pub fn collect_artifact(arena: *mem.Arena, root: str, rel_dir: str, rel: str, fi
   if fs.is_directory(info) {
     entries := fs.list(arena, path) catch { return strings.format(arena, "cannot list {}", what) }
     for *e in entries {
-      if bytes.equal(e.name, ".") || bytes.equal(e.name, "..") { continue }
+      if e.name == "." || e.name == ".." { continue }
       w := collect_artifact(arena, root, rel_dir, strings.format(arena, "{}/{}", rel, e.name), files, total, limit)
       if w.len > 0 { return w }
     }
@@ -65,7 +64,7 @@ pub fn collect_artifact(arena: *mem.Arena, root: str, rel_dir: str, rel: str, fi
   data := fs.read_contents(arena, &file, limit) catch { return strings.format(arena, "cannot read {} (at most {} bytes)", what, limit) }
   total.* = total.* + data.len
   if total.* > limit { return strings.format(arena, "the run's artifacts are larger than {} bytes", limit) }
-  array.push(files, ArtifactFile{ path: rel, data_b64: base64.encode(arena, data) })
+  array.push(files, .{ path: rel, data_b64: base64.encode_str(arena, data) })
   return ""
 }
 
@@ -90,7 +89,7 @@ pub fn restore_artifact(arena: *mem.Arena, root: str, rel_dir: str, rel: str, co
     if !fs.is_directory(info) { return strings.format(arena, "{}: '{}' is not a directory", what, name[..i]) }
   }
   path := under(arena, root, name)
-  existing := fs.link_metadata(path) catch fs.Metadata{}
+  existing := fs.link_metadata(path) catch .{}
   if existing.mode != 0 {
     if fs.is_directory(existing) { return strings.format(arena, "{}: a directory is in the way", what) }
     // Unlinking removes a symbolic link itself, never what it points at.
@@ -112,22 +111,22 @@ pub struct NoFollowRead {
 /// Reads regular file `path` whose last part must not be a symbolic link (and that must
 /// be a regular file), at most `limit` bytes.
 pub fn read_no_follow(arena: *mem.Arena, path: str, limit: usize) NoFollowRead {
-  info := fs.link_metadata(path) catch { return NoFollowRead{ error: "missing" } }
-  if fs.is_symbolic_link(info) { return NoFollowRead{ error: "a symbolic link, which deck does not follow" } }
-  if !fs.is_file(info) { return NoFollowRead{ error: "not a regular file" } }
-  file := fs.open_no_follow(path) catch { return NoFollowRead{ error: "cannot be opened" } }
+  info := fs.link_metadata(path) catch { return .{ error: "missing" } }
+  if fs.is_symbolic_link(info) { return .{ error: "a symbolic link, which deck does not follow" } }
+  if !fs.is_file(info) { return .{ error: "not a regular file" } }
+  file := fs.open_no_follow(path) catch { return .{ error: "cannot be opened" } }
   defer fs.close(&file)
-  opened := fs.file_metadata(&file) catch { return NoFollowRead{ error: "cannot be read" } }
-  if !fs.is_file(opened) || !fs.same_file(opened, info) { return NoFollowRead{ error: "changed while it was read" } }
-  data := fs.read_contents(arena, &file, limit) catch { return NoFollowRead{ error: "cannot be read, or is too large" } }
-  return NoFollowRead{ ok: true, data: data }
+  opened := fs.file_metadata(&file) catch { return .{ error: "cannot be read" } }
+  if !fs.is_file(opened) || !fs.same_file(opened, info) { return .{ error: "changed while it was read" } }
+  data := fs.read_contents(arena, &file, limit) catch { return .{ error: "cannot be read, or is too large" } }
+  return .{ ok: true, data: data }
 }
 
 /// Reads `name` (relative to the checkout `root`), refusing a symbolic link anywhere on the
 /// way.
 pub fn read_in_checkout(arena: *mem.Arena, root: str, name: str, limit: usize) NoFollowRead {
   why := check_parents(arena, root, name, strings.format(arena, "'{}'", name))
-  if why.len > 0 { return NoFollowRead{ error: why } }
+  if why.len > 0 { return .{ error: why } }
   r := read_no_follow(arena, under(arena, root, name), limit)
   if !r.ok { r.error = strings.format(arena, "'{}' is {}", name, r.error) }
   return r

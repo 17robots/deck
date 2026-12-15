@@ -7,7 +7,6 @@
 //   reader - read stacks (never secret values), runs, logs and plans.
 //   worker - only the worker endpoints, and only for jobs of its own pool.
 
-use "core/bytes"
 use "heap/mem"
 use "heap/strings"
 
@@ -17,7 +16,7 @@ pub const RoleReader: str = "reader"
 pub const RoleWorker: str = "worker"
 
 pub fn valid_role(r: str) bool {
-  return bytes.equal(r, RoleAdmin) || bytes.equal(r, RoleWriter) || bytes.equal(r, RoleReader) || bytes.equal(r, RoleWorker)
+  return r == RoleAdmin || r == RoleWriter || r == RoleReader || r == RoleWorker
 }
 
 /// An authenticated caller.
@@ -38,27 +37,27 @@ pub struct Principal {
 }
 
 pub fn principal_from_token(t: *const TokenRecord) Principal {
-  return Principal{ ok: true, subject: t.subject, role: t.role, stacks: t.stacks, pool: t.pool, token_id: t.id }
+  return .{ ok: true, subject: t.subject, role: t.role, stacks: t.stacks, pool: t.pool, token_id: t.id }
 }
 
 pub fn is_admin(p: *const Principal) bool {
-  return p.ok && bytes.equal(p.role, RoleAdmin)
+  return p.ok && p.role == RoleAdmin
 }
 
 pub fn is_worker(p: *const Principal) bool {
-  return p.ok && bytes.equal(p.role, RoleWorker)
+  return p.ok && p.role == RoleWorker
 }
 
 /// Reads stacks, runs, logs and plans: every role but worker.
 pub fn can_read(p: *const Principal) bool {
-  return p.ok && !bytes.equal(p.role, RoleWorker)
+  return p.ok && p.role != RoleWorker
 }
 
 /// Triggers and decides runs of `stack`.
 pub fn can_operate(p: *const Principal, stack: str) bool {
   if !p.ok { return false }
-  if bytes.equal(p.role, RoleAdmin) { return true }
-  return bytes.equal(p.role, RoleWriter) && csv_glob_match(p.stacks, stack)
+  if p.role == RoleAdmin { return true }
+  return p.role == RoleWriter && csv_glob_match(p.stacks, stack)
 }
 
 /// The identity recorded for a principal in runs, approvals and the audit log.

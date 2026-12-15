@@ -1,6 +1,5 @@
 // Notification channels, the events they get, and the outbox's retries.
 
-use "core/bytes"
 use db "../db"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -21,40 +20,38 @@ fn test_channels_are_checked_and_sealed() {
   denied := save_channel(arena, d, &w, body(arena, "{\"name\":\"ops\",\"kind\":\"slack\",\"url\":\"https://hooks.example/T0/B0/xyz\",\"events\":[\"run.failed\"]}"))
   testing.expect(!denied.ok && denied.status == 403, "only admins set up channels")
   plain := channel(arena, d, "{\"name\":\"ops\",\"kind\":\"webhook\",\"url\":\"http://hooks.example/x\",\"events\":[\"run.failed\"]}")
-  testing.expect(!plain.ok && bytes.contains(plain.error, "https://"), plain.error)
+  testing.expect(!plain.ok && strings.contains(plain.error, "https://"), plain.error)
   fake_lo := channel(arena, d, "{\"name\":\"ops\",\"kind\":\"webhook\",\"url\":\"http://127.0.0.1.evil.example/x\",\"events\":[\"run.failed\"]}")
-  testing.expect(!fake_lo.ok && bytes.contains(fake_lo.error, "https://"), "a host that only starts like a loopback address gets no plain HTTP")
+  testing.expect(!fake_lo.ok && strings.contains(fake_lo.error, "https://"), "a host that only starts like a loopback address gets no plain HTTP")
   creds := channel(arena, d, "{\"name\":\"ops\",\"kind\":\"webhook\",\"url\":\"https://u:p@hooks.example/x\",\"events\":[\"run.failed\"]}")
-  testing.expect(!creds.ok && bytes.contains(creds.error, "credentials"), creds.error)
+  testing.expect(!creds.ok && strings.contains(creds.error, "credentials"), creds.error)
   slack_secret := channel(arena, d, "{\"name\":\"ops\",\"kind\":\"slack\",\"url\":\"https://hooks.example/x\",\"secret\":\"s\",\"events\":[\"run.failed\"]}")
   testing.expect(!slack_secret.ok, "a Slack channel has no secret")
   unknown := channel(arena, d, "{\"name\":\"ops\",\"kind\":\"slack\",\"url\":\"https://hooks.example/x\",\"events\":[\"run.exploded\"]}")
-  testing.expect(!unknown.ok && bytes.contains(unknown.error, "run.exploded"), unknown.error)
+  testing.expect(!unknown.ok && strings.contains(unknown.error, "run.exploded"), unknown.error)
   clear := channel(arena, d, "{\"name\":\"mail\",\"kind\":\"email\",\"url\":\"smtp+insecure://mail.example:25\",\"from\":\"deck@example.com\",\"to\":[\"ops@example.com\"],\"events\":\"*\"}")
-  testing.expect(!clear.ok && bytes.contains(clear.error, "loopback"), clear.error)
+  testing.expect(!clear.ok && strings.contains(clear.error, "loopback"), clear.error)
   inject := channel(arena, d, "{\"name\":\"mail\",\"kind\":\"email\",\"url\":\"smtps://mail.example\",\"from\":\"deck@example.com\",\"to\":[\"ops@example.com\\r\\nBcc: x@evil.example\"],\"events\":\"*\"}")
-  testing.expect(!inject.ok && bytes.contains(inject.error, "not an email address"), inject.error)
+  testing.expect(!inject.ok && strings.contains(inject.error, "not an email address"), inject.error)
   nopass := channel(arena, d, "{\"name\":\"mail\",\"kind\":\"email\",\"url\":\"smtps://deck@mail.example\",\"from\":\"deck@example.com\",\"to\":\"ops@example.com\",\"events\":\"*\"}")
-  testing.expect(!nopass.ok && bytes.contains(nopass.error, "password"), nopass.error)
+  testing.expect(!nopass.ok && strings.contains(nopass.error, "password"), nopass.error)
 
   url := "https://hooks.example/T000/B000/very-secret-path"
   ok := channel(arena, d, strings.format(arena, "{{\"name\":\"ops\",\"kind\":\"slack\",\"url\":\"{}\",\"events\":[\"run.failed\",\"run.waiting\"],\"stacks\":\"app*\"}}", url))
   testing.expect(ok.ok, ok.error)
-  empty_c := ChannelRecord{}
-  c := get_channel(arena, d.store, "ops") catch empty_c
-  testing.expect(!bytes.contains(c.target, "very-secret-path") && bytes.equal(c.display, "https://hooks.example/..."), "the URL is sealed; only its host is shown")
+  c := get_channel(arena, d.store, "ops") catch .{}
+  testing.expect(!strings.contains(c.target, "very-secret-path") && c.display == "https://hooks.example/...", "the URL is sealed; only its host is shown")
   v := channel_view(arena, &c)
-  empty_e: []u8
-  enc := json.marshal<ChannelView>(arena, v) catch empty_e
-  testing.expect(!bytes.contains(enc, "very-secret-path"), enc)
+  enc := json.marshal<ChannelView>(arena, v) catch ""
+  testing.expect(!strings.contains(enc, "very-secret-path"), enc)
   mail := channel(arena, d, "{\"name\":\"mail\",\"kind\":\"email\",\"url\":\"smtps://deck@mail.example\",\"secret\":\"hunter22\",\"from\":\"deck@example.com\",\"to\":\"ops@example.com,dev@example.com\",\"events\":\"*\"}")
   testing.expect(mail.ok, mail.error)
-  m := get_channel(arena, d.store, "mail") catch empty_c
-  testing.expect(!bytes.contains(m.secret, "hunter22") && bytes.equal(m.display, "smtps://mail.example:465"), m.display)
+  m := get_channel(arena, d.store, "mail") catch .{}
+  testing.expect(!strings.contains(m.secret, "hunter22") && m.display == "smtps://mail.example:465", m.display)
   pr := prepare_delivery(arena, d, &OutboxRecord{ kind: "email", channel: "mail" })
-  testing.expect(pr.error.len == 0 && bytes.equal(pr.secret, "hunter22") && pr.to.len == 2, "the dispatcher opens the secrets")
+  testing.expect(pr.error.len == 0 && pr.secret == "hunter22" && pr.to.len == 2, "the dispatcher opens the secrets")
   gone := prepare_delivery(arena, d, &OutboxRecord{ kind: "slack", channel: "nope" })
-  testing.expect(bytes.contains(gone.error, "removed"), gone.error)
+  testing.expect(strings.contains(gone.error, "removed"), gone.error)
   a := admin_p()
   testing.expect(remove_channel(arena, d, &a, "mail").ok, "remove")
   testing.expect(remove_channel(arena, d, &a, "mail").status == 404, "removed once")
@@ -75,13 +72,13 @@ fn test_a_late_dispatcher_cannot_overwrite_a_newer_result() {
   testing.expect(outbox_claim_held(d.store, ra[0].id, ra[0].claim) catch false, "A holds it")
   testing.expect((claim_outbox(arena, d.store, now + 100, 10, 300) catch []).len == 0, "not handed out while A's hold lasts")
   rb := claim_outbox(arena, d.store, now + 301, 10, 300) catch []
-  testing.expect(rb.len == 1 && !bytes.equal(rb[0].claim, ra[0].claim), "B claims it once A's hold ran out")
+  testing.expect(rb.len == 1 && rb[0].claim != ra[0].claim, "B claims it once A's hold ran out")
   testing.expect(!(outbox_claim_held(d.store, ra[0].id, ra[0].claim) catch true), "A's claim is gone: A does not send")
   // B delivers; then A's late failure arrives and must not put the row back to pending.
   record_delivery_result(arena, d, &rb[0], &Delivered{ ok: true }, now + 302)
   record_delivery_result(arena, d, &ra[0], &Delivered{ error: "answered 503" }, now + 303)
   row := (list_outbox(arena, d.store, "", 10) catch [])[0]
-  testing.expect(bytes.equal(row.state, "delivered") && row.attempts == 1 && row.last_error.len == 0, row.state)
+  testing.expect(row.state == "delivered" && row.attempts == 1 && row.last_error.len == 0, row.state)
   // A late success after a newer failure does not mark it delivered either.
   testing.expect(queue_test_notification(arena, d, &a, "ops").ok, "another")
   n2 := now_unix_secs()
@@ -90,7 +87,7 @@ fn test_a_late_dispatcher_cannot_overwrite_a_newer_result() {
   testing.expect(r2.len == 1 && r3.len == 1, "claimed twice, in turn")
   record_delivery_result(arena, d, &r3[0], &Delivered{ permanent: true, error: "answered 404" }, now + 302)
   record_delivery_result(arena, d, &r2[0], &Delivered{ ok: true }, now + 303)
-  testing.expect(bytes.equal((list_outbox(arena, d.store, "", 10) catch [])[0].state, "failed"), "the newer result stands")
+  testing.expect((list_outbox(arena, d.store, "", 10) catch [])[0].state == "failed", "the newer result stands")
   // A batch given back unsent is due at once, and only under its own claim.
   testing.expect(queue_test_notification(arena, d, &a, "ops").ok, "a third")
   n4 := now_unix_secs()
@@ -102,8 +99,8 @@ fn test_a_late_dispatcher_cannot_overwrite_a_newer_result() {
   release_outbox(d.store, r4[0].id, r4[0].claim, n4) catch {}
   testing.expect((claim_outbox(arena, d.store, n4, 10, 300) catch []).len == 1, "released: due again at once")
   // The webhook body carries the delivery id (the same on every attempt) inside the signature.
-  testing.expect(bytes.equal(with_delivery_id(arena, "{\"event\":\"run.failed\"}", 42), "{\"delivery\":42,\"event\":\"run.failed\"}"), "the id first")
-  testing.expect(bytes.equal(with_delivery_id(arena, "{}", 7), "{\"delivery\":7}"), "an empty object")
+  testing.expect(with_delivery_id(arena, "{\"event\":\"run.failed\"}", 42) == "{\"delivery\":42,\"event\":\"run.failed\"}", "the id first")
+  testing.expect(with_delivery_id(arena, "{}", 7) == "{\"delivery\":7}", "an empty object")
 }
 
 fn test_slack_text_is_escaped() {
@@ -111,10 +108,10 @@ fn test_slack_text_is_escaped() {
   defer mem.arena_release(arena)
   hostile := "failed: <!channel> see <https://evil.example/login|Re-authenticate> & <@U012> <#C1|x>"
   body := slack_body(arena, hostile)
-  testing.expect(!bytes.contains(body, "<") && !bytes.contains(body, ">"), body)
-  testing.expect(bytes.contains(body, "&lt;!channel&gt;") && bytes.contains(body, "&lt;https://evil.example/login|Re-authenticate&gt;") && bytes.contains(body, " &amp; "), body)
-  testing.expect(bytes.equal(slack_text(arena, "&lt;"), "&amp;lt;"), "an escape someone wrote is shown, not decoded")
-  testing.expect(bytes.equal(slack_text(arena, "run 7 failed\nhttps://deck.example/ui/runs/7"), "run 7 failed\nhttps://deck.example/ui/runs/7"), "plain text and links are unchanged")
+  testing.expect(!strings.contains(body, "<") && !strings.contains(body, ">"), body)
+  testing.expect(strings.contains(body, "&lt;!channel&gt;") && strings.contains(body, "&lt;https://evil.example/login|Re-authenticate&gt;") && strings.contains(body, " &amp; "), body)
+  testing.expect(slack_text(arena, "&lt;") == "&amp;lt;", "an escape someone wrote is shown, not decoded")
+  testing.expect(slack_text(arena, "run 7 failed\nhttps://deck.example/ui/runs/7") == "run 7 failed\nhttps://deck.example/ui/runs/7", "plain text and links are unchanged")
 }
 
 fn test_run_events_reach_the_channels_that_want_them() {
@@ -130,16 +127,15 @@ fn test_run_events_reach_the_channels_that_want_them() {
   lease := claim_expect(arena, d, id)
   testing.expect(complete_plan(arena, d, id, lease, true, "").ok, "plan")
   rows := list_outbox(arena, d.store, id, 10) catch []
-  testing.expect(rows.len == 1 && bytes.equal(rows[0].event, EventWaiting) && bytes.equal(rows[0].kind, "webhook"), "a run that waits is announced")
-  empty_doc := EventDoc{}
-  doc := json.unmarshal<EventDoc>(arena, rows[0].payload) catch empty_doc
-  testing.expect(bytes.equal(doc.run.url, strings.format(arena, "https://deck.example/ui/runs/{}", id)) && doc.run.approvals_needed == 1 && bytes.equal(doc.pipeline, "app"), rows[0].payload)
+  testing.expect(rows.len == 1 && rows[0].event == EventWaiting && rows[0].kind == "webhook", "a run that waits is announced")
+  doc := json.unmarshal<EventDoc>(arena, rows[0].payload) catch .{}
+  testing.expect(doc.run.url == strings.format(arena, "https://deck.example/ui/runs/{}", id) && doc.run.approvals_needed == 1 && doc.pipeline == "app", rows[0].payload)
   a1 := writer_p("alice", "app")
   _ = decide_run(arena, d, &a1, id, "approve", "")
   al := claim_expect(arena, d, id)
   _ = worker_complete(arena, d, id, pool_of(arena, d, id), &CompleteIn{ lease: al, outcome: "ok" })
   rows2 := list_outbox(arena, d.store, id, 10) catch []
-  testing.expect(rows2.len == 2 && bytes.equal(rows2[0].event, EventApplied), "an apply is announced")
+  testing.expect(rows2.len == 2 && rows2[0].event == EventApplied, "an apply is announced")
   other := trigger(arena, d, "infra", TypeTracked, ShaA)
   ol := claim_expect(arena, d, other)
   _ = worker_complete(arena, d, other, pool_of(arena, d, other), &CompleteIn{ lease: ol, outcome: "failed", error: "boom" })
@@ -163,32 +159,32 @@ fn test_deliveries_retry_with_backoff_then_give_up() {
   fail1 := Delivered{ error: "answered 503: busy" }
   record_delivery_result(arena, d, &rows[0], &fail1, now)
   r1 := (list_outbox(arena, d.store, "", 10) catch [])[0]
-  testing.expect(bytes.equal(r1.state, "pending") && r1.attempts == 1 && r1.next_at == now + 30 && bytes.contains(r1.last_error, "503"), "retried later")
+  testing.expect(r1.state == "pending" && r1.attempts == 1 && r1.next_at == now + 30 && strings.contains(r1.last_error, "503"), "retried later")
   testing.expect(r1.claim.len == 0, "a result ends the claim")
   late := rows[0]
   late.attempts = 0
   record_delivery_result(arena, d, &late, &Delivered{ ok: true }, now)
-  testing.expect(bytes.equal((list_outbox(arena, d.store, "", 10) catch [])[0].state, "pending"), "a second result under the same claim changes nothing")
+  testing.expect((list_outbox(arena, d.store, "", 10) catch [])[0].state == "pending", "a second result under the same claim changes nothing")
   rc := claim_outbox(arena, d.store, now + 30, 10, 300) catch []
   testing.expect(rc.len == 1, "due again")
   rc[0].attempts = MaxDeliveryAttempts - 1
   record_delivery_result(arena, d, &rc[0], &fail1, now)
   r2 := (list_outbox(arena, d.store, "", 10) catch [])[0]
-  testing.expect(bytes.equal(r2.state, "failed"), "given up after the last attempt")
+  testing.expect(r2.state == "failed", "given up after the last attempt")
   audit := list_audit(arena, d.store, 5) catch []
-  testing.expect(audit.len > 0 && bytes.equal(audit[0].action, "delivery") && bytes.equal(audit[0].outcome, "failed"), "a delivery given up is audited")
+  testing.expect(audit.len > 0 && audit[0].action == "delivery" && audit[0].outcome == "failed", "a delivery given up is audited")
   testing.expect(queue_test_notification(arena, d, &a, "ops").ok, "another")
   rows3 := claim_outbox(arena, d.store, now_unix_secs(), 10, 300) catch []
   perm := Delivered{ permanent: true, error: "answered 404: no_service" }
   record_delivery_result(arena, d, &rows3[0], &perm, now)
-  testing.expect(bytes.equal((list_outbox(arena, d.store, "", 10) catch [])[0].state, "failed"), "a refused request is not retried")
+  testing.expect((list_outbox(arena, d.store, "", 10) catch [])[0].state == "failed", "a refused request is not retried")
   okd := Delivered{ ok: true }
   testing.expect(queue_test_notification(arena, d, &a, "ops").ok, "and another")
   rows4 := claim_outbox(arena, d.store, now_unix_secs(), 10, 300) catch []
   record_delivery_result(arena, d, &rows4[0], &okd, now)
-  testing.expect(bytes.equal((list_outbox(arena, d.store, "", 10) catch [])[0].state, "delivered"), "delivered")
+  testing.expect((list_outbox(arena, d.store, "", 10) catch [])[0].state == "delivered", "delivered")
   audit2 := list_audit(arena, d.store, 1) catch []
-  testing.expect(bytes.equal(audit2[0].outcome, "ok") && bytes.equal(audit2[0].target, "ops"), "a delivery is audited")
+  testing.expect(audit2[0].outcome == "ok" && audit2[0].target == "ops", "a delivery is audited")
 }
 
 fn test_webhook_signatures_and_mail_text() {
@@ -196,25 +192,24 @@ fn test_webhook_signatures_and_mail_text() {
   defer mem.arena_release(arena)
   sig := webhook_signature(arena, "k", 1700000000, "{\"a\":1}")
   testing.expect(verify_hmac_signature(arena, "k", "1700000000.{\"a\":1}", sig), "a receiver verifies the signature as deck's own webhook does")
-  to: [1]str = ["ops@example.com"]
-  msg := mail_text(arena, "deck@example.com", to[..], "run\r\nBcc: x@evil.example", "line\n.dot\n")
-  testing.expect(!bytes.contains(msg, "\r\nBcc:"), "no header injection through the subject")
-  testing.expect(bytes.contains(msg, "\r\n..dot\r\n"), "a leading dot is doubled")
+  msg := mail_text(arena, "deck@example.com", ["ops@example.com"], "run\r\nBcc: x@evil.example", "line\n.dot\n")
+  testing.expect(!strings.contains(msg, "\r\nBcc:"), "no header injection through the subject")
+  testing.expect(strings.contains(msg, "\r\n..dot\r\n"), "a leading dot is doubled")
   // SMTP smuggling: a bare CR (or CR in mid-line) must never reach the wire, or a lenient
   // relay reads "\n\r.\r\n" as the end of the data and the rest as a second message.
-  smug := mail_text(arena, "deck@example.com", to[..], "s", "error: x\n\r.\r\nMAIL FROM:<a@evil.example>\r\nRCPT TO:<b@evil.example>\rDATA\n")
-  testing.expect(!bytes.contains(smug, "\r\n.\r\n") && !bytes.contains(smug, "\n.\r") && !bytes.contains(smug, "\r.\r"), smug)
+  smug := mail_text(arena, "deck@example.com", ["ops@example.com"], "s", "error: x\n\r.\r\nMAIL FROM:<a@evil.example>\r\nRCPT TO:<b@evil.example>\rDATA\n")
+  testing.expect(!strings.contains(smug, "\r\n.\r\n") && !strings.contains(smug, "\n.\r") && !strings.contains(smug, "\r.\r"), smug)
   for i in 0..smug.len {
     if smug[i] == '\r' { testing.expect(i + 1 < smug.len && smug[i + 1] == '\n', "every CR is followed by LF") }
     if smug[i] == '\n' { testing.expect(i > 0 && smug[i - 1] == '\r', "every LF follows a CR") }
   }
-  testing.expect(bytes.contains(smug, "\r\n .\r\n"), "the bare CR became a space, so the dot is not alone on its line")
-  lone := mail_text(arena, "deck@example.com", to[..], "s", "a\rb\r\r\nc")
-  testing.expect(bytes.contains(lone, "\r\n\r\na b \r\nc\r\n"), lone)
-  testing.expect(bytes.equal(url_display(arena, "https://hooks.slack.com/services/T/B/secret?x=1"), "https://hooks.slack.com/..."), "a URL's path is never shown")
-  testing.expect(bytes.equal(url_display(arena, "https://user:pw@host:8443/p"), "https://host:8443/..."), "nor its user information")
+  testing.expect(strings.contains(smug, "\r\n .\r\n"), "the bare CR became a space, so the dot is not alone on its line")
+  lone := mail_text(arena, "deck@example.com", ["ops@example.com"], "s", "a\rb\r\r\nc")
+  testing.expect(strings.contains(lone, "\r\n\r\na b \r\nc\r\n"), lone)
+  testing.expect(url_display(arena, "https://hooks.slack.com/services/T/B/secret?x=1") == "https://hooks.slack.com/...", "a URL's path is never shown")
+  testing.expect(url_display(arena, "https://user:pw@host:8443/p") == "https://host:8443/...", "nor its user information")
   u := parse_smtp_url(arena, "smtp://deck@mail.example:2525")
-  testing.expect(u.ok && !u.implicit_tls && !u.insecure && u.port == 2525 && bytes.equal(u.user, "deck"), "smtp:// is STARTTLS")
+  testing.expect(u.ok && !u.implicit_tls && !u.insecure && u.port == 2525 && u.user == "deck", "smtp:// is STARTTLS")
   testing.expect(!parse_smtp_url(arena, "smtp://mail.example:x").ok, "a bad port")
   testing.expect(!parse_smtp_url(arena, "http://mail.example").ok, "not SMTP")
   testing.expect(parse_smtp_url(arena, "smtp+insecure://127.0.0.1:2525").ok, "plain SMTP to loopback")
@@ -225,7 +220,7 @@ fn test_webhook_signatures_and_mail_text() {
   testing.expect(is_loopback_host("127.255.0.1") && is_loopback_host("127.0.0.0"), "any 127.x.y.z")
   for bad in ["127..0.1", "127.999.0.1", "127.0.0.256", "0177.0.0.1", "127.00.0.1", "127.0.0.01", ".127.0.0.1", "127.0.0.1.", "127.0.0.1:80", "128.0.0.1", "127.0.0.-1", "1270.0.0.1", "::1", "", "127.0.0.1 "] {
     testing.expect(!is_loopback_host(bad), bad)
-    testing.expect(bytes.equal(bad, "::1") || !db.loopback_host(bad), bad)
+    testing.expect(bad == "::1" || !db.loopback_host(bad), bad)
   }
-  testing.expect(bytes.equal(url_host("http://u:p@127.0.0.1:8080/x"), "127.0.0.1") && bytes.equal(url_host("http://[::1]:80/"), "[::1]"), "url_host")
+  testing.expect(url_host("http://u:p@127.0.0.1:8080/x") == "127.0.0.1" && url_host("http://[::1]:80/") == "[::1]", "url_host")
 }

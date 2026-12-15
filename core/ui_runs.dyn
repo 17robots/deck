@@ -1,6 +1,5 @@
 // Web UI pages for runs, approval gates, logs, plans, policy checks, and stack run triggers.
 
-use "core/bytes"
 use "core/io"
 use "heap/container/array"
 use json "heap/encoding/json"
@@ -29,7 +28,7 @@ fn run_rows(arena: *mem.Arena, pg: *Page, runs: []const RunRecord, with_stack: b
     if with_stack { pg_print(pg, "<td><a href=\"/ui/stacks/{}\">{}</a></td>", r.stack, r.stack) }
     act_cls := "btn xs ghost"
     act_lbl := "View"
-    if bytes.equal(r.state, StateUnconfirmed) {
+    if r.state == StateUnconfirmed {
       act_cls = "btn xs soft"
       act_lbl = "Review"
     }
@@ -56,8 +55,7 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   runs: []RunRecord
   pending: i64 = 0
   if p.ok {
-    empty_s := StackRecord{}
-    s = get_stack(arena, st.deck.store, name) catch empty_s
+    s = get_stack(arena, st.deck.store, name) catch .{}
     if s.name.len > 0 {
       vars = list_stack_vars(arena, st.deck.store, name) catch []
       runs = list_runs(arena, st.deck.store, name, "", 50) catch []
@@ -99,29 +97,22 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   }
   pg_print(pg, "<dt>Policy</dt><dd>")
   if s.policy.len == 0 && s.policy_file.len == 0 { pg_print(pg, "-") }
-  if s.policy.len > 0 { pg_print(pg, "set in deck (<code>sha256:{}</code>)<br>", short_sha(sha256_hex(arena, s.policy))) }
+  if s.policy.len > 0 { pg_print(pg, "set in deck (<code>sha256:{}</code>)<br>", short_sha(sha256_str(arena, s.policy))) }
   if s.policy_file.len > 0 { pg_print(pg, "<code>{}</code> at the head of <code>{}</code>", s.policy_file, s.branch) }
   pg_print(pg, "</dd>")
-  sched: str = "off"
-  if s.drift_schedule.len > 0 { sched = s.drift_schedule }
-  self_ok: str = "no: a run's author cannot approve it"
-  if s.allow_self_approval {
-    self_ok = "yes"
+  sched := if s.drift_schedule.len > 0 { s.drift_schedule } else { "off" }
+  self_ok := if s.allow_self_approval {
+    "yes"
   } else if s.allow_unmapped_authors {
-    self_ok = "no (authors without a deck identity are not checked)"
+    "no (authors without a deck identity are not checked)"
   } else {
-    self_ok = "no: neither the run's author nor anyone who pushed or wrote its commits (unmapped identities block approval)"
+    "no: neither the run's author nor anyone who pushed or wrote its commits (unmapped identities block approval)"
   }
   pg_print(pg, "<dt>Autodeploy</dt><dd>{}</dd><dt>Approvals needed</dt><dd>{}</dd><dt>Self-approval</dt><dd>{}</dd><dt>Drift schedule</dt><dd><code>{}</code> (remediate: {})</dd>", s.autodeploy, s.required_approvals, self_ok, sched, s.drift_remediate)
-  drift_cls: str = "badge ok"
-  drift: str = "in sync"
-  if s.drifted {
-    drift_cls = "badge drifted"
-    drift = "drifted"
-  }
+  drift_cls := if s.drifted { "badge drifted" } else { "badge ok" }
+  drift := if s.drifted { "drifted" } else { "in sync" }
   pg_print(pg, "<dt>Drift</dt><dd><span class=\"{}\">{}</span></dd><dt>Last applied</dt><dd><code>{}</code></dd><dt>Worker pools</dt><dd><code>{}</code> (proposed runs: <code>{}</code>)</dd><dt>Timeout</dt><dd>{}s</dd>", drift_cls, drift, short_sha(s.last_applied_sha), s.worker_pool, s.proposed_pool, s.timeout_secs)
-  gh_repo := s.github_repo
-  if gh_repo.len == 0 { gh_repo = "(from repo URL)" }
+  gh_repo := if s.github_repo.len > 0 { s.github_repo } else { "(from repo URL)" }
   pg_print(pg, "<dt>GitHub</dt><dd>{} (PR comments: {})</dd>", gh_repo, s.github_comments)
   pg_print(pg, "<dt>Variables</dt><dd>")
   if vars.len == 0 { pg_print(pg, "-") }
@@ -139,7 +130,7 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
     pg_print(pg, "<div class=\"form-grid\"><label class=\"field\">Type<select name=\"type\"><option value=\"tracked\">tracked (plan, then apply)</option><option value=\"proposed\">proposed (plan only)</option><option value=\"drift\">drift check</option><option value=\"destroy\">destroy</option></select></label>")
     pg_print(pg, "<label class=\"field\">Branch<input type=\"text\" name=\"branch\" value=\"{}\"></label><label class=\"field\">Commit (empty: branch head)<input type=\"text\" name=\"commit_sha\" pattern=\"[0-9a-f]{{40}}|[0-9a-f]{{64}}\"></label><label class=\"field\">Message<input type=\"text\" name=\"message\" maxlength=\"200\"></label></div>", s.branch)
     if is_admin(&p) { pg_print(pg, "<label class=\"check-lbl\"><input type=\"checkbox\" name=\"rollback\" value=\"1\"> Rollback (tracked: apply an older commit)</label>") }
-    if bytes.equal(s.target_kind, TargetRecipe) { arg_fields(arena, pg, &s) }
+    if s.target_kind == TargetRecipe { arg_fields(arena, pg, &s) }
     pg_print(pg, "<div><button class=\"btn primary\">Queue run</button></div></form></div></section>")
   }
 
@@ -173,25 +164,25 @@ fn arg_fields(arena: *mem.Arena, pg: *Page, s: *const StackRecord) {
     field := strings.format(arena, "arg_{}", i)
     hint: str = ""
     if q.has_default { hint = strings.format(arena, " (default: {})", clip(q.default, 80)) }
-    if bytes.equal(q.variadic, "+") { hint = " (one or more, one per line)" }
-    if bytes.equal(q.variadic, "*") { hint = " (any number, one per line)" }
+    if q.variadic == "+" { hint = " (one or more, one per line)" }
+    if q.variadic == "*" { hint = " (any number, one per line)" }
     pg_print(pg, "<label class=\"field\"><span><code>{}</code> <span class=\"muted\">{}{}</span>", q.name, q.kind, hint)
     if q.doc.len > 0 { pg_print(pg, " <span class=\"muted\">{}</span>", q.doc) }
     pg_print(pg, "</span>")
     if q.variadic.len > 0 {
       pg_print(pg, "<textarea name=\"{}\" rows=\"3\" cols=\"40\"></textarea>", field)
-    } else if bytes.equal(q.kind, "choice") || bytes.equal(q.kind, "bool") {
+    } else if q.kind == "choice" || q.kind == "bool" {
       pg_print(pg, "<select name=\"{}\">", field)
       if q.has_default {
         pg_print(pg, "<option value=\"\">(default)</option>")
       }
-      if bytes.equal(q.kind, "bool") {
+      if q.kind == "bool" {
         pg_print(pg, "<option>true</option><option>false</option>")
       } else {
         for c in q.choices { pg_print(pg, "<option>{}</option>", c) }
       }
       pg_print(pg, "</select>")
-    } else if bytes.equal(q.kind, "int") {
+    } else if q.kind == "int" {
       pg_print(pg, "<input name=\"{}\" inputmode=\"numeric\" pattern=\"-?[0-9]{{1,18}}\" size=\"12\">", field)
     } else {
       pg_print(pg, "<input name=\"{}\" size=\"24\" maxlength=\"4096\">", field)
@@ -207,18 +198,17 @@ fn posted_args(arena: *mem.Arena, req: *const http.Request, s: *const StackRecor
   if params.len == 0 {
     out := array.make_borrowing<str>(arena)
     raw := form_value(arena, req, "args", MaxRunArgs * (MaxRunArgBytes + 2))
-    lines := bytes.splitter(raw, "\n")
-    for bytes.next(&lines) {
+    lines := strings.splitter(raw, "\n")
+    for strings.next(&lines) {
       line := lines.item
       if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
       if line.len > 0 { array.push(&out, line) }
     }
-    return FormArgs{ ok: true, args: finish_array<str>(arena, &out) }
+    return .{ ok: true, args: finish_array<str>(arena, &out) }
   }
   values := mem.push_array<str>(arena, params.len)
   for i in 0..params.len {
-    max := MaxRunArgBytes
-    if params[i].variadic.len > 0 { max = MaxRunArgs * (MaxRunArgBytes + 2) }
+    max := if params[i].variadic.len > 0 { MaxRunArgs * (MaxRunArgBytes + 2) } else { MaxRunArgBytes }
     values[i] = strings.replace(arena, form_value(arena, req, strings.format(arena, "arg_{}", i), max), "\r", "")
   }
   return form_args(arena, params, values)
@@ -235,7 +225,7 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
   }
   csrf := form_value(arena, req, "csrf", 128)
   name := http.param(req, "name") catch ""
-  rollback := bytes.equal(form_value(arena, req, "rollback", 8), "1")
+  rollback := form_value(arena, req, "rollback", 8) == "1"
   run_type := form_value(arena, req, "type", 32)
   branch := trim_ascii(form_value(arena, req, "branch", 300))
   commit_sha := trim_ascii(form_value(arena, req, "commit_sha", 80))
@@ -244,11 +234,10 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
   p := session_principal_locked(arena, st, raw_sid)
   o := outcome_err(400, "bad form")
   if csrf_matches(&p, csrf) {
-    empty_s := StackRecord{}
-    s := get_stack(arena, st.deck.store, name) catch empty_s
+    s := get_stack(arena, st.deck.store, name) catch .{}
     args_json: str = "[]"
     args_ok := true
-    if bytes.equal(s.target_kind, TargetRecipe) {
+    if s.target_kind == TargetRecipe {
       fa := posted_args(arena, req, &s)
       if !fa.ok {
         o = outcome_err(400, fa.error)
@@ -262,7 +251,7 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
         json_str(arena, run_type), json_str(arena, branch),
         json_str(arena, commit_sha), json_str(arena, message), args_json)
       empty_obj: *const json.Value = nil
-      obj := json.parse(arena, body) catch empty_obj
+      obj := json.parse_borrowed(arena, body) catch empty_obj
       if obj != nil { o = trigger_run(arena, st.deck, &p, name, obj) }
     }
   }
@@ -287,7 +276,7 @@ fn render_policy_card(arena: *mem.Arena, pg: *Page, raw: str, denies: i64, warns
   if warns > 0 { pg_print(pg, "<span class=\"badge warn\">{} warn</span>", warns) }
   pg_print(pg, "</div></div><div class=\"card-bd\">")
   empty_v: *const json.Value = nil
-  v := json.parse(arena, raw) catch empty_v
+  v := json.parse_borrowed(arena, raw) catch empty_v
   list := json.object_get(v, "violations")
   if v != nil && json.kind(list) == .Array && json.count(list) > 0 {
     pg_print(pg, "<div class=\"stack\">")
@@ -298,8 +287,7 @@ fn render_policy_card(arena: *mem.Arena, pg: *Page, raw: str, denies: i64, warns
       rule := json.get<str>(e, "rule") catch ""
       msg := json.get<str>(e, "message") catch ""
       addr := json.get<str>(e, "address") catch ""
-      sev_cls := "badge warn"
-      if bytes.equal(sev, "deny") { sev_cls = "badge bad" }
+      sev_cls := if sev == "deny" { "badge bad" } else { "badge warn" }
       pg_print(pg, "<div class=\"viol-card\"><div class=\"row\"><span class=\"{}\">{}</span><strong>{}</strong>", sev_cls, sev, rule)
       if addr.len > 0 { pg_print(pg, "<code>{}</code>", addr) }
       pg_print(pg, "</div><div class=\"muted\">{}</div></div>", msg)
@@ -342,8 +330,7 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
         page_arena = big_arena
       }
       if size > 0 {
-        empty_t := LogTail{}
-        tail = list_log_tail(page_arena, st.deck.store, id, PageLogBytes) catch empty_t
+        tail = list_log_tail(page_arena, st.deck.store, id, PageLogBytes) catch .{}
       }
     }
     pending = pending_gates_locked(st.deck.store)
@@ -355,12 +342,11 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     try not_found_page(arena, res, req, st, &p, "There is no such run.")
     return
   }
-  refresh: i64 = 0
-  if !terminal_state(r.state) && !bytes.equal(r.state, StateUnconfirmed) { refresh = 3 }
+  refresh: i64 = if !terminal_state(r.state) && r.state != StateUnconfirmed { 3 } else { 0 }
   approved := count_approved_for_gate(dt.approvals, r.gate_index)
   change_count: i64 = 0
   for *pa in dt.actions {
-    if !bytes.equal(pa.action, "noop") && !bytes.equal(pa.action, "unchanged") { change_count += 1 }
+    if pa.action != "noop" && pa.action != "unchanged" { change_count += 1 }
   }
 
   full_mode := ui_is_full(req, st)
@@ -374,19 +360,24 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
   topbar_end(pg)
 
   if can_operate(&p, r.stack) && !terminal_state(r.state) {
-    if bytes.equal(r.state, StateUnconfirmed) {
-      gate_title := strings.format(arena, "Approval gate ({} of {} approvals)", approved, dt.required_approvals)
-      if r.gate_index > 0 { gate_title = strings.format(arena, "Approval gate {} ({} of {} approvals)", r.gate_index + 1, approved, dt.required_approvals) }
-      gate_sub := "Review the planned changes and commits below, then approve, reject, or discard this run."
-      if r.gate_question.len > 0 { gate_sub = strings.format(arena, "\"{}\" — review the planned changes and commits below, then approve, reject, or discard this run.", r.gate_question) }
+    if r.state == StateUnconfirmed {
+      gate_title := if r.gate_index > 0 {
+        strings.format(arena, "Approval gate {} ({} of {} approvals)", r.gate_index + 1, approved, dt.required_approvals)
+      } else {
+        strings.format(arena, "Approval gate ({} of {} approvals)", approved, dt.required_approvals)
+      }
+      gate_sub := if r.gate_question.len > 0 {
+        strings.format(arena, "\"{}\" — review the planned changes and commits below, then approve, reject, or discard this run.", r.gate_question)
+      } else {
+        "Review the planned changes and commits below, then approve, reject, or discard this run."
+      }
       pg_print(pg, "<div class=\"banner\"><div><div class=\"banner-title\">{}</div><div class=\"banner-sub\">{}</div></div><div class=\"row\">", gate_title, gate_sub)
       action_form(pg, &p, r.id, "approve", "Approve", "primary", true)
       action_form(pg, &p, r.id, "reject", "Reject", "danger", true)
       action_form(pg, &p, r.id, "discard", "Discard", "ghost", false)
       pg_print(pg, "</div></div>")
     } else {
-      sub := "Run in progress. Auto-refreshing every 3 seconds."
-      if r.cancel_requested { sub = "Cancel requested — the worker will stop the job at its next heartbeat." }
+      sub := if r.cancel_requested { "Cancel requested — the worker will stop the job at its next heartbeat." } else { "Run in progress. Auto-refreshing every 3 seconds." }
       pg_print(pg, "<div class=\"banner info\"><div><div class=\"banner-title\">Run is {}</div><div class=\"banner-sub\">{}</div></div><div class=\"row\">", r.state, sub)
       action_form(pg, &p, r.id, "cancel", "Cancel run", "danger", false)
       pg_print(pg, "</div></div>")
@@ -421,8 +412,7 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
   if r.cancel_requested && !terminal_state(r.state) { pg_print(pg, "<dt>Cancel</dt><dd><span class=\"badge warn\">requested</span></dd>") }
   pg_print(pg, "<dt>Approvals</dt><dd>{} of {}", approved, dt.required_approvals)
   for *a in dt.approvals {
-    dec_cls := "badge ok"
-    if !bytes.equal(a.decision, "approve") { dec_cls = "badge bad" }
+    dec_cls := if a.decision != "approve" { "badge bad" } else { "badge ok" }
     if r.gate_index > 0 || a.gate_index > 0 {
       pg_print(pg, "<br><span class=\"badge\">gate {}</span> <span class=\"{}\">{}</span> {} <span class=\"faint\">at {}</span>", a.gate_index + 1, dec_cls, a.decision, a.subject, when(arena, a.created_at))
     } else {
@@ -469,14 +459,13 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     pg_print(pg, "</div></div><div class=\"table-wrap\"><table><tr><th>Action</th><th>Address</th><th>Kind</th><th>Summary</th></tr>")
     shown: usize = 0
     for *pa in dt.actions {
-      if bytes.equal(pa.action, "noop") || bytes.equal(pa.action, "unchanged") { continue }
+      if pa.action == "noop" || pa.action == "unchanged" { continue }
       if shown == 500 {
         pg_print(pg, "<tr><td colspan=\"4\" class=\"muted\">more not shown</td></tr>")
         break
       }
       shown += 1
-      addr := pa.address
-      if pa.stack.len > 0 { addr = strings.format(arena, "{}: {}", pa.stack, pa.address) }
+      addr := if pa.stack.len > 0 { strings.format(arena, "{}: {}", pa.stack, pa.address) } else { pa.address }
       pg_print(pg, "<tr><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td>{}</td><td class=\"wrap\">{}</td></tr>", plan_action_badge_class(pa.action), pa.action, addr, pa.kind, clip(pa.summary, 300))
     }
     pg_print(pg, "</table></div></section>")
@@ -513,11 +502,9 @@ fn ui_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) 
   r := RunRecord{}
   art := ArtifactRecord{}
   if p.ok {
-    empty_r := RunRecord{}
-    r = get_run(arena, st.deck.store, id) catch empty_r
+    r = get_run(arena, st.deck.store, id) catch .{}
     if r.id.len > 0 {
-      empty_a := ArtifactRecord{}
-      art = get_artifact(arena, st.deck.store, id) catch empty_a
+      art = get_artifact(arena, st.deck.store, id) catch .{}
     }
   }
   if !(try ui_end_section(arena, res, req, st)) { return }
@@ -527,26 +514,29 @@ fn ui_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) 
     return
   }
   disp := strings.format(arena, "attachment; filename=\"{}.plan\"", r.id)
-  hdrs: [4]http.Header = [
-    http.Header{ name: "X-Deck-Plan-Sha256", value: art.sha256 },
-    http.Header{ name: "Content-Disposition", value: disp },
-    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-    http.Header{ name: "Cache-Control", value: "no-store" },
-  ]
-  try http.respond(res, art.data, http.ResponseOptions{ status: 200, content_type: "application/octet-stream", headers: hdrs[..] })
+  try http.respond(res, art.data, .{
+    status: 200,
+    content_type: "application/octet-stream",
+    headers: [
+      .{ name: "X-Deck-Plan-Sha256", value: art.sha256 },
+      .{ name: "Content-Disposition", value: disp },
+      .{ name: "X-Content-Type-Options", value: "nosniff" },
+      .{ name: "Cache-Control", value: "no-store" },
+    ],
+  })
 }
 
 fn count_approved_for_gate(apps: []const ApprovalRecord, gate_index: i64) i64 {
   n: i64 = 0
   for *a in apps {
-    if a.gate_index == gate_index && bytes.equal(a.decision, "approve") { n += 1 }
+    if a.gate_index == gate_index && a.decision == "approve" { n += 1 }
   }
   return n
 }
 
 /// One line per policy violation from `dam policy check --json` output.
 fn policy_text(arena: *mem.Arena, raw: str) str {
-  v := json.parse(arena, raw) catch { return raw }
+  v := json.parse_borrowed(arena, raw) catch { return raw }
   list := json.object_get(v, "violations")
   if json.kind(list) != .Array { return raw }
   out := strings.make_builder(arena, 256)
@@ -559,7 +549,7 @@ fn policy_text(arena: *mem.Arena, raw: str) str {
     addr := json.get<str>(e, "address") catch ""
     strings.push_format(&out, "[{}] {} ({}): {}\n", sev, rule, addr, msg)
   }
-  return strings.bytes(&out)
+  return strings.text(&out)
 }
 
 fn ui_run_action(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -574,7 +564,7 @@ fn ui_run_action(res: *http.Response, req: *const http.Request, st: *ServerState
   csrf := form_value(arena, req, "csrf", 128)
   id := http.param(req, "id") catch ""
   action := http.param(req, "action") catch ""
-  valid_action := bytes.equal(action, "approve") || bytes.equal(action, "reject") || bytes.equal(action, "cancel") || bytes.equal(action, "discard")
+  valid_action := action == "approve" || action == "reject" || action == "cancel" || action == "discard"
   note := form_value(arena, req, "note", 2048)
   lock_deck(st.deck)
   p := session_principal_locked(arena, st, raw_sid)

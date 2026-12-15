@@ -55,7 +55,7 @@ pub struct ChannelView {
 }
 
 pub fn channel_view(arena: *mem.Arena, c: *const ChannelRecord) ChannelView {
-  return ChannelView{
+  return .{
     name: c.name, kind: c.kind, target: c.display, has_secret: c.secret.len > 0, events: csv_list(arena, c.events),
     stacks: c.stacks, from: c.email_from, to: csv_list(arena, c.email_to), created_by: c.created_by, updated_at: c.updated_at,
   }
@@ -63,8 +63,8 @@ pub fn channel_view(arena: *mem.Arena, c: *const ChannelRecord) ChannelView {
 
 fn csv_list(arena: *mem.Arena, csv: str) []str {
   out := array.make_borrowing<str>(arena)
-  parts := bytes.splitter(csv, ",")
-  for bytes.next(&parts) {
+  parts := strings.splitter(csv, ",")
+  for strings.next(&parts) {
     x := trim_ascii(parts.item)
     if x.len > 0 { array.push(&out, x) }
   }
@@ -118,31 +118,35 @@ pub fn save_channel(arena: *mem.Arena, d: *Deck, p: *const Principal, obj: *cons
   if !valid_name(name) { return outcome_err(400, "name: letters, digits, '-', '_' and '.', at most 63") }
   if secret.len > 4096 { return outcome_err(400, "secret: at most 4096 bytes") }
   display: str = ""
-  if bytes.equal(kind, "webhook") || bytes.equal(kind, "slack") {
-    if !valid_out_url(url) { return outcome_err(400, "url: an http(s) URL without credentials in its user part") }
-    if !bytes.starts_with(url, "https://") && !is_loopback_url(url) { return outcome_err(400, "url: https:// (http:// only to a loopback address)") }
-    if bytes.equal(kind, "slack") && secret.len > 0 { return outcome_err(400, "a Slack channel has no secret: its URL is its credential") }
-    if from.len > 0 || to.len > 0 { return outcome_err(400, "from and to are for email channels") }
-    display = url_display(arena, url)
-  } else if bytes.equal(kind, "email") {
-    u := parse_smtp_url(arena, url)
-    if !u.ok { return outcome_err(400, strings.format(arena, "url: {}", u.error)) }
-    if !valid_mail_address(from) { return outcome_err(400, "from: one email address") }
-    if to.len == 0 || to.len > MaxRecipients { return outcome_err(400, strings.format(arena, "to: 1 to {} email addresses", MaxRecipients)) }
-    for a in to {
-      if !valid_mail_address(a) { return outcome_err(400, strings.format(arena, "to: '{}' is not an email address", clip(a, 80))) }
+  case kind {
+    "webhook", "slack" => {
+      if !valid_out_url(url) { return outcome_err(400, "url: an http(s) URL without credentials in its user part") }
+      if !strings.starts_with(url, "https://") && !is_loopback_url(url) { return outcome_err(400, "url: https:// (http:// only to a loopback address)") }
+      if kind == "slack" && secret.len > 0 { return outcome_err(400, "a Slack channel has no secret: its URL is its credential") }
+      if from.len > 0 || to.len > 0 { return outcome_err(400, "from and to are for email channels") }
+      display = url_display(arena, url)
     }
-    if u.user.len > 0 && secret.len == 0 { return outcome_err(400, "secret: the SMTP password for the URL's user") }
-    display = strings.format(arena, "{}://{}:{}", url[..bytes.find(url, "://") catch 0], u.host, u.port)
-  } else {
-    return outcome_err(400, "kind: webhook, slack or email")
+    "email" => {
+      u := parse_smtp_url(arena, url)
+      if !u.ok { return outcome_err(400, strings.format(arena, "url: {}", u.error)) }
+      if !valid_mail_address(from) { return outcome_err(400, "from: one email address") }
+      if to.len == 0 || to.len > MaxRecipients { return outcome_err(400, strings.format(arena, "to: 1 to {} email addresses", MaxRecipients)) }
+      for a in to {
+        if !valid_mail_address(a) { return outcome_err(400, strings.format(arena, "to: '{}' is not an email address", clip(a, 80))) }
+      }
+      if u.user.len > 0 && secret.len == 0 { return outcome_err(400, "secret: the SMTP password for the URL's user") }
+      display = strings.format(arena, "{}://{}:{}", url[..strings.find(url, "://") catch 0], u.host, u.port)
+    }
+    _ => {
+      return outcome_err(400, "kind: webhook, slack or email")
+    }
   }
   if events.len == 0 { return outcome_err(400, strings.format(arena, "events: one or more of {} (or *)", strings.join(arena, ChannelEvents[..], ", "))) }
   for e in events {
-    if bytes.equal(e, "*") { continue }
+    if e == "*" { continue }
     known := false
     for k in ChannelEvents {
-      if bytes.equal(k, e) { known = true }
+      if k == e { known = true }
     }
     if !known { return outcome_err(400, strings.format(arena, "events: '{}' is not one of {}", clip(e, 60), strings.join(arena, ChannelEvents[..], ", "))) }
   }
@@ -221,10 +225,10 @@ fn run_url(arena: *mem.Arena, d: *const Deck, run_id: str) str {
 fn event_text(arena: *mem.Arena, ev: str, r: *const RunRecord, needed: i64) str {
   sha := r.commit_sha
   if sha.len > 12 { sha = sha[..12] }
-  if bytes.equal(ev, EventWaiting) { return strings.format(arena, "deck: {} run {} of {} waits for {} approval(s) ({}): {}", r.run_type, r.id, r.stack, needed, sha, clip(r.plan_summary, 300)) }
-  if bytes.equal(ev, EventApplied) { return strings.format(arena, "deck: {} run {} of {} applied {}", r.run_type, r.id, r.stack, sha) }
-  if bytes.equal(ev, EventFailed) { return strings.format(arena, "deck: {} run {} of {} failed: {}", r.run_type, r.id, r.stack, clip(r.error, 300)) }
-  if bytes.equal(ev, EventDrifted) { return strings.format(arena, "deck: {} drifted (run {}): {}", r.stack, r.id, clip(r.plan_summary, 300)) }
+  if ev == EventWaiting { return strings.format(arena, "deck: {} run {} of {} waits for {} approval(s) ({}): {}", r.run_type, r.id, r.stack, needed, sha, clip(r.plan_summary, 300)) }
+  if ev == EventApplied { return strings.format(arena, "deck: {} run {} of {} applied {}", r.run_type, r.id, r.stack, sha) }
+  if ev == EventFailed { return strings.format(arena, "deck: {} run {} of {} failed: {}", r.run_type, r.id, r.stack, clip(r.error, 300)) }
+  if ev == EventDrifted { return strings.format(arena, "deck: {} drifted (run {}): {}", r.stack, r.id, clip(r.plan_summary, 300)) }
   return strings.format(arena, "deck: {} {}", ev, r.id)
 }
 
@@ -244,7 +248,7 @@ pub fn slack_text(arena: *mem.Arena, s: str) str {
       strings.push_byte(&b, c)
     }
   }
-  return strings.bytes(&b)
+  return strings.text(&b)
 }
 
 /// A webhook's body: the event with `"delivery": <outbox id>` first, the same on every
@@ -263,10 +267,10 @@ pub fn slack_body(arena: *mem.Arena, text: str) str {
 
 fn wants(c: *const ChannelRecord, ev: str, stack: str) bool {
   if !csv_glob_match(c.stacks, stack) { return false }
-  parts := bytes.splitter(c.events, ",")
-  for bytes.next(&parts) {
+  parts := strings.splitter(c.events, ",")
+  for strings.next(&parts) {
     e := trim_ascii(parts.item)
-    if bytes.equal(e, "*") || bytes.equal(e, ev) { return true }
+    if e == "*" || e == ev { return true }
   }
   return false
 }
@@ -279,13 +283,12 @@ pub fn notify_run(arena: *mem.Arena, d: *Deck, ev: str, run_id: str) {
   r := get_run(arena, d.store, run_id) catch { return }
   needed := r.gate_approvals
   if needed == 0 {
-    empty_s := StackRecord{}
-    s := get_stack(arena, d.store, r.stack) catch empty_s
+    s := get_stack(arena, d.store, r.stack) catch .{}
     needed = s.required_approvals
   }
   doc := EventDoc{
     event: ev, pipeline: r.stack, at: now_unix_secs(), text: event_text(arena, ev, &r, needed),
-    run: EventRun{
+    run: .{
       id: r.id, type: r.run_type, state: r.state, trigger: r.trigger, triggered_by: r.triggered_by, branch: r.branch,
       commit_sha: r.commit_sha, pr_number: r.pr_number, message: r.message, summary: clip(r.plan_summary, 2000),
       error: clip(r.error, 2000), approvals_needed: needed, url: run_url(arena, d, r.id),
@@ -329,18 +332,17 @@ pub struct Delivered {
 /// Opens what the dispatcher needs to send `row` (under the lock).
 pub fn prepare_delivery(arena: *mem.Arena, d: *Deck, row: *const OutboxRecord) Prepared {
   p := Prepared{ row: row.*, kind: row.kind }
-  if bytes.equal(row.kind, KindGitHubComment) {
-    empty_c := CommentRequest{}
-    c := json.unmarshal<CommentRequest>(arena, row.payload) catch empty_c
+  if row.kind == KindGitHubComment {
+    c := json.unmarshal<CommentRequest>(arena, row.payload) catch .{}
     p.comment_id = get_github_comment(d.store, c.stack, c.repo, c.pr) catch 0
     return p
   }
-  if bytes.starts_with(row.kind, "github_") { return p }
+  if strings.starts_with(row.kind, "github_") { return p }
   c := get_channel(arena, d.store, row.channel) catch {
     p.error = "the channel was removed"
     return p
   }
-  if !bytes.equal(c.kind, row.kind) {
+  if c.kind != row.kind {
     p.error = "the channel changed kind"
     return p
   }
@@ -361,21 +363,20 @@ pub fn prepare_delivery(arena: *mem.Arena, d: *Deck, row: *const OutboxRecord) P
 
 /// Printable, short text of a receiver's answer for the outbox's last error.
 pub fn reply_excerpt(arena: *mem.Arena, body: []const u8) str {
-  b := clip(body, 200)
-  out := mem.push_bytes(arena, b.len)
-  for i in 0..b.len {
-    c := b[i]
-    if c < ' ' || c >= 0x7f { c = ' ' }
-    out[i] = c
+  n: usize = if body.len > 200 { 200 } else { body.len }
+  out := strings.make_builder(arena, n)
+  for i in 0..n {
+    c := body[i]
+    strings.push_byte(&out, if c < ' ' || c >= 0x7f { ' ' } else { c })
   }
-  return out
+  return strings.text(&out)
 }
 
 fn http_result(arena: *mem.Arena, r: *const OutReply) Delivered {
-  if !r.ok { return Delivered{ error: r.error } }
-  if r.status >= 200 && r.status < 300 { return Delivered{ ok: true } }
+  if !r.ok { return .{ error: r.error } }
+  if r.status >= 200 && r.status < 300 { return .{ ok: true } }
   permanent := r.status >= 400 && r.status < 500 && r.status != 408 && r.status != 429
-  return Delivered{ permanent: permanent, error: strings.format(arena, "answered {}: {}", r.status, reply_excerpt(arena, r.body)) }
+  return .{ permanent: permanent, error: strings.format(arena, "answered {}: {}", r.status, reply_excerpt(arena, r.body)) }
 }
 
 /// Signs a webhook body: hex HMAC-SHA256 of "<timestamp>.<body>", as deck's own generic
@@ -386,37 +387,36 @@ pub fn webhook_signature(arena: *mem.Arena, secret: str, ts: i64, body: str) str
 
 /// Sends one notification (outside the lock).
 pub fn deliver_notification(arena: *mem.Arena, ob: *const Outbound, p: *const Prepared) Delivered {
-  if p.error.len > 0 { return Delivered{ permanent: true, error: p.error } }
-  doc := json.unmarshal<EventDoc>(arena, p.row.payload) catch { return Delivered{ permanent: true, error: "the event does not decode" } }
+  if p.error.len > 0 { return .{ permanent: true, error: p.error } }
+  doc := json.unmarshal<EventDoc>(arena, p.row.payload) catch { return .{ permanent: true, error: "the event does not decode" } }
   agent := strings.format(arena, "deck/{}", deck_version())
-  if bytes.equal(p.kind, "webhook") {
+  if p.kind == "webhook" {
     ts := now_unix_secs()
     body := with_delivery_id(arena, p.row.payload, p.row.id)
     hdrs := array.make_borrowing<http.Header>(arena)
-    array.push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
-    array.push(&hdrs, http.Header{ name: "User-Agent", value: agent })
-    array.push(&hdrs, http.Header{ name: "X-Deck-Event", value: p.row.event })
-    array.push(&hdrs, http.Header{ name: "X-Deck-Delivery", value: strings.format(arena, "{}", p.row.id) })
-    array.push(&hdrs, http.Header{ name: "X-Deck-Timestamp", value: strings.format(arena, "{}", ts) })
-    if p.secret.len > 0 { array.push(&hdrs, http.Header{ name: "X-Deck-Signature", value: webhook_signature(arena, p.secret, ts, body) }) }
+    array.push(&hdrs, .{ name: "Content-Type", value: "application/json" })
+    array.push(&hdrs, .{ name: "User-Agent", value: agent })
+    array.push(&hdrs, .{ name: "X-Deck-Event", value: p.row.event })
+    array.push(&hdrs, .{ name: "X-Deck-Delivery", value: strings.format(arena, "{}", p.row.id) })
+    array.push(&hdrs, .{ name: "X-Deck-Timestamp", value: strings.format(arena, "{}", ts) })
+    if p.secret.len > 0 { array.push(&hdrs, .{ name: "X-Deck-Signature", value: webhook_signature(arena, p.secret, ts, body) }) }
     r := out_request(arena, ob, "POST", p.url, hdrs.items, body)
     return http_result(arena, &r)
   }
   text := doc.text
   if doc.run.url.len > 0 { text = strings.format(arena, "{}\n{}", text, doc.run.url) }
-  if bytes.equal(p.kind, "slack") {
-    hdrs: [2]http.Header = [http.Header{ name: "Content-Type", value: "application/json" }, http.Header{ name: "User-Agent", value: agent }]
+  if p.kind == "slack" {
     body := slack_body(arena, text)
-    r := out_request(arena, ob, "POST", p.url, hdrs[..], body)
+    r := out_request(arena, ob, "POST", p.url, [.{ name: "Content-Type", value: "application/json" }, .{ name: "User-Agent", value: agent }], body)
     return http_result(arena, &r)
   }
-  if bytes.equal(p.kind, "email") {
+  if p.kind == "email" {
     subject := strings.format(arena, "[deck] {}", clip(doc.text, 150))
     why := smtp_send(arena, ob, p.url, p.secret, p.from, p.to, subject, strings.format(arena, "{}\n\nEvent: {}\nPipeline: {}\nRun: {}\nCommit: {}\n", text, doc.event, doc.pipeline, doc.run.id, doc.run.commit_sha))
-    if why.len > 0 { return Delivered{ error: why } }
-    return Delivered{ ok: true }
+    if why.len > 0 { return .{ error: why } }
+    return .{ ok: true }
   }
-  return Delivered{ permanent: true, error: "unknown channel kind" }
+  return .{ permanent: true, error: "unknown channel kind" }
 }
 
 /// Records the end of an attempt (under the lock): delivered, retried later, or given up.
@@ -428,9 +428,8 @@ pub fn record_delivery_result(arena: *mem.Arena, d: *Deck, row: *const OutboxRec
       record_audit(arena, d.store, "deck:notify", "delivery", row.channel, "late", strings.format(arena, "{} (sent, but the claim had lapsed: the row's newer state stands)", what)) catch {}
       return
     }
-    if bytes.equal(row.kind, KindGitHubComment) && res.comment_id > 0 {
-      empty_c := CommentRequest{}
-      c := json.unmarshal<CommentRequest>(arena, row.payload) catch empty_c
+    if row.kind == KindGitHubComment && res.comment_id > 0 {
+      c := json.unmarshal<CommentRequest>(arena, row.payload) catch .{}
       set_github_comment(d.store, c.stack, c.repo, c.pr, res.comment_id) catch {}
     }
     record_audit(arena, d.store, "deck:notify", "delivery", row.channel, "ok", what) catch {}
@@ -464,5 +463,5 @@ pub struct DeliveryView {
 }
 
 pub fn delivery_view(o: *const OutboxRecord) DeliveryView {
-  return DeliveryView{ id: o.id, kind: o.kind, channel: o.channel, event: o.event, pipeline: o.stack, run_id: o.run_id, state: o.state, attempts: o.attempts, next_at: o.next_at, last_error: o.last_error, created_at: o.created_at, updated_at: o.updated_at }
+  return .{ id: o.id, kind: o.kind, channel: o.channel, event: o.event, pipeline: o.stack, run_id: o.run_id, state: o.state, attempts: o.attempts, next_at: o.next_at, last_error: o.last_error, created_at: o.created_at, updated_at: o.updated_at }
 }

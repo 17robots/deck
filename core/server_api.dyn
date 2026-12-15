@@ -1,6 +1,5 @@
 // REST API, webhook, and worker long-poll handlers for `deck server`.
 
-use "core/bytes"
 use "core/io"
 use "core/parse"
 use json "heap/encoding/json"
@@ -62,8 +61,7 @@ fn h_stack_get(res: *http.Response, req: *const http.Request, st: *ServerState) 
   s := StackRecord{}
   vars: []StackVar
   if p.ok && can_read(&p) {
-    empty_s := StackRecord{}
-    s = get_stack(arena, st.deck.store, name) catch empty_s
+    s = get_stack(arena, st.deck.store, name) catch .{}
     if s.name.len > 0 { vars = list_stack_vars(arena, st.deck.store, name) catch [] }
   }
   if !(try end_section(arena, res, st)) { return }
@@ -253,8 +251,7 @@ fn h_run_logs(res: *http.Response, req: *const http.Request, st: *ServerState) !
   r := RunRecord{}
   logs: []LogEntry
   if p.ok && can_read(&p) {
-    empty_r := RunRecord{}
-    r = get_run(arena, st.deck.store, id) catch empty_r
+    r = get_run(arena, st.deck.store, id) catch .{}
     if r.id.len > 0 { logs = list_logs(arena, st.deck.store, id, after, 500) catch [] }
   }
   if !(try end_section(arena, res, st)) { return }
@@ -266,8 +263,7 @@ fn h_run_logs(res: *http.Response, req: *const http.Request, st: *ServerState) !
     try send_err(arena, res, 404, "run not found")
     return
   }
-  next := after
-  if logs.len > 0 { next = logs[logs.len - 1].id }
+  next := if logs.len > 0 { logs[logs.len - 1].id } else { after }
   try send_json(res, 200, strings.format(arena, "{{\"entries\":{},\"next\":{},\"state\":{},\"done\":{}}}", marshal_or<[]LogEntry>(arena, logs), next, json_str(arena, r.state), bool_text(terminal_state(r.state) && logs.len == 0)))
 }
 
@@ -285,8 +281,7 @@ fn h_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) !
   p := bearer_principal_locked(arena, st, &pre)
   art := ArtifactRecord{}
   if p.ok && can_read(&p) {
-    empty_a := ArtifactRecord{}
-    art = get_artifact(arena, st.deck.store, id) catch empty_a
+    art = get_artifact(arena, st.deck.store, id) catch .{}
   }
   if !(try end_section(arena, res, st)) { return }
   if !p.ok || !can_read(&p) {
@@ -297,11 +292,14 @@ fn h_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) !
     try send_err(arena, res, 404, "this run has no plan artifact")
     return
   }
-  hdrs: [2]http.Header = [
-    http.Header{ name: "X-Deck-Plan-Sha256", value: art.sha256 },
-    http.Header{ name: "X-Content-Type-Options", value: "nosniff" },
-  ]
-  try http.respond(res, art.data, http.ResponseOptions{ status: 200, content_type: "application/octet-stream", headers: hdrs[..] })
+  try http.respond(res, art.data, .{
+    status: 200,
+    content_type: "application/octet-stream",
+    headers: [
+      .{ name: "X-Deck-Plan-Sha256", value: art.sha256 },
+      .{ name: "X-Content-Type-Options", value: "nosniff" },
+    ],
+  })
 }
 
 fn run_action(res: *http.Response, req: *const http.Request, st: *ServerState, action: str) !io.IoErr {
@@ -325,8 +323,7 @@ fn run_action(res: *http.Response, req: *const http.Request, st: *ServerState, a
   r := RunRecord{}
   if p.ok && body_ok {
     o = decide_run(arena, st.deck, &p, id, action, note)
-    empty_r := RunRecord{}
-    r = get_run(arena, st.deck.store, id) catch empty_r
+    r = get_run(arena, st.deck.store, id) catch .{}
   }
   if !(try end_section(arena, res, st)) { return }
   if !p.ok {
@@ -345,8 +342,7 @@ fn run_action(res: *http.Response, req: *const http.Request, st: *ServerState, a
     try send_err(arena, res, o.status, o.error)
     return
   }
-  note_part: str = ""
-  if o.note.len > 0 { note_part = strings.format(arena, ",\"note\":{}", json_str(arena, o.note)) }
+  note_part := if o.note.len > 0 { strings.format(arena, ",\"note\":{}", json_str(arena, o.note)) } else { "" }
   try send_json(res, 200, strings.format(arena, "{{\"id\":{},\"state\":{}{}}}", json_str(arena, id), json_str(arena, r.state), note_part))
 }
 
@@ -387,7 +383,7 @@ fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *ServerState
   views := mem.push_array<TokenView>(arena, toks.len)
   for i in 0..toks.len {
     t := &toks[i]
-    views[i] = TokenView{ id: t.id, subject: t.subject, role: t.role, stacks: t.stacks, pool: t.pool, expires_at: t.expires_at, revoked: t.revoked, created_at: t.created_at }
+    views[i] = .{ id: t.id, subject: t.subject, role: t.role, stacks: t.stacks, pool: t.pool, expires_at: t.expires_at, revoked: t.revoked, created_at: t.created_at }
   }
   try send_json(res, 200, strings.format(arena, "{{\"tokens\":{}}}", marshal_or<[]TokenView>(arena, views)))
 }
@@ -770,9 +766,7 @@ fn h_audit_verify(res: *http.Response, req: *const http.Request, st: *ServerStat
     return
   }
   r := verify_audit_in_steps(arena, st.deck)
-  status: u16 = 200
-  if !r.ok { status = 409 }
-  if bytes.equal(r.error, AuditUnavailable) { status = 503 }
+  status: u16 = if r.error == AuditUnavailable { 503 } else if !r.ok { 409 } else { 200 }
   try send_json(res, status, marshal_or<AuditVerifyResult>(arena, r))
 }
 
@@ -881,8 +875,7 @@ fn poll_work(job: *PollJob) {
   defer mem.arena_release(a)
   deadline := time.monotonic_ns() + job.wait_ms * time.Millisecond
   d := job.st.deck
-  max_wait: i64 = 5 * time.Second
-  if d.ha != nil { max_wait = time.Second }
+  max_wait: i64 = if d.ha != nil { time.Second } else { 5 * time.Second }
   for {
     mem.arena_reset(a)
     sync.lock(&d.work_lock)
@@ -890,10 +883,9 @@ fn poll_work(job: *PollJob) {
     sync.unlock(&d.work_lock)
     lock_deck(d)
     stopping := job.st.stopping
-    c := Claim{}
-    if !stopping { c = claim_next(a, d, job.pool[..job.pool_len], job.worker[..job.worker_len], now_unix_secs()) }
+    c := if !stopping { claim_next(a, d, #cast(str, job.pool[..job.pool_len]), #cast(str, job.worker[..job.worker_len]), now_unix_secs()) } else { Claim{} }
     // A claim whose transaction did not commit was not won: the run is still queued.
-    if !unlock_deck(d) { c = Claim{} }
+    if !unlock_deck(d) { c = .{} }
     if c.ok {
       job.run_len = copy_into(job.run_id[..], c.run_id)
       job.lease_len = copy_into(job.lease[..], c.lease)
@@ -903,8 +895,7 @@ fn poll_work(job: *PollJob) {
     if stopping { return }
     now := time.monotonic_ns()
     if now >= deadline { return }
-    wait_ns := deadline - now
-    if wait_ns > max_wait { wait_ns = max_wait }
+    wait_ns := if deadline - now > max_wait { max_wait } else { deadline - now }
     sync.lock(&d.work_lock)
     if d.work_gen == gen {
       _ = sync.condition_wait_timeout(&d.work_cond, &d.work_lock, wait_ns) catch sync.Wait.TimedOut
@@ -915,39 +906,36 @@ fn poll_work(job: *PollJob) {
 
 fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !io.IoErr {
   if job.run_len == 0 {
-    try http.respond(res, "", http.ResponseOptions{ status: 204 })
+    try http.respond_str(res, "", .{ status: 204 })
     return
   }
   // Apply jobs can embed up to 11 MiB of base64 plan artifact; plan jobs fit easily in the
   // evented request arena.
-  ra := RequestArena{}
-  if job.applying {
-    ra = RequestArena{ arena: mem.arena_alloc(0), owned: true }
+  ra: RequestArena = if job.applying {
+    .{ arena: mem.arena_alloc(0), owned: true }
   } else {
-    ra = request_arena(res)
+    request_arena(res)
   }
   defer request_arena_release(ra)
   arena := ra.arena
   st := job.st
-  run_id := job.run_id[..job.run_len]
+  run_id := #cast(str, job.run_id[..job.run_len])
   lock_deck(st.deck)
-  empty_spec := JobSpec{}
   failed := false
-  lease := job.lease[..job.lease_len]
+  lease := #cast(str, job.lease[..job.lease_len])
   spec := job_spec(arena, st.deck, run_id, lease) catch {
     failed = true
-    break empty_spec
+    break .{}
   }
   if failed {
-    empty_r := RunRecord{}
-    r := get_run(arena, st.deck.store, run_id) catch empty_r
+    r := get_run(arena, st.deck.store, run_id) catch .{}
     if r.id.len > 0 { _ = move_run(arena, st.deck, &r, StateFailed, "cannot prepare the job (a secret could not be opened with this server's master key?)") catch false }
   } else {
     // From here the worker may be running the job: a lost lease is then a lost worker.
     // The job is sent only once handed_at is recorded, or a run the reaper takes for
     // never handed out could run twice. If the mark did not land, give the claim back
     // (if that fails as well, the reaper queues the run again: it was never sent).
-    handed := mark_run_handed(st.deck.store, run_id, sha256_hex(arena, lease)) catch false
+    handed := mark_run_handed(st.deck.store, run_id, sha256_str(arena, lease)) catch false
     if !handed {
       _ = release_unhanded_claim(arena, st.deck, run_id, lease, "the job could not be marked as handed to the worker")
       _ = unlock_deck(st.deck)
@@ -966,7 +954,7 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
     return
   }
   if failed {
-    try http.respond(res, "", http.ResponseOptions{ status: 204 })
+    try http.respond_str(res, "", .{ status: 204 })
     return
   }
   try send_json(res, 200, marshal_or<JobSpec>(arena, spec))
@@ -982,9 +970,9 @@ fn h_worker_progress(res: *http.Response, req: *const http.Request, st: *ServerS
     return
   }
   body_ok := true
-  inp := json.unmarshal<ProgressIn>(arena, req.body) catch {
+  inp := json.unmarshal_bytes<ProgressIn>(arena, req.body) catch {
     body_ok = false
-    break ProgressIn{}
+    break .{}
   }
   id := http.param(req, "id") catch ""
   lock_deck(st.deck)
@@ -1011,11 +999,10 @@ fn h_worker_progress(res: *http.Response, req: *const http.Request, st: *ServerS
 
 fn h_worker_complete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
   // Base64 plan artifacts can expand significantly; use evented arena only for small bodies.
-  ra := RequestArena{}
-  if req.body.len <= 128 * mem.KiB {
-    ra = request_arena(res)
+  ra: RequestArena = if req.body.len <= 128 * mem.KiB {
+    request_arena(res)
   } else {
-    ra = RequestArena{ arena: mem.arena_alloc(0), owned: true }
+    .{ arena: mem.arena_alloc(0), owned: true }
   }
   defer request_arena_release(ra)
   arena := ra.arena
@@ -1025,9 +1012,9 @@ fn h_worker_complete(res: *http.Response, req: *const http.Request, st: *ServerS
     return
   }
   body_ok := true
-  inp := json.unmarshal<CompleteIn>(arena, req.body) catch {
+  inp := json.unmarshal_bytes<CompleteIn>(arena, req.body) catch {
     body_ok = false
-    break CompleteIn{}
+    break .{}
   }
   id := http.param(req, "id") catch ""
   lock_deck(st.deck)

@@ -6,7 +6,6 @@
 // filled in by `resolve_step` right before it runs, so nothing a later step needs (a var
 // computed by a shell command, say) runs before a gate in front of it is passed.
 
-use "core/bytes"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
@@ -41,7 +40,7 @@ pub struct RecipeCtx {
 }
 
 pub fn make_recipe_ctx(arena: *mem.Arena, file: *const RecipeFile, env: []KV, overrides: []KV, invocation_dir: str, shell: *const VarShell) RecipeCtx {
-  return RecipeCtx{
+  return .{
     arena: arena, file: file, env: env, overrides: overrides, invocation_dir: invocation_dir,
     os: host_os(), arch: host_arch_name(), shell: shell, cache: array.make_borrowing<KV>(arena),
   }
@@ -81,11 +80,11 @@ pub struct Text {
 }
 
 fn text_ok(v: str) Text {
-  return Text{ ok: true, value: v }
+  return .{ ok: true, value: v }
 }
 
 fn text_err(e: str) Text {
-  return Text{ error: e }
+  return .{ error: e }
 }
 
 pub fn env_lookup(env: []const KV, name: str) Text {
@@ -93,21 +92,21 @@ pub fn env_lookup(env: []const KV, name: str) Text {
   i := env.len
   for i > 0 {
     i -= 1
-    if bytes.equal(env[i].name, name) { return text_ok(env[i].value) }
+    if env[i].name == name { return text_ok(env[i].value) }
   }
   return text_err("")
 }
 
 fn find_bound(bound: []const Bound, name: str) *const Bound {
   for *b in bound {
-    if bytes.equal(b.name, name) { return b }
+    if b.name == name { return b }
   }
   return nil
 }
 
 fn find_var(f: *const RecipeFile, name: str) *const VarDef {
   for *v in f.vars {
-    if bytes.equal(v.name, name) { return v }
+    if v.name == name { return v }
   }
   return nil
 }
@@ -116,7 +115,7 @@ fn find_var(f: *const RecipeFile, name: str) *const VarDef {
 pub fn var_value(ctx: *RecipeCtx, name: str, depth: usize) Text {
   a := ctx.arena
   for *c in ctx.cache.items {
-    if bytes.equal(c.name, name) { return text_ok(c.value) }
+    if c.name == name { return text_ok(c.value) }
   }
   if depth > 16 { return text_err(strings.format(a, "var '{}': vars refer to each other in a loop", name)) }
   o := env_lookup(ctx.overrides, name)
@@ -155,20 +154,20 @@ pub fn var_value(ctx: *RecipeCtx, name: str, depth: usize) Text {
     }
     if !got { return text_err(strings.format(a, "var '{}': environment variable {} is not set and it has no default", name, v.env)) }
   }
-  if v.path && !bytes.starts_with(val, "/") { val = join_dir(a, ctx.file.dir, val) }
+  if v.path && !strings.starts_with(val, "/") { val = join_dir(a, ctx.file.dir, val) }
   return cache_var(ctx, name, val)
 }
 
 fn cache_var(ctx: *RecipeCtx, name: str, val: str) Text {
-  array.push(&ctx.cache, KV{ name: name, value: val })
+  array.push(&ctx.cache, .{ name: name, value: val })
   return text_ok(val)
 }
 
 pub fn join_dir(arena: *mem.Arena, dir: str, rel: str) str {
-  if rel.len == 0 || bytes.equal(rel, ".") { return dir }
-  if bytes.starts_with(rel, "/") { return rel }
+  if rel.len == 0 || rel == "." { return dir }
+  if strings.starts_with(rel, "/") { return rel }
   if dir.len == 0 { return rel }
-  if bytes.ends_with(dir, "/") { return strings.format(arena, "{}{}", dir, rel) }
+  if strings.ends_with(dir, "/") { return strings.format(arena, "{}{}", dir, rel) }
   return strings.format(arena, "{}/{}", dir, rel)
 }
 
@@ -181,16 +180,16 @@ fn lookup(ctx: *RecipeCtx, name: str, bound: []const Bound, recipe: *const Recip
     if !allow_args { return text_err(strings.format(a, "{{{{{}}}}} is an argument, which cannot be pasted here", name)) }
     return text_ok(strings.join(a, b.values, " "))
   }
-  if bytes.starts_with(name, "env.") {
+  if strings.starts_with(name, "env.") {
     e := env_lookup(ctx.env, name[4..])
     if !e.ok { return text_err(strings.format(a, "environment variable {} is not set", name[4..])) }
     return e
   }
-  if bytes.equal(name, "deck.dir") { return text_ok(ctx.file.dir) }
-  if bytes.equal(name, "deck.invocation_dir") { return text_ok(ctx.invocation_dir) }
-  if bytes.equal(name, "deck.os") { return text_ok(ctx.os) }
-  if bytes.equal(name, "deck.arch") { return text_ok(ctx.arch) }
-  if bytes.equal(name, "deck.recipe") {
+  if name == "deck.dir" { return text_ok(ctx.file.dir) }
+  if name == "deck.invocation_dir" { return text_ok(ctx.invocation_dir) }
+  if name == "deck.os" { return text_ok(ctx.os) }
+  if name == "deck.arch" { return text_ok(ctx.arch) }
+  if name == "deck.recipe" {
     if recipe == nil { return text_err("deck.recipe is only known inside a recipe") }
     return text_ok(recipe.name)
   }
@@ -199,7 +198,7 @@ fn lookup(ctx: *RecipeCtx, name: str, bound: []const Bound, recipe: *const Recip
 
 fn interpolate_in(ctx: *RecipeCtx, s: str, bound: []const Bound, recipe: *const RecipeDef, allow_args: bool, depth: usize) Text {
   a := ctx.arena
-  if !bytes.contains(s, "{{") { return text_ok(s) }
+  if !strings.contains(s, "{{") { return text_ok(s) }
   out := strings.make_builder(a, s.len + 32)
   i: usize = 0
   for i < s.len {
@@ -223,13 +222,12 @@ fn interpolate_in(ctx: *RecipeCtx, s: str, bound: []const Bound, recipe: *const 
     strings.push(&out, s[i..i + 1])
     i += 1
   }
-  return text_ok(strings.bytes(&out))
+  return text_ok(strings.text(&out))
 }
 
 /// Fills in {{...}} with vars, env.* and deck.* (no arguments).
 pub fn interpolate(ctx: *RecipeCtx, s: str, recipe: *const RecipeDef, allow_args: bool, depth: usize) Text {
-  empty: []Bound
-  return interpolate_in(ctx, s, empty, recipe, allow_args, depth)
+  return interpolate_in(ctx, s, [], recipe, allow_args, depth)
 }
 
 pub struct Binding {
@@ -239,7 +237,7 @@ pub struct Binding {
 }
 
 fn bind_err(e: str) Binding {
-  return Binding{ error: e }
+  return .{ error: e }
 }
 
 /// Binds `args` to the recipe's parameters.
@@ -259,7 +257,7 @@ pub fn bind_args(ctx: *RecipeCtx, r: *const RecipeDef, args: []const str) Bindin
         why := check_arg_value(a, p, rest[k])
         if why.len > 0 { return bind_err(strings.format(a, "recipe '{}': {}", r.name, why)) }
       }
-      out[out_n] = Bound{ name: p.name, values: rest, variadic: true }
+      out[out_n] = .{ name: p.name, values: rest, variadic: true }
       out_n += 1
       continue
     }
@@ -276,11 +274,11 @@ pub fn bind_args(ctx: *RecipeCtx, r: *const RecipeDef, args: []const str) Bindin
     }
     why := check_arg_value(a, p, one[0])
     if why.len > 0 { return bind_err(strings.format(a, "recipe '{}': {}", r.name, why)) }
-    out[out_n] = Bound{ name: p.name, values: one }
+    out[out_n] = .{ name: p.name, values: one }
     out_n += 1
   }
   if i < args.len { return bind_err(arity_error(a, r, args.len)) }
-  return Binding{ ok: true, bound: out[..out_n] }
+  return .{ ok: true, bound: out[..out_n] }
 }
 
 /// "recipe NAME takes ARGS" with its parameter list.
@@ -289,9 +287,11 @@ pub fn arity_error(arena: *mem.Arena, r: *const RecipeDef, got: usize) str {
 }
 
 pub fn variadic_mark(v: u8) str {
-  if v == '+' { return "+" }
-  if v == '*' { return "*" }
-  return ""
+  return case v {
+    '+' => "+"
+    '*' => "*"
+    _ => ""
+  }
 }
 
 /// The recipe's parameters as `deck list` shows them.
@@ -322,7 +322,7 @@ struct Walk {
 
 fn add_unique_name(list: *array.Array<str>, n: str) {
   for x in list.items {
-    if bytes.equal(x, n) { return }
+    if x == n { return }
   }
   array.push(list, n)
 }
@@ -330,14 +330,14 @@ fn add_unique_name(list: *array.Array<str>, n: str) {
 fn visit(ctx: *RecipeCtx, w: *Walk, r: *const RecipeDef, args: []const str) Text {
   a := ctx.arena
   for p in w.path.items {
-    if bytes.equal(p, r.name) {
+    if p == r.name {
       chain := strings.join(a, w.path.items, " -> ")
       return text_err(strings.format(a, "dependency cycle: {} -> {}", chain, r.name))
     }
   }
   key := strings.format(a, "{}\u{1f}{}", r.name, strings.join(a, args, "\u{1f}"))
   for d in w.done.items {
-    if bytes.equal(d, key) { return text_ok("") }
+    if d == key { return text_ok("") }
   }
   bb := bind_args(ctx, r, args)
   if !bb.ok { return text_err(bb.error) }
@@ -362,7 +362,7 @@ fn visit(ctx: *RecipeCtx, w: *Walk, r: *const RecipeDef, args: []const str) Text
     for v in b.values { array.push(&values, strings.format(a, "{}={}", b.name, v)) }
   }
   for *s in r.steps {
-    array.push(&w.steps, FlatStep{
+    array.push(&w.steps, .{
       recipe: r, step: s, bound: bound, args: args,
       key: strings.format(a, "{}/{}", r.name, s.name),
       canon: step_canon(a, ctx.file, r, s, values.items),
@@ -375,7 +375,7 @@ fn visit(ctx: *RecipeCtx, w: *Walk, r: *const RecipeDef, args: []const str) Text
 pub fn flatten(ctx: *RecipeCtx, name: str, args: []const str) FlatPlan {
   a := ctx.arena
   r := find_recipe(ctx.file, name)
-  if r == nil { return FlatPlan{ error: strings.format(a, "no recipe '{}' in {}", name, RecipeFileName) } }
+  if r == nil { return .{ error: strings.format(a, "no recipe '{}' in {}", name, RecipeFileName) } }
   w := Walk{ steps: array.make_borrowing<FlatStep>(a), done: array.make_borrowing<str>(a), path: array.make_borrowing<str>(a), secrets: array.make_borrowing<str>(a) }
   defer array.release(&w.done)
   defer array.release(&w.path)
@@ -384,9 +384,9 @@ pub fn flatten(ctx: *RecipeCtx, name: str, args: []const str) FlatPlan {
   if !t.ok {
     array.release(&w.steps)
     array.release(&w.secrets)
-    return FlatPlan{ error: t.error }
+    return .{ error: t.error }
   }
-  return FlatPlan{ ok: true, steps: finish_array<FlatStep>(a, &w.steps), secrets: finish_array<str>(a, &w.secrets) }
+  return .{ ok: true, steps: finish_array<FlatStep>(a, &w.steps), secrets: finish_array<str>(a, &w.secrets) }
 }
 
 /// `flatten` without running any command: vars computed by `sh` are refused in deps and
@@ -422,7 +422,7 @@ pub struct ResolvedStep {
 }
 
 fn resolved_err(e: str) ResolvedStep {
-  return ResolvedStep{ error: e }
+  return .{ error: e }
 }
 
 /// Fills in step `st` right before it runs.
@@ -455,23 +455,23 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep {
   for *kv in ctx.file.env {
     t := interpolate(ctx, kv.value, r, false, 0)
     if !t.ok { return resolved_err(t.error) }
-    env[ei] = KV{ name: kv.name, value: t.value }
+    env[ei] = .{ name: kv.name, value: t.value }
     ei += 1
   }
   for *kv in r.env {
     t := interpolate_in(ctx, kv.value, st.bound, r, true, 0)
     if !t.ok { return resolved_err(t.error) }
-    env[ei] = KV{ name: kv.name, value: t.value }
+    env[ei] = .{ name: kv.name, value: t.value }
     ei += 1
   }
   for *b in st.bound {
-    env[ei] = KV{ name: b.name, value: strings.join(a, b.values, " ") }
+    env[ei] = .{ name: b.name, value: strings.join(a, b.values, " ") }
     ei += 1
   }
   for *kv in s.env {
     t := interpolate_in(ctx, kv.value, st.bound, r, true, 0)
     if !t.ok { return resolved_err(t.error) }
-    env[ei] = KV{ name: kv.name, value: t.value }
+    env[ei] = .{ name: kv.name, value: t.value }
     ei += 1
   }
   out.env = env
@@ -482,7 +482,7 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep {
       for part in s.cmd {
         // "{{rest}}" of a variadic argument: one element per value.
         names := template_names(a, part)
-        if names.len == 1 && bytes.equal(trim_ascii(part), strings.format(a, "{{{{{}}}}}", names[0])) || names.len == 1 && bytes.equal(part, strings.format(a, "{{{{ {} }}}}", names[0])) {
+        if names.len == 1 && trim_ascii(part) == strings.format(a, "{{{{{}}}}}", names[0]) || names.len == 1 && part == strings.format(a, "{{{{ {} }}}}", names[0]) {
           b := find_bound(st.bound, names[0])
           if b != nil && b.variadic {
             for v in b.values { array.push(&argv, v) }
@@ -542,22 +542,16 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep {
 /// Where a dam plan step saves its plan, relative to the recipe file's directory: a later
 /// apply of the same stack applies it, and on the server it is one of the run's artifacts.
 pub fn dam_plan_path(arena: *mem.Arena, d: *const DamDef) str {
-  target := d.stack
-  if target.len == 0 { target = d.project }
+  target := if d.stack.len > 0 { d.stack } else { d.project }
   return strings.format(arena, ".deck/plans/{}.plan", sanitize_path_name(arena, target))
 }
 
 fn sanitize_path_name(arena: *mem.Arena, s: str) str {
-  out := mem.push_bytes(arena, s.len)
-  for i in 0..s.len {
-    c := s[i]
-    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
-      out[i] = c
-    } else {
-      out[i] = '_'
-    }
+  out := strings.make_builder(arena, s.len)
+  for c in s {
+    strings.push_byte(&out, if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' { c } else { '_' })
   }
-  return out
+  return strings.text(&out)
 }
 
 // --- The approval gate ---
@@ -598,11 +592,11 @@ pub fn gate_source(arena: *mem.Arena, label: str, plan: *const FlatPlan) GateSou
       if g == plan.steps.len { g = i }
       req := st.step.approvals
       if req < 1 { req = 1 }
-      array.push(&gates, GateStop{ index: i, approvals: req })
+      array.push(&gates, .{ index: i, approvals: req })
       if req > approvals { approvals = req }
     }
   }
-  return GateSource{ label: label, canons: canons, keys: keys, gate: g, gates: finish_array<GateStop>(arena, &gates), approvals: approvals }
+  return .{ label: label, canons: canons, keys: keys, gate: g, gates: finish_array<GateStop>(arena, &gates), approvals: approvals }
 }
 
 pub struct GateDecision {
@@ -623,8 +617,8 @@ pub struct GateDecision {
 pub fn protected_match(protected: []const str, key: str) bool {
   slash := find_byte(key, '/')
   for p in protected {
-    if bytes.equal(p, "*") || bytes.equal(p, key) { return true }
-    if slash < key.len && bytes.equal(p, key[..slash]) { return true }
+    if p == "*" || p == key { return true }
+    if slash < key.len && p == key[..slash] { return true }
   }
   return false
 }
@@ -694,9 +688,9 @@ pub fn merge_gate_from(arena: *mem.Arena, commit: *const GateSource, trusted: []
       if sg == src.canons.len { continue }
       wait = true
       m: usize = 0
-      for m < n && m < sg && bytes.equal(commit.canons[m], src.canons[m]) { m += 1 }
+      for m < n && m < sg && commit.canons[m] == src.canons[m] { m += 1 }
       src_need := src.approvals
-      if src.gates.len > 0 && sg == src.gates[0].index && m == sg && m < n && bytes.equal(commit.canons[m], src.canons[m]) {
+      if src.gates.len > 0 && sg == src.gates[0].index && m == sg && m < n && commit.canons[m] == src.canons[m] {
         src_need = src.gates[0].approvals
       }
       if src_need > approvals { approvals = src_need }
@@ -718,14 +712,14 @@ pub fn merge_gate_from(arena: *mem.Arena, commit: *const GateSource, trusted: []
       src_len := sg - src_start
       wait = true
       off: usize = 0
-      for scan + off < n && off < src_len && bytes.equal(commit.canons[scan + off], src.canons[src_start + off]) { off += 1 }
+      for scan + off < n && off < src_len && commit.canons[scan + off] == src.canons[src_start + off] { off += 1 }
       m := scan + off
       max_rem: i64 = 0
       for gi in gate_index..src.gates.len {
         if src.gates[gi].approvals > max_rem { max_rem = src.gates[gi].approvals }
       }
       src_need := max_rem
-      if m < n && off == src_len && bytes.equal(commit.canons[m], src.canons[sg]) {
+      if m < n && off == src_len && commit.canons[m] == src.canons[sg] {
         src_need = tgt.approvals
       }
       if src_need > approvals { approvals = src_need }
@@ -752,8 +746,8 @@ pub fn merge_gate_from(arena: *mem.Arena, commit: *const GateSource, trusted: []
       }
     }
   }
-  if !wait { return GateDecision{ gate: n, reason: reason } }
+  if !wait { return .{ gate: n, reason: reason } }
   if admin_approvals > approvals { approvals = admin_approvals }
   if approvals < 1 { approvals = 1 }
-  return GateDecision{ gate: g, approvals: approvals, wait: true, reason: reason }
+  return .{ gate: g, approvals: approvals, wait: true, reason: reason }
 }

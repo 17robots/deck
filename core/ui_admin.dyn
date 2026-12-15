@@ -1,7 +1,6 @@
 // Web UI administration pages: stack CRUD forms, tokens, users & identities, notifications,
 // and the audit log.
 
-use "core/bytes"
 use "core/io"
 use "core/parse"
 use json "heap/encoding/json"
@@ -80,27 +79,27 @@ fn build_stack_json_from_form(arena: *mem.Arena, req: *const http.Request, is_cr
   target_kind := trim_ascii(form_value(arena, req, "target_kind", 32))
   if target_kind.len == 0 { target_kind = TargetStack }
   target := trim_ascii(form_value(arena, req, "target", 1024))
-  if target.len == 0 && !bytes.equal(target_kind, TargetRecipe) { target = "stack.dcf" }
+  if target.len == 0 && target_kind != TargetRecipe { target = "stack.dcf" }
   target_key := "stack_file"
-  if bytes.equal(target_kind, TargetProject) {
+  if target_kind == TargetProject {
     target_key = "project_file"
-  } else if bytes.equal(target_kind, TargetRecipe) {
+  } else if target_kind == TargetRecipe {
     target_key = "recipe"
-  } else if !bytes.equal(target_kind, TargetStack) {
-    return StackBodyResult{ error: "target kind must be stack, project or recipe" }
+  } else if target_kind != TargetStack {
+    return .{ error: "target kind must be stack, project or recipe" }
   }
   approvals_raw := trim_ascii(form_value(arena, req, "required_approvals", 32))
   approvals: i64 = 1
   if approvals_raw.len > 0 {
     approvals = parse.value<i64>(approvals_raw) catch {
-      return StackBodyResult{ error: "required_approvals must be an integer" }
+      return .{ error: "required_approvals must be an integer" }
     }
   }
   timeout_raw := trim_ascii(form_value(arena, req, "timeout_secs", 32))
   timeout: i64 = 3600
   if timeout_raw.len > 0 {
     timeout = parse.value<i64>(timeout_raw) catch {
-      return StackBodyResult{ error: "timeout_secs must be an integer" }
+      return .{ error: "timeout_secs must be an integer" }
     }
   }
   worker_pool := trim_ascii(form_value(arena, req, "worker_pool", 128))
@@ -113,17 +112,14 @@ fn build_stack_json_from_form(arena: *mem.Arena, req: *const http.Request, is_cr
   github_repo := trim_ascii(form_value(arena, req, "github_repo", 300))
   after_json := csv_json_array(arena, form_value(arena, req, "after", 2048))
   protected_json := csv_json_array(arena, form_value(arena, req, "protected_steps", 4096))
-  unset_json := "[]"
-  if !is_create {
-    unset_json = csv_json_array(arena, form_value(arena, req, "unset", 4096))
-  }
+  unset_json := if !is_create { csv_json_array(arena, form_value(arena, req, "unset", 4096)) } else { "[]" }
 
   env_kv := kv_lines_entries(arena, form_value(arena, req, "env_lines", 256 * 1024), false)
-  if !env_kv.ok { return StackBodyResult{ error: strings.format(arena, "env: {}", env_kv.error) } }
+  if !env_kv.ok { return .{ error: strings.format(arena, "env: {}", env_kv.error) } }
   sec_kv := kv_lines_entries(arena, form_value(arena, req, "secret_lines", 256 * 1024), false)
-  if !sec_kv.ok { return StackBodyResult{ error: strings.format(arena, "secrets: {}", sec_kv.error) } }
+  if !sec_kv.ok { return .{ error: strings.format(arena, "secrets: {}", sec_kv.error) } }
   ps_kv := kv_lines_entries(arena, form_value(arena, req, "plan_safe_secret_lines", 256 * 1024), true)
-  if !ps_kv.ok { return StackBodyResult{ error: strings.format(arena, "plan-safe secrets: {}", ps_kv.error) } }
+  if !ps_kv.ok { return .{ error: strings.format(arena, "plan-safe secrets: {}", ps_kv.error) } }
 
   sec_b := strings.make_builder(arena, sec_kv.entries.len + ps_kv.entries.len + 4)
   strings.push_byte(&sec_b, '{')
@@ -154,9 +150,9 @@ fn build_stack_json_from_form(arena: *mem.Arena, req: *const http.Request, is_cr
   strings.push_format(&b, "\"github_repo\":{},\"github_comments\":{},",
     json_str(arena, github_repo), bool_text(form_bool(arena, req, "github_comments")))
   strings.push_format(&b, "\"after\":{},\"protected_steps\":{},\"env\":{{{}}},\"secrets\":{},\"unset\":{}",
-    after_json, protected_json, env_kv.entries, strings.bytes(&sec_b), unset_json)
+    after_json, protected_json, env_kv.entries, strings.text(&sec_b), unset_json)
   strings.push(&b, "}")
-  return StackBodyResult{ ok: true, body: strings.bytes(&b) }
+  return .{ ok: true, body: strings.text(&b) }
 }
 
 fn ui_stack_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -173,7 +169,7 @@ fn ui_stack_create(res: *http.Response, req: *const http.Request, st: *ServerSta
   built := build_stack_json_from_form(arena, req, true)
   empty_obj: *const json.Value = nil
   obj := empty_obj
-  if built.ok { obj = json.parse(arena, built.body) catch empty_obj }
+  if built.ok { obj = json.parse_borrowed(arena, built.body) catch empty_obj }
   lock_deck(st.deck)
   p := session_principal_locked(arena, st, raw_sid)
   o := Outcome{}
@@ -216,7 +212,7 @@ fn ui_stack_edit(res: *http.Response, req: *const http.Request, st: *ServerState
   built := build_stack_json_from_form(arena, req, false)
   empty_obj: *const json.Value = nil
   obj := empty_obj
-  if built.ok { obj = json.parse(arena, built.body) catch empty_obj }
+  if built.ok { obj = json.parse_borrowed(arena, built.body) catch empty_obj }
   lock_deck(st.deck)
   p := session_principal_locked(arena, st, raw_sid)
   o := Outcome{}
@@ -709,12 +705,10 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
   d_ok: i64 = 0
   d_failed: i64 = 0
   for *o in deliveries {
-    if bytes.equal(o.state, "delivered") {
-      d_ok += 1
-    } else if bytes.equal(o.state, "failed") {
-      d_failed += 1
-    } else {
-      d_pending += 1
+    case o.state {
+      "delivered" => { d_ok += 1 }
+      "failed" => { d_failed += 1 }
+      _ => { d_pending += 1 }
     }
   }
 
@@ -819,7 +813,7 @@ fn ui_channel_save(res: *http.Response, req: *const http.Request, st: *ServerSta
   strings.push(&b, "}")
 
   empty_obj: *const json.Value = nil
-  obj := json.parse(arena, strings.bytes(&b)) catch empty_obj
+  obj := json.parse_borrowed(arena, strings.text(&b)) catch empty_obj
   lock_deck(st.deck)
   p := session_principal_locked(arena, st, raw_sid)
   o := Outcome{}
@@ -930,7 +924,7 @@ fn ui_audit(res: *http.Response, req: *const http.Request, st: *ServerState) !io
       if rows.len == 0 && cache.checked == 0 && !ck.present && !ck.forged {
         v = AuditVerifyResult{ ok: true, checked: 0, last_id: 0, head_hash: "" }
         v_ready = true
-      } else if rows.len > 0 && rows[0].id == cache.last_id && bytes.equal(rows[0].entry_hash, cache.head_hash[..cache.head_len]) && ck.present && !ck.forged && ck.last_id == rows[0].id && ck.count == cache.checked && bytes.equal(ck.head_hash, rows[0].entry_hash) {
+      } else if rows.len > 0 && rows[0].id == cache.last_id && rows[0].entry_hash == #cast(str, cache.head_hash[..cache.head_len]) && ck.present && !ck.forged && ck.last_id == rows[0].id && ck.count == cache.checked && ck.head_hash == rows[0].entry_hash {
         v = AuditVerifyResult{ ok: true, checked: cache.checked, last_id: cache.last_id, head_hash: rows[0].entry_hash }
         v_ready = true
       }

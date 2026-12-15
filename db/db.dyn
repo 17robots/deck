@@ -124,14 +124,13 @@ pub const PgErrorCode: isize = 1001
 // --- Opening ---
 
 pub fn open_sqlite(arena: *mem.Arena, path: str) Database!io.IoErr {
-  pbuf := mem.push_bytes(arena, path.len + 1)
-  lite := try sq.open(path, pbuf)
+  lite := try sq.open_str(path)
   c := mem.push<Conn>(arena)
   stmts := mem.push<sq.Cache>(arena)
   stmts.* = sq.cache(lite)
   stmts_ext := mem.push<sq.Cache>(arena)
   stmts_ext.* = sq.cache(lite)
-  c.* = Conn{
+  c.* = .{
     kind: .Sqlite,
     lite: lite,
     lite_stmts: stmts,
@@ -145,7 +144,7 @@ pub fn open_sqlite(arena: *mem.Arena, path: str) Database!io.IoErr {
 /// A PostgreSQL connection (dialed now; fails when it cannot be).
 pub fn open_postgres(arena: *mem.Arena, url: PgUrl, ca_file: str, app_name: str, schema: str) Database!io.IoErr {
   c := mem.push<Conn>(arena)
-  c.* = Conn{
+  c.* = .{
     kind: .Postgres,
     url: url,
     ca_file: ca_file,
@@ -164,7 +163,7 @@ pub fn open_postgres(arena: *mem.Arena, url: PgUrl, ca_file: str, app_name: str,
 
 /// Why a PostgreSQL connection cannot be made ("" when it can), in arena.
 pub fn dial_error(arena: *mem.Arena, url: PgUrl, ca_file: str) str {
-  c := Conn{ kind: .Postgres, url: url, ca_file: ca_file, app_name: "deck", err_arena: mem.arena_alloc(0), scratch: mem.arena_alloc(0) }
+  c: Conn = .{ kind: .Postgres, url: url, ca_file: ca_file, app_name: "deck", err_arena: mem.arena_alloc(0), scratch: mem.arena_alloc(0) }
   why: str = ""
   if !pg_dial(&c) { why = strings.clone(arena, c.last_error) }
   close(&c)
@@ -251,56 +250,60 @@ fn strict_loopback_ipv4(h: str) bool {
 /// decimal octets of 0-255 without leading zeros, the first 127. Nothing that a resolver or
 /// a lenient parser could take for another address (127..0.1, 127.999.0.1, 0177.0.0.1).
 pub fn loopback_host(h: str) bool {
-  if bytes.equal(h, "[::1]") { return true }
+  if h == "[::1]" { return true }
   if !kitpg.loopback_host(h) { return false }
-  if bytes.equal(h, "localhost") || bytes.equal(h, "::1") { return true }
+  if h == "localhost" || h == "::1" { return true }
   return strict_loopback_ipv4(h)
 }
 
 fn pg_url_has_host(url: str) bool {
   rest: str = ""
-  if bytes.starts_with(url, "postgres://") {
+  if strings.starts_with(url, "postgres://") {
     rest = url["postgres://".len..]
-  } else if bytes.starts_with(url, "postgresql://") {
+  } else if strings.starts_with(url, "postgresql://") {
     rest = url["postgresql://".len..]
   } else {
     return false
   }
-  qi := bytes.find_byte(rest, '?') catch rest.len
+  qi := strings.find_byte(rest, '?') catch rest.len
   rest = rest[..qi]
-  slash := bytes.find_byte(rest, '/') catch rest.len
+  slash := strings.find_byte(rest, '/') catch rest.len
   auth := rest[..slash]
-  at := bytes.find_last_byte(auth, '@') catch auth.len
+  at := strings.find_last_byte(auth, '@') catch auth.len
   if at < auth.len { auth = auth[at + 1..] }
   if auth.len == 0 { return false }
   if auth[0] == '[' { return true }
-  col := bytes.find_byte(auth, ':') catch auth.len
+  col := strings.find_byte(auth, ':') catch auth.len
   return col > 0
 }
 
 /// Parses postgres://USER:PASSWORD@HOST:PORT/DATABASE?sslmode=verify-full|disable.
 pub fn parse_pg_url(arena: *mem.Arena, url: str) PgUrl {
   parsed := kitpg.parse_url(arena, url)
-  if !parsed.ok { return PgUrl{ error: parsed.why } }
-  if !pg_url_has_host(url) { return PgUrl{ error: "the database URL names no host" } }
-  if parsed.port == 0 { return PgUrl{ error: "the database URL's port is not a number from 1 to 65535" } }
+  if !parsed.ok { return .{ error: parsed.why } }
+  if !pg_url_has_host(url) { return .{ error: "the database URL names no host" } }
+  if parsed.port == 0 { return .{ error: "the database URL's port is not a number from 1 to 65535" } }
   host := parsed.sni_host
   for ch in host {
     if !(bytes.ascii_is_alpha(ch) || bytes.ascii_is_digit(ch) || ch == '.' || ch == '-' || ch == '_') {
-      return PgUrl{ error: "the database host must be a DNS name or an IPv4 address" }
+      return .{ error: "the database host must be a DNS name or an IPv4 address" }
     }
   }
-  if parsed.user.len == 0 || parsed.database.len == 0 { return PgUrl{ error: "the database URL needs a user and a database" } }
+  if parsed.user.len == 0 || parsed.database.len == 0 { return .{ error: "the database URL needs a user and a database" } }
   use_tls := true
-  if parsed.sslmode.len == 0 || bytes.equal(parsed.sslmode, "verify-full") {
-    use_tls = true
-  } else if bytes.equal(parsed.sslmode, "disable") {
-    if !loopback_host(host) { return PgUrl{ error: "sslmode=disable sends the password and every secret in clear text: only to a loopback address" } }
-    use_tls = false
-  } else {
-    return PgUrl{ error: "deck checks the database's certificate: use sslmode=verify-full (the default), or sslmode=disable to a loopback address" }
+  case parsed.sslmode {
+    "", "verify-full" => {
+      use_tls = true
+    }
+    "disable" => {
+      if !loopback_host(host) { return .{ error: "sslmode=disable sends the password and every secret in clear text: only to a loopback address" } }
+      use_tls = false
+    }
+    _ => {
+      return .{ error: "deck checks the database's certificate: use sslmode=verify-full (the default), or sslmode=disable to a loopback address" }
+    }
   }
-  return PgUrl{ ok: true, user: parsed.user, password: parsed.password, host: host, port: parsed.port, database: parsed.database, tls: use_tls }
+  return .{ ok: true, user: parsed.user, password: parsed.password, host: host, port: parsed.port, database: parsed.database, tls: use_tls }
 }
 
 // --- PostgreSQL sessions ---
@@ -333,7 +336,7 @@ fn pg_drop(c: *Conn) {
   pgdb.terminate(&c.pg.client) catch {}
   if c.pg.tls != nil { kitpg.tls_close(c.pg.tls) }
   net.connection_close(&c.pg.conn)
-  c.pg = PgSession{}
+  c.pg = .{}
   c.in_tx = false
   c.depth = 0
 }
@@ -426,7 +429,7 @@ fn pg_simple(c: *Conn, sql: str) bool {
 
 /// The row count of a command tag ("UPDATE 3", "INSERT 0 1").
 pub fn tag_count(tag: str) i64 {
-  sp := bytes.find_last_byte(tag, ' ') catch { return 0 }
+  sp := strings.find_last_byte(tag, ' ') catch { return 0 }
   return parse.value<i64>(tag[sp + 1..]) catch 0
 }
 
@@ -455,14 +458,14 @@ pub fn pg_params(arena: *mem.Arena, sql: str) str {
     }
     strings.push_byte(&out, ch)
   }
-  return strings.bytes(&out)
+  return strings.text(&out)
 }
 
 fn replace_word(arena: *mem.Arena, s: str, from: str, to: str) str {
   out := strings.make_builder(arena, s.len + 64)
   i: usize = 0
   for i < s.len {
-    if i + from.len <= s.len && bytes.equal(s[i..i + from.len], from) {
+    if i + from.len <= s.len && s[i..i + from.len] == from {
       before_ok := i == 0 || !(bytes.ascii_is_alpha(s[i - 1]) || s[i - 1] == '_')
       after := i + from.len
       after_ok := after == s.len || !(bytes.ascii_is_alpha(s[after]) || s[after] == '_')
@@ -475,7 +478,7 @@ fn replace_word(arena: *mem.Arena, s: str, from: str, to: str) str {
     strings.push_byte(&out, s[i])
     i += 1
   }
-  return strings.bytes(&out)
+  return strings.text(&out)
 }
 
 /// Schema text in PostgreSQL's types.
@@ -488,7 +491,7 @@ pub fn pg_schema(arena: *mem.Arena, sql: str) str {
 
 // --- Values ---
 
-fn valid_utf8_at(s: []const u8, i: usize) usize {
+fn valid_utf8_at(s: str, i: usize) usize {
   b := s[i]
   if b < 0x80 { return 1 }
   n: usize = 0
@@ -520,7 +523,7 @@ fn valid_utf8_at(s: []const u8, i: usize) usize {
 
 /// Text PostgreSQL accepts: invalid UTF-8 and NUL bytes become U+FFFD (SQLite keeps any
 /// bytes; PostgreSQL's text does not).
-pub fn clean_text(arena: *mem.Arena, s: []const u8) []const u8 {
+pub fn clean_text(arena: *mem.Arena, s: str) str {
   ok := true
   i: usize = 0
   for i < s.len {
@@ -544,7 +547,7 @@ pub fn clean_text(arena: *mem.Arena, s: []const u8) []const u8 {
     strings.push(&out, s[i..i + n])
     i += n
   }
-  return strings.bytes(&out)
+  return strings.text(&out)
 }
 
 const HexDigits: str = "0123456789abcdef"
@@ -557,7 +560,7 @@ fn bytea_text(arena: *mem.Arena, b: []const u8) str {
     out[2 + i * 2] = HexDigits[b[i] >> 4]
     out[3 + i * 2] = HexDigits[b[i] & 15]
   }
-  return out
+  return #cast(str, out)
 }
 
 fn hex_val(c: u8) i32 {
@@ -579,8 +582,8 @@ fn bytea_value(arena: *mem.Arena, v: []const u8) []const u8 {
   return out
 }
 
-fn pg_values(arena: *mem.Arena, values: []const any) [][]const u8!io.IoErr {
-  out := mem.push_array<[]const u8>(arena, values.len)
+fn pg_values(arena: *mem.Arena, values: []const any) []str!io.IoErr {
+  out := mem.push_array<str>(arena, values.len)
   for i in 0..values.len {
     case values[i] {
       i64(v) => { out[i] = strings.format(arena, "{}", v) }
@@ -592,11 +595,11 @@ fn pg_values(arena: *mem.Arena, values: []const any) [][]const u8!io.IoErr {
       usize(v) => { out[i] = strings.format(arena, "{}", v) }
       isize(v) => { out[i] = strings.format(arena, "{}", v) }
       bool(v) => {
-        out[i] = "0"
-        if v { out[i] = "1" }
+        out[i] = if v { "1" } else { "0" }
       }
-      []const u8(v) => { out[i] = clean_text(arena, v) }
-      []u8(v) => { out[i] = clean_text(arena, v) }
+      str(v) => { out[i] = clean_text(arena, v) }
+      []const u8(v) => { out[i] = clean_text(arena, #cast(str, v)) }
+      []u8(v) => { out[i] = clean_text(arena, #cast(str, v)) }
       Blob(v) => { out[i] = bytea_text(arena, v.bytes) }
       _ => { fail .InvalidInput }
     }
@@ -623,10 +626,9 @@ fn lite_bind(s: *sq.Statement, values: []const any) !io.IoErr {
       }
       isize(v) => { try sq.bind_i64(s, index, v) }
       bool(v) => {
-        flag: i64 = 0
-        if v { flag = 1 }
-        try sq.bind_i64(s, index, flag)
+        try sq.bind_i64(s, index, if v { 1 } else { 0 })
       }
+      str(v) => { try sq.bind_str(s, index, v) }
       []const u8(v) => { try sq.bind_text(s, index, v) }
       []u8(v) => { try sq.bind_text(s, index, v) }
       Blob(v) => { try sq.bind_blob(s, index, v.bytes) }
@@ -650,31 +652,30 @@ fn lite_stmt_const(s: *const Statement) *const sq.Statement {
 fn lite_prepare_cached(d: *Conn, sql: str) Prepared!io.IoErr {
   for i in 0..d.lite_count {
     k := d.lite_keys[i]
-    if k.len == sql.len && (sql.len == 0 || &k[0] == &sql[0] || bytes.equal(k, sql)) {
+    if k == sql {
       if !d.lite_in_use[i] {
         d.lite_in_use[i] = true
         st := d.lite_ptrs[i]
         sq.done(st)
-        return Prepared{ statement: Statement{ conn: d, lite_cached: st, cached: true, cache_slot: #cast(isize, i) } }
+        return .{ statement: .{ conn: d, lite_cached: st, cached: true, cache_slot: #cast(isize, i) } }
       }
       // Identical SQL is already active on this connection; fall back to an uncached statement.
-      p := try sq.prepare(d.lite, sql)
-      return Prepared{ statement: Statement{ conn: d, lite: p.statement, cache_slot: -1 } }
+      p := try sq.prepare_str(d.lite, sql)
+      return .{ statement: .{ conn: d, lite: p.statement, cache_slot: -1 } }
     }
   }
   if d.lite_stmts != nil && d.lite_count < LiteCacheMax && sql.len > 0 {
-    cache := d.lite_stmts
-    if d.lite_count >= sq.CacheSize { cache = d.lite_stmts_ext }
+    cache := if d.lite_count >= sq.CacheSize { d.lite_stmts_ext } else { d.lite_stmts }
     if cache != nil {
       if d.lite_sql_arena == nil { d.lite_sql_arena = mem.arena_alloc(0) }
       mem.arena_transfer(d.lite_sql_arena)
       mark := mem.arena_mark(d.lite_sql_arena)
       owned_sql := strings.clone(d.lite_sql_arena, sql)
-      st := sq.cached(cache, owned_sql) catch err {
+      st := sq.cached_str(cache, owned_sql) catch err {
         mem.arena_rewind(d.lite_sql_arena, mark)
         if err == .Capacity {
-          p := try sq.prepare(d.lite, sql)
-          return Prepared{ statement: Statement{ conn: d, lite: p.statement, cache_slot: -1 } }
+          p := try sq.prepare_str(d.lite, sql)
+          return .{ statement: .{ conn: d, lite: p.statement, cache_slot: -1 } }
         }
         fail err
       }
@@ -684,11 +685,11 @@ fn lite_prepare_cached(d: *Conn, sql: str) Prepared!io.IoErr {
       d.lite_in_use[slot] = true
       d.lite_count += 1
       sq.done(st)
-      return Prepared{ statement: Statement{ conn: d, lite_cached: st, cached: true, cache_slot: #cast(isize, slot) } }
+      return .{ statement: .{ conn: d, lite_cached: st, cached: true, cache_slot: #cast(isize, slot) } }
     }
   }
-  p := try sq.prepare(d.lite, sql)
-  return Prepared{ statement: Statement{ conn: d, lite: p.statement, cache_slot: -1 } }
+  p := try sq.prepare_str(d.lite, sql)
+  return .{ statement: .{ conn: d, lite: p.statement, cache_slot: -1 } }
 }
 
 pub fn prepare(d: Database, sql: str) Prepared!io.IoErr {
@@ -698,7 +699,7 @@ pub fn prepare(d: Database, sql: str) Prepared!io.IoErr {
   mem.arena_transfer(d.stmt_arena)
   if d.active_stmts == 0 { mem.arena_reset(d.stmt_arena) }
   d.active_stmts += 1
-  return Prepared{ statement: Statement{ conn: d, sql: pg_params(d.stmt_arena, sql), arena: d.stmt_arena, at: -1, cache_slot: -1 } }
+  return .{ statement: .{ conn: d, sql: pg_params(d.stmt_arena, sql), arena: d.stmt_arena, at: -1, cache_slot: -1 } }
 }
 
 pub fn finalize(s: *Statement) {
@@ -773,7 +774,7 @@ fn pg_exec(s: *Statement, values: []const any, guarded: bool, keep_rows: bool) !
       // explicitly, rather than continuing and committing nothing.
       c.section_failed = true
     }
-    if bytes.starts_with(r.error_message, "duplicate key value") { fail .Library(ConstraintCode) }
+    if strings.starts_with(r.error_message, "duplicate key value") { fail .Library(ConstraintCode) }
     fail .Library(PgErrorCode)
   }
   if guard && !pg_simple(c, "RELEASE SAVEPOINT deck_w") {
@@ -839,15 +840,12 @@ pub fn query(s: *Statement, values: ...any) !io.IoErr {
 /// query() runs now, without parameters.
 pub fn next(s: *Statement) bool!io.IoErr {
   if s.conn.kind == .Sqlite { return try sq.step(lite_stmt(s)) == .Row }
-  if !s.executed {
-    empty: [0]any
-    try pg_exec(s, empty[..], false, true)
-  }
+  if !s.executed { try pg_exec(s, [], false, true) }
   s.at += 1
   return s.at < #cast(isize, s.rows.len)
 }
 
-fn field(s: *const Statement, index: usize) []const u8 {
+fn field(s: *const Statement, index: usize) str {
   if s.at < 0 || s.at >= #cast(isize, s.rows.len) { return "" }
   row := &s.rows[#cast(usize, s.at)]
   if index >= row.fields.len || row.fields[index].is_null { return "" }
@@ -855,7 +853,7 @@ fn field(s: *const Statement, index: usize) []const u8 {
 }
 
 pub fn text(arena: *mem.Arena, s: *const Statement, index: usize) str {
-  if s.conn.kind == .Sqlite { return sq.text(arena, lite_stmt_const(s), index) }
+  if s.conn.kind == .Sqlite { return sq.text_str(arena, lite_stmt_const(s), index) }
   return strings.clone(arena, field(s, index))
 }
 
@@ -886,9 +884,9 @@ pub fn last_insert_rowid(d: Database) i64!io.IoErr {
 }
 
 pub fn constraint(err: io.IoErr) bool {
-  case err {
-    .Library(code) => { return (code & 255) == ConstraintCode }
-    _ => { return false }
+  return case err {
+    .Library(code) => (code & 255) == ConstraintCode
+    _ => false
   }
 }
 
@@ -899,8 +897,7 @@ pub fn execute(d: Database, sql: str) !io.IoErr {
   mark := mem.arena_mark(a)
   defer mem.arena_rewind(a, mark)
   if d.kind == .Sqlite {
-    buf := mem.push_bytes(a, sql.len + 1)
-    try sq.execute(d.lite, sql, buf)
+    try sq.execute_str(d.lite, sql)
     return
   }
   if d.section_failed { fail .Library(PgErrorCode) }
@@ -988,7 +985,7 @@ fn pg_commit(d: *Conn) bool {
     return false
   }
   // A transaction that failed part-way answers COMMIT with ROLLBACK.
-  if bytes.equal(r.command_tag, "ROLLBACK") {
+  if r.command_tag == "ROLLBACK" {
     set_error(d, "the transaction failed part-way and was rolled back")
     return false
   }

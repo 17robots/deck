@@ -6,7 +6,6 @@
 // own commit and fails the run when they do not fit: the server's check only catches
 // mistakes before a run is queued.
 
-use "core/bytes"
 use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
@@ -25,14 +24,14 @@ pub fn clean_recipe_params(arena: *mem.Arena, raw: str) str {
   for i in 0..ps.len {
     p := &ps[i]
     if !valid_arg_name(p.name) { return "" }
-    if !(bytes.equal(p.kind, "string") || bytes.equal(p.kind, "int") || bytes.equal(p.kind, "bool") || bytes.equal(p.kind, "choice")) { return "" }
-    if !(p.variadic.len == 0 || bytes.equal(p.variadic, "+") || bytes.equal(p.variadic, "*")) { return "" }
+    if !(p.kind == "string" || p.kind == "int" || p.kind == "bool" || p.kind == "choice") { return "" }
+    if !(p.variadic.len == 0 || p.variadic == "+" || p.variadic == "*") { return "" }
     if p.variadic.len > 0 && i + 1 != ps.len { return "" }
     if p.default.len > MaxRunArgBytes || p.choices.len > MaxArgChoices { return "" }
     for c in p.choices {
       if c.len == 0 || c.len > 200 { return "" }
     }
-    if bytes.equal(p.kind, "choice") != (p.choices.len > 0) { return "" }
+    if (p.kind == "choice") != (p.choices.len > 0) { return "" }
     p.doc = clip(p.doc, MaxParamDocBytes)
   }
   return json.marshal<[]RecipeParam>(arena, ps) catch ""
@@ -40,18 +39,14 @@ pub fn clean_recipe_params(arena: *mem.Arena, raw: str) str {
 
 /// The stored parameters of a stack (none when unknown or unreadable).
 pub fn stack_params(arena: *mem.Arena, s: *const StackRecord) []RecipeParam {
-  empty: []RecipeParam
-  if s.recipe_params.len == 0 { return empty }
-  return json.unmarshal<[]RecipeParam>(arena, s.recipe_params) catch empty
+  if s.recipe_params.len == 0 { return [] }
+  return json.unmarshal<[]RecipeParam>(arena, s.recipe_params) catch []
 }
 
 fn param_def(p: *const RecipeParam) ArgDef {
-  v: u8 = 0
-  if bytes.equal(p.variadic, "+") { v = '+' }
-  if bytes.equal(p.variadic, "*") { v = '*' }
-  k := p.kind
-  if bytes.equal(k, "string") { k = "" }
-  return ArgDef{ name: p.name, has_default: p.has_default, default: p.default, variadic: v, kind: k, choices: p.choices, doc: p.doc }
+  v: u8 = if p.variadic == "+" { '+' } else if p.variadic == "*" { '*' } else { 0 }
+  k := if p.kind == "string" { "" } else { p.kind }
+  return .{ name: p.name, has_default: p.has_default, default: p.default, variadic: v, kind: k, choices: p.choices, doc: p.doc }
 }
 
 /// Checks `args` against the recipe's known parameters: their number and each value's type.
@@ -103,11 +98,10 @@ pub fn form_args(arena: *mem.Arena, params: []const RecipeParam, values: []const
   }
   for i in 0..params.len {
     p := &params[i]
-    v: str = ""
-    if i < values.len { v = values[i] }
+    v := if i < values.len { values[i] } else { "" }
     if p.variadic.len > 0 {
-      lines := bytes.splitter(v, "\n")
-      for bytes.next(&lines) {
+      lines := strings.splitter(v, "\n")
+      for strings.next(&lines) {
         line := trim_ascii(lines.item)
         if line.len > 0 { array.push(&out, strings.clone(arena, line)) }
       }
@@ -115,11 +109,11 @@ pub fn form_args(arena: *mem.Arena, params: []const RecipeParam, values: []const
     }
     if i >= last { break }
     if v.len == 0 {
-      if !p.has_default { return FormArgs{ error: strings.format(arena, "give a value for '{}'", p.name) } }
-      if template_names(arena, p.default).len > 0 { return FormArgs{ error: strings.format(arena, "give a value for '{}' too: its default is computed by the recipe, and a later argument is set", p.name) } }
+      if !p.has_default { return .{ error: strings.format(arena, "give a value for '{}'", p.name) } }
+      if template_names(arena, p.default).len > 0 { return .{ error: strings.format(arena, "give a value for '{}' too: its default is computed by the recipe, and a later argument is set", p.name) } }
       v = p.default
     }
     array.push(&out, v)
   }
-  return FormArgs{ ok: true, args: out.items }
+  return .{ ok: true, args: out.items }
 }
