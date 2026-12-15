@@ -865,7 +865,7 @@ fn bundle_doc(arena: *mem.Arena, args: str, gate: i64, approvals: i64, changes: 
     if i > 0 { strings.push(&steps, ",") }
     ran := "false"
     if #cast(i64, i) < gate { ran = "true" }
-    strings.push(&steps, strings.format(arena, "{{\"key\":\"{}\",\"kind\":\"{}\",\"canon_sha256\":\"{}\",\"ran\":{},\"changes\":false}}", keys[i], kinds[i], sha256_hex(arena, keys[i]), ran))
+    strings.push_format(&steps, "{{\"key\":\"{}\",\"kind\":\"{}\",\"canon_sha256\":\"{}\",\"ran\":{},\"changes\":false}}", keys[i], kinds[i], sha256_hex(arena, keys[i]), ran)
   }
   ch := "false"
   if changes { ch = "true" }
@@ -1091,7 +1091,7 @@ fn two_gate_bundle(arena: *mem.Arena, gate: i64, gate_index: i64, question: str,
     if #cast(i64, i) < gate { ran = "true" }
     canon_src := keys[i]
     if tamper_step && i == 4 { canon_src = "deploy/tampered" }
-    strings.push(&steps, strings.format(arena, "{{\"key\":\"{}\",\"kind\":\"{}\",\"canon_sha256\":\"{}\",\"ran\":{},\"changes\":false}}", keys[i], kinds[i], sha256_hex(arena, canon_src), ran))
+    strings.push_format(&steps, "{{\"key\":\"{}\",\"kind\":\"{}\",\"canon_sha256\":\"{}\",\"ran\":{},\"changes\":false}}", keys[i], kinds[i], sha256_hex(arena, canon_src), ran)
   }
   files := strings.format(arena, "{{\"path\":\"stage.txt\",\"data_b64\":\"{}\"}}", base64.encode(arena, "staged-v1"))
   if with_verify_art {

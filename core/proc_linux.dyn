@@ -154,7 +154,9 @@ fn kill_verified(arena: *mem.Arena, d: *const ProcStat) {
   if fd < 0 && fd != Enosys { return }
   now := read_stat(arena, d.pid)
   if now.ok && now.start == d.start {
-    if d.pgrp == d.pid { unix.send_signal(0 - d.pid, SigKill) catch {} }
+    if d.pgrp == d.pid {
+      unix.send_signal(0 - d.pid, SigKill) catch {}
+    }
     if fd >= 0 {
       _ = sys.syscall4(sys.PidfdSendSignal, fd, SigKill, 0, 0)
     } else {
@@ -275,7 +277,9 @@ pub fn job_cgroup_kill(arena: *mem.Arena, cg: *const JobCgroup) usize {
         if j < procs.len && procs[j] != '\n' { continue }
         n := leading_number(procs, start)
         start = j + 1
-        if n.ok { unix.send_signal(#cast(isize, n.value), SigKill) catch {} }
+        if n.ok {
+          unix.send_signal(#cast(isize, n.value), SigKill) catch {}
+        }
       }
     }
     ev := fs.read_all(arena, strings.format(arena, "{}/cgroup.events", cg.path), 4096) catch no_bytes()

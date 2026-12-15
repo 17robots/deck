@@ -2,6 +2,7 @@
 
 use "core/bytes"
 use "core/io"
+use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
@@ -277,4 +278,19 @@ pub fn csv_glob_match(list: str, name: str) bool {
 pub fn clip(s: str, max: usize) str {
   if s.len <= max { return s }
   return s[..max]
+}
+
+/// Copies `a.items` tightly into `arena` and releases `a` so its sub-arena block is recycled
+/// back to `arena`.
+fn finish_array<T>(arena: *mem.Arena, a: *array.Array<T>) []T {
+  n := a.items.len
+  if n == 0 {
+    array.release(a)
+    empty: []T
+    return empty
+  }
+  out := mem.push_array<T>(arena, n)
+  for i in 0..n { out[i] = a.items[i] }
+  array.release(a)
+  return out
 }

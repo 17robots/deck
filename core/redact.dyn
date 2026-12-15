@@ -42,7 +42,7 @@ pub fn redaction_patterns(arena: *mem.Arena, secrets: []const str) []str {
     }
   }
   // Longest first, so a value is replaced whole even when a shorter pattern is its prefix.
-  items := list.items
+  items := finish_array<str>(arena, &list)
   for i in 1..items.len {
     j := i
     for j > 0 && items[j - 1].len < items[j].len {
@@ -135,42 +135,70 @@ fn url_alphabet(arena: *mem.Arena, b: str) str {
   return out
 }
 
-fn match_at(patterns: []const str, data: []const u8, i: usize) usize {
+fn build_starts(patterns: []const str) [256]bool {
+  starts: [256]bool
   for p in patterns {
-    if i + p.len <= data.len && bytes.equal(data[i..i + p.len], p) { return p.len }
+    if p.len > 0 { starts[p[0]] = true }
+  }
+  return starts
+}
+
+fn match_at(patterns: []const str, data: []const u8, i: usize) usize {
+  first := data[i]
+  rem := data.len - i
+  for p in patterns {
+    if p.len <= rem && p[0] == first && bytes.equal(data[i..i + p.len], p) { return p.len }
   }
   return 0
 }
 
 /// Copies `data` into `out` with every pattern replaced, stopping before the last `keep` bytes
 /// (unless a match runs into them). Returns where it stopped.
-fn scan(patterns: []const str, data: []const u8, keep: usize, out: *strings.Builder) usize {
+fn scan(patterns: []const str, starts: []const bool, data: []const u8, keep: usize, out: *strings.Builder) usize {
   stop: usize = 0
   if data.len > keep { stop = data.len - keep }
   i: usize = 0
+  lit: usize = 0
   for i < stop {
-    m := match_at(patterns, data, i)
-    if m > 0 {
-      strings.push(out, Redacted)
-      i += m
-    } else {
-      strings.push_byte(out, data[i])
-      i += 1
+    if starts[data[i]] {
+      m := match_at(patterns, data, i)
+      if m > 0 {
+        if i > lit { strings.push(out, data[lit..i]) }
+        strings.push(out, Redacted)
+        i += m
+        lit = i
+        continue
+      }
     }
+    i += 1
   }
+  if i > lit { strings.push(out, data[lit..i]) }
   return i
+}
+
+/// Appends `text` into `out` with every pattern replaced.
+pub fn redact_into(patterns: []const str, text: []const u8, out: *strings.Builder) {
+  if text.len == 0 { return }
+  if patterns.len == 0 {
+    strings.push(out, text)
+    return
+  }
+  starts := build_starts(patterns)
+  _ = scan(patterns, starts[..], text, 0, out)
 }
 
 /// `text` with every pattern replaced.
 pub fn redact_all(arena: *mem.Arena, patterns: []const str, text: []const u8) str {
   if patterns.len == 0 || text.len == 0 { return text }
   b := strings.make_builder(arena, text.len)
-  _ = scan(patterns, text, 0, &b)
+  starts := build_starts(patterns)
+  _ = scan(patterns, starts[..], text, 0, &b)
   return strings.bytes(&b)
 }
 
 pub struct Redactor {
   patterns: []const str,
+  starts: [256]bool,
   longest: usize,
   carry: strings.Builder,
   scratch: strings.Builder,
@@ -181,7 +209,13 @@ pub fn make_redactor(arena: *mem.Arena, patterns: []const str) Redactor {
   for p in patterns {
     if p.len > longest { longest = p.len }
   }
-  return Redactor{ patterns: patterns, longest: longest, carry: strings.make_builder(arena, longest), scratch: strings.make_builder(arena, 4096) }
+  return Redactor{
+    patterns: patterns,
+    starts: build_starts(patterns),
+    longest: longest,
+    carry: strings.make_builder(arena, longest),
+    scratch: strings.make_builder(arena, 4096),
+  }
 }
 
 /// Redacts the next piece of a stream into `out`, holding back a tail that may start a secret.
@@ -194,7 +228,7 @@ pub fn redact_feed(r: *Redactor, chunk: []const u8, out: *strings.Builder) {
   strings.push(&r.scratch, strings.bytes(&r.carry))
   strings.push(&r.scratch, chunk)
   data := strings.bytes(&r.scratch)
-  at := scan(r.patterns, data, r.longest - 1, out)
+  at := scan(r.patterns, r.starts[..], data, r.longest - 1, out)
   strings.clear(&r.carry)
   strings.push(&r.carry, data[at..])
 }
@@ -203,6 +237,6 @@ pub fn redact_feed(r: *Redactor, chunk: []const u8, out: *strings.Builder) {
 pub fn redact_flush(r: *Redactor, out: *strings.Builder) {
   data := strings.bytes(&r.carry)
   if data.len == 0 { return }
-  _ = scan(r.patterns, data, 0, out)
+  _ = scan(r.patterns, r.starts[..], data, 0, out)
   strings.clear(&r.carry)
 }

@@ -49,8 +49,18 @@ pub struct AuditVerifyResult {
   error: str,
 }
 
-fn lp_field(arena: *mem.Arena, b: *strings.Builder, field: []const u8) {
-  strings.push(b, strings.format(arena, "{}:", field.len))
+/// Cached verified tip of the audit chain (guarded by Deck.lock), so `/ui/audit` is O(1) for
+/// already-verified history and only verifies newly appended rows incrementally.
+pub struct AuditCache {
+  valid: bool,
+  last_id: i64,
+  checked: i64,
+  head_hash: [64]u8,
+  head_len: usize,
+}
+
+fn lp_field(b: *strings.Builder, field: []const u8) {
+  strings.push_format(b, "{}:", field.len)
   strings.push(b, field)
   strings.push(b, ";")
 }
@@ -58,14 +68,14 @@ fn lp_field(arena: *mem.Arena, b: *strings.Builder, field: []const u8) {
 pub fn audit_preimage(arena: *mem.Arena, id: i64, prev_hash: str, ts: i64, subject: str, action: str, target: str, outcome: str, detail: str) str {
   b := strings.Builder{ arena: arena }
   strings.push(&b, "deck-audit-v2;")
-  lp_field(arena, &b, strings.format(arena, "{}", id))
-  lp_field(arena, &b, prev_hash)
-  lp_field(arena, &b, strings.format(arena, "{}", ts))
-  lp_field(arena, &b, subject)
-  lp_field(arena, &b, action)
-  lp_field(arena, &b, target)
-  lp_field(arena, &b, outcome)
-  lp_field(arena, &b, detail)
+  lp_field(&b, strings.format(arena, "{}", id))
+  lp_field(&b, prev_hash)
+  lp_field(&b, strings.format(arena, "{}", ts))
+  lp_field(&b, subject)
+  lp_field(&b, action)
+  lp_field(&b, target)
+  lp_field(&b, outcome)
+  lp_field(&b, detail)
   return strings.bytes(&b)
 }
 
@@ -114,11 +124,18 @@ fn write_checkpoint(arena: *mem.Arena, store: *const Store, ck: *const AuditChec
   try db.run(&p.statement, format_checkpoint(arena, store, ck))
 }
 
-fn read_head(arena: *mem.Arena, store: *const Store) AuditCheckpoint!io.IoErr {
-  q := try db.prepare(store.db, "SELECT id, entry_hash, (SELECT COUNT(*) FROM audit_log) FROM audit_log ORDER BY id DESC LIMIT 1")
+fn read_tip(arena: *mem.Arena, store: *const Store) AuditCheckpoint!io.IoErr {
+  q := try db.prepare(store.db, "SELECT id, entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
   defer db.finalize(&q.statement)
   if !(try db.next(&q.statement)) { return AuditCheckpoint{} }
-  return AuditCheckpoint{ present: true, last_id: db.integer(&q.statement, 0), head_hash: db.text(arena, &q.statement, 1), count: db.integer(&q.statement, 2) }
+  return AuditCheckpoint{ present: true, last_id: db.integer(&q.statement, 0), head_hash: db.text(arena, &q.statement, 1) }
+}
+
+fn count_audit_rows(store: *const Store) i64!io.IoErr {
+  q := try db.prepare(store.db, "SELECT COUNT(*) FROM audit_log")
+  defer db.finalize(&q.statement)
+  if !(try db.first(&q.statement)) { return 0 }
+  return db.integer(&q.statement, 0)
 }
 
 fn checkpoint_is_head(ck: *const AuditCheckpoint, head: *const AuditCheckpoint) bool {
@@ -126,19 +143,28 @@ fn checkpoint_is_head(ck: *const AuditCheckpoint, head: *const AuditCheckpoint) 
 }
 
 /// Appends one row to the chain and advances the checkpoint, in one transaction.
-pub fn record_audit(store: *const Store, subject_in: str, action_in: str, target_in: str, outcome_in: str, detail_in: str) !io.IoErr {
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
+pub fn record_audit(arena: *mem.Arena, store: *const Store, subject_in: str, action_in: str, target_in: str, outcome_in: str, detail_in: str) !io.IoErr {
+  mark := mem.arena_mark(arena)
+  defer mem.arena_rewind(arena, mark)
   // The MAC covers the text as stored: valid UTF-8 without NUL, which both databases keep
   // byte for byte (PostgreSQL would change anything else).
-  subject := db.clean_text(a, subject_in)
-  action := db.clean_text(a, action_in)
-  target := db.clean_text(a, target_in)
-  outcome := db.clean_text(a, outcome_in)
-  detail := db.clean_text(a, detail_in)
+  subject := db.clean_text(arena, subject_in)
+  action := db.clean_text(arena, action_in)
+  target := db.clean_text(arena, target_in)
+  outcome := db.clean_text(arena, outcome_in)
+  detail := db.clean_text(arena, detail_in)
   try db.begin(store.db)
   errdefer db.rollback(store.db) catch {}
-  prev := try read_head(a, store)
+  prev := try read_tip(arena, store)
+  old := try read_checkpoint(arena, store)
+  if prev.present {
+    if old.present && !old.forged && old.last_id == prev.last_id && bytes.equal(old.head_hash, prev.head_hash) {
+      // O(1) path: tip matches the verified checkpoint, so reuse its row count without COUNT(*).
+      prev.count = old.count
+    } else {
+      prev.count = try count_audit_rows(store)
+    }
+  }
   prev_hash: str = "genesis"
   if prev.present { prev_hash = prev.head_hash }
   ts := now_unix_secs()
@@ -146,21 +172,20 @@ pub fn record_audit(store: *const Store, subject_in: str, action_in: str, target
   defer db.finalize(&ins.statement)
   try db.run(&ins.statement, subject, action, target, outcome, detail, ts, prev_hash)
   id := try db.last_insert_rowid(store.db)
-  eh := audit_entry_mac(a, store, audit_preimage(a, id, prev_hash, ts, subject, action, target, outcome, detail))
+  eh := audit_entry_mac(arena, store, audit_preimage(arena, id, prev_hash, ts, subject, action, target, outcome, detail))
   upd := try db.prepare(store.db, "UPDATE audit_log SET entry_hash = ? WHERE id = ?")
   defer db.finalize(&upd.statement)
   try db.run(&upd.statement, eh, id)
   // Advance the checkpoint only while it still describes the head this row chains onto: a
   // checkpoint that no longer matches (rows dropped or rewritten) stays, so verify keeps failing.
-  old := try read_checkpoint(a, store)
   advanced := false
   ck := AuditCheckpoint{ present: true, last_id: id, count: prev.count + 1, head_hash: eh }
   if !old.forged && (!old.present || checkpoint_is_head(&old, &prev)) {
-    try write_checkpoint(a, store, &ck)
+    try write_checkpoint(arena, store, &ck)
     advanced = true
   }
   try db.commit(store.db)
-  if advanced && store.audit_anchor.len > 0 { write_anchor(a, store, &ck) }
+  if advanced && store.audit_anchor.len > 0 { write_anchor(arena, store, &ck) }
 }
 
 /// Mirrors the checkpoint to the anchor file (written to a temporary file, then renamed).
@@ -195,10 +220,11 @@ pub fn list_audit(arena: *mem.Arena, store: *const Store, limit: i64) []AuditRec
   defer db.finalize(&q.statement)
   try db.query(&q.statement, limit)
   rows := array.make_borrowing<AuditRecord>(arena)
+  errdefer array.release(&rows)
   for try db.next(&q.statement) {
     array.push(&rows, read_audit_row(arena, &q.statement))
   }
-  return rows.items
+  return finish_array<AuditRecord>(arena, &rows)
 }
 
 fn read_audit_row(arena: *mem.Arena, st: *const db.Statement) AuditRecord {
@@ -284,11 +310,12 @@ pub fn audit_walk_rows(arena: *mem.Arena, store: *const Store, w: *AuditWalk) []
     array.push(&rows, read_audit_row(arena, &q.statement))
   }
   if !ok {
+    array.release(&rows)
     audit_walk_fail(w, AuditVerifyResult{ ok: false, checked: w.checked, last_id: w.last_id, error: strings.format(w.arena, "cannot read the audit log after id {}", w.last_id) })
     return []
   }
   if rows.items.len == 0 { w.done = true }
-  return rows.items
+  return finish_array<AuditRecord>(arena, &rows)
 }
 
 /// Checks rows read by audit_walk_rows (no lock needed: only the master key is used).
@@ -350,11 +377,45 @@ pub fn audit_walk_result(arena: *mem.Arena, w: *const AuditWalk) AuditVerifyResu
 pub fn verify_audit_chain(arena: *mem.Arena, store: *const Store) AuditVerifyResult {
   w := AuditWalk{}
   _ = audit_walk_start(arena, store, &w)
-  for !w.done {
+  if !w.done {
     a := mem.arena_alloc(0)
-    rows := audit_walk_rows(a, store, &w)
-    audit_walk_check(a, store, &w, rows)
-    mem.arena_release(a)
+    defer mem.arena_release(a)
+    for !w.done {
+      mem.arena_reset(a)
+      rows := audit_walk_rows(a, store, &w)
+      audit_walk_check(a, store, &w, rows)
+    }
   }
   return audit_walk_result(arena, &w)
+}
+
+/// Initializes an incremental walk starting right after a cached verified tip.
+pub fn audit_walk_from_cache(arena: *mem.Arena, w: *AuditWalk, cache: *const AuditCache, ck: AuditCheckpoint, upto: i64) {
+  w.* = AuditWalk{
+    arena: arena,
+    ck: ck,
+    upto: upto,
+    checked: cache.checked,
+    last_id: cache.last_id,
+  }
+  if cache.checked == 0 {
+    for c, i in "genesis" { w.expected_prev[i] = c }
+    w.prev_len = 7
+  } else {
+    for i in 0..cache.head_len { w.expected_prev[i] = cache.head_hash[i] }
+    w.prev_len = cache.head_len
+  }
+}
+
+/// Stores a verified audit result into `cache` (or invalidates it when `!r.ok`).
+pub fn audit_cache_update(cache: *AuditCache, r: *const AuditVerifyResult) {
+  if !r.ok || r.head_hash.len > cache.head_hash.len {
+    cache.valid = false
+    return
+  }
+  cache.valid = true
+  cache.last_id = r.last_id
+  cache.checked = r.checked
+  cache.head_len = r.head_hash.len
+  for i in 0..r.head_hash.len { cache.head_hash[i] = r.head_hash[i] }
 }

@@ -69,7 +69,7 @@ fn first_line(s: str) str {
 pub fn github_webhook(arena: *mem.Arena, d: *Deck, secret: str, event: str, delivery: str, signature: str, payload: []const u8) HookResult {
   if secret.len == 0 { return hook(arena, 404, "GitHub webhooks are off: start the server with --github-secret-file (or DECK_GITHUB_WEBHOOK_SECRET)") }
   if !verify_hmac_signature(arena, secret, payload, signature) {
-    record_audit(d.store, "github", "webhook_rejected", "", "denied", "bad or missing X-Hub-Signature-256") catch {}
+    record_audit(arena, d.store, "github", "webhook_rejected", "", "denied", "bad or missing X-Hub-Signature-256") catch {}
     return hook(arena, 401, "bad or missing X-Hub-Signature-256")
   }
   // Deduplicate on the signed body, not the X-GitHub-Delivery header (which is not signed and
@@ -104,7 +104,9 @@ fn github_push(arena: *mem.Arena, d: *Deck, v: *const json.Value, repo: *const j
   message := first_line(obj_str(json.object_get(v, "head_commit"), "message"))
   stacks := list_stacks(arena, d.store) catch []
   ids := array.make_borrowing<str>(arena)
+  defer array.release(&ids)
   errs := array.make_borrowing<str>(arena)
+  defer array.release(&errs)
   for *s in stacks {
     if !bytes.equal(s.branch, branch) || !repo_matches(arena, repo, s.repo_url) { continue }
     // A push of a commit this stack already applied or planned as a tracked run is a replay
@@ -142,11 +144,15 @@ fn record_push(arena: *mem.Arena, d: *Deck, repo: *const json.Value, v: *const j
   if json.kind(list) == .Array {
     for i in 0..json.count(list) {
       id := obj_str(json.at(list, i), "id")
-      if valid_commit_sha(id) { record_pusher(d.store, norm, id, pusher) catch {} }
+      if valid_commit_sha(id) {
+        record_pusher(d.store, norm, id, pusher) catch {}
+      }
     }
   }
   hc := obj_str(json.object_get(v, "head_commit"), "id")
-  if valid_commit_sha(hc) { record_pusher(d.store, norm, hc, pusher) catch {} }
+  if valid_commit_sha(hc) {
+    record_pusher(d.store, norm, hc, pusher) catch {}
+  }
 }
 
 fn github_pull_request(arena: *mem.Arena, d: *Deck, v: *const json.Value, repo: *const json.Value) HookResult {
@@ -172,7 +178,9 @@ fn github_pull_request(arena: *mem.Arena, d: *Deck, v: *const json.Value, repo: 
   user := obj_str(json.object_get(pr, "user"), "login")
   stacks := list_stacks(arena, d.store) catch []
   ids := array.make_borrowing<str>(arena)
+  defer array.release(&ids)
   errs := array.make_borrowing<str>(arena)
+  defer array.release(&errs)
   for *s in stacks {
     if !bytes.equal(s.branch, base_ref) || !repo_matches(arena, repo, s.repo_url) { continue }
     author := normalize_identity(arena, strings.format(arena, "github:{}", user))
@@ -196,7 +204,7 @@ pub fn generic_webhook(arena: *mem.Arena, d: *Deck, secret: str, stack: str, tim
   // The stack is signed too, so a delivery for one stack cannot be sent to another.
   signed := generic_signed_text(arena, ts, stack, payload)
   if !verify_hmac_signature(arena, secret, signed, signature) {
-    record_audit(d.store, "webhook", "webhook_rejected", stack, "denied", "bad or missing X-Deck-Signature") catch {}
+    record_audit(arena, d.store, "webhook", "webhook_rejected", stack, "denied", "bad or missing X-Deck-Signature") catch {}
     return hook(arena, 401, "bad or missing X-Deck-Signature")
   }
   // Keyed on what was signed, so the same delivery with its hex in another case is a replay.

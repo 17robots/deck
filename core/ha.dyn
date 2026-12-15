@@ -90,6 +90,29 @@ pub fn unlock_deck(d: *Deck) bool {
 
 pub const AuditUnavailable: str = "the database did not answer; try again"
 
+/// Runs `w` to completion, taking the deck lock only to read each chunk (the MACs are checked
+/// outside it), reusing one chunk arena across steps.
+fn run_audit_walk(arena: *mem.Arena, d: *Deck, w: *AuditWalk) AuditVerifyResult {
+  if !w.done {
+    a := mem.arena_alloc(0)
+    defer mem.arena_release(a)
+    for !w.done {
+      mem.arena_reset(a)
+      lock_deck(d)
+      rows := audit_walk_rows(a, d.store, w)
+      if !unlock_deck(d) {
+        return AuditVerifyResult{ ok: false, checked: w.checked, last_id: w.last_id, error: AuditUnavailable }
+      }
+      audit_walk_check(a, d.store, w, rows)
+    }
+  }
+  res := audit_walk_result(arena, w)
+  lock_deck(d)
+  audit_cache_update(&d.audit_cache, &res)
+  _ = unlock_deck(d)
+  return res
+}
+
 /// Verifies the audit chain taking the deck lock only to read each chunk (the MACs are
 /// checked outside it), so verifying a long log never stalls this server or, on PostgreSQL,
 /// the others.
@@ -98,18 +121,39 @@ pub fn verify_audit_in_steps(arena: *mem.Arena, d: *Deck) AuditVerifyResult {
   lock_deck(d)
   _ = audit_walk_start(arena, d.store, &w)
   if !unlock_deck(d) { return AuditVerifyResult{ ok: false, error: AuditUnavailable } }
-  for !w.done {
-    a := mem.arena_alloc(0)
-    lock_deck(d)
-    rows := audit_walk_rows(a, d.store, &w)
-    if !unlock_deck(d) {
-      mem.arena_release(a)
-      return AuditVerifyResult{ ok: false, checked: w.checked, last_id: w.last_id, error: AuditUnavailable }
-    }
-    audit_walk_check(a, d.store, &w, rows)
-    mem.arena_release(a)
+  return run_audit_walk(arena, d, &w)
+}
+
+/// Verifies the audit chain incrementally from the last verified tip cached on `d`:
+/// - O(1) (zero rows read) when the tip and checkpoint still match the verified cache;
+/// - O(delta) when new rows were appended since the last verification;
+/// - falls back to a full verification from row 1 if uninitialized, truncated, or mismatched.
+pub fn verify_audit_cached(arena: *mem.Arena, d: *Deck) AuditVerifyResult {
+  lock_deck(d)
+  cache := d.audit_cache
+  ck := read_checkpoint(arena, d.store) catch {
+    _ = unlock_deck(d)
+    return AuditVerifyResult{ ok: false, error: "cannot read the audit checkpoint" }
   }
-  return audit_walk_result(arena, &w)
+  tip := read_tip(arena, d.store) catch {
+    _ = unlock_deck(d)
+    return AuditVerifyResult{ ok: false, error: "cannot read the audit log" }
+  }
+  if !unlock_deck(d) { return AuditVerifyResult{ ok: false, error: AuditUnavailable } }
+  if cache.valid {
+    if !tip.present && cache.checked == 0 && !ck.present && !ck.forged {
+      return AuditVerifyResult{ ok: true, checked: 0, last_id: 0, head_hash: "" }
+    }
+    if tip.present && tip.last_id == cache.last_id && bytes.equal(tip.head_hash, cache.head_hash[..cache.head_len]) && ck.present && !ck.forged && ck.last_id == tip.last_id && ck.count == cache.checked && bytes.equal(ck.head_hash, tip.head_hash) {
+      return AuditVerifyResult{ ok: true, checked: cache.checked, last_id: cache.last_id, head_hash: tip.head_hash }
+    }
+    if tip.present && tip.last_id > cache.last_id && ck.present && !ck.forged && ck.last_id > cache.last_id {
+      w := AuditWalk{}
+      audit_walk_from_cache(arena, &w, &cache, ck, tip.last_id)
+      return run_audit_walk(arena, d, &w)
+    }
+  }
+  return verify_audit_in_steps(arena, d)
 }
 
 /// Under the deck lock: whether this server may do leader-only work now. Always true on
@@ -181,10 +225,12 @@ pub fn ha_loop(d: *Deck) {
   h := d.ha
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
   conn: db.Database = nil
   app := strings.format(arena, "deck leader {}", h.name)
   for !ha_stopping(h) {
-    a := mem.arena_alloc(0)
+    mem.arena_reset(a)
     sync.lock(&h.lock)
     leading := h.leader
     fenced := h.fenced
@@ -197,7 +243,6 @@ pub fn ha_loop(d: *Deck) {
         conn = nil
       }
       set_leader(h, false, 0)
-      mem.arena_release(a)
       time.sleep(5 * time.Second)
       continue
     }
@@ -237,7 +282,6 @@ pub fn ha_loop(d: *Deck) {
         }
       }
     }
-    mem.arena_release(a)
     time.sleep(2 * time.Second)
   }
   if conn != nil { db.close(conn) }

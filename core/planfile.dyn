@@ -91,6 +91,7 @@ fn add_plan(arena: *mem.Arena, data: []const u8, f: *PlanFacts, actions: *array.
 pub fn plan_facts(arena: *mem.Arena, data: []const u8) PlanFacts {
   f := PlanFacts{}
   actions := array.make_borrowing<PlanAction>(arena)
+  defer array.release(&actions)
   probe := json.parse(arena, data) catch { return PlanFacts{ error: "the plan artifact is not JSON" } }
   format := json.get<str>(probe, "format") catch ""
   if bytes.equal(format, BundleFormat) {
@@ -108,7 +109,7 @@ pub fn plan_facts(arena: *mem.Arena, data: []const u8) PlanFacts {
   if c.creates + c.updates + c.moves + c.drifts + c.destroys > 0 { f.has_changes = true }
   f.ok = true
   f.summary = counts_text(arena, c)
-  f.actions = actions.items
+  f.actions = finish_array<PlanAction>(arena, &actions)
   return f
 }
 

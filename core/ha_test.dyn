@@ -64,11 +64,12 @@ fn test_a_failed_write_does_not_undo_the_section() {
   insert_stack(d.store, &a) catch { testing.expect(false, "first insert") }
   dup := false
   insert_stack(d.store, &a) catch err { dup = db.constraint(err) }
-  // A write the database itself refuses (a duplicate primary key).
+  // A write the database itself refuses (a duplicate primary key), using run_guarded so the
+  // section stays usable on PostgreSQL.
   meta_dup := false
   for _ in 0..2 {
     p := db.prepare(d.store.db, "INSERT INTO meta (key, value) VALUES ('t', 'v')") catch { break }
-    db.run(&p.statement) catch err { meta_dup = db.constraint(err) }
+    db.run_guarded(&p.statement) catch err { meta_dup = db.constraint(err) }
     db.finalize(&p.statement)
   }
   b := stack_named(arena, "b")
@@ -78,7 +79,7 @@ fn test_a_failed_write_does_not_undo_the_section() {
   c := stack_named(arena, "c")
   insert_stack(d.store, &c) catch {}
   db.rollback(d.store.db) catch { testing.expect(false, "rollback") }
-  record_audit(d.store, "t", "test", "x", "ok", "") catch { testing.expect(false, "audit") }
+  record_audit(arena, d.store, "t", "test", "x", "ok", "") catch { testing.expect(false, "audit") }
   testing.expect(unlock_deck(d), "the section commits")
   testing.expect(dup && meta_dup, "a duplicate is a constraint error")
   lock_deck(d)
@@ -92,8 +93,8 @@ fn test_audit_text_is_kept_as_verified() {
   defer mem.arena_release(arena)
   d := new_deck(arena)
   defer close_store(d.store)
-  record_audit(d.store, "web\xff", "webhook_rejected", "a\x00b", "denied", "bad \xc3 bytes") catch { testing.expect(false, "audit") }
-  record_audit(d.store, "root", "after", "x", "ok", "") catch {}
+  record_audit(arena, d.store, "web\xff", "webhook_rejected", "a\x00b", "denied", "bad \xc3 bytes") catch { testing.expect(false, "audit") }
+  record_audit(arena, d.store, "root", "after", "x", "ok", "") catch {}
   v := verify_audit_chain(arena, d.store)
   testing.expect(v.ok && v.checked == 2, v.error)
   rows := list_audit(arena, d.store, 5) catch []
@@ -154,7 +155,7 @@ fn test_a_section_that_cannot_get_the_lock_does_nothing() {
   wrote := true
   insert_stack(d.store, &s) catch { wrote = false }
   audited := true
-  record_audit(d.store, "t", "test", "x", "ok", "") catch { audited = false }
+  record_audit(arena, d.store, "t", "test", "x", "ok", "") catch { audited = false }
   testing.expect(!unlock_deck(d), "the section reports that nothing committed")
   testing.expect(!wrote && !audited, "its statements failed instead of running unlocked")
   _ = db.lock_end(other)

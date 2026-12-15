@@ -348,7 +348,9 @@ fn test_old_identities_move_to_the_issuer() {
   testing.expect((rescope_oidc_identities(arena, d) catch -1) == 0, "once")
   audit := list_audit(arena, d.store, 10) catch []
   ended := false
-  for *a in audit { if bytes.equal(a.action, "session_end") && bytes.contains(a.detail, "1 sessions") { ended = true } }
+  for *a in audit {
+    if bytes.equal(a.action, "session_end") && bytes.contains(a.detail, "1 sessions") { ended = true }
+  }
   testing.expect(ended, "ending the old sessions is audited")
 }
 

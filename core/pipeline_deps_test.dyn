@@ -68,7 +68,7 @@ fn test_outputs_are_parsed_and_bounded() {
   testing.expect(bytes.equal(p.vars[2].name, "EMPTY") && p.vars[2].value.len == 0, "an empty value")
   testing.expect(p.warnings.len == 4, strings.format(arena, "{} warnings", p.warnings.len))
   b := strings.make_builder(arena, 4096)
-  for i in 0..MaxOutputs + 5 { strings.push(&b, strings.format(arena, "K{}=v\n", i)) }
+  for i in 0..MaxOutputs + 5 { strings.push_format(&b, "K{}=v\n", i) }
   many := parse_outputs(arena, strings.bytes(&b))
   testing.expect(many.vars.len == MaxOutputs, "at most 64 outputs")
   given := array.make_borrowing<JobVar>(arena)
@@ -161,7 +161,7 @@ fn test_dam_outputs_are_parsed_normalized_and_forwarded() {
   strings.push(&mb, "{\"outputs\":{")
   for i in 0..MaxOutputs + 5 {
     if i > 0 { strings.push(&mb, ",") }
-    strings.push(&mb, strings.format(arena, "\"k{}\":\"v{}\"", i, i))
+    strings.push_format(&mb, "\"k{}\":\"v{}\"", i, i)
   }
   strings.push(&mb, "}}")
   pm := parse_dam_outputs(arena, strings.bytes(&mb))

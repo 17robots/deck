@@ -6,9 +6,9 @@
 //
 // On PostgreSQL a Conn is one session. Callers serialize their use of it (deck holds its lock
 // for every statement). Between `lock_begin` and `lock_end` everything runs in one transaction
-// that holds a transaction advisory lock; inside it, `begin` makes a savepoint, and every write
-// runs under its own savepoint, so a failed write (a duplicate key, say) leaves the
-// transaction usable, as on SQLite.
+// that holds a transaction advisory lock; inside it, `begin` makes a savepoint, and callers
+// that expect to catch a write error mid-transaction use `run_guarded` (which wraps the write
+// in a savepoint so the transaction stays usable).
 
 use "core/bytes"
 use "core/io"
@@ -46,9 +46,18 @@ struct PgSession {
   client: pgdb.Client,
 }
 
+const LiteCacheMax: usize = sq.CacheSize * 2
+
 pub struct Conn {
   kind: Kind,
   lite: sq.Database,
+  lite_stmts: *sq.Cache,
+  lite_stmts_ext: *sq.Cache,
+  lite_sql_arena: *mem.Arena,
+  lite_keys: [LiteCacheMax]str,
+  lite_ptrs: [LiteCacheMax]*sq.Statement,
+  lite_in_use: [LiteCacheMax]bool,
+  lite_count: usize,
   url: PgUrl,
   /// A PEM bundle of CAs that replaces the system's for the database's certificate.
   ca_file: str,
@@ -75,6 +84,12 @@ pub struct Conn {
   /// The last PostgreSQL error (in err_arena), for logs.
   last_error: str,
   err_arena: *mem.Arena,
+  /// Reusable scratch arena for short-lived SQL/protocol ops (reset/rewound per op under
+  /// caller lock).
+  scratch: *mem.Arena,
+  /// Reusable arena backing active PostgreSQL statements, reset when active_stmts hits 0.
+  stmt_arena: *mem.Arena,
+  active_stmts: i64,
 }
 
 pub type Database = *Conn
@@ -87,6 +102,9 @@ pub struct Blob {
 pub struct Statement {
   conn: *Conn,
   lite: sq.Statement,
+  lite_cached: *sq.Statement,
+  cached: bool,
+  cache_slot: isize,
   sql: str,
   arena: *mem.Arena,
   rows: []pgdb.Row,
@@ -109,7 +127,17 @@ pub fn open_sqlite(arena: *mem.Arena, path: str) Database!io.IoErr {
   pbuf := mem.push_bytes(arena, path.len + 1)
   lite := try sq.open(path, pbuf)
   c := mem.push<Conn>(arena)
-  c.* = Conn{ kind: .Sqlite, lite: lite }
+  stmts := mem.push<sq.Cache>(arena)
+  stmts.* = sq.cache(lite)
+  stmts_ext := mem.push<sq.Cache>(arena)
+  stmts_ext.* = sq.cache(lite)
+  c.* = Conn{
+    kind: .Sqlite,
+    lite: lite,
+    lite_stmts: stmts,
+    lite_stmts_ext: stmts_ext,
+    lite_sql_arena: mem.arena_alloc(0),
+  }
   _ = sq.busy_timeout(lite, 5000) catch {}
   return c
 }
@@ -117,7 +145,16 @@ pub fn open_sqlite(arena: *mem.Arena, path: str) Database!io.IoErr {
 /// A PostgreSQL connection (dialed now; fails when it cannot be).
 pub fn open_postgres(arena: *mem.Arena, url: PgUrl, ca_file: str, app_name: str, schema: str) Database!io.IoErr {
   c := mem.push<Conn>(arena)
-  c.* = Conn{ kind: .Postgres, url: url, ca_file: ca_file, app_name: app_name, schema: schema, err_arena: mem.arena_alloc(0) }
+  c.* = Conn{
+    kind: .Postgres,
+    url: url,
+    ca_file: ca_file,
+    app_name: app_name,
+    schema: schema,
+    err_arena: mem.arena_alloc(0),
+    scratch: mem.arena_alloc(0),
+    stmt_arena: mem.arena_alloc(0),
+  }
   if !pg_dial(c) {
     close(c)
     fail .Unsupported
@@ -127,23 +164,45 @@ pub fn open_postgres(arena: *mem.Arena, url: PgUrl, ca_file: str, app_name: str,
 
 /// Why a PostgreSQL connection cannot be made ("" when it can), in arena.
 pub fn dial_error(arena: *mem.Arena, url: PgUrl, ca_file: str) str {
-  c := Conn{ kind: .Postgres, url: url, ca_file: ca_file, app_name: "deck", err_arena: mem.arena_alloc(0) }
+  c := Conn{ kind: .Postgres, url: url, ca_file: ca_file, app_name: "deck", err_arena: mem.arena_alloc(0), scratch: mem.arena_alloc(0) }
   why: str = ""
   if !pg_dial(&c) { why = strings.clone(arena, c.last_error) }
   close(&c)
   return why
 }
 
+fn db_scratch(c: *Conn) *mem.Arena {
+  if c.scratch == nil { c.scratch = mem.arena_alloc(0) }
+  mem.arena_transfer(c.scratch)
+  return c.scratch
+}
+
 pub fn close(d: Database) {
   if d == nil { return }
   if d.kind == .Sqlite {
+    if d.lite_stmts != nil { sq.cache_close(d.lite_stmts) }
+    if d.lite_stmts_ext != nil { sq.cache_close(d.lite_stmts_ext) }
+    d.lite_count = 0
     sq.close(d.lite)
-    return
+    if d.lite_sql_arena != nil {
+      mem.arena_transfer(d.lite_sql_arena)
+      mem.arena_release(d.lite_sql_arena)
+      d.lite_sql_arena = nil
+    }
+  } else {
+    pg_drop(d)
   }
-  pg_drop(d)
   if d.err_arena != nil {
     mem.arena_release(d.err_arena)
     d.err_arena = nil
+  }
+  if d.scratch != nil {
+    mem.arena_release(d.scratch)
+    d.scratch = nil
+  }
+  if d.stmt_arena != nil {
+    mem.arena_release(d.stmt_arena)
+    d.stmt_arena = nil
   }
 }
 
@@ -264,6 +323,7 @@ fn sql_word(s: str) str {
 
 fn set_error(c: *Conn, msg: str) {
   if c.err_arena == nil { return }
+  mem.arena_transfer(c.err_arena)
   mem.arena_reset(c.err_arena)
   c.last_error = strings.clone(c.err_arena, msg)
 }
@@ -281,8 +341,9 @@ fn pg_drop(c: *Conn) {
 fn pg_dial(c: *Conn) bool {
   pg_drop(c)
   c.last_dial = time.monotonic_ns()
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
+  a := db_scratch(c)
+  mark := mem.arena_mark(a)
+  defer mem.arena_rewind(a, mark)
   ips := dns.lookup_ipv4(a, c.url.host, 10 * time.Second) catch {
     set_error(c, strings.format(a, "cannot resolve the database host {}", c.url.host))
     return false
@@ -347,8 +408,9 @@ fn pg_ready(c: *Conn) bool {
 /// Runs simple-protocol SQL (no parameters); false on any failure (recorded).
 fn pg_simple(c: *Conn, sql: str) bool {
   if !c.pg.connected || c.broken { return false }
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
+  a := db_scratch(c)
+  mark := mem.arena_mark(a)
+  defer mem.arena_rewind(a, mark)
   r := pgdb.query(&c.pg.client, a, sql) catch {
     set_error(c, "the database connection failed")
     c.broken = true
@@ -388,7 +450,7 @@ pub fn pg_params(arena: *mem.Arena, sql: str) str {
     }
     if ch == '?' {
       n += 1
-      strings.push(&out, strings.format(arena, "${}", n))
+      strings.push_format(&out, "${}", n)
       continue
     }
     strings.push_byte(&out, ch)
@@ -575,35 +637,103 @@ fn lite_bind(s: *sq.Statement, values: []const any) !io.IoErr {
 
 // --- Statements ---
 
+fn lite_stmt(s: *Statement) *sq.Statement {
+  if s.cached { return s.lite_cached }
+  return &s.lite
+}
+
+fn lite_stmt_const(s: *const Statement) *const sq.Statement {
+  if s.cached { return s.lite_cached }
+  return &s.lite
+}
+
+fn lite_prepare_cached(d: *Conn, sql: str) Prepared!io.IoErr {
+  for i in 0..d.lite_count {
+    k := d.lite_keys[i]
+    if k.len == sql.len && (sql.len == 0 || &k[0] == &sql[0] || bytes.equal(k, sql)) {
+      if !d.lite_in_use[i] {
+        d.lite_in_use[i] = true
+        st := d.lite_ptrs[i]
+        sq.done(st)
+        return Prepared{ statement: Statement{ conn: d, lite_cached: st, cached: true, cache_slot: #cast(isize, i) } }
+      }
+      // Identical SQL is already active on this connection; fall back to an uncached statement.
+      p := try sq.prepare(d.lite, sql)
+      return Prepared{ statement: Statement{ conn: d, lite: p.statement, cache_slot: -1 } }
+    }
+  }
+  if d.lite_stmts != nil && d.lite_count < LiteCacheMax && sql.len > 0 {
+    cache := d.lite_stmts
+    if d.lite_count >= sq.CacheSize { cache = d.lite_stmts_ext }
+    if cache != nil {
+      if d.lite_sql_arena == nil { d.lite_sql_arena = mem.arena_alloc(0) }
+      mem.arena_transfer(d.lite_sql_arena)
+      mark := mem.arena_mark(d.lite_sql_arena)
+      owned_sql := strings.clone(d.lite_sql_arena, sql)
+      st := sq.cached(cache, owned_sql) catch err {
+        mem.arena_rewind(d.lite_sql_arena, mark)
+        if err == .Capacity {
+          p := try sq.prepare(d.lite, sql)
+          return Prepared{ statement: Statement{ conn: d, lite: p.statement, cache_slot: -1 } }
+        }
+        fail err
+      }
+      slot := d.lite_count
+      d.lite_keys[slot] = owned_sql
+      d.lite_ptrs[slot] = st
+      d.lite_in_use[slot] = true
+      d.lite_count += 1
+      sq.done(st)
+      return Prepared{ statement: Statement{ conn: d, lite_cached: st, cached: true, cache_slot: #cast(isize, slot) } }
+    }
+  }
+  p := try sq.prepare(d.lite, sql)
+  return Prepared{ statement: Statement{ conn: d, lite: p.statement, cache_slot: -1 } }
+}
+
 pub fn prepare(d: Database, sql: str) Prepared!io.IoErr {
   if d == nil { fail .InvalidInput }
-  if d.kind == .Sqlite {
-    p := try sq.prepare(d.lite, sql)
-    return Prepared{ statement: Statement{ conn: d, lite: p.statement } }
-  }
-  a := mem.arena_alloc(0)
-  return Prepared{ statement: Statement{ conn: d, sql: pg_params(a, sql), arena: a, at: -1 } }
+  if d.kind == .Sqlite { return try lite_prepare_cached(d, sql) }
+  if d.stmt_arena == nil { d.stmt_arena = mem.arena_alloc(0) }
+  mem.arena_transfer(d.stmt_arena)
+  if d.active_stmts == 0 { mem.arena_reset(d.stmt_arena) }
+  d.active_stmts += 1
+  return Prepared{ statement: Statement{ conn: d, sql: pg_params(d.stmt_arena, sql), arena: d.stmt_arena, at: -1, cache_slot: -1 } }
 }
 
 pub fn finalize(s: *Statement) {
   if s.conn == nil { return }
   if s.conn.kind == .Sqlite {
+    if s.cached {
+      if s.lite_cached != nil {
+        _ = sq.reset(s.lite_cached) catch {}
+        _ = sq.clear_bindings(s.lite_cached) catch {}
+      }
+      if s.cache_slot >= 0 && #cast(usize, s.cache_slot) < LiteCacheMax {
+        s.conn.lite_in_use[#cast(usize, s.cache_slot)] = false
+      }
+      s.lite_cached = nil
+      s.cached = false
+      s.cache_slot = -1
+      s.conn = nil
+      return
+    }
     sq.finalize(&s.lite)
+    s.conn = nil
     return
   }
   if s.arena != nil {
-    mem.arena_release(s.arena)
+    if s.conn.active_stmts > 0 { s.conn.active_stmts -= 1 }
+    if s.conn.active_stmts == 0 && s.conn.stmt_arena != nil {
+      mem.arena_transfer(s.conn.stmt_arena)
+      mem.arena_reset(s.conn.stmt_arena)
+    }
     s.arena = nil
   }
+  s.conn = nil
 }
 
-fn is_read(sql: str) bool {
-  i: usize = 0
-  for i < sql.len && (sql[i] == ' ' || sql[i] == '\n' || sql[i] == '\t') { i += 1 }
-  return sql.len - i >= 6 && (bytes.equal(sql[i..i + 6], "SELECT") || bytes.equal(sql[i..i + 6], "select"))
-}
-
-fn pg_exec(s: *Statement, values: []const any) !io.IoErr {
+fn pg_exec(s: *Statement, values: []const any, guarded: bool, keep_rows: bool) !io.IoErr {
   c := s.conn
   s.rows = []
   s.at = -1
@@ -613,13 +743,21 @@ fn pg_exec(s: *Statement, values: []const any) !io.IoErr {
     set_error(c, "no database connection")
     fail .Library(PgErrorCode)
   }
-  params := try pg_values(s.arena, values)
-  guard := c.in_tx && !is_read(s.sql)
+  scratch := db_scratch(c)
+  smark := mem.arena_mark(scratch)
+  defer mem.arena_rewind(scratch, smark)
+  params := try pg_values(scratch, values)
+  guard := guarded && c.in_tx
   if guard && !pg_simple(c, "SAVEPOINT deck_w") {
     c.section_failed = c.in_tx
     fail .Library(PgErrorCode)
   }
-  r := pgdb.query_params(&c.pg.client, s.arena, s.sql, params) catch {
+  row_arena := scratch
+  if keep_rows {
+    mem.arena_transfer(s.arena)
+    row_arena = s.arena
+  }
+  r := pgdb.query_params(&c.pg.client, row_arena, s.sql, params) catch {
     set_error(c, "the database connection failed")
     c.broken = true
     c.section_failed = c.in_tx
@@ -631,8 +769,8 @@ fn pg_exec(s: *Statement, values: []const any) !io.IoErr {
       // The write's own savepoint keeps the section going, as SQLite does.
       if !pg_simple(c, "ROLLBACK TO SAVEPOINT deck_w; RELEASE SAVEPOINT deck_w") { c.section_failed = true }
     } else if c.in_tx {
-      // A failed read aborts the whole transaction on PostgreSQL: the section fails
-      // explicitly, rather than reading nothing and committing nothing.
+      // A failed statement aborts the whole transaction on PostgreSQL: the section fails
+      // explicitly, rather than continuing and committing nothing.
       c.section_failed = true
     }
     if bytes.starts_with(r.error_message, "duplicate key value") { fail .Library(ConstraintCode) }
@@ -643,28 +781,45 @@ fn pg_exec(s: *Statement, values: []const any) !io.IoErr {
     fail .Library(PgErrorCode)
   }
   c.changes = tag_count(r.command_tag)
-  s.rows = r.rows
+  if keep_rows { s.rows = r.rows }
 }
 
 pub fn run(s: *Statement, values: ...any) !io.IoErr {
   if s.conn.kind == .Sqlite {
-    sq.done(&s.lite)
-    defer sq.done(&s.lite)
-    try lite_bind(&s.lite, values)
-    for try sq.step(&s.lite) == .Row {}
+    st := lite_stmt(s)
+    sq.done(st)
+    defer sq.done(st)
+    try lite_bind(st, values)
+    for try sq.step(st) == .Row {}
     return
   }
-  try pg_exec(s, values)
-  s.at = #cast(isize, s.rows.len)
+  try pg_exec(s, values, false, false)
+  s.at = 0
+}
+
+/// Runs a write wrapped in a savepoint on PostgreSQL when inside a transaction, so a caller
+/// that expects to catch an error (such as a constraint violation) can continue the transaction.
+pub fn run_guarded(s: *Statement, values: ...any) !io.IoErr {
+  if s.conn.kind == .Sqlite {
+    st := lite_stmt(s)
+    sq.done(st)
+    defer sq.done(st)
+    try lite_bind(st, values)
+    for try sq.step(st) == .Row {}
+    return
+  }
+  try pg_exec(s, values, true, false)
+  s.at = 0
 }
 
 pub fn first(s: *Statement, values: ...any) bool!io.IoErr {
   if s.conn.kind == .Sqlite {
-    sq.done(&s.lite)
-    try lite_bind(&s.lite, values)
-    return try sq.step(&s.lite) == .Row
+    st := lite_stmt(s)
+    sq.done(st)
+    try lite_bind(st, values)
+    return try sq.step(st) == .Row
   }
-  try pg_exec(s, values)
+  try pg_exec(s, values, false, true)
   if s.rows.len == 0 { return false }
   s.at = 0
   return true
@@ -672,20 +827,21 @@ pub fn first(s: *Statement, values: ...any) bool!io.IoErr {
 
 pub fn query(s: *Statement, values: ...any) !io.IoErr {
   if s.conn.kind == .Sqlite {
-    sq.done(&s.lite)
-    try lite_bind(&s.lite, values)
+    st := lite_stmt(s)
+    sq.done(st)
+    try lite_bind(st, values)
     return
   }
-  try pg_exec(s, values)
+  try pg_exec(s, values, false, true)
 }
 
 /// The next row; false at the end. On PostgreSQL a statement that was never run with
 /// query() runs now, without parameters.
 pub fn next(s: *Statement) bool!io.IoErr {
-  if s.conn.kind == .Sqlite { return try sq.step(&s.lite) == .Row }
+  if s.conn.kind == .Sqlite { return try sq.step(lite_stmt(s)) == .Row }
   if !s.executed {
     empty: [0]any
-    try pg_exec(s, empty[..])
+    try pg_exec(s, empty[..], false, true)
   }
   s.at += 1
   return s.at < #cast(isize, s.rows.len)
@@ -699,19 +855,19 @@ fn field(s: *const Statement, index: usize) []const u8 {
 }
 
 pub fn text(arena: *mem.Arena, s: *const Statement, index: usize) str {
-  if s.conn.kind == .Sqlite { return sq.text(arena, &s.lite, index) }
+  if s.conn.kind == .Sqlite { return sq.text(arena, lite_stmt_const(s), index) }
   return strings.clone(arena, field(s, index))
 }
 
 pub fn integer(s: *const Statement, index: usize) i64 {
-  if s.conn.kind == .Sqlite { return sq.integer(&s.lite, index) }
+  if s.conn.kind == .Sqlite { return sq.integer(lite_stmt_const(s), index) }
   return parse.value<i64>(field(s, index)) catch 0
 }
 
 /// Bytes of a BLOB/BYTEA column, borrowed until the statement is finalized (or, on SQLite,
 /// stepped).
 pub fn blob(s: *const Statement, index: usize) []const u8 {
-  if s.conn.kind == .Sqlite { return sq.bytes(&s.lite, index) }
+  if s.conn.kind == .Sqlite { return sq.bytes(lite_stmt_const(s), index) }
   return bytea_value(s.arena, field(s, index))
 }
 
@@ -739,16 +895,15 @@ pub fn constraint(err: io.IoErr) bool {
 /// Runs SQL text without parameters (several statements; schema text is translated on
 /// PostgreSQL).
 pub fn execute(d: Database, sql: str) !io.IoErr {
+  a := db_scratch(d)
+  mark := mem.arena_mark(a)
+  defer mem.arena_rewind(a, mark)
   if d.kind == .Sqlite {
-    a := mem.arena_alloc(0)
-    defer mem.arena_release(a)
     buf := mem.push_bytes(a, sql.len + 1)
     try sq.execute(d.lite, sql, buf)
     return
   }
   if d.section_failed { fail .Library(PgErrorCode) }
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
   if !pg_simple(d, pg_schema(a, sql)) {
     // Unprotected by a savepoint: a failure inside a section aborts its transaction.
     d.section_failed = d.in_tx
@@ -766,8 +921,9 @@ pub fn begin(d: Database) !io.IoErr {
   }
   if d.section_failed { fail .Library(PgErrorCode) }
   if d.in_tx {
-    a := mem.arena_alloc(0)
-    defer mem.arena_release(a)
+    a := db_scratch(d)
+    mark := mem.arena_mark(a)
+    defer mem.arena_rewind(a, mark)
     d.depth += 1
     if !pg_simple(d, strings.format(a, "SAVEPOINT deck_t{}", d.depth)) {
       d.depth -= 1
@@ -785,8 +941,9 @@ pub fn commit(d: Database) !io.IoErr {
     return
   }
   if d.depth > 0 {
-    a := mem.arena_alloc(0)
-    defer mem.arena_release(a)
+    a := db_scratch(d)
+    mark := mem.arena_mark(a)
+    defer mem.arena_rewind(a, mark)
     ok := pg_simple(d, strings.format(a, "RELEASE SAVEPOINT deck_t{}", d.depth))
     d.depth -= 1
     if !ok { fail .Library(PgErrorCode) }
@@ -802,8 +959,9 @@ pub fn rollback(d: Database) !io.IoErr {
     return
   }
   if d.depth > 0 {
-    a := mem.arena_alloc(0)
-    defer mem.arena_release(a)
+    a := db_scratch(d)
+    mark := mem.arena_mark(a)
+    defer mem.arena_rewind(a, mark)
     ok := pg_simple(d, strings.format(a, "ROLLBACK TO SAVEPOINT deck_t{}; RELEASE SAVEPOINT deck_t{}", d.depth, d.depth))
     d.depth -= 1
     if !ok { fail .Library(PgErrorCode) }
@@ -817,8 +975,9 @@ fn pg_commit(d: *Conn) bool {
   d.in_tx = false
   d.depth = 0
   if !d.pg.connected || d.broken { return false }
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
+  a := db_scratch(d)
+  mark := mem.arena_mark(a)
+  defer mem.arena_rewind(a, mark)
   r := pgdb.query(&d.pg.client, a, "COMMIT") catch {
     set_error(d, "the database connection failed at COMMIT: the transaction's outcome is unknown")
     d.broken = true
@@ -853,8 +1012,9 @@ pub fn lock_begin(d: Database, lock_id: i64) bool {
     d.section_failed = true
     return false
   }
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
+  a := db_scratch(d)
+  mark := mem.arena_mark(a)
+  defer mem.arena_rewind(a, mark)
   if !pg_simple(d, strings.format(a, "BEGIN; SELECT pg_advisory_xact_lock({})", lock_id)) {
     _ = pg_simple(d, "ROLLBACK")
     d.section_failed = true
@@ -872,8 +1032,9 @@ const ClockCheckNs: i64 = 30 * time.Second
 fn pg_measure_clock(c: *Conn) {
   mono := time.monotonic_ns()
   if c.clock_at != 0 && mono - c.clock_at < ClockCheckNs { return }
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
+  a := db_scratch(c)
+  mark := mem.arena_mark(a)
+  defer mem.arena_rewind(a, mark)
   before := time.monotonic_ns()
   r := pgdb.query(&c.pg.client, a, "SELECT floor(extract(epoch from clock_timestamp()) * 1000000)::bigint") catch {
     set_error(c, "the database connection failed")

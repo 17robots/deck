@@ -9,8 +9,27 @@ use "core/bytes"
 use "heap/container/array"
 use "heap/mem"
 use "heap/strings"
+use "std/sync"
 use dcf "../deps/dcf"
 use schemas "../schemas"
+
+recipe_schema_lock: sync.Mutex
+cached_recipe_schema: *const dcf.Schema = nil
+
+/// Compiles the embedded `schemas/deck.schema.dcf` once into a program-lived arena.
+fn deck_recipe_schema(problem: *dcf.Problem) *const dcf.Schema!dcf.Err {
+  sync.lock(&recipe_schema_lock)
+  defer sync.unlock(&recipe_schema_lock)
+  if cached_recipe_schema != nil { return cached_recipe_schema }
+  sa := mem.arena_alloc(0)
+  rules := dcf.schema(sa, schemas.DeckSchemaSrc, problem) catch err {
+    mem.arena_release(sa)
+    fail err
+  }
+  mem.arena_lives_for_program(sa)
+  cached_recipe_schema = rules
+  return rules
+}
 
 /// The recipe file deck looks for.
 pub const RecipeFileName: str = "deck.dcf"
@@ -63,18 +82,22 @@ pub struct RecipeParam {
 
 /// The parameters of recipe `name` in `f` (none when it has no such recipe).
 pub fn recipe_params(arena: *mem.Arena, f: *const RecipeFile, name: str) []RecipeParam {
-  out := array.make_borrowing<RecipeParam>(arena)
   r := find_recipe(f, name)
-  if r == nil { return out.items }
-  for *a in r.args {
+  if r == nil || r.args.len == 0 {
+    empty: []RecipeParam
+    return empty
+  }
+  out := mem.push_array<RecipeParam>(arena, r.args.len)
+  for i in 0..r.args.len {
+    a := &r.args[i]
     k := a.kind
     if k.len == 0 { k = "string" }
     v: str = ""
     if a.variadic == '+' { v = "+" }
     if a.variadic == '*' { v = "*" }
-    array.push(&out, RecipeParam{ name: a.name, kind: k, doc: a.doc, has_default: a.has_default, default: a.default, variadic: v, choices: a.choices })
+    out[i] = RecipeParam{ name: a.name, kind: k, doc: a.doc, has_default: a.has_default, default: a.default, variadic: v, choices: a.choices }
   }
-  return out.items
+  return out
 }
 
 /// The most choices a choice argument may list.
@@ -182,9 +205,11 @@ fn load_err(msg: str) RecipeLoad {
 
 /// The default shell of `sh` steps.
 pub fn default_shell(arena: *mem.Arena) []str {
-  out := array.make_borrowing<str>(arena)
-  for x in ["sh", "-eu", "-c"] { array.push(&out, x) }
-  return out.items
+  out := mem.push_array<str>(arena, 3)
+  out[0] = "sh"
+  out[1] = "-eu"
+  out[2] = "-c"
+  return out
 }
 
 /// Whether `n` can name an argument: it is also exported to `sh` steps as $n.
@@ -230,25 +255,45 @@ pub fn parse_arg_spec(arena: *mem.Arena, spec: str) ArgDef {
 }
 
 fn str_list(arena: *mem.Arena, v: *const dcf.Value) []str {
-  out := array.make_borrowing<str>(arena)
-  if dcf.kind(v) != .List { return out.items }
+  empty: []str
+  if dcf.kind(v) != .List { return empty }
+  n: usize = 0
   c := v.first
   for c != nil {
-    array.push(&out, dcf.text(c))
+    n += 1
     c = c.next
   }
-  return out.items
+  if n == 0 { return empty }
+  out := mem.push_array<str>(arena, n)
+  i: usize = 0
+  c = v.first
+  for c != nil {
+    out[i] = dcf.text(c)
+    i += 1
+    c = c.next
+  }
+  return out
 }
 
 fn kv_list(arena: *mem.Arena, v: *const dcf.Value) []KV {
-  out := array.make_borrowing<KV>(arena)
-  if dcf.kind(v) != .Table { return out.items }
+  empty: []KV
+  if dcf.kind(v) != .Table { return empty }
+  n: usize = 0
   c := v.first
   for c != nil {
-    array.push(&out, KV{ name: c.key, value: dcf.text(c) })
+    n += 1
     c = c.next
   }
-  return out.items
+  if n == 0 { return empty }
+  out := mem.push_array<KV>(arena, n)
+  i: usize = 0
+  c = v.first
+  for c != nil {
+    out[i] = KV{ name: c.key, value: dcf.text(c) }
+    i += 1
+    c = c.next
+  }
+  return out
 }
 
 fn text_of(v: *const dcf.Value, key: str) str {
@@ -333,7 +378,7 @@ pub fn template_names(arena: *mem.Arena, s: str) []str {
     }
     i += 1
   }
-  return out.items
+  return finish_array<str>(arena, &out)
 }
 
 fn names_an_arg(r: *const RecipeDef, n: str) bool {
@@ -346,7 +391,7 @@ fn names_an_arg(r: *const RecipeDef, n: str) bool {
 /// Parses and checks a recipe file. `dir` is the directory it was read from.
 pub fn parse_recipe_file(arena: *mem.Arena, src: []const u8, dir: str) RecipeLoad {
   problem: dcf.Problem
-  rules := dcf.schema(arena, schemas.DeckSchemaSrc, &problem) catch {
+  rules := deck_recipe_schema(&problem) catch {
     return load_err(strings.format(arena, "deck's own schema is broken: {}", dcf.describe(arena, &problem)))
   }
   raw := dcf.parse_tree(arena, src, &problem) catch {
@@ -373,6 +418,7 @@ pub fn parse_recipe_file(arena: *mem.Arena, src: []const u8, dir: str) RecipeLoa
   f.secrets = str_list(arena, dcf.get(root, "secrets"))
   f.default_recipe = text_of(root, "default")
   vars := array.make_borrowing<VarDef>(arena)
+  defer array.release(&vars)
   vt := dcf.get(root, "vars")
   if dcf.kind(vt) == .Table {
     c := vt.first
@@ -397,8 +443,9 @@ pub fn parse_recipe_file(arena: *mem.Arena, src: []const u8, dir: str) RecipeLoa
       c = c.next
     }
   }
-  f.vars = vars.items
+  f.vars = finish_array<VarDef>(arena, &vars)
   recipes := array.make_borrowing<RecipeDef>(arena)
+  defer array.release(&recipes)
   rt := dcf.get(root, "recipes")
   c := rt.first
   for c != nil {
@@ -416,8 +463,10 @@ pub fn parse_recipe_file(arena: *mem.Arena, src: []const u8, dir: str) RecipeLoa
     r.secrets = str_list(arena, dcf.get(c, "secrets"))
     r.interpolate_args = dcf.boolean(dcf.get(c, "interpolate_args"))
     args := array.make_borrowing<ArgDef>(arena)
+    defer array.release(&args)
     seen_default := false
     specs := array.make_borrowing<ArgDef>(arena)
+    defer array.release(&specs)
     {
       av := dcf.get(c, "args")
       e := av.first
@@ -462,8 +511,9 @@ pub fn parse_recipe_file(arena: *mem.Arena, src: []const u8, dir: str) RecipeLoa
       }
       array.push(&args, a)
     }
-    r.args = args.items
+    r.args = finish_array<ArgDef>(arena, &args)
     steps := array.make_borrowing<StepDef>(arena)
+    defer array.release(&steps)
     shorthand := has_key(c, "cmd") || has_key(c, "sh") || has_key(c, "dam")
     st := dcf.get(c, "steps")
     if shorthand && !dcf.is_missing(st) { return load_err(strings.format(arena, "recipe '{}': use steps, or one of cmd, sh and dam, not both", r.name)) }
@@ -483,7 +533,7 @@ pub fn parse_recipe_file(arena: *mem.Arena, src: []const u8, dir: str) RecipeLoa
         s = s.next
       }
     }
-    r.steps = steps.items
+    r.steps = finish_array<StepDef>(arena, &steps)
     // {{arg}} inside shell code pastes argument text into the script: refused unless asked for.
     if !r.interpolate_args {
       for *sd in r.steps {
@@ -498,7 +548,7 @@ pub fn parse_recipe_file(arena: *mem.Arena, src: []const u8, dir: str) RecipeLoa
     array.push(&recipes, r)
     c = c.next
   }
-  f.recipes = recipes.items
+  f.recipes = finish_array<RecipeDef>(arena, &recipes)
   // Names, aliases and deps.
   for *r in f.recipes {
     for al in r.aliases {
@@ -562,7 +612,7 @@ pub fn split_words(arena: *mem.Arena, s: str) []str {
     for i < s.len && s[i] != ' ' && s[i] != '\t' { i += 1 }
     array.push(&out, s[start..i])
   }
-  return out.items
+  return finish_array<str>(arena, &out)
 }
 
 fn canon_push(b: *strings.Builder, key: str, value: str) {
@@ -627,15 +677,16 @@ pub fn step_canon(arena: *mem.Arena, f: *const RecipeFile, r: *const RecipeDef, 
   canon_list(&b, "recipe_shell", r.shell)
   canon_list(&b, "recipe_secrets", r.secrets)
   canon_push(&b, "interpolate_args", bool_text(r.interpolate_args))
-  arg_specs := array.make_borrowing<str>(arena)
-  for *a in r.args {
+  arg_specs := mem.push_array<str>(arena, r.args.len)
+  for i in 0..r.args.len {
+    a := &r.args[i]
     spec := strings.format(arena, "{}{}={}:{}", variadic_mark(a.variadic), a.name, bool_text(a.has_default), a.default)
     // A plain string argument keeps the text it had before arguments had types.
     t := arg_type_text(arena, a)
     if t.len > 0 { spec = strings.format(arena, "{} type={}", spec, t) }
-    array.push(&arg_specs, spec)
+    arg_specs[i] = spec
   }
-  canon_list(&b, "arg_specs", arg_specs.items)
+  canon_list(&b, "arg_specs", arg_specs)
   canon_push(&b, "step", s.name)
   canon_push(&b, "kind", step_kind_name(s.kind))
   canon_list(&b, "cmd", s.cmd)

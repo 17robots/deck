@@ -113,26 +113,27 @@ pub fn manifest_summary(arena: *mem.Arena, b: *const ArtifactBundle) str {
     if s.ran { ran += 1 }
   }
   waiting := array.make_borrowing<str>(arena)
+  defer array.release(&waiting)
   for i in 0..m.steps.len {
     if #cast(i64, i) >= m.gate && !bytes.equal(m.steps[i].kind, "approve") { array.push(&waiting, m.steps[i].key) }
   }
   out := strings.make_builder(arena, 256)
-  strings.push(&out, strings.format(arena, "recipe {}: {} of {} step(s) ran", m.recipe, ran, m.total))
+  strings.push_format(&out, "recipe {}: {} of {} step(s) ran", m.recipe, ran, m.total)
   if m.gate < m.total {
     if m.gate_index > 0 {
       if m.gate_question.len > 0 {
-        strings.push(&out, strings.format(arena, "; gate {}: \"{}\"; after approval: {}", m.gate_index + 1, clip(m.gate_question, 160), strings.join(arena, waiting.items, ", ")))
+        strings.push_format(&out, "; gate {}: \"{}\"; after approval: {}", m.gate_index + 1, clip(m.gate_question, 160), strings.join(arena, waiting.items, ", "))
       } else {
-        strings.push(&out, strings.format(arena, "; gate {}; after approval: {}", m.gate_index + 1, strings.join(arena, waiting.items, ", ")))
+        strings.push_format(&out, "; gate {}; after approval: {}", m.gate_index + 1, strings.join(arena, waiting.items, ", "))
       }
     } else if m.gate_question.len > 0 {
-      strings.push(&out, strings.format(arena, "; \"{}\"; after approval: {}", clip(m.gate_question, 160), strings.join(arena, waiting.items, ", ")))
+      strings.push_format(&out, "; \"{}\"; after approval: {}", clip(m.gate_question, 160), strings.join(arena, waiting.items, ", "))
     } else {
-      strings.push(&out, strings.format(arena, "; after approval: {}", strings.join(arena, waiting.items, ", ")))
+      strings.push_format(&out, "; after approval: {}", strings.join(arena, waiting.items, ", "))
     }
   } else if m.wait {
     if m.gate_index > 0 {
-      strings.push(&out, strings.format(arena, "; gate {}: waits for approval: the recipe stops before a gate the trusted recipe has", m.gate_index + 1))
+      strings.push_format(&out, "; gate {}: waits for approval: the recipe stops before a gate the trusted recipe has", m.gate_index + 1)
     } else {
       strings.push(&out, "; waits for approval: the recipe stops before a gate the trusted recipe has")
     }
@@ -142,7 +143,7 @@ pub fn manifest_summary(arena: *mem.Arena, b: *const ArtifactBundle) str {
     if !bytes.starts_with(f.path, ".deck/plans/") || !bytes.ends_with(f.path, ".plan") { continue }
     data := base64.decode(arena, f.data_b64) catch { continue }
     facts := plan_facts(arena, data)
-    if facts.ok { strings.push(&out, strings.format(arena, "; {}: {}", f.path[12..], facts.summary)) }
+    if facts.ok { strings.push_format(&out, "; {}: {}", f.path[12..], facts.summary) }
   }
   return strings.bytes(&out)
 }

@@ -3,41 +3,74 @@
 use "core/bytes"
 use "core/io"
 use "core/parse"
-use "heap/container/array"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
 use "std/net/http"
 use "std/net/http/evented"
+use "std/sync"
 use "std/time"
 
+fn send_reader_denied(arena: *mem.Arena, res: *http.Response, p: *const Principal) !io.IoErr {
+  if !p.ok {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
+    return
+  }
+  try send_err(arena, res, 403, "this token cannot read the API")
+}
+
 fn h_stacks_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try require_reader(arena, res, req, st)
-  if !p.ok { return }
-  views := array.make_borrowing<StackView>(arena)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
+    return
+  }
   lock_deck(st.deck)
-  stacks := list_stacks(arena, st.deck.store) catch []
-  for *s in stacks {
-    vars := list_stack_vars(arena, st.deck.store, s.name) catch []
-    array.push(&views, stack_view(arena, s, vars))
+  p := bearer_principal_locked(arena, st, &pre)
+  views: []StackView
+  if p.ok && can_read(&p) {
+    stacks := list_stacks(arena, st.deck.store) catch []
+    views = mem.push_array<StackView>(arena, stacks.len)
+    for i in 0..stacks.len {
+      vars := list_stack_vars(arena, st.deck.store, stacks[i].name) catch []
+      views[i] = stack_view(arena, &stacks[i], vars)
+    }
   }
   if !(try end_section(arena, res, st)) { return }
-  try send_json(res, 200, strings.format(arena, "{{\"stacks\":{}}}", marshal_or<[]StackView>(arena, views.items)))
+  if !p.ok || !can_read(&p) {
+    try send_reader_denied(arena, res, &p)
+    return
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"stacks\":{}}}", marshal_or<[]StackView>(arena, views)))
 }
 
 fn h_stack_get(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try require_reader(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
+    return
+  }
   name := http.param(req, "name") catch ""
   lock_deck(st.deck)
-  empty_s := StackRecord{}
-  s := get_stack(arena, st.deck.store, name) catch empty_s
-  vars := list_stack_vars(arena, st.deck.store, name) catch []
+  p := bearer_principal_locked(arena, st, &pre)
+  s := StackRecord{}
+  vars: []StackVar
+  if p.ok && can_read(&p) {
+    empty_s := StackRecord{}
+    s = get_stack(arena, st.deck.store, name) catch empty_s
+    if s.name.len > 0 { vars = list_stack_vars(arena, st.deck.store, name) catch [] }
+  }
   if !(try end_section(arena, res, st)) { return }
+  if !p.ok || !can_read(&p) {
+    try send_reader_denied(arena, res, &p)
+    return
+  }
   if s.name.len == 0 {
     try send_err(arena, res, 404, "stack not found")
     return
@@ -46,110 +79,157 @@ fn h_stack_get(res: *http.Response, req: *const http.Request, st: *ServerState) 
 }
 
 fn h_stack_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
+  ra := request_arena_for(res, req)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  parsed := try_parse_object(arena, req)
+  if !parsed.ok {
+    // Preserve 503 if DB is unreachable when bearer is checked first; otherwise 400.
+    if pre.present {
+      lock_deck(st.deck)
+      _ = bearer_principal_locked(arena, st, &pre)
+      if !(try end_section(arena, res, st)) { return }
+    }
+    try send_err(arena, res, 400, parsed.error)
     return
   }
-  v := try parse_object(arena, res, req)
-  if v == nil { return }
   c := BodyCheck{ arena: arena }
-  name := bc_str(&c, v, "name", "")
+  name := bc_str(&c, parsed.value, "name", "")
   if c.error.len > 0 {
     try send_err(arena, res, 400, c.error)
     return
   }
   lock_deck(st.deck)
-  o := save_stack(arena, st.deck, &p, name, v, true)
+  p := bearer_principal_locked(arena, st, &pre)
+  o := save_stack(arena, st.deck, &p, name, parsed.value, true)
   if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "name")
 }
 
 fn h_stack_update(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
+  ra := request_arena_for(res, req)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  parsed := try_parse_object(arena, req)
+  if !parsed.ok {
+    if pre.present {
+      lock_deck(st.deck)
+      _ = bearer_principal_locked(arena, st, &pre)
+      if !(try end_section(arena, res, st)) { return }
+    }
+    try send_err(arena, res, 400, parsed.error)
     return
   }
-  v := try parse_object(arena, res, req)
-  if v == nil { return }
   name := http.param(req, "name") catch ""
-  if bc_present(v, "name") {
+  if bc_present(parsed.value, "name") {
     try send_err(arena, res, 400, "a stack cannot be renamed")
     return
   }
   lock_deck(st.deck)
-  o := save_stack(arena, st.deck, &p, name, v, false)
+  p := bearer_principal_locked(arena, st, &pre)
+  o := save_stack(arena, st.deck, &p, name, parsed.value, false)
   if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "name")
 }
 
 fn h_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
-    return
-  }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
   name := http.param(req, "name") catch ""
   lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
   o := remove_stack(arena, st.deck, &p, name)
   if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "deleted")
 }
 
 fn h_run_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
+  ra := request_arena_for(res, req)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
     return
   }
+  parsed := try_parse_object(arena, req)
+  name := http.param(req, "name") catch ""
+  lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
+  o := Outcome{}
+  if p.ok && parsed.ok { o = trigger_run(arena, st.deck, &p, name, parsed.value) }
+  if !(try end_section(arena, res, st)) { return }
   if !p.ok {
     try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
     return
   }
-  v := try parse_object(arena, res, req)
-  if v == nil { return }
-  name := http.param(req, "name") catch ""
-  lock_deck(st.deck)
-  o := trigger_run(arena, st.deck, &p, name, v)
-  if !(try end_section(arena, res, st)) { return }
+  if !parsed.ok {
+    try send_err(arena, res, 400, parsed.error)
+    return
+  }
   try send_outcome(arena, res, &o, "id")
 }
 
 fn h_runs_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try require_reader(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
+    return
+  }
   stack := query_param(arena, req, "stack")
   state := query_param(arena, req, "state")
   limit := parse.value<i64>(query_param(arena, req, "limit")) catch 50
   if limit < 1 || limit > 500 { limit = 50 }
+  // Large limits can return runs with big policy_json fields; use an OS arena above 100.
+  work_arena := arena
+  big_arena: *mem.Arena = nil
+  if limit > 100 && !ra.owned {
+    big_arena = mem.arena_alloc(0)
+    work_arena = big_arena
+  }
+  defer if big_arena != nil { mem.arena_release(big_arena) }
   lock_deck(st.deck)
-  runs := list_runs(arena, st.deck.store, stack, state, limit) catch []
-  if !(try end_section(arena, res, st)) { return }
-  views := array.make_borrowing<RunView>(arena)
-  for *r in runs { array.push(&views, run_view(r)) }
-  try send_json(res, 200, strings.format(arena, "{{\"runs\":{}}}", marshal_or<[]RunView>(arena, views.items)))
+  p := bearer_principal_locked(work_arena, st, &pre)
+  runs: []RunRecord
+  if p.ok && can_read(&p) {
+    runs = list_runs(work_arena, st.deck.store, stack, state, limit) catch []
+  }
+  if !(try end_section(work_arena, res, st)) { return }
+  if !p.ok || !can_read(&p) {
+    try send_reader_denied(work_arena, res, &p)
+    return
+  }
+  views := mem.push_array<RunView>(work_arena, runs.len)
+  for i in 0..runs.len { views[i] = run_view(&runs[i]) }
+  try send_json(res, 200, strings.format(work_arena, "{{\"runs\":{}}}", marshal_or<[]RunView>(work_arena, views)))
 }
 
 fn h_run_get(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try require_reader(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
+    return
+  }
   id := http.param(req, "id") catch ""
   lock_deck(st.deck)
-  dt := run_detail(arena, st.deck, id)
+  p := bearer_principal_locked(arena, st, &pre)
+  dt := RunDetail{}
+  if p.ok && can_read(&p) { dt = run_detail(arena, st.deck, id) }
   if !(try end_section(arena, res, st)) { return }
+  if !p.ok || !can_read(&p) {
+    try send_reader_denied(arena, res, &p)
+    return
+  }
   if dt.run.id.len == 0 {
     try send_err(arena, res, 404, "run not found")
     return
@@ -158,17 +238,30 @@ fn h_run_get(res: *http.Response, req: *const http.Request, st: *ServerState) !i
 }
 
 fn h_run_logs(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  // Log responses can span up to 500 chunks (several MiB), so use an OS arena.
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  p := try require_reader(arena, res, req, st)
-  if !p.ok { return }
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
+    return
+  }
   id := http.param(req, "id") catch ""
   after := parse.value<i64>(query_param(arena, req, "after")) catch 0
   lock_deck(st.deck)
-  empty_r := RunRecord{}
-  r := get_run(arena, st.deck.store, id) catch empty_r
-  logs := list_logs(arena, st.deck.store, id, after, 500) catch []
+  p := bearer_principal_locked(arena, st, &pre)
+  r := RunRecord{}
+  logs: []LogEntry
+  if p.ok && can_read(&p) {
+    empty_r := RunRecord{}
+    r = get_run(arena, st.deck.store, id) catch empty_r
+    if r.id.len > 0 { logs = list_logs(arena, st.deck.store, id, after, 500) catch [] }
+  }
   if !(try end_section(arena, res, st)) { return }
+  if !p.ok || !can_read(&p) {
+    try send_reader_denied(arena, res, &p)
+    return
+  }
   if r.id.len == 0 {
     try send_err(arena, res, 404, "run not found")
     return
@@ -179,15 +272,27 @@ fn h_run_logs(res: *http.Response, req: *const http.Request, st: *ServerState) !
 }
 
 fn h_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  // Plan artifacts can be up to MaxArtifactBytes (8 MiB), so use an OS arena.
   arena := mem.arena_alloc(0)
   defer mem.arena_release(arena)
-  p := try require_reader(arena, res, req, st)
-  if !p.ok { return }
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
+    return
+  }
   id := http.param(req, "id") catch ""
   lock_deck(st.deck)
-  empty_a := ArtifactRecord{}
-  art := get_artifact(arena, st.deck.store, id) catch empty_a
+  p := bearer_principal_locked(arena, st, &pre)
+  art := ArtifactRecord{}
+  if p.ok && can_read(&p) {
+    empty_a := ArtifactRecord{}
+    art = get_artifact(arena, st.deck.store, id) catch empty_a
+  }
   if !(try end_section(arena, res, st)) { return }
+  if !p.ok || !can_read(&p) {
+    try send_reader_denied(arena, res, &p)
+    return
+  }
   if art.sha256.len == 0 {
     try send_err(arena, res, 404, "this run has no plan artifact")
     return
@@ -200,31 +305,42 @@ fn h_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) !
 }
 
 fn run_action(res: *http.Response, req: *const http.Request, st: *ServerState, action: str) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
     return
   }
+  parsed := try_parse_object(arena, req)
+  c := BodyCheck{ arena: arena }
+  note: str = ""
+  if parsed.ok { note = bc_str(&c, parsed.value, "note", "") }
+  body_ok := parsed.ok && c.error.len == 0
+  id := http.param(req, "id") catch ""
+  lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
+  o := Outcome{}
+  r := RunRecord{}
+  if p.ok && body_ok {
+    o = decide_run(arena, st.deck, &p, id, action, note)
+    empty_r := RunRecord{}
+    r = get_run(arena, st.deck.store, id) catch empty_r
+  }
+  if !(try end_section(arena, res, st)) { return }
   if !p.ok {
     try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
     return
   }
-  v := try parse_object(arena, res, req)
-  if v == nil { return }
-  c := BodyCheck{ arena: arena }
-  note := bc_str(&c, v, "note", "")
+  if !parsed.ok {
+    try send_err(arena, res, 400, parsed.error)
+    return
+  }
   if c.error.len > 0 {
     try send_err(arena, res, 400, c.error)
     return
   }
-  id := http.param(req, "id") catch ""
-  lock_deck(st.deck)
-  o := decide_run(arena, st.deck, &p, id, action, note)
-  empty_r := RunRecord{}
-  r := get_run(arena, st.deck.store, id) catch empty_r
-  if !(try end_section(arena, res, st)) { return }
   if !o.ok {
     try send_err(arena, res, o.status, o.error)
     return
@@ -251,54 +367,74 @@ fn h_run_discard(res: *http.Response, req: *const http.Request, st: *ServerState
 }
 
 fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
-    return
-  }
-  if !is_admin(&p) {
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
     try send_err(arena, res, 403, "admin role required")
     return
   }
   lock_deck(st.deck)
-  toks := list_tokens(arena, st.deck.store) catch []
+  p := bearer_principal_locked(arena, st, &pre)
+  toks: []TokenRecord
+  if is_admin(&p) { toks = list_tokens(arena, st.deck.store) catch [] }
   if !(try end_section(arena, res, st)) { return }
-  views := array.make_borrowing<TokenView>(arena)
-  for *t in toks {
-    array.push(&views, TokenView{ id: t.id, subject: t.subject, role: t.role, stacks: t.stacks, pool: t.pool, expires_at: t.expires_at, revoked: t.revoked, created_at: t.created_at })
-  }
-  try send_json(res, 200, strings.format(arena, "{{\"tokens\":{}}}", marshal_or<[]TokenView>(arena, views.items)))
-}
-
-fn h_token_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
-    return
-  }
   if !is_admin(&p) {
     try send_err(arena, res, 403, "admin role required")
     return
   }
-  v := try parse_object(arena, res, req)
-  if v == nil { return }
+  views := mem.push_array<TokenView>(arena, toks.len)
+  for i in 0..toks.len {
+    t := &toks[i]
+    views[i] = TokenView{ id: t.id, subject: t.subject, role: t.role, stacks: t.stacks, pool: t.pool, expires_at: t.expires_at, revoked: t.revoked, created_at: t.created_at }
+  }
+  try send_json(res, 200, strings.format(arena, "{{\"tokens\":{}}}", marshal_or<[]TokenView>(arena, views)))
+}
+
+fn h_token_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 403, "admin role required")
+    return
+  }
+  parsed := try_parse_object(arena, req)
   c := BodyCheck{ arena: arena }
-  subject := bc_str(&c, v, "subject", "")
-  role := bc_str(&c, v, "role", RoleReader)
-  stacks := bc_str(&c, v, "stacks", "")
-  pool := bc_str(&c, v, "pool", "")
-  ttl := bc_i64(&c, v, "ttl_secs", 0)
+  subject: str = ""
+  role: str = RoleReader
+  stacks: str = ""
+  pool: str = ""
+  ttl: i64 = 0
+  if parsed.ok {
+    subject = bc_str(&c, parsed.value, "subject", "")
+    role = bc_str(&c, parsed.value, "role", RoleReader)
+    stacks = bc_str(&c, parsed.value, "stacks", "")
+    pool = bc_str(&c, parsed.value, "pool", "")
+    ttl = bc_i64(&c, parsed.value, "ttl_secs", 0)
+  }
+  body_ok := parsed.ok && c.error.len == 0
+  lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
+  nt := NewToken{}
+  if is_admin(&p) && body_ok {
+    nt = create_token(arena, st.deck, &p, subject, role, stacks, pool, ttl)
+  }
+  if !(try end_section(arena, res, st)) { return }
+  if !is_admin(&p) {
+    try send_err(arena, res, 403, "admin role required")
+    return
+  }
+  if !parsed.ok {
+    try send_err(arena, res, 400, parsed.error)
+    return
+  }
   if c.error.len > 0 {
     try send_err(arena, res, 400, c.error)
     return
   }
-  lock_deck(st.deck)
-  nt := create_token(arena, st.deck, &p, subject, role, stacks, pool, ttl)
-  if !(try end_section(arena, res, st)) { return }
   if !nt.ok {
     try send_err(arena, res, nt.status, nt.error)
     return
@@ -310,254 +446,325 @@ fn h_token_create(res: *http.Response, req: *const http.Request, st: *ServerStat
 }
 
 fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
-    return
-  }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
   id := http.param(req, "id") catch ""
   lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
   o := revoke_token_by(arena, st.deck, &p, id)
   if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "revoked")
 }
 
 fn h_identities_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try require_reader(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
+    return
+  }
   lock_deck(st.deck)
-  rows := list_identities(arena, st.deck.store) catch []
+  p := bearer_principal_locked(arena, st, &pre)
+  rows: []IdentityRecord
+  if p.ok && can_read(&p) { rows = list_identities(arena, st.deck.store) catch [] }
   if !(try end_section(arena, res, st)) { return }
+  if !p.ok || !can_read(&p) {
+    try send_reader_denied(arena, res, &p)
+    return
+  }
   try send_json(res, 200, strings.format(arena, "{{\"identities\":{}}}", marshal_or<[]IdentityRecord>(arena, rows)))
 }
 
 fn h_identity_map(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  parsed := try_parse_object(arena, req)
+  if !parsed.ok {
+    if pre.present {
+      lock_deck(st.deck)
+      _ = bearer_principal_locked(arena, st, &pre)
+      if !(try end_section(arena, res, st)) { return }
+    }
+    try send_err(arena, res, 400, parsed.error)
     return
   }
-  v := try parse_object(arena, res, req)
-  if v == nil { return }
   c := BodyCheck{ arena: arena }
-  ext := bc_str(&c, v, "identity", "")
-  subject := bc_str(&c, v, "subject", "")
+  ext := bc_str(&c, parsed.value, "identity", "")
+  subject := bc_str(&c, parsed.value, "subject", "")
   if c.error.len > 0 {
     try send_err(arena, res, 400, c.error)
     return
   }
   lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
   o := map_identity(arena, st.deck, &p, ext, subject)
   if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "identity")
 }
 
 fn h_users_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try require_reader(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 401, "missing, unknown, revoked or expired token")
+    return
+  }
+  lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
+  rows: []GrantRecord
+  if p.ok && can_read(&p) && is_admin(&p) { rows = list_grants(arena, st.deck.store) catch [] }
+  if !(try end_section(arena, res, st)) { return }
+  if !p.ok || !can_read(&p) {
+    try send_reader_denied(arena, res, &p)
+    return
+  }
   if !is_admin(&p) {
     try send_err(arena, res, 403, "admin role required")
     return
   }
-  lock_deck(st.deck)
-  rows := list_grants(arena, st.deck.store) catch []
-  if !(try end_section(arena, res, st)) { return }
   try send_json(res, 200, strings.format(arena, "{{\"users\":{}}}", marshal_or<[]GrantRecord>(arena, rows)))
 }
 
 fn h_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  parsed := try_parse_object(arena, req)
+  if !parsed.ok {
+    if pre.present {
+      lock_deck(st.deck)
+      _ = bearer_principal_locked(arena, st, &pre)
+      if !(try end_section(arena, res, st)) { return }
+    }
+    try send_err(arena, res, 400, parsed.error)
     return
   }
-  v := try parse_object(arena, res, req)
-  if v == nil { return }
   c := BodyCheck{ arena: arena }
-  subject := bc_str(&c, v, "subject", "")
-  role := bc_str(&c, v, "role", "")
-  stacks := bc_str(&c, v, "stacks", "")
+  subject := bc_str(&c, parsed.value, "subject", "")
+  role := bc_str(&c, parsed.value, "role", "")
+  stacks := bc_str(&c, parsed.value, "stacks", "")
   if c.error.len > 0 {
     try send_err(arena, res, 400, c.error)
     return
   }
   lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
   o := grant_user(arena, st.deck, &p, subject, role, stacks)
   if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "subject")
 }
 
 fn h_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  parsed := try_parse_object(arena, req)
+  if !parsed.ok {
+    if pre.present {
+      lock_deck(st.deck)
+      _ = bearer_principal_locked(arena, st, &pre)
+      if !(try end_section(arena, res, st)) { return }
+    }
+    try send_err(arena, res, 400, parsed.error)
     return
   }
-  v := try parse_object(arena, res, req)
-  if v == nil { return }
   c := BodyCheck{ arena: arena }
-  subject := bc_str(&c, v, "subject", "")
+  subject := bc_str(&c, parsed.value, "subject", "")
   if c.error.len > 0 {
     try send_err(arena, res, 400, c.error)
     return
   }
   lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
   o := revoke_user(arena, st.deck, &p, subject)
   if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "subject")
 }
 
 fn h_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  parsed := try_parse_object(arena, req)
+  if !parsed.ok {
+    if pre.present {
+      lock_deck(st.deck)
+      _ = bearer_principal_locked(arena, st, &pre)
+      if !(try end_section(arena, res, st)) { return }
+    }
+    try send_err(arena, res, 400, parsed.error)
     return
   }
-  v := try parse_object(arena, res, req)
-  if v == nil { return }
   c := BodyCheck{ arena: arena }
-  ext := bc_str(&c, v, "identity", "")
+  ext := bc_str(&c, parsed.value, "identity", "")
   if c.error.len > 0 {
     try send_err(arena, res, 400, c.error)
     return
   }
   lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
   o := unmap_identity(arena, st.deck, &p, ext)
   if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "identity")
 }
 
 fn h_audit_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
-    return
-  }
-  if !is_admin(&p) {
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
     try send_err(arena, res, 403, "admin role required")
     return
   }
   limit := parse.value<i64>(query_param(arena, req, "limit")) catch 100
   if limit < 1 || limit > 10000 { limit = 100 }
+  work_arena := arena
+  big_arena: *mem.Arena = nil
+  if limit > 300 && !ra.owned {
+    big_arena = mem.arena_alloc(0)
+    work_arena = big_arena
+  }
+  defer if big_arena != nil { mem.arena_release(big_arena) }
   lock_deck(st.deck)
-  rows := list_audit(arena, st.deck.store, limit) catch []
-  if !(try end_section(arena, res, st)) { return }
-  try send_json(res, 200, strings.format(arena, "{{\"audit\":{}}}", marshal_or<[]AuditRecord>(arena, rows)))
+  p := bearer_principal_locked(work_arena, st, &pre)
+  rows: []AuditRecord
+  if is_admin(&p) { rows = list_audit(work_arena, st.deck.store, limit) catch [] }
+  if !(try end_section(work_arena, res, st)) { return }
+  if !is_admin(&p) {
+    try send_err(work_arena, res, 403, "admin role required")
+    return
+  }
+  try send_json(res, 200, strings.format(work_arena, "{{\"audit\":{}}}", marshal_or<[]AuditRecord>(work_arena, rows)))
 }
 
 fn h_channels_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
-    return
-  }
-  if !is_admin(&p) {
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
     try send_err(arena, res, 403, "admin role required")
     return
   }
   lock_deck(st.deck)
-  rows := list_channels(arena, st.deck.store) catch []
+  p := bearer_principal_locked(arena, st, &pre)
+  rows: []ChannelRecord
+  if is_admin(&p) { rows = list_channels(arena, st.deck.store) catch [] }
   if !(try end_section(arena, res, st)) { return }
-  views := array.make_borrowing<ChannelView>(arena)
-  for *c in rows { array.push(&views, channel_view(arena, c)) }
-  try send_json(res, 200, strings.format(arena, "{{\"channels\":{}}}", marshal_or<[]ChannelView>(arena, views.items)))
+  if !is_admin(&p) {
+    try send_err(arena, res, 403, "admin role required")
+    return
+  }
+  views := mem.push_array<ChannelView>(arena, rows.len)
+  for i in 0..rows.len { views[i] = channel_view(arena, &rows[i]) }
+  try send_json(res, 200, strings.format(arena, "{{\"channels\":{}}}", marshal_or<[]ChannelView>(arena, views)))
 }
 
 fn h_channel_save(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  parsed := try_parse_object(arena, req)
+  if !parsed.ok {
+    if pre.present {
+      lock_deck(st.deck)
+      _ = bearer_principal_locked(arena, st, &pre)
+      if !(try end_section(arena, res, st)) { return }
+    }
+    try send_err(arena, res, 400, parsed.error)
     return
   }
-  v := try parse_object(arena, res, req)
-  if v == nil { return }
   lock_deck(st.deck)
-  o := save_channel(arena, st.deck, &p, v)
+  p := bearer_principal_locked(arena, st, &pre)
+  o := save_channel(arena, st.deck, &p, parsed.value)
   if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "channel")
 }
 
 fn h_channel_delete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
-    return
-  }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
   name := http.param(req, "name") catch ""
   lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
   o := remove_channel(arena, st.deck, &p, name)
   if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "channel")
 }
 
 fn h_channel_test(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
-    return
-  }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
   name := http.param(req, "name") catch ""
   lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
   o := queue_test_notification(arena, st.deck, &p, name)
   if !(try end_section(arena, res, st)) { return }
   try send_outcome(arena, res, &o, "channel")
 }
 
 fn h_deliveries_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
-    return
-  }
-  if !is_admin(&p) {
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
     try send_err(arena, res, 403, "admin role required")
     return
   }
   limit := parse.value<i64>(query_param(arena, req, "limit")) catch 100
   if limit < 1 || limit > 1000 { limit = 100 }
   run := query_param(arena, req, "run")
+  work_arena := arena
+  big_arena: *mem.Arena = nil
+  if limit > 200 && !ra.owned {
+    big_arena = mem.arena_alloc(0)
+    work_arena = big_arena
+  }
+  defer if big_arena != nil { mem.arena_release(big_arena) }
   lock_deck(st.deck)
-  rows := list_outbox(arena, st.deck.store, run, limit) catch []
-  if !(try end_section(arena, res, st)) { return }
-  views := array.make_borrowing<DeliveryView>(arena)
-  for *o in rows { array.push(&views, delivery_view(o)) }
-  try send_json(res, 200, strings.format(arena, "{{\"deliveries\":{}}}", marshal_or<[]DeliveryView>(arena, views.items)))
+  p := bearer_principal_locked(work_arena, st, &pre)
+  rows: []OutboxRecord
+  if is_admin(&p) { rows = list_outbox(work_arena, st.deck.store, run, limit) catch [] }
+  if !(try end_section(work_arena, res, st)) { return }
+  if !is_admin(&p) {
+    try send_err(work_arena, res, 403, "admin role required")
+    return
+  }
+  views := mem.push_array<DeliveryView>(work_arena, rows.len)
+  for i in 0..rows.len { views[i] = delivery_view(&rows[i]) }
+  try send_json(res, 200, strings.format(work_arena, "{{\"deliveries\":{}}}", marshal_or<[]DeliveryView>(work_arena, views)))
 }
 
 fn h_audit_verify(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 403, "admin role required")
     return
   }
+  lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
+  if !(try end_section(arena, res, st)) { return }
   if !is_admin(&p) {
     try send_err(arena, res, 403, "admin role required")
     return
@@ -570,8 +777,9 @@ fn h_audit_verify(res: *http.Response, req: *const http.Request, st: *ServerStat
 }
 
 fn h_github_webhook(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := request_arena_for(res, req)
+  defer request_arena_release(ra)
+  arena := ra.arena
   event := http.header(req.raw, "X-GitHub-Event") catch ""
   delivery := http.header(req.raw, "X-GitHub-Delivery") catch ""
   sig := http.header(req.raw, "X-Hub-Signature-256") catch ""
@@ -582,8 +790,9 @@ fn h_github_webhook(res: *http.Response, req: *const http.Request, st: *ServerSt
 }
 
 fn h_generic_webhook(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  ra := request_arena_for(res, req)
+  defer request_arena_release(ra)
+  arena := ra.arena
   stack := http.param(req, "stack") catch ""
   ts := http.header(req.raw, "X-Deck-Timestamp") catch ""
   sig := http.header(req.raw, "X-Deck-Signature") catch ""
@@ -594,19 +803,6 @@ fn h_generic_webhook(res: *http.Response, req: *const http.Request, st: *ServerS
 }
 
 // --- Worker endpoints ---
-
-fn require_worker(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr {
-  p := bearer_principal(arena, req, st)
-  if p.unavailable {
-    try send_err(arena, res, 503, UnavailableText)
-    return Principal{}
-  }
-  if !is_worker(&p) {
-    try send_err(arena, res, 401, "a worker token is required")
-    return Principal{}
-  }
-  return p
-}
 
 /// Job storage for a long poll: copied in by the handler, filled by the pool thread.
 struct PollJob {
@@ -620,6 +816,7 @@ struct PollJob {
   run_len: usize,
   lease: [64]u8,
   lease_len: usize,
+  applying: bool,
 }
 
 fn copy_into(dst: []u8, src: str) usize {
@@ -630,15 +827,29 @@ fn copy_into(dst: []u8, src: str) usize {
 }
 
 fn h_worker_poll(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try require_worker(arena, res, req, st)
-  if !p.ok { return }
-  v := try parse_object(arena, res, req)
-  if v == nil { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 401, "a worker token is required")
+    return
+  }
+  lock_deck(st.deck)
+  p := bearer_principal_locked(arena, st, &pre)
+  if !(try end_section(arena, res, st)) { return }
+  if !is_worker(&p) {
+    try send_err(arena, res, 401, "a worker token is required")
+    return
+  }
+  parsed := try_parse_object(arena, req)
+  if !parsed.ok {
+    try send_err(arena, res, 400, parsed.error)
+    return
+  }
   c := BodyCheck{ arena: arena }
-  name := bc_str(&c, v, "name", "worker")
-  wait := bc_i64(&c, v, "wait_secs", st.poll_wait_secs)
+  name := bc_str(&c, parsed.value, "name", "worker")
+  wait := bc_i64(&c, parsed.value, "wait_secs", st.poll_wait_secs)
   if c.error.len > 0 {
     try send_err(arena, res, 400, c.error)
     return
@@ -654,29 +865,51 @@ fn h_worker_poll(res: *http.Response, req: *const http.Request, st: *ServerState
   job.pool_len = copy_into(job.pool[..], p.pool)
   job.worker_len = copy_into(job.worker[..], strings.format(arena, "{}/{}", clip(p.subject, 40), clip(name, 50)))
   job.wait_ms = wait * 1000
+  job.run_len = 0
+  job.lease_len = 0
+  job.applying = false
   evented.run<PollJob>(res, job, poll_work, poll_finish) catch {
     try send_err(arena, res, 503, "the server is busy; poll again")
   }
 }
 
-/// On a pool thread: claims a job, waiting up to the poll's limit for one to appear.
+/// On a pool thread: claims a job, waiting on `work_cond` up to the poll's limit for one to
+/// appear (woken immediately on enqueue/confirm/finish/shutdown; periodic safety wakeup for
+/// lease expiry or cross-server PostgreSQL HA enqueues).
 fn poll_work(job: *PollJob) {
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
   deadline := time.monotonic_ns() + job.wait_ms * time.Millisecond
+  d := job.st.deck
+  max_wait: i64 = 5 * time.Second
+  if d.ha != nil { max_wait = time.Second }
   for {
-    a := mem.arena_alloc(0)
-    lock_deck(job.st.deck)
+    mem.arena_reset(a)
+    sync.lock(&d.work_lock)
+    gen := d.work_gen
+    sync.unlock(&d.work_lock)
+    lock_deck(d)
     stopping := job.st.stopping
     c := Claim{}
-    if !stopping { c = claim_next(a, job.st.deck, job.pool[..job.pool_len], job.worker[..job.worker_len], now_unix_secs()) }
+    if !stopping { c = claim_next(a, d, job.pool[..job.pool_len], job.worker[..job.worker_len], now_unix_secs()) }
     // A claim whose transaction did not commit was not won: the run is still queued.
-    if !unlock_deck(job.st.deck) { c = Claim{} }
+    if !unlock_deck(d) { c = Claim{} }
     if c.ok {
       job.run_len = copy_into(job.run_id[..], c.run_id)
       job.lease_len = copy_into(job.lease[..], c.lease)
+      job.applying = c.applying
+      return
     }
-    mem.arena_release(a)
-    if c.ok || stopping || time.monotonic_ns() >= deadline { return }
-    time.sleep(250 * time.Millisecond)
+    if stopping { return }
+    now := time.monotonic_ns()
+    if now >= deadline { return }
+    wait_ns := deadline - now
+    if wait_ns > max_wait { wait_ns = max_wait }
+    sync.lock(&d.work_lock)
+    if d.work_gen == gen {
+      _ = sync.condition_wait_timeout(&d.work_cond, &d.work_lock, wait_ns) catch sync.Wait.TimedOut
+    }
+    sync.unlock(&d.work_lock)
   }
 }
 
@@ -685,8 +918,16 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
     try http.respond(res, "", http.ResponseOptions{ status: 204 })
     return
   }
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
+  // Apply jobs can embed up to 11 MiB of base64 plan artifact; plan jobs fit easily in the
+  // evented request arena.
+  ra := RequestArena{}
+  if job.applying {
+    ra = RequestArena{ arena: mem.arena_alloc(0), owned: true }
+  } else {
+    ra = request_arena(res)
+  }
+  defer request_arena_release(ra)
+  arena := ra.arena
   st := job.st
   run_id := job.run_id[..job.run_len]
   lock_deck(st.deck)
@@ -732,18 +973,35 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
 }
 
 fn h_worker_progress(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try require_worker(arena, res, req, st)
-  if !p.ok { return }
-  inp := json.unmarshal<ProgressIn>(arena, req.body) catch {
-    try send_err(arena, res, 400, "bad progress body")
+  ra := request_arena_for(res, req)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 401, "a worker token is required")
     return
+  }
+  body_ok := true
+  inp := json.unmarshal<ProgressIn>(arena, req.body) catch {
+    body_ok = false
+    break ProgressIn{}
   }
   id := http.param(req, "id") catch ""
   lock_deck(st.deck)
-  out := worker_progress(arena, st.deck, id, p.pool, &inp, now_unix_secs())
+  p := bearer_principal_locked(arena, st, &pre)
+  out := ProgressOut{}
+  if is_worker(&p) && body_ok {
+    out = worker_progress(arena, st.deck, id, p.pool, &inp, now_unix_secs())
+  }
   if !(try end_section(arena, res, st)) { return }
+  if !is_worker(&p) {
+    try send_err(arena, res, 401, "a worker token is required")
+    return
+  }
+  if !body_ok {
+    try send_err(arena, res, 400, "bad progress body")
+    return
+  }
   if !out.ok {
     try send_err(arena, res, out.status, out.error)
     return
@@ -752,18 +1010,40 @@ fn h_worker_progress(res: *http.Response, req: *const http.Request, st: *ServerS
 }
 
 fn h_worker_complete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try require_worker(arena, res, req, st)
-  if !p.ok { return }
-  inp := json.unmarshal<CompleteIn>(arena, req.body) catch {
-    try send_err(arena, res, 400, "bad completion body")
+  // Base64 plan artifacts can expand significantly; use evented arena only for small bodies.
+  ra := RequestArena{}
+  if req.body.len <= 128 * mem.KiB {
+    ra = request_arena(res)
+  } else {
+    ra = RequestArena{ arena: mem.arena_alloc(0), owned: true }
+  }
+  defer request_arena_release(ra)
+  arena := ra.arena
+  pre := prepare_bearer(arena, req, st)
+  if !pre.present {
+    try send_err(arena, res, 401, "a worker token is required")
     return
+  }
+  body_ok := true
+  inp := json.unmarshal<CompleteIn>(arena, req.body) catch {
+    body_ok = false
+    break CompleteIn{}
   }
   id := http.param(req, "id") catch ""
   lock_deck(st.deck)
-  o := worker_complete(arena, st.deck, id, p.pool, &inp)
+  p := bearer_principal_locked(arena, st, &pre)
+  o := Outcome{}
+  if is_worker(&p) && body_ok {
+    o = worker_complete(arena, st.deck, id, p.pool, &inp)
+  }
   if !(try end_section(arena, res, st)) { return }
+  if !is_worker(&p) {
+    try send_err(arena, res, 401, "a worker token is required")
+    return
+  }
+  if !body_ok {
+    try send_err(arena, res, 400, "bad completion body")
+    return
+  }
   try send_outcome(arena, res, &o, "id")
 }
-

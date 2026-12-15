@@ -173,3 +173,54 @@ fn test_ui_renders_theme_cookie_and_zero_js_shell() {
   testing.expect(bytes.contains(html_login, "<html lang=\"en\" data-app=\"deck\" data-theme=\"dark\"><head>"), "login honors data-theme")
   testing.expect(!bytes.contains(html_login, "<script"), "login stays zero-JS")
 }
+
+fn test_ui_audit_cache_and_run_log_tail() {
+  arena := mem.arena_alloc(0)
+  defer mem.arena_release(arena)
+  d := new_deck(arena)
+  defer close_store(d.store)
+  st := ServerState{ deck: d }
+  sid := make_admin_session(arena, d)
+
+  // Seed audit rows, verify /ui/audit primes the cache, hits O(1) cache on reload,
+  // incrementally verifies new rows, and detects tampering.
+  for i in 0..4 {
+    record_audit(arena, d.store, "admin", "test_ev", "app", "ok", strings.format(arena, "n={}", i)) catch {}
+  }
+  req_audit := strings.format(arena, "GET /ui/audit HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}\r\n\r\n", sid)
+  r1 := ui_dispatch(arena, &st, req_audit)
+  testing.expect(bytes.starts_with(r1, "HTTP/1.1 200 OK\r\n"), "audit 200")
+  testing.expect(bytes.contains(r1, "4 entries verified"), "initial verify")
+  testing.expect(d.audit_cache.valid && d.audit_cache.checked == 4, "cache primed")
+
+  // Second request hits the O(1) cache directly.
+  r2 := ui_dispatch(arena, &st, req_audit)
+  testing.expect(bytes.contains(r2, "4 entries verified"), "cached verify")
+
+  // Appending a new row verifies incrementally without rescanning from row 1.
+  record_audit(arena, d.store, "admin", "test_ev", "app", "ok", "n=4") catch {}
+  r3 := ui_dispatch(arena, &st, req_audit)
+  testing.expect(bytes.contains(r3, "5 entries verified"), "incremental verify")
+  testing.expect(d.audit_cache.valid && d.audit_cache.checked == 5, "cache advanced")
+
+  // Truncation or checkpoint tampering is still detected on /ui/audit and /v1/audit/verify.
+  exec_sql(d.store, "DELETE FROM audit_log WHERE id = 5") catch {}
+  r4 := ui_dispatch(arena, &st, req_audit)
+  testing.expect(bytes.contains(r4, "Audit chain verification FAILED"), "truncation caught on /ui/audit")
+  testing.expect(!d.audit_cache.valid, "cache invalidated on failure")
+
+  // Incremental run_log_size and list_log_tail on /ui/runs/:id.
+  make_stack(arena, d, "logstack", "")
+  run_id := trigger(arena, d, "logstack", TypeTracked, ShaA)
+  append_log(d.store, run_id, "plan", "line-one\n") catch {}
+  append_log(d.store, run_id, "plan", "line-two\n") catch {}
+  append_log(d.store, run_id, "plan", "line-three\n") catch {}
+  testing.expect((run_log_size(d.store, run_id) catch -1) == 29, "incremental log_bytes matches")
+  empty_tail := LogTail{}
+  tail := list_log_tail(arena, d.store, run_id, 20) catch empty_tail
+  testing.expect(tail.truncated && tail.entries.len == 2 && bytes.equal(tail.entries[0].data, "line-two\n") && bytes.equal(tail.entries[1].data, "line-three\n"), "log tail order and bound")
+  req_run := strings.format(arena, "GET /ui/runs/{} HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}\r\n\r\n", run_id, sid)
+  rr := ui_dispatch(arena, &st, req_run)
+  testing.expect(bytes.starts_with(rr, "HTTP/1.1 200 OK\r\n"), "ui_run 200")
+  testing.expect(bytes.contains(rr, "line-one") && bytes.contains(rr, "line-three") && bytes.contains(rr, "29 bytes"), "ui_run renders logs and size")
+}

@@ -434,7 +434,7 @@ fn stack_body(arena: *mem.Arena, args: [][]const u8, name: str, create: bool) st
   strings.push(&b, "{")
   first := true
   if create {
-    strings.push(&b, strings.format(arena, "\"name\":{}", core.json_str(arena, name)))
+    strings.push_format(&b, "\"name\":{}", core.json_str(arena, name))
     first = false
   }
   str_flags: [11][2]str = [
@@ -446,7 +446,7 @@ fn stack_body(arena: *mem.Arena, args: [][]const u8, name: str, create: bool) st
     if !kit.has_flag(args, f[0]) { continue }
     if !first { strings.push(&b, ",") }
     first = false
-    strings.push(&b, strings.format(arena, "{}:{}", core.json_str(arena, f[1]), core.json_str(arena, kit.find_flag(args, f[0]))))
+    strings.push_format(&b, "{}:{}", core.json_str(arena, f[1]), core.json_str(arena, kit.find_flag(args, f[0])))
   }
   bool_flags: [5][2]str = [["--autodeploy", "autodeploy"], ["--drift-remediate", "drift_remediate"], ["--allow-self-approval", "allow_self_approval"], ["--allow-unmapped-authors", "allow_unmapped_authors"], ["--github-comments", "github_comments"]]
   for f in bool_flags {
@@ -458,7 +458,7 @@ fn stack_body(arena: *mem.Arena, args: [][]const u8, name: str, create: bool) st
     }
     if !first { strings.push(&b, ",") }
     first = false
-    strings.push(&b, strings.format(arena, "\"{}\":{}", f[1], v))
+    strings.push_format(&b, "\"{}\":{}", f[1], v)
   }
   num_flags: [2][2]str = [["--approvals", "required_approvals"], ["--timeout", "timeout_secs"]]
   for f in num_flags {
@@ -469,7 +469,7 @@ fn stack_body(arena: *mem.Arena, args: [][]const u8, name: str, create: bool) st
     }
     if !first { strings.push(&b, ",") }
     first = false
-    strings.push(&b, strings.format(arena, "\"{}\":{}", f[1], n))
+    strings.push_format(&b, "\"{}\":{}", f[1], n)
   }
   if kit.has_flag(args, "--protect") {
     names := core.protected_list(arena, kit.find_flag(args, "--protect"))
@@ -506,7 +506,7 @@ fn stack_body(arena: *mem.Arena, args: [][]const u8, name: str, create: bool) st
     }
     if !first { strings.push(&b, ",") }
     first = false
-    strings.push(&b, strings.format(arena, "\"policy\":{}", core.json_str(arena, text)))
+    strings.push_format(&b, "\"policy\":{}", core.json_str(arena, text))
   }
   env := all_flags(arena, args, "--env")
   if env.len > 0 {
@@ -516,12 +516,14 @@ fn stack_body(arena: *mem.Arena, args: [][]const u8, name: str, create: bool) st
     for i in 0..env.len {
       kv := split_kv(env[i])
       if i > 0 { strings.push(&b, ",") }
-      strings.push(&b, strings.format(arena, "{}:{}", core.json_str(arena, kv.name), core.json_str(arena, kv.value)))
+      strings.push_format(&b, "{}:{}", core.json_str(arena, kv.name), core.json_str(arena, kv.value))
     }
     strings.push(&b, "}")
   }
   secrets := array.make_borrowing<core.VarView>(arena)
+  defer array.release(&secrets)
   safe := array.make_borrowing<core.VarView>(arena)
+  defer array.release(&safe)
   for s in all_flags(arena, args, "--secret") { array.push(&secrets, split_kv(s)) }
   for s in all_flags(arena, args, "--plan-safe-secret") { array.push(&safe, split_kv(s)) }
   for s in all_flags(arena, args, "--plan-safe-secret-file") {
@@ -561,12 +563,12 @@ fn stack_body(arena: *mem.Arena, args: [][]const u8, name: str, create: bool) st
     for *kv in secrets.items {
       if n > 0 { strings.push(&b, ",") }
       n += 1
-      strings.push(&b, strings.format(arena, "{}:{}", core.json_str(arena, kv.name), core.json_str(arena, kv.value)))
+      strings.push_format(&b, "{}:{}", core.json_str(arena, kv.name), core.json_str(arena, kv.value))
     }
     for *kv in safe.items {
       if n > 0 { strings.push(&b, ",") }
       n += 1
-      strings.push(&b, strings.format(arena, "{}:{{\"value\":{},\"plan_safe\":true}}", core.json_str(arena, kv.name), core.json_str(arena, kv.value)))
+      strings.push_format(&b, "{}:{{\"value\":{},\"plan_safe\":true}}", core.json_str(arena, kv.name), core.json_str(arena, kv.value))
     }
     strings.push(&b, "}")
   }

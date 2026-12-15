@@ -83,7 +83,7 @@ pub fn grant_user(arena: *mem.Arena, d: *Deck, p: *const Principal, subject: str
   if !bytes.equal(role, RoleWriter) { st = "" }
   g := GrantRecord{ subject: subject, role: role, stacks: st, created_by: actor_name(arena, p) }
   put_grant(d.store, &g) catch { return outcome_err(500, "cannot save the grant") }
-  record_audit(d.store, actor_name(arena, p), "user_grant", subject, "ok", strings.format(arena, "role={} stacks={}", role, st)) catch {}
+  record_audit(arena, d.store, actor_name(arena, p), "user_grant", subject, "ok", strings.format(arena, "role={} stacks={}", role, st)) catch {}
   return outcome_ok(subject)
 }
 
@@ -92,7 +92,7 @@ pub fn revoke_user(arena: *mem.Arena, d: *Deck, p: *const Principal, subject: st
   if !is_admin(p) { return outcome_err(403, "admin role required") }
   found := delete_grant(d.store, subject) catch { return outcome_err(500, "cannot remove the grant") }
   if !found { return outcome_err(404, "no grant for that subject") }
-  record_audit(d.store, actor_name(arena, p), "user_revoke", subject, "ok", "") catch {}
+  record_audit(arena, d.store, actor_name(arena, p), "user_revoke", subject, "ok", "") catch {}
   return outcome_ok(subject)
 }
 
@@ -151,9 +151,9 @@ pub fn rescope_oidc_identities(arena: *mem.Arena, d: *Deck) i64!io.IoErr {
   }
   for m in moved.items {
     z := find_byte(m, 0)
-    try record_audit(d.store, "deck", "identity_rescope", m[..z], "ok", m[z + 1..])
+    try record_audit(arena, d.store, "deck", "identity_rescope", m[..z], "ok", m[z + 1..])
   }
-  if ended > 0 { try record_audit(d.store, "deck", "session_end", "oidc", "ok", strings.format(arena, "{} sessions under identities that named no issuer", ended)) }
+  if ended > 0 { try record_audit(arena, d.store, "deck", "session_end", "oidc", "ok", strings.format(arena, "{} sessions under identities that named no issuer", ended)) }
   return #cast(i64, moved.items.len)
 }
 

@@ -148,7 +148,7 @@ pub fn github_run_status(arena: *mem.Arena, d: *Deck, run_id: str) {
   supersede_github_statuses(d.store, r.id) catch {}
   o := OutboxRecord{ kind: KindGitHubStatus, channel: "github", event: strings.format(arena, "status.{}", st.state), stack: r.stack, run_id: r.id, payload: payload }
   enqueue_outbox(d.store, &o) catch {
-    record_audit(d.store, "deck", "github_queue", r.stack, "failed", strings.format(arena, "run={} status", r.id)) catch {}
+    record_audit(arena, d.store, "deck", "github_queue", r.stack, "failed", strings.format(arena, "run={} status", r.id)) catch {}
   }
   if bytes.equal(r.run_type, TypeProposed) && r.pr_number > 0 && s.github_comments && terminal_state(r.state) {
     github_pr_comment(arena, d, &r, &s, repo)
@@ -184,20 +184,20 @@ pub fn comment_body(arena: *mem.Arena, d: *const Deck, r: *const RunRecord, s: *
   b := strings.make_builder(arena, 2048)
   sha := r.commit_sha
   if sha.len > 12 { sha = sha[..12] }
-  strings.push(&b, strings.format(arena, "<!-- deck:{} -->\n", s.name))
+  strings.push_format(&b, "<!-- deck:{} -->\n", s.name)
   run_ref := strings.format(arena, "`{}`", r.id)
   if d.public_url.len > 0 { run_ref = strings.format(arena, "[`{}`]({}/ui/runs/{})", r.id, d.public_url, r.id) }
   verdict := "planned"
   if bytes.equal(r.state, StateFailed) { verdict = "failed" }
   if bytes.equal(r.state, StateCanceled) || bytes.equal(r.state, StateDiscarded) { verdict = r.state }
-  strings.push(&b, strings.format(arena, "**deck** pipeline `{}`: run {} {} commit `{}`\n\n", s.name, run_ref, verdict, sha))
+  strings.push_format(&b, "**deck** pipeline `{}`: run {} {} commit `{}`\n\n", s.name, run_ref, verdict, sha)
   if r.plan_summary.len > 0 {
     strings.push(&b, "**Plan**\n\n")
     strings.push(&b, pre_block(arena, clip(r.plan_summary, 4000)))
     strings.push(&b, "\n\n")
   }
   if r.policy_denies > 0 || r.policy_warns > 0 {
-    strings.push(&b, strings.format(arena, "**Policy:** {} deny, {} warn\n\n", r.policy_denies, r.policy_warns))
+    strings.push_format(&b, "**Policy:** {} deny, {} warn\n\n", r.policy_denies, r.policy_warns)
   } else if bytes.equal(r.state, StateFinished) {
     strings.push(&b, "**Policy:** passed\n\n")
   }
@@ -215,7 +215,7 @@ fn github_pr_comment(arena: *mem.Arena, d: *Deck, r: *const RunRecord, s: *const
   payload := json.marshal<CommentRequest>(arena, c) catch { return }
   o := OutboxRecord{ kind: KindGitHubComment, channel: "github", event: "comment", stack: r.stack, run_id: r.id, payload: payload }
   enqueue_outbox(d.store, &o) catch {
-    record_audit(d.store, "deck", "github_queue", r.stack, "failed", strings.format(arena, "run={} comment", r.id)) catch {}
+    record_audit(arena, d.store, "deck", "github_queue", r.stack, "failed", strings.format(arena, "run={} comment", r.id)) catch {}
   }
 }
 

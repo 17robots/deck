@@ -4,7 +4,6 @@
 use "core/bytes"
 use "core/io"
 use "core/parse"
-use html "core/html"
 use json "heap/encoding/json"
 use "heap/mem"
 use "heap/strings"
@@ -13,58 +12,58 @@ use "std/net/http"
 // --- Stack Forms & CRUD (admin) ---
 
 fn stack_form_fields(arena: *mem.Arena, pg: *Page, s: *const StackRecord, is_create: bool, full_mode: bool) {
-  html.print(&pg.w, "<div class=\"form-grid\">")
+  pg_print(pg, "<div class=\"form-grid\">")
   if is_create {
-    html.print(&pg.w, "<label class=\"field\">Name<input type=\"text\" name=\"name\" placeholder=\"prod-network\" required maxlength=\"63\"></label>")
+    pg_print(pg, "<label class=\"field\">Name<input type=\"text\" name=\"name\" placeholder=\"prod-network\" required maxlength=\"63\"></label>")
   }
   repo_val := ""
   if !is_create { repo_val = display_url(arena, s.repo_url) }
-  html.print(&pg.w, "<label class=\"field\">Repository URL<input type=\"text\" name=\"repo\" value=\"{}\" placeholder=\"https://github.com/org/repo.git\" required maxlength=\"1024\"></label>", repo_val)
-  html.print(&pg.w, "<label class=\"field\">Branch<input type=\"text\" name=\"branch\" value=\"{}\" placeholder=\"main\" maxlength=\"255\"></label>", s.branch)
-  html.print(&pg.w, "<label class=\"field\">Target kind<select name=\"target_kind\">")
+  pg_print(pg, "<label class=\"field\">Repository URL<input type=\"text\" name=\"repo\" value=\"{}\" placeholder=\"https://github.com/org/repo.git\" required maxlength=\"1024\"></label>", repo_val)
+  pg_print(pg, "<label class=\"field\">Branch<input type=\"text\" name=\"branch\" value=\"{}\" placeholder=\"main\" maxlength=\"255\"></label>", s.branch)
+  pg_print(pg, "<label class=\"field\">Target kind<select name=\"target_kind\">")
   select_option(pg, TargetStack, "stack (dam stack.dcf)", s.target_kind)
   select_option(pg, TargetProject, "project (dam project.dcf)", s.target_kind)
   select_option(pg, TargetRecipe, "recipe (deck.dcf recipe)", s.target_kind)
-  html.print(&pg.w, "</select></label>")
-  html.print(&pg.w, "<label class=\"field\">Target file / recipe<input type=\"text\" name=\"target\" value=\"{}\" placeholder=\"stack.dcf\" maxlength=\"512\"></label>", s.target)
-  html.print(&pg.w, "<label class=\"field\">Approvals needed<input type=\"number\" name=\"required_approvals\" value=\"{}\" min=\"1\" max=\"10\"></label>", s.required_approvals)
-  html.print(&pg.w, "</div>")
-  html.print(&pg.w, "<div class=\"row\">")
+  pg_print(pg, "</select></label>")
+  pg_print(pg, "<label class=\"field\">Target file / recipe<input type=\"text\" name=\"target\" value=\"{}\" placeholder=\"stack.dcf\" maxlength=\"512\"></label>", s.target)
+  pg_print(pg, "<label class=\"field\">Approvals needed<input type=\"number\" name=\"required_approvals\" value=\"{}\" min=\"1\" max=\"10\"></label>", s.required_approvals)
+  pg_print(pg, "</div>")
+  pg_print(pg, "<div class=\"row\">")
   checkbox_field(pg, "autodeploy", "Autodeploy (apply automatically without manual approval for dam stacks/projects)", s.autodeploy)
-  html.print(&pg.w, "</div>")
+  pg_print(pg, "</div>")
 
   if full_mode {
-    html.print(&pg.w, "<details class=\"panel\" open><summary><span>Advanced settings</span><span class=\"faint\">Policy, drift, pools, GitHub, variables &amp; secrets</span></summary><div class=\"card-bd stack\">")
+    pg_print(pg, "<details class=\"panel\" open><summary><span>Advanced settings</span><span class=\"faint\">Policy, drift, pools, GitHub, variables &amp; secrets</span></summary><div class=\"card-bd stack\">")
   } else {
-    html.print(&pg.w, "<details class=\"panel\"><summary><span>Advanced settings</span><span class=\"faint\">Policy, drift, pools, GitHub, variables &amp; secrets</span></summary><div class=\"card-bd stack\">")
+    pg_print(pg, "<details class=\"panel\"><summary><span>Advanced settings</span><span class=\"faint\">Policy, drift, pools, GitHub, variables &amp; secrets</span></summary><div class=\"card-bd stack\">")
   }
-  html.print(&pg.w, "<div class=\"form-grid\">")
-  html.print(&pg.w, "<label class=\"field\">Path in repo<input type=\"text\" name=\"path\" value=\"{}\" placeholder=\"infra/prod\" maxlength=\"512\"></label>", s.path)
-  html.print(&pg.w, "<label class=\"field\">Timeout (seconds)<input type=\"number\" name=\"timeout_secs\" value=\"{}\" min=\"1\" max=\"86400\"></label>", s.timeout_secs)
-  html.print(&pg.w, "<label class=\"field\">Worker pool<input type=\"text\" name=\"worker_pool\" value=\"{}\" maxlength=\"63\"></label>", s.worker_pool)
-  html.print(&pg.w, "<label class=\"field\">Proposed pool (PRs)<input type=\"text\" name=\"proposed_pool\" value=\"{}\" maxlength=\"63\"></label>", s.proposed_pool)
-  html.print(&pg.w, "<label class=\"field\">Policy file (in repo)<input type=\"text\" name=\"policy_file\" value=\"{}\" placeholder=\"policy.dcf\" maxlength=\"512\"></label>", s.policy_file)
-  html.print(&pg.w, "<label class=\"field\">Drift schedule (UTC cron)<input type=\"text\" name=\"drift_schedule\" value=\"{}\" placeholder=\"0 */6 * * *\" maxlength=\"128\"></label>", s.drift_schedule)
-  html.print(&pg.w, "<label class=\"field\">Protected steps (recipes, CSV)<input type=\"text\" name=\"protected_steps\" value=\"{}\" placeholder=\"deploy/apply\" maxlength=\"1024\"></label>", s.protected_steps)
-  html.print(&pg.w, "<label class=\"field\">Runs after (upstream CSV)<input type=\"text\" name=\"after\" value=\"{}\" placeholder=\"network, base\" maxlength=\"1024\"></label>", s.upstreams)
-  html.print(&pg.w, "<label class=\"field\">GitHub repo (owner/name)<input type=\"text\" name=\"github_repo\" value=\"{}\" placeholder=\"org/repo\" maxlength=\"255\"></label>", s.github_repo)
+  pg_print(pg, "<div class=\"form-grid\">")
+  pg_print(pg, "<label class=\"field\">Path in repo<input type=\"text\" name=\"path\" value=\"{}\" placeholder=\"infra/prod\" maxlength=\"512\"></label>", s.path)
+  pg_print(pg, "<label class=\"field\">Timeout (seconds)<input type=\"number\" name=\"timeout_secs\" value=\"{}\" min=\"1\" max=\"86400\"></label>", s.timeout_secs)
+  pg_print(pg, "<label class=\"field\">Worker pool<input type=\"text\" name=\"worker_pool\" value=\"{}\" maxlength=\"63\"></label>", s.worker_pool)
+  pg_print(pg, "<label class=\"field\">Proposed pool (PRs)<input type=\"text\" name=\"proposed_pool\" value=\"{}\" maxlength=\"63\"></label>", s.proposed_pool)
+  pg_print(pg, "<label class=\"field\">Policy file (in repo)<input type=\"text\" name=\"policy_file\" value=\"{}\" placeholder=\"policy.dcf\" maxlength=\"512\"></label>", s.policy_file)
+  pg_print(pg, "<label class=\"field\">Drift schedule (UTC cron)<input type=\"text\" name=\"drift_schedule\" value=\"{}\" placeholder=\"0 */6 * * *\" maxlength=\"128\"></label>", s.drift_schedule)
+  pg_print(pg, "<label class=\"field\">Protected steps (recipes, CSV)<input type=\"text\" name=\"protected_steps\" value=\"{}\" placeholder=\"deploy/apply\" maxlength=\"1024\"></label>", s.protected_steps)
+  pg_print(pg, "<label class=\"field\">Runs after (upstream CSV)<input type=\"text\" name=\"after\" value=\"{}\" placeholder=\"network, base\" maxlength=\"1024\"></label>", s.upstreams)
+  pg_print(pg, "<label class=\"field\">GitHub repo (owner/name)<input type=\"text\" name=\"github_repo\" value=\"{}\" placeholder=\"org/repo\" maxlength=\"255\"></label>", s.github_repo)
   if !is_create {
-    html.print(&pg.w, "<label class=\"field\">Unset variables (CSV)<input type=\"text\" name=\"unset\" placeholder=\"OLD_VAR, OLD_SECRET\" maxlength=\"1024\"></label>")
+    pg_print(pg, "<label class=\"field\">Unset variables (CSV)<input type=\"text\" name=\"unset\" placeholder=\"OLD_VAR, OLD_SECRET\" maxlength=\"1024\"></label>")
   }
-  html.print(&pg.w, "</div>")
-  html.print(&pg.w, "<div class=\"row\">")
+  pg_print(pg, "</div>")
+  pg_print(pg, "<div class=\"row\">")
   checkbox_field(pg, "drift_remediate", "Drift remediate", s.drift_remediate)
   checkbox_field(pg, "allow_self_approval", "Allow self-approval", s.allow_self_approval)
   checkbox_field(pg, "allow_unmapped_authors", "Allow unmapped authors", s.allow_unmapped_authors)
   checkbox_field(pg, "github_comments", "GitHub PR comments", s.github_comments)
-  html.print(&pg.w, "</div>")
-  html.print(&pg.w, "<div class=\"form-grid\">")
-  html.print(&pg.w, "<label class=\"field full\">Inline policy (DCF, stored in deck)<textarea name=\"policy\" placeholder=\"Optional DCF policy enforced regardless of repo changes\">{}</textarea></label>", s.policy)
-  html.print(&pg.w, "<label class=\"field\">Environment variables (NAME=VALUE per line)<textarea name=\"env_lines\" placeholder=\"ENV=prod\"></textarea></label>")
-  html.print(&pg.w, "<label class=\"field\">Secrets (NAME=VALUE per line, sealed at rest)<textarea name=\"secret_lines\" placeholder=\"API_KEY=...\"></textarea></label>")
-  html.print(&pg.w, "<label class=\"field\">Plan-safe secrets (NAME=VALUE, also for PR runs)<textarea name=\"plan_safe_secret_lines\" placeholder=\"git_token=...\"></textarea></label>")
-  html.print(&pg.w, "</div>")
-  html.print(&pg.w, "</div></details>")
+  pg_print(pg, "</div>")
+  pg_print(pg, "<div class=\"form-grid\">")
+  pg_print(pg, "<label class=\"field full\">Inline policy (DCF, stored in deck)<textarea name=\"policy\" placeholder=\"Optional DCF policy enforced regardless of repo changes\">{}</textarea></label>", s.policy)
+  pg_print(pg, "<label class=\"field\">Environment variables (NAME=VALUE per line)<textarea name=\"env_lines\" placeholder=\"ENV=prod\"></textarea></label>")
+  pg_print(pg, "<label class=\"field\">Secrets (NAME=VALUE per line, sealed at rest)<textarea name=\"secret_lines\" placeholder=\"API_KEY=...\"></textarea></label>")
+  pg_print(pg, "<label class=\"field\">Plan-safe secrets (NAME=VALUE, also for PR runs)<textarea name=\"plan_safe_secret_lines\" placeholder=\"git_token=...\"></textarea></label>")
+  pg_print(pg, "</div>")
+  pg_print(pg, "</div></details>")
 }
 
 struct StackBodyResult {
@@ -138,52 +137,63 @@ fn build_stack_json_from_form(arena: *mem.Arena, req: *const http.Request, is_cr
   b := strings.make_builder(arena, 1024)
   strings.push(&b, "{")
   if repo.len > 0 || !is_create {
-    strings.push(&b, strings.format(arena, "\"repo\":{},", json_str(arena, repo)))
+    strings.push_format(&b, "\"repo\":{},", json_str(arena, repo))
   }
-  strings.push(&b, strings.format(arena, "\"branch\":{},\"path\":{},\"{}\":{},",
-    json_str(arena, branch), json_str(arena, path), target_key, json_str(arena, target)))
-  strings.push(&b, strings.format(arena, "\"policy_file\":{},\"policy\":{},",
-    json_str(arena, policy_file), json_str(arena, policy)))
-  strings.push(&b, strings.format(arena, "\"autodeploy\":{},\"required_approvals\":{},\"timeout_secs\":{},",
-    bool_text(form_bool(arena, req, "autodeploy")), approvals, timeout))
-  strings.push(&b, strings.format(arena, "\"drift_schedule\":{},\"drift_remediate\":{},",
-    json_str(arena, drift_schedule), bool_text(form_bool(arena, req, "drift_remediate"))))
-  strings.push(&b, strings.format(arena, "\"worker_pool\":{},\"proposed_pool\":{},",
-    json_str(arena, worker_pool), json_str(arena, proposed_pool)))
-  strings.push(&b, strings.format(arena, "\"allow_self_approval\":{},\"allow_unmapped_authors\":{},",
-    bool_text(form_bool(arena, req, "allow_self_approval")), bool_text(form_bool(arena, req, "allow_unmapped_authors"))))
-  strings.push(&b, strings.format(arena, "\"github_repo\":{},\"github_comments\":{},",
-    json_str(arena, github_repo), bool_text(form_bool(arena, req, "github_comments"))))
-  strings.push(&b, strings.format(arena, "\"after\":{},\"protected_steps\":{},\"env\":{{{}}},\"secrets\":{},\"unset\":{}",
-    after_json, protected_json, env_kv.entries, strings.bytes(&sec_b), unset_json))
+  strings.push_format(&b, "\"branch\":{},\"path\":{},\"{}\":{},",
+    json_str(arena, branch), json_str(arena, path), target_key, json_str(arena, target))
+  strings.push_format(&b, "\"policy_file\":{},\"policy\":{},",
+    json_str(arena, policy_file), json_str(arena, policy))
+  strings.push_format(&b, "\"autodeploy\":{},\"required_approvals\":{},\"timeout_secs\":{},",
+    bool_text(form_bool(arena, req, "autodeploy")), approvals, timeout)
+  strings.push_format(&b, "\"drift_schedule\":{},\"drift_remediate\":{},",
+    json_str(arena, drift_schedule), bool_text(form_bool(arena, req, "drift_remediate")))
+  strings.push_format(&b, "\"worker_pool\":{},\"proposed_pool\":{},",
+    json_str(arena, worker_pool), json_str(arena, proposed_pool))
+  strings.push_format(&b, "\"allow_self_approval\":{},\"allow_unmapped_authors\":{},",
+    bool_text(form_bool(arena, req, "allow_self_approval")), bool_text(form_bool(arena, req, "allow_unmapped_authors")))
+  strings.push_format(&b, "\"github_repo\":{},\"github_comments\":{},",
+    json_str(arena, github_repo), bool_text(form_bool(arena, req, "github_comments")))
+  strings.push_format(&b, "\"after\":{},\"protected_steps\":{},\"env\":{{{}}},\"secrets\":{},\"unset\":{}",
+    after_json, protected_json, env_kv.entries, strings.bytes(&sec_b), unset_json)
   strings.push(&b, "}")
   return StackBodyResult{ ok: true, body: strings.bytes(&b) }
 }
 
 fn ui_stack_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_post_principal(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena_for(res, req)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
+    return
+  }
+  csrf := form_value(arena, req, "csrf", 128)
+  name := trim_ascii(form_value(arena, req, "name", 128))
+  built := build_stack_json_from_form(arena, req, true)
+  empty_obj: *const json.Value = nil
+  obj := empty_obj
+  if built.ok { obj = json.parse(arena, built.body) catch empty_obj }
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  o := Outcome{}
+  if csrf_matches(&p, csrf) && is_admin(&p) && obj != nil {
+    o = save_stack(arena, st.deck, &p, name, obj, true)
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_post_principal(res, &p, csrf)) { return }
   if !is_admin(&p) {
     try error_page(arena, res, req, st, &p, 403, "Creating a stack requires an admin role.", "/ui")
     return
   }
-  name := trim_ascii(form_value(arena, req, "name", 128))
-  built := build_stack_json_from_form(arena, req, true)
   if !built.ok {
     try error_page(arena, res, req, st, &p, 400, built.error, "/ui")
     return
   }
-  empty_obj: *const json.Value = nil
-  obj := json.parse(arena, built.body) catch empty_obj
   if obj == nil {
     try error_page(arena, res, req, st, &p, 400, "could not parse stack form", "/ui")
     return
   }
-  lock_deck(st.deck)
-  o := save_stack(arena, st.deck, &p, name, obj, true)
-  if !unlock_deck(st.deck) { o = outcome_err(503, UnavailableText) }
   if !o.ok {
     try error_page(arena, res, req, st, &p, o.status, o.error, "/ui")
     return
@@ -192,30 +202,41 @@ fn ui_stack_create(res: *http.Response, req: *const http.Request, st: *ServerSta
 }
 
 fn ui_stack_edit(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_post_principal(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena_for(res, req)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
+    return
+  }
+  csrf := form_value(arena, req, "csrf", 128)
   name := http.param(req, "name") catch ""
   back := strings.format(arena, "/ui/stacks/{}", name)
+  built := build_stack_json_from_form(arena, req, false)
+  empty_obj: *const json.Value = nil
+  obj := empty_obj
+  if built.ok { obj = json.parse(arena, built.body) catch empty_obj }
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  o := Outcome{}
+  if csrf_matches(&p, csrf) && is_admin(&p) && obj != nil {
+    o = save_stack(arena, st.deck, &p, name, obj, false)
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_post_principal(res, &p, csrf)) { return }
   if !is_admin(&p) {
     try error_page(arena, res, req, st, &p, 403, "Editing a stack requires an admin role.", back)
     return
   }
-  built := build_stack_json_from_form(arena, req, false)
   if !built.ok {
     try error_page(arena, res, req, st, &p, 400, built.error, back)
     return
   }
-  empty_obj: *const json.Value = nil
-  obj := json.parse(arena, built.body) catch empty_obj
   if obj == nil {
     try error_page(arena, res, req, st, &p, 400, "could not parse stack form", back)
     return
   }
-  lock_deck(st.deck)
-  o := save_stack(arena, st.deck, &p, name, obj, false)
-  if !unlock_deck(st.deck) { o = outcome_err(503, UnavailableText) }
   if !o.ok {
     try error_page(arena, res, req, st, &p, o.status, o.error, back)
     return
@@ -224,19 +245,29 @@ fn ui_stack_edit(res: *http.Response, req: *const http.Request, st: *ServerState
 }
 
 fn ui_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_post_principal(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
+    return
+  }
+  csrf := form_value(arena, req, "csrf", 128)
   name := http.param(req, "name") catch ""
   back := strings.format(arena, "/ui/stacks/{}", name)
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  o := Outcome{}
+  if csrf_matches(&p, csrf) && is_admin(&p) {
+    o = remove_stack(arena, st.deck, &p, name)
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_post_principal(res, &p, csrf)) { return }
   if !is_admin(&p) {
     try error_page(arena, res, req, st, &p, 403, "Deleting a stack requires an admin role.", back)
     return
   }
-  lock_deck(st.deck)
-  o := remove_stack(arena, st.deck, &p, name)
-  if !unlock_deck(st.deck) { o = outcome_err(503, UnavailableText) }
   if !o.ok {
     try error_page(arena, res, req, st, &p, o.status, o.error, back)
     return
@@ -246,11 +277,7 @@ fn ui_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerSta
 
 // --- Tokens (admin) ---
 
-fn render_tokens_page(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState, p: *const Principal, created: *const NewToken, full_mode: bool) !io.IoErr {
-  lock_deck(st.deck)
-  toks := list_tokens(arena, st.deck.store) catch []
-  pending := pending_gates_locked(arena, st.deck.store)
-  if !(try ui_end_section(arena, res, req, st)) { return }
+fn render_tokens_page_data(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState, p: *const Principal, toks: []const TokenRecord, pending: i64, created: *const NewToken, full_mode: bool) !io.IoErr {
   now := now_unix_secs()
   active: i64 = 0
   inactive: i64 = 0
@@ -264,37 +291,37 @@ fn render_tokens_page(arena: *mem.Arena, res: *http.Response, req: *const http.R
   theme := ui_theme(arena, req, st)
   pg := new_page(arena)
   shell_head(pg, "Tokens", "API Tokens", "tokens", pending, p, 0, full_mode, "/ui/tokens", theme)
-  html.print(&pg.w, "<span class=\"badge\">{} active</span>", active)
+  pg_print(pg, "<span class=\"badge\">{} active</span>", active)
   topbar_actions(pg)
   topbar_end(pg)
 
-  html.print(&pg.w, "<p class=\"muted\">API tokens authenticate the <code>deck</code> CLI, browser sessions, and remote workers. Each secret is shown once at creation and stored only as a cryptographic hash.</p>")
+  pg_print(pg, "<p class=\"muted\">API tokens authenticate the <code>deck</code> CLI, browser sessions, and remote workers. Each secret is shown once at creation and stored only as a cryptographic hash.</p>")
 
   if created != nil && created.ok {
-    html.print(&pg.w, "<div class=\"banner accent\"><div class=\"stack\"><div class=\"banner-title\">Token created for {} ({}) &mdash; <code>{}</code></div><div class=\"banner-sub\">Copy this token now. It is never stored in plaintext and will not be shown again.</div><pre class=\"codebox\">{}</pre></div></div>",
+    pg_print(pg, "<div class=\"banner accent\"><div class=\"stack\"><div class=\"banner-title\">Token created for {} ({}) &mdash; <code>{}</code></div><div class=\"banner-sub\">Copy this token now. It is never stored in plaintext and will not be shown again.</div><pre class=\"codebox\">{}</pre></div></div>",
       created.record.subject, created.record.role, created.record.id, created.raw)
   }
 
-  html.print(&pg.w, "<div class=\"stats\">")
-  html.print(&pg.w, "<div class=\"stat-card\"><div class=\"stat-k\">Total Tokens</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">issued</div></div>", toks.len)
-  html.print(&pg.w, "<div class=\"stat-card\"><div class=\"stat-k\">Active</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">usable now</div></div>", active)
-  html.print(&pg.w, "<div class=\"stat-card\"><div class=\"stat-k\">Revoked / Expired</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">disabled</div></div>", inactive)
-  html.print(&pg.w, "</div>")
+  pg_print(pg, "<div class=\"stats\">")
+  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Total Tokens</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">issued</div></div>", toks.len)
+  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Active</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">usable now</div></div>", active)
+  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Revoked / Expired</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">disabled</div></div>", inactive)
+  pg_print(pg, "</div>")
 
-  html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Create token</h2></div><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/tokens/create\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
-  html.print(&pg.w, "<div class=\"form-grid\">")
-  html.print(&pg.w, "<label class=\"field\">Subject<input type=\"text\" name=\"subject\" placeholder=\"alice or ci-bot\" required maxlength=\"100\"></label>")
-  html.print(&pg.w, "<label class=\"field\">Role<select name=\"role\"><option value=\"reader\">reader (read-only)</option><option value=\"writer\">writer (operate stacks)</option><option value=\"admin\">admin (full access)</option><option value=\"worker\">worker (poll jobs)</option></select></label>")
-  html.print(&pg.w, "<label class=\"field\">Stacks (required for writer)<input type=\"text\" name=\"stacks\" placeholder=\"* or prod-*\" maxlength=\"512\"></label>")
-  html.print(&pg.w, "<label class=\"field\">Worker pool (for worker)<input type=\"text\" name=\"pool\" placeholder=\"default\" maxlength=\"63\"></label>")
-  html.print(&pg.w, "<label class=\"field\">TTL in seconds (0 = never expires)<input type=\"number\" name=\"ttl_secs\" value=\"0\" min=\"0\" max=\"{}\"></label>", MaxTokenTtlSecs)
-  html.print(&pg.w, "</div><div><button class=\"btn primary\">Create token</button></div></form></div></section>")
+  pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Create token</h2></div><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/tokens/create\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
+  pg_print(pg, "<div class=\"form-grid\">")
+  pg_print(pg, "<label class=\"field\">Subject<input type=\"text\" name=\"subject\" placeholder=\"alice or ci-bot\" required maxlength=\"100\"></label>")
+  pg_print(pg, "<label class=\"field\">Role<select name=\"role\"><option value=\"reader\">reader (read-only)</option><option value=\"writer\">writer (operate stacks)</option><option value=\"admin\">admin (full access)</option><option value=\"worker\">worker (poll jobs)</option></select></label>")
+  pg_print(pg, "<label class=\"field\">Stacks (required for writer)<input type=\"text\" name=\"stacks\" placeholder=\"* or prod-*\" maxlength=\"512\"></label>")
+  pg_print(pg, "<label class=\"field\">Worker pool (for worker)<input type=\"text\" name=\"pool\" placeholder=\"default\" maxlength=\"63\"></label>")
+  pg_print(pg, "<label class=\"field\">TTL in seconds (0 = never expires)<input type=\"number\" name=\"ttl_secs\" value=\"0\" min=\"0\" max=\"{}\"></label>", MaxTokenTtlSecs)
+  pg_print(pg, "</div><div><button class=\"btn primary\">Create token</button></div></form></div></section>")
 
-  html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Issued tokens</h2><span class=\"faint\">{} total</span></div>", toks.len)
+  pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Issued tokens</h2><span class=\"faint\">{} total</span></div>", toks.len)
   if toks.len == 0 {
-    html.print(&pg.w, "<div class=\"empty\">No API tokens issued yet. Create a token above for a human user, CI workflow, or <code>deck worker</code>.</div>")
+    pg_print(pg, "<div class=\"empty\">No API tokens issued yet. Create a token above for a human user, CI workflow, or <code>deck worker</code>.</div>")
   } else {
-    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>ID</th><th>Subject</th><th>Role</th><th>Stacks</th><th>Pool</th><th>Expires</th><th>Status</th><th class=\"actions-th\">Actions</th></tr>")
+    pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>ID</th><th>Subject</th><th>Role</th><th>Stacks</th><th>Pool</th><th>Expires</th><th>Status</th><th class=\"actions-th\">Actions</th></tr>")
     for *t in toks {
       exp := "never"
       if t.expires_at > 0 { exp = when(arena, t.expires_at) }
@@ -311,78 +338,123 @@ fn render_tokens_page(arena: *mem.Arena, res: *http.Response, req: *const http.R
       if st_val.len == 0 { st_val = "-" }
       pl_val := t.pool
       if pl_val.len == 0 { pl_val = "-" }
-      html.print(&pg.w, "<tr><td><code>{}</code></td><td>{}</td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td><code>{}</code></td><td class=\"faint\">{}</td><td><span class=\"{}\">{}</span></td><td class=\"actions-td\">",
+      pg_print(pg, "<tr><td><code>{}</code></td><td>{}</td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td><code>{}</code></td><td class=\"faint\">{}</td><td><span class=\"{}\">{}</span></td><td class=\"actions-td\">",
         t.id, t.subject, role_badge_class(t.role), t.role, st_val, pl_val, exp, st_cls, st_lbl)
       if !t.revoked {
-        html.print(&pg.w, "<div class=\"actions-cell\"><form method=\"post\" action=\"/ui/tokens/{}/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs ghost-danger\">Revoke</button></form></div>", t.id, p.csrf)
+        pg_print(pg, "<div class=\"actions-cell\"><form method=\"post\" action=\"/ui/tokens/{}/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs ghost-danger\">Revoke</button></form></div>", t.id, p.csrf)
       } else {
-        html.print(&pg.w, "<span class=\"faint\">-</span>")
+        pg_print(pg, "<span class=\"faint\">-</span>")
       }
-      html.print(&pg.w, "</td></tr>")
+      pg_print(pg, "</td></tr>")
     }
-    html.print(&pg.w, "</table></div>")
+    pg_print(pg, "</table></div>")
   }
-  html.print(&pg.w, "</section>")
+  pg_print(pg, "</section>")
   page_end(pg)
   try send_page(res, 200, pg)
 }
 
 fn ui_tokens(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_principal(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
+    return
+  }
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  toks: []TokenRecord
+  pending: i64 = 0
+  if is_admin(&p) {
+    toks = list_tokens(arena, st.deck.store) catch []
+    pending = pending_gates_locked(st.deck.store)
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_principal(res, &p)) { return }
   if !is_admin(&p) {
     try error_page(arena, res, req, st, &p, 403, "Managing tokens needs an admin token.", "/ui")
     return
   }
-  try render_tokens_page(arena, res, req, st, &p, nil, ui_is_full(req, st))
+  try render_tokens_page_data(arena, res, req, st, &p, toks, pending, nil, ui_is_full(req, st))
 }
 
 fn ui_token_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_post_principal(arena, res, req, st)
-  if !p.ok { return }
-  if !is_admin(&p) {
-    try error_page(arena, res, req, st, &p, 403, "Creating tokens needs an admin token.", "/ui")
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
     return
   }
+  csrf := form_value(arena, req, "csrf", 128)
   subject := trim_ascii(form_value(arena, req, "subject", 200))
   role := trim_ascii(form_value(arena, req, "role", 32))
   stacks := trim_ascii(form_value(arena, req, "stacks", 1024))
   pool := trim_ascii(form_value(arena, req, "pool", 128))
   ttl_raw := trim_ascii(form_value(arena, req, "ttl_secs", 32))
   ttl: i64 = 0
+  ttl_ok := true
   if ttl_raw.len > 0 {
     ttl = parse.value<i64>(ttl_raw) catch {
-      try error_page(arena, res, req, st, &p, 400, "ttl_secs must be a whole number of seconds", "/ui/tokens")
-      return
+      ttl_ok = false
+      break 0
     }
   }
   lock_deck(st.deck)
-  nt := create_token(arena, st.deck, &p, subject, role, stacks, pool, ttl)
+  p := session_principal_locked(arena, st, raw_sid)
+  nt := NewToken{}
+  toks: []TokenRecord
+  pending: i64 = 0
+  if csrf_matches(&p, csrf) && is_admin(&p) && ttl_ok {
+    nt = create_token(arena, st.deck, &p, subject, role, stacks, pool, ttl)
+    if nt.ok {
+      toks = list_tokens(arena, st.deck.store) catch []
+      pending = pending_gates_locked(st.deck.store)
+    }
+  }
   if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_post_principal(res, &p, csrf)) { return }
+  if !is_admin(&p) {
+    try error_page(arena, res, req, st, &p, 403, "Creating tokens needs an admin token.", "/ui")
+    return
+  }
+  if !ttl_ok {
+    try error_page(arena, res, req, st, &p, 400, "ttl_secs must be a whole number of seconds", "/ui/tokens")
+    return
+  }
   if !nt.ok {
     try error_page(arena, res, req, st, &p, nt.status, nt.error, "/ui/tokens")
     return
   }
-  try render_tokens_page(arena, res, req, st, &p, &nt, ui_is_full(req, st))
+  try render_tokens_page_data(arena, res, req, st, &p, toks, pending, &nt, ui_is_full(req, st))
 }
 
 fn ui_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_post_principal(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
+    return
+  }
+  csrf := form_value(arena, req, "csrf", 128)
+  id := http.param(req, "id") catch ""
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  o := Outcome{}
+  if csrf_matches(&p, csrf) && is_admin(&p) {
+    o = revoke_token_by(arena, st.deck, &p, id)
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_post_principal(res, &p, csrf)) { return }
   if !is_admin(&p) {
     try error_page(arena, res, req, st, &p, 403, "Revoking tokens needs an admin token.", "/ui")
     return
   }
-  id := http.param(req, "id") catch ""
-  lock_deck(st.deck)
-  o := revoke_token_by(arena, st.deck, &p, id)
-  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
     try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/tokens")
     return
@@ -393,19 +465,30 @@ fn ui_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerSta
 // --- Users & Identities (admin) ---
 
 fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_principal(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
+    return
+  }
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  grants: []GrantRecord
+  idents: []IdentityRecord
+  pending: i64 = 0
+  if is_admin(&p) {
+    grants = list_grants(arena, st.deck.store) catch []
+    idents = list_identities(arena, st.deck.store) catch []
+    pending = pending_gates_locked(st.deck.store)
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_principal(res, &p)) { return }
   if !is_admin(&p) {
     try error_page(arena, res, req, st, &p, 403, "Managing users and identities needs an admin token.", "/ui")
     return
   }
-  lock_deck(st.deck)
-  grants := list_grants(arena, st.deck.store) catch []
-  idents := list_identities(arena, st.deck.store) catch []
-  pending := pending_gates_locked(arena, st.deck.store)
-  if !(try ui_end_section(arena, res, req, st)) { return }
 
   oidc_status := "off"
   if st.deck.oidc != nil { oidc_status = st.deck.oidc.cfg.label }
@@ -414,77 +497,87 @@ fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   theme := ui_theme(arena, req, st)
   pg := new_page(arena)
   shell_head(pg, "Users & Identities", "Users & Identities", "users", pending, &p, 0, full_mode, "/ui/users", theme)
-  html.print(&pg.w, "<span class=\"badge\">{} grants</span><span class=\"badge\">{} mappings</span>", grants.len, idents.len)
+  pg_print(pg, "<span class=\"badge\">{} grants</span><span class=\"badge\">{} mappings</span>", grants.len, idents.len)
   topbar_actions(pg)
   topbar_end(pg)
 
-  html.print(&pg.w, "<p class=\"muted\">Grant roles to people signing in with OpenID Connect (SSO), and map GitHub logins, email addresses, or OIDC subjects so approval gates know who authored each change.</p>")
+  pg_print(pg, "<p class=\"muted\">Grant roles to people signing in with OpenID Connect (SSO), and map GitHub logins, email addresses, or OIDC subjects so approval gates know who authored each change.</p>")
 
-  html.print(&pg.w, "<div class=\"stats\">")
-  html.print(&pg.w, "<div class=\"stat-card\"><div class=\"stat-k\">Role Grants</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">SSO subjects with roles</div></div>", grants.len)
-  html.print(&pg.w, "<div class=\"stat-card\"><div class=\"stat-k\">Identity Mappings</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">github / email / oidc</div></div>", idents.len)
-  html.print(&pg.w, "<div class=\"stat-card\"><div class=\"stat-k\">OIDC SSO</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">identity provider</div></div>", oidc_status)
-  html.print(&pg.w, "</div>")
+  pg_print(pg, "<div class=\"stats\">")
+  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Role Grants</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">SSO subjects with roles</div></div>", grants.len)
+  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Identity Mappings</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">github / email / oidc</div></div>", idents.len)
+  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">OIDC SSO</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">identity provider</div></div>", oidc_status)
+  pg_print(pg, "</div>")
 
-  html.print(&pg.w, "<div class=\"split\">")
-  html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Grant user role</h2></div><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/users/grant\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
-  html.print(&pg.w, "<label class=\"field\">Subject<input type=\"text\" name=\"subject\" placeholder=\"alice\" required maxlength=\"100\"></label>")
-  html.print(&pg.w, "<label class=\"field\">Role<select name=\"role\"><option value=\"reader\">reader</option><option value=\"writer\">writer</option><option value=\"admin\">admin</option></select></label>")
-  html.print(&pg.w, "<label class=\"field\">Stacks (required for writer)<input type=\"text\" name=\"stacks\" placeholder=\"* or app-*\" maxlength=\"512\"></label>")
-  html.print(&pg.w, "<div><button class=\"btn primary\">Grant role</button></div></form></div></section>")
+  pg_print(pg, "<div class=\"split\">")
+  pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Grant user role</h2></div><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/users/grant\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
+  pg_print(pg, "<label class=\"field\">Subject<input type=\"text\" name=\"subject\" placeholder=\"alice\" required maxlength=\"100\"></label>")
+  pg_print(pg, "<label class=\"field\">Role<select name=\"role\"><option value=\"reader\">reader</option><option value=\"writer\">writer</option><option value=\"admin\">admin</option></select></label>")
+  pg_print(pg, "<label class=\"field\">Stacks (required for writer)<input type=\"text\" name=\"stacks\" placeholder=\"* or app-*\" maxlength=\"512\"></label>")
+  pg_print(pg, "<div><button class=\"btn primary\">Grant role</button></div></form></div></section>")
 
-  html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Map external identity</h2></div><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/identities/map\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
-  html.print(&pg.w, "<label class=\"field\">External identity<input type=\"text\" name=\"identity\" placeholder=\"github:alice, email:alice@co.io, or oidc:sub\" required maxlength=\"512\"></label>")
-  html.print(&pg.w, "<label class=\"field\">Deck subject<input type=\"text\" name=\"subject\" placeholder=\"alice\" required maxlength=\"200\"></label>")
-  html.print(&pg.w, "<div><button class=\"btn soft\">Map identity</button></div></form></div></section>")
-  html.print(&pg.w, "</div>")
+  pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Map external identity</h2></div><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/identities/map\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
+  pg_print(pg, "<label class=\"field\">External identity<input type=\"text\" name=\"identity\" placeholder=\"github:alice, email:alice@co.io, or oidc:sub\" required maxlength=\"512\"></label>")
+  pg_print(pg, "<label class=\"field\">Deck subject<input type=\"text\" name=\"subject\" placeholder=\"alice\" required maxlength=\"200\"></label>")
+  pg_print(pg, "<div><button class=\"btn soft\">Map identity</button></div></form></div></section>")
+  pg_print(pg, "</div>")
 
-  html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>User role grants</h2><span class=\"faint\">{} total</span></div>", grants.len)
+  pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>User role grants</h2><span class=\"faint\">{} total</span></div>", grants.len)
   if grants.len == 0 {
-    html.print(&pg.w, "<div class=\"empty\">No user role grants yet. Grant a role above so an SSO user can sign in to deck.</div>")
+    pg_print(pg, "<div class=\"empty\">No user role grants yet. Grant a role above so an SSO user can sign in to deck.</div>")
   } else {
-    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>Subject</th><th>Role</th><th>Stacks</th><th>Granted by</th><th>Updated</th><th class=\"actions-th\">Actions</th></tr>")
+    pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>Subject</th><th>Role</th><th>Stacks</th><th>Granted by</th><th>Updated</th><th class=\"actions-th\">Actions</th></tr>")
     for *g in grants {
       st_val := g.stacks
       if st_val.len == 0 { st_val = "-" }
-      html.print(&pg.w, "<tr><td><strong>{}</strong></td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td>{}</td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\"><form method=\"post\" action=\"/ui/users/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"subject\" value=\"{}\"><button class=\"btn xs ghost-danger\">Revoke</button></form></div></td></tr>",
+      pg_print(pg, "<tr><td><strong>{}</strong></td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td>{}</td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\"><form method=\"post\" action=\"/ui/users/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"subject\" value=\"{}\"><button class=\"btn xs ghost-danger\">Revoke</button></form></div></td></tr>",
         g.subject, role_badge_class(g.role), g.role, st_val, g.created_by, when(arena, g.updated_at), p.csrf, g.subject)
     }
-    html.print(&pg.w, "</table></div>")
+    pg_print(pg, "</table></div>")
   }
-  html.print(&pg.w, "</section>")
+  pg_print(pg, "</section>")
 
-  html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Identity mappings</h2><span class=\"faint\">{} total</span></div>", idents.len)
+  pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Identity mappings</h2><span class=\"faint\">{} total</span></div>", idents.len)
   if idents.len == 0 {
-    html.print(&pg.w, "<div class=\"empty\">No external identity mappings yet. Map a GitHub login, email address, or OIDC subject above to link commit authors and SSO accounts.</div>")
+    pg_print(pg, "<div class=\"empty\">No external identity mappings yet. Map a GitHub login, email address, or OIDC subject above to link commit authors and SSO accounts.</div>")
   } else {
-    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>External identity</th><th>Deck subject</th><th>Mapped by</th><th>Created</th><th class=\"actions-th\">Actions</th></tr>")
+    pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>External identity</th><th>Deck subject</th><th>Mapped by</th><th>Created</th><th class=\"actions-th\">Actions</th></tr>")
     for *m in idents {
-      html.print(&pg.w, "<tr><td class=\"wrap\"><code>{}</code></td><td><strong>{}</strong></td><td>{}</td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\"><form method=\"post\" action=\"/ui/identities/unmap\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"identity\" value=\"{}\"><button class=\"btn xs ghost-danger\">Unmap</button></form></div></td></tr>",
+      pg_print(pg, "<tr><td class=\"wrap\"><code>{}</code></td><td><strong>{}</strong></td><td>{}</td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\"><form method=\"post\" action=\"/ui/identities/unmap\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"identity\" value=\"{}\"><button class=\"btn xs ghost-danger\">Unmap</button></form></div></td></tr>",
         m.external, m.subject, m.created_by, when(arena, m.created_at), p.csrf, m.external)
     }
-    html.print(&pg.w, "</table></div>")
+    pg_print(pg, "</table></div>")
   }
-  html.print(&pg.w, "</section>")
+  pg_print(pg, "</section>")
 
   page_end(pg)
   try send_page(res, 200, pg)
 }
 
 fn ui_identity_map(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_post_principal(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
+    return
+  }
+  csrf := form_value(arena, req, "csrf", 128)
+  ext := form_value(arena, req, "identity", 1024)
+  subject := form_value(arena, req, "subject", 300)
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  o := Outcome{}
+  if csrf_matches(&p, csrf) && is_admin(&p) {
+    o = map_identity(arena, st.deck, &p, ext, subject)
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_post_principal(res, &p, csrf)) { return }
   if !is_admin(&p) {
     try error_page(arena, res, req, st, &p, 403, "Mapping identities needs an admin token.", "/ui")
     return
   }
-  ext := form_value(arena, req, "identity", 1024)
-  subject := form_value(arena, req, "subject", 300)
-  lock_deck(st.deck)
-  o := map_identity(arena, st.deck, &p, ext, subject)
-  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
     try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/users")
     return
@@ -493,18 +586,28 @@ fn ui_identity_map(res: *http.Response, req: *const http.Request, st: *ServerSta
 }
 
 fn ui_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_post_principal(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
+    return
+  }
+  csrf := form_value(arena, req, "csrf", 128)
+  ext := form_value(arena, req, "identity", 1024)
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  o := Outcome{}
+  if csrf_matches(&p, csrf) && is_admin(&p) {
+    o = unmap_identity(arena, st.deck, &p, ext)
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_post_principal(res, &p, csrf)) { return }
   if !is_admin(&p) {
     try error_page(arena, res, req, st, &p, 403, "Unmapping identities needs an admin token.", "/ui")
     return
   }
-  ext := form_value(arena, req, "identity", 1024)
-  lock_deck(st.deck)
-  o := unmap_identity(arena, st.deck, &p, ext)
-  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
     try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/users")
     return
@@ -513,20 +616,30 @@ fn ui_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerS
 }
 
 fn ui_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_post_principal(arena, res, req, st)
-  if !p.ok { return }
-  if !is_admin(&p) {
-    try error_page(arena, res, req, st, &p, 403, "Granting user roles needs an admin token.", "/ui")
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
     return
   }
+  csrf := form_value(arena, req, "csrf", 128)
   subject := trim_ascii(form_value(arena, req, "subject", 200))
   role := trim_ascii(form_value(arena, req, "role", 32))
   stacks := trim_ascii(form_value(arena, req, "stacks", 1024))
   lock_deck(st.deck)
-  o := grant_user(arena, st.deck, &p, subject, role, stacks)
+  p := session_principal_locked(arena, st, raw_sid)
+  o := Outcome{}
+  if csrf_matches(&p, csrf) && is_admin(&p) {
+    o = grant_user(arena, st.deck, &p, subject, role, stacks)
+  }
   if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_post_principal(res, &p, csrf)) { return }
+  if !is_admin(&p) {
+    try error_page(arena, res, req, st, &p, 403, "Granting user roles needs an admin token.", "/ui")
+    return
+  }
   if !o.ok {
     try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/users")
     return
@@ -535,18 +648,28 @@ fn ui_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState
 }
 
 fn ui_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_post_principal(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
+    return
+  }
+  csrf := form_value(arena, req, "csrf", 128)
+  subject := form_value(arena, req, "subject", 200)
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  o := Outcome{}
+  if csrf_matches(&p, csrf) && is_admin(&p) {
+    o = revoke_user(arena, st.deck, &p, subject)
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_post_principal(res, &p, csrf)) { return }
   if !is_admin(&p) {
     try error_page(arena, res, req, st, &p, 403, "Revoking user roles needs an admin token.", "/ui")
     return
   }
-  subject := form_value(arena, req, "subject", 200)
-  lock_deck(st.deck)
-  o := revoke_user(arena, st.deck, &p, subject)
-  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
     try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/users")
     return
@@ -557,19 +680,30 @@ fn ui_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerStat
 // --- Notifications (admin) ---
 
 fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_principal(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
+    return
+  }
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  chans: []ChannelRecord
+  deliveries: []OutboxRecord
+  pending_gates: i64 = 0
+  if is_admin(&p) {
+    chans = list_channels(arena, st.deck.store) catch []
+    deliveries = list_outbox(arena, st.deck.store, "", 100) catch []
+    pending_gates = pending_gates_locked(st.deck.store)
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_principal(res, &p)) { return }
   if !is_admin(&p) {
     try error_page(arena, res, req, st, &p, 403, "Managing notifications needs an admin token.", "/ui")
     return
   }
-  lock_deck(st.deck)
-  chans := list_channels(arena, st.deck.store) catch []
-  deliveries := list_outbox(arena, st.deck.store, "", 100) catch []
-  pending_gates := pending_gates_locked(arena, st.deck.store)
-  if !(try ui_end_section(arena, res, req, st)) { return }
 
   d_pending: i64 = 0
   d_ok: i64 = 0
@@ -588,84 +722,85 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
   theme := ui_theme(arena, req, st)
   pg := new_page(arena)
   shell_head(pg, "Notifications", "Notifications", "notifications", pending_gates, &p, 0, full_mode, "/ui/notifications", theme)
-  html.print(&pg.w, "<span class=\"badge\">{} channels</span>", chans.len)
+  pg_print(pg, "<span class=\"badge\">{} channels</span>", chans.len)
   topbar_actions(pg)
   topbar_end(pg)
 
-  html.print(&pg.w, "<p class=\"muted\">Send alerts to signed webhooks, Slack, or SMTP email whenever runs wait for approval, finish applying, fail, or detect infrastructure drift.</p>")
+  pg_print(pg, "<p class=\"muted\">Send alerts to signed webhooks, Slack, or SMTP email whenever runs wait for approval, finish applying, fail, or detect infrastructure drift.</p>")
 
-  html.print(&pg.w, "<div class=\"stats\">")
-  html.print(&pg.w, "<div class=\"stat-card\"><div class=\"stat-k\">Channels</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">configured targets</div></div>", chans.len)
-  html.print(&pg.w, "<div class=\"stat-card\"><div class=\"stat-k\">Pending</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">queued / retrying</div></div>", d_pending)
-  html.print(&pg.w, "<div class=\"stat-card\"><div class=\"stat-k\">Delivered</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">recent outbox</div></div>", d_ok)
-  html.print(&pg.w, "<div class=\"stat-card\"><div class=\"stat-k\">Failed</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">recent outbox</div></div>", d_failed)
-  html.print(&pg.w, "</div>")
+  pg_print(pg, "<div class=\"stats\">")
+  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Channels</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">configured targets</div></div>", chans.len)
+  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Pending</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">queued / retrying</div></div>", d_pending)
+  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Delivered</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">recent outbox</div></div>", d_ok)
+  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Failed</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">recent outbox</div></div>", d_failed)
+  pg_print(pg, "</div>")
 
-  html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Add or update channel</h2></div><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/notifications/save\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
-  html.print(&pg.w, "<div class=\"form-grid\">")
-  html.print(&pg.w, "<label class=\"field\">Name<input type=\"text\" name=\"name\" placeholder=\"ops-alerts\" required maxlength=\"63\"></label>")
-  html.print(&pg.w, "<label class=\"field\">Kind<select name=\"kind\"><option value=\"webhook\">webhook (signed JSON)</option><option value=\"slack\">slack (incoming webhook)</option><option value=\"email\">email (SMTP)</option></select></label>")
-  html.print(&pg.w, "<label class=\"field\">Target URL<input type=\"text\" name=\"url\" placeholder=\"https://... or smtps://user@smtp.host:465\" required maxlength=\"2048\"></label>")
-  html.print(&pg.w, "<label class=\"field\">Secret / SMTP password (leave empty for Slack)<input type=\"password\" name=\"secret\" autocomplete=\"new-password\" maxlength=\"4096\"></label>")
-  html.print(&pg.w, "<label class=\"field\">Events (CSV or *)<input type=\"text\" name=\"events\" value=\"*\" placeholder=\"run.waiting,run.applied,run.failed,stack.drifted\" required maxlength=\"512\"></label>")
-  html.print(&pg.w, "<label class=\"field\">Stacks (globs CSV or *)<input type=\"text\" name=\"stacks\" value=\"*\" placeholder=\"* or prod-*\" required maxlength=\"1000\"></label>")
-  html.print(&pg.w, "<label class=\"field\">Email from (email kind only)<input type=\"email\" name=\"from\" placeholder=\"deck@example.com\" maxlength=\"254\"></label>")
-  html.print(&pg.w, "<label class=\"field\">Email to (email kind, CSV)<input type=\"text\" name=\"to\" placeholder=\"ops@example.com, lead@example.com\" maxlength=\"1024\"></label>")
-  html.print(&pg.w, "</div><div><button class=\"btn primary\">Save channel</button></div></form></div></section>")
+  pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Add or update channel</h2></div><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/notifications/save\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
+  pg_print(pg, "<div class=\"form-grid\">")
+  pg_print(pg, "<label class=\"field\">Name<input type=\"text\" name=\"name\" placeholder=\"ops-alerts\" required maxlength=\"63\"></label>")
+  pg_print(pg, "<label class=\"field\">Kind<select name=\"kind\"><option value=\"webhook\">webhook (signed JSON)</option><option value=\"slack\">slack (incoming webhook)</option><option value=\"email\">email (SMTP)</option></select></label>")
+  pg_print(pg, "<label class=\"field\">Target URL<input type=\"text\" name=\"url\" placeholder=\"https://... or smtps://user@smtp.host:465\" required maxlength=\"2048\"></label>")
+  pg_print(pg, "<label class=\"field\">Secret / SMTP password (leave empty for Slack)<input type=\"password\" name=\"secret\" autocomplete=\"new-password\" maxlength=\"4096\"></label>")
+  pg_print(pg, "<label class=\"field\">Events (CSV or *)<input type=\"text\" name=\"events\" value=\"*\" placeholder=\"run.waiting,run.applied,run.failed,stack.drifted\" required maxlength=\"512\"></label>")
+  pg_print(pg, "<label class=\"field\">Stacks (globs CSV or *)<input type=\"text\" name=\"stacks\" value=\"*\" placeholder=\"* or prod-*\" required maxlength=\"1000\"></label>")
+  pg_print(pg, "<label class=\"field\">Email from (email kind only)<input type=\"email\" name=\"from\" placeholder=\"deck@example.com\" maxlength=\"254\"></label>")
+  pg_print(pg, "<label class=\"field\">Email to (email kind, CSV)<input type=\"text\" name=\"to\" placeholder=\"ops@example.com, lead@example.com\" maxlength=\"1024\"></label>")
+  pg_print(pg, "</div><div><button class=\"btn primary\">Save channel</button></div></form></div></section>")
 
-  html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Channels</h2><span class=\"faint\">{} total</span></div>", chans.len)
+  pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Channels</h2><span class=\"faint\">{} total</span></div>", chans.len)
   if chans.len == 0 {
-    html.print(&pg.w, "<div class=\"empty\">No notification channels configured yet. Add a webhook, Slack, or email target above to get alerted on approvals, failures, and drift.</div>")
+    pg_print(pg, "<div class=\"empty\">No notification channels configured yet. Add a webhook, Slack, or email target above to get alerted on approvals, failures, and drift.</div>")
   } else {
-    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>Name</th><th>Kind</th><th>Target</th><th>Events</th><th>Stacks</th><th>Updated</th><th class=\"actions-th\">Actions</th></tr>")
+    pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>Name</th><th>Kind</th><th>Target</th><th>Events</th><th>Stacks</th><th>Updated</th><th class=\"actions-th\">Actions</th></tr>")
     for *c in chans {
       v := channel_view(arena, c)
-      html.print(&pg.w, "<tr><td><strong>{}</strong></td><td><span class=\"badge\">{}</span></td><td class=\"wrap\"><code>{}</code>", v.name, v.kind, v.target)
-      if v.has_secret { html.print(&pg.w, " <span class=\"badge info\">secret</span>") }
-      if v.from.len > 0 { html.print(&pg.w, "<br><span class=\"faint\">{} &rarr; {}</span>", v.from, c.email_to) }
-      html.print(&pg.w, "</td><td class=\"wrap\"><code>{}</code></td><td><code>{}</code></td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\">", c.events, v.stacks, when(arena, v.updated_at))
-      html.print(&pg.w, "<form method=\"post\" action=\"/ui/notifications/{}/test\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs soft\">Test</button></form>", v.name, p.csrf)
-      html.print(&pg.w, "<form method=\"post\" action=\"/ui/notifications/{}/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs ghost-danger\">Delete</button></form>", v.name, p.csrf)
-      html.print(&pg.w, "</div></td></tr>")
+      pg_print(pg, "<tr><td><strong>{}</strong></td><td><span class=\"badge\">{}</span></td><td class=\"wrap\"><code>{}</code>", v.name, v.kind, v.target)
+      if v.has_secret { pg_print(pg, " <span class=\"badge info\">secret</span>") }
+      if v.from.len > 0 { pg_print(pg, "<br><span class=\"faint\">{} &rarr; {}</span>", v.from, c.email_to) }
+      pg_print(pg, "</td><td class=\"wrap\"><code>{}</code></td><td><code>{}</code></td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\">", c.events, v.stacks, when(arena, v.updated_at))
+      pg_print(pg, "<form method=\"post\" action=\"/ui/notifications/{}/test\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs soft\">Test</button></form>", v.name, p.csrf)
+      pg_print(pg, "<form method=\"post\" action=\"/ui/notifications/{}/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs ghost-danger\">Delete</button></form>", v.name, p.csrf)
+      pg_print(pg, "</div></td></tr>")
     }
-    html.print(&pg.w, "</table></div>")
+    pg_print(pg, "</table></div>")
   }
-  html.print(&pg.w, "</section>")
+  pg_print(pg, "</section>")
 
-  html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Recent deliveries</h2><span class=\"faint\">latest {}</span></div>", deliveries.len)
+  pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Recent deliveries</h2><span class=\"faint\">latest {}</span></div>", deliveries.len)
   if deliveries.len == 0 {
-    html.print(&pg.w, "<div class=\"empty\">No notification deliveries yet. Trigger a run event or click <strong>Test</strong> on a channel above to verify delivery.</div>")
+    pg_print(pg, "<div class=\"empty\">No notification deliveries yet. Trigger a run event or click <strong>Test</strong> on a channel above to verify delivery.</div>")
   } else {
-    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>#</th><th>Channel</th><th>Kind</th><th>Event</th><th>Pipeline / Run</th><th>State</th><th>Attempts</th><th>Updated</th><th>Last error</th></tr>")
+    pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>#</th><th>Channel</th><th>Kind</th><th>Event</th><th>Pipeline / Run</th><th>State</th><th>Attempts</th><th>Updated</th><th>Last error</th></tr>")
     for *o in deliveries {
       dv := delivery_view(o)
-      html.print(&pg.w, "<tr><td>{}</td><td><strong>{}</strong></td><td><span class=\"badge\">{}</span></td><td><code>{}</code></td><td>", dv.id, dv.channel, dv.kind, dv.event)
-      if dv.pipeline.len > 0 { html.print(&pg.w, "<a href=\"/ui/stacks/{}\">{}</a>", dv.pipeline, dv.pipeline) }
+      pg_print(pg, "<tr><td>{}</td><td><strong>{}</strong></td><td><span class=\"badge\">{}</span></td><td><code>{}</code></td><td>", dv.id, dv.channel, dv.kind, dv.event)
+      if dv.pipeline.len > 0 { pg_print(pg, "<a href=\"/ui/stacks/{}\">{}</a>", dv.pipeline, dv.pipeline) }
       if dv.run_id.len > 0 {
-        if dv.pipeline.len > 0 { html.print(&pg.w, " / ") }
-        html.print(&pg.w, "<a class=\"mono\" href=\"/ui/runs/{}\">{}</a>", dv.run_id, dv.run_id)
+        if dv.pipeline.len > 0 { pg_print(pg, " / ") }
+        pg_print(pg, "<a class=\"mono\" href=\"/ui/runs/{}\">{}</a>", dv.run_id, dv.run_id)
       }
-      if dv.pipeline.len == 0 && dv.run_id.len == 0 { html.print(&pg.w, "-") }
-      html.print(&pg.w, "</td><td><span class=\"{}\">{}</span></td><td>{}</td><td class=\"faint\">{}</td><td class=\"wrap\">{}</td></tr>",
+      if dv.pipeline.len == 0 && dv.run_id.len == 0 { pg_print(pg, "-") }
+      pg_print(pg, "</td><td><span class=\"{}\">{}</span></td><td>{}</td><td class=\"faint\">{}</td><td class=\"wrap\">{}</td></tr>",
         delivery_state_badge_class(dv.state), dv.state, dv.attempts, when(arena, dv.updated_at), clip(dv.last_error, 200))
     }
-    html.print(&pg.w, "</table></div>")
+    pg_print(pg, "</table></div>")
   }
-  html.print(&pg.w, "</section>")
+  pg_print(pg, "</section>")
 
   page_end(pg)
   try send_page(res, 200, pg)
 }
 
 fn ui_channel_save(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_post_principal(arena, res, req, st)
-  if !p.ok { return }
-  if !is_admin(&p) {
-    try error_page(arena, res, req, st, &p, 403, "Saving notification channels needs an admin token.", "/ui")
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
     return
   }
+  csrf := form_value(arena, req, "csrf", 128)
   name := trim_ascii(form_value(arena, req, "name", 128))
   kind := trim_ascii(form_value(arena, req, "kind", 32))
   url := trim_ascii(form_value(arena, req, "url", 4096))
@@ -676,22 +811,31 @@ fn ui_channel_save(res: *http.Response, req: *const http.Request, st: *ServerSta
   to := trim_ascii(form_value(arena, req, "to", 2048))
 
   b := strings.make_builder(arena, 512)
-  strings.push(&b, strings.format(arena, "{{\"name\":{},\"kind\":{},\"url\":{},\"events\":{},\"stacks\":{}",
-    json_str(arena, name), json_str(arena, kind), json_str(arena, url), json_str(arena, events), json_str(arena, stacks)))
-  if secret.len > 0 { strings.push(&b, strings.format(arena, ",\"secret\":{}", json_str(arena, secret))) }
-  if from.len > 0 { strings.push(&b, strings.format(arena, ",\"from\":{}", json_str(arena, from))) }
-  if to.len > 0 { strings.push(&b, strings.format(arena, ",\"to\":{}", json_str(arena, to))) }
+  strings.push_format(&b, "{{\"name\":{},\"kind\":{},\"url\":{},\"events\":{},\"stacks\":{}",
+    json_str(arena, name), json_str(arena, kind), json_str(arena, url), json_str(arena, events), json_str(arena, stacks))
+  if secret.len > 0 { strings.push_format(&b, ",\"secret\":{}", json_str(arena, secret)) }
+  if from.len > 0 { strings.push_format(&b, ",\"from\":{}", json_str(arena, from)) }
+  if to.len > 0 { strings.push_format(&b, ",\"to\":{}", json_str(arena, to)) }
   strings.push(&b, "}")
 
   empty_obj: *const json.Value = nil
   obj := json.parse(arena, strings.bytes(&b)) catch empty_obj
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  o := Outcome{}
+  if csrf_matches(&p, csrf) && is_admin(&p) && obj != nil {
+    o = save_channel(arena, st.deck, &p, obj)
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_post_principal(res, &p, csrf)) { return }
+  if !is_admin(&p) {
+    try error_page(arena, res, req, st, &p, 403, "Saving notification channels needs an admin token.", "/ui")
+    return
+  }
   if obj == nil {
     try error_page(arena, res, req, st, &p, 400, "bad channel form", "/ui/notifications")
     return
   }
-  lock_deck(st.deck)
-  o := save_channel(arena, st.deck, &p, obj)
-  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
     try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/notifications")
     return
@@ -700,18 +844,28 @@ fn ui_channel_save(res: *http.Response, req: *const http.Request, st: *ServerSta
 }
 
 fn ui_channel_test(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_post_principal(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
+    return
+  }
+  csrf := form_value(arena, req, "csrf", 128)
+  name := http.param(req, "name") catch ""
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  o := Outcome{}
+  if csrf_matches(&p, csrf) && is_admin(&p) {
+    o = queue_test_notification(arena, st.deck, &p, name)
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_post_principal(res, &p, csrf)) { return }
   if !is_admin(&p) {
     try error_page(arena, res, req, st, &p, 403, "Testing notification channels needs an admin token.", "/ui")
     return
   }
-  name := http.param(req, "name") catch ""
-  lock_deck(st.deck)
-  o := queue_test_notification(arena, st.deck, &p, name)
-  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
     try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/notifications")
     return
@@ -720,18 +874,28 @@ fn ui_channel_test(res: *http.Response, req: *const http.Request, st: *ServerSta
 }
 
 fn ui_channel_delete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_post_principal(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
+    return
+  }
+  csrf := form_value(arena, req, "csrf", 128)
+  name := http.param(req, "name") catch ""
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  o := Outcome{}
+  if csrf_matches(&p, csrf) && is_admin(&p) {
+    o = remove_channel(arena, st.deck, &p, name)
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_post_principal(res, &p, csrf)) { return }
   if !is_admin(&p) {
     try error_page(arena, res, req, st, &p, 403, "Deleting notification channels needs an admin token.", "/ui")
     return
   }
-  name := http.param(req, "name") catch ""
-  lock_deck(st.deck)
-  o := remove_channel(arena, st.deck, &p, name)
-  if !(try ui_end_section(arena, res, req, st)) { return }
   if !o.ok {
     try error_page(arena, res, req, st, &p, o.status, o.error, "/ui/notifications")
     return
@@ -742,49 +906,73 @@ fn ui_channel_delete(res: *http.Response, req: *const http.Request, st: *ServerS
 // --- Audit Log (admin) ---
 
 fn ui_audit(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  p := try ui_principal(arena, res, req, st)
-  if !p.ok { return }
+  ra := request_arena(res)
+  defer request_arena_release(ra)
+  arena := ra.arena
+  raw_sid := session_cookie_raw(req, st)
+  if raw_sid.len == 0 {
+    try http.redirect(res, "/ui/login", [])
+    return
+  }
+  lock_deck(st.deck)
+  p := session_principal_locked(arena, st, raw_sid)
+  rows: []AuditRecord
+  pending: i64 = 0
+  v := AuditVerifyResult{}
+  v_ready := false
+  if is_admin(&p) {
+    rows = list_audit(arena, st.deck.store, 300) catch []
+    pending = pending_gates_locked(st.deck.store)
+    cache := st.deck.audit_cache
+    if cache.valid {
+      forged_ck := AuditCheckpoint{ forged: true }
+      ck := read_checkpoint(arena, st.deck.store) catch forged_ck
+      if rows.len == 0 && cache.checked == 0 && !ck.present && !ck.forged {
+        v = AuditVerifyResult{ ok: true, checked: 0, last_id: 0, head_hash: "" }
+        v_ready = true
+      } else if rows.len > 0 && rows[0].id == cache.last_id && bytes.equal(rows[0].entry_hash, cache.head_hash[..cache.head_len]) && ck.present && !ck.forged && ck.last_id == rows[0].id && ck.count == cache.checked && bytes.equal(ck.head_hash, rows[0].entry_hash) {
+        v = AuditVerifyResult{ ok: true, checked: cache.checked, last_id: cache.last_id, head_hash: rows[0].entry_hash }
+        v_ready = true
+      }
+    }
+  }
+  if !(try ui_end_section(arena, res, req, st)) { return }
+  if !(try check_ui_principal(res, &p)) { return }
   if !is_admin(&p) {
     try error_page(arena, res, req, st, &p, 403, "The audit log needs an admin token.", "/ui")
     return
   }
-  lock_deck(st.deck)
-  rows := list_audit(arena, st.deck.store, 300) catch []
-  pending := pending_gates_locked(arena, st.deck.store)
-  if !(try ui_end_section(arena, res, req, st)) { return }
-  v := verify_audit_in_steps(arena, st.deck)
+  if !v_ready { v = verify_audit_cached(arena, st.deck) }
   full_mode := ui_is_full(req, st)
   theme := ui_theme(arena, req, st)
   pg := new_page(arena)
   shell_head(pg, "Audit", "Audit Log", "audit", pending, &p, 0, full_mode, "/ui/audit", theme)
   if v.ok {
-    html.print(&pg.w, "<span class=\"badge ok\">chain valid</span>")
+    pg_print(pg, "<span class=\"badge ok\">chain valid</span>")
   } else {
-    html.print(&pg.w, "<span class=\"badge bad\">chain broken</span>")
+    pg_print(pg, "<span class=\"badge bad\">chain broken</span>")
   }
   topbar_actions(pg)
   topbar_end(pg)
 
   if v.ok {
-    html.print(&pg.w, "<div class=\"banner ok\"><div><div class=\"banner-title\">HMAC audit chain verified</div><div class=\"banner-sub\">{} entries verified, head <code>{}</code>.</div></div><span class=\"badge ok\">valid</span></div>", v.checked, short_sha(v.head_hash))
+    pg_print(pg, "<div class=\"banner ok\"><div><div class=\"banner-title\">HMAC audit chain verified</div><div class=\"banner-sub\">{} entries verified, head <code>{}</code>.</div></div><span class=\"badge ok\">valid</span></div>", v.checked, short_sha(v.head_hash))
   } else {
-    html.print(&pg.w, "<div class=\"banner bad\"><div><div class=\"banner-title\">Audit chain verification FAILED</div><div class=\"banner-sub\">Broken at entry {}: {}</div></div><span class=\"badge bad\">invalid</span></div>", v.broken_id, v.error)
+    pg_print(pg, "<div class=\"banner bad\"><div><div class=\"banner-title\">Audit chain verification FAILED</div><div class=\"banner-sub\">Broken at entry {}: {}</div></div><span class=\"badge bad\">invalid</span></div>", v.broken_id, v.error)
   }
 
-  html.print(&pg.w, "<section class=\"card\"><div class=\"card-hd\"><h2>Audit entries</h2><span class=\"faint\">latest {}</span></div>", rows.len)
+  pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Audit entries</h2><span class=\"faint\">latest {}</span></div>", rows.len)
   if rows.len == 0 {
-    html.print(&pg.w, "<div class=\"empty\">No audit entries yet.</div>")
+    pg_print(pg, "<div class=\"empty\">No audit entries yet.</div>")
   } else {
-    html.print(&pg.w, "<div class=\"table-wrap\"><table><tr><th>#</th><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Outcome</th><th>Detail</th></tr>")
+    pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>#</th><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Outcome</th><th>Detail</th></tr>")
     for *a in rows {
-      html.print(&pg.w, "<tr><td class=\"mono\">{}</td><td class=\"faint\">{}</td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td><span class=\"{}\">{}</span></td><td class=\"wrap\">{}</td></tr>",
+      pg_print(pg, "<tr><td class=\"mono\">{}</td><td class=\"faint\">{}</td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td><span class=\"{}\">{}</span></td><td class=\"wrap\">{}</td></tr>",
         a.id, when(arena, a.created_at), a.subject, a.action, a.target, audit_outcome_badge_class(a.outcome), a.outcome, clip(a.detail, 300))
     }
-    html.print(&pg.w, "</table></div>")
+    pg_print(pg, "</table></div>")
   }
-  html.print(&pg.w, "</section>")
+  pg_print(pg, "</section>")
   page_end(pg)
   try send_page(res, 200, pg)
 }

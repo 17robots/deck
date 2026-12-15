@@ -299,7 +299,7 @@ fn start_tls(s: *Smtp, ob: *const Outbound, host: str) !io.IoErr {
 /// ending in CRLF and leading dots doubled.
 pub fn mail_text(arena: *mem.Arena, from: str, to: []const str, subject: str, body: str) str {
   b := strings.make_builder(arena, body.len + 512)
-  strings.push(&b, strings.format(arena, "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n", from, strings.join(arena, to, ", "), header_text(arena, subject), http.format_date(mem.push_bytes(arena, 64), now_unix_secs())))
+  strings.push_format(&b, "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n", from, strings.join(arena, to, ", "), header_text(arena, subject), http.format_date(mem.push_bytes(arena, 64), now_unix_secs()))
   lines := bytes.splitter(body, "\n")
   for bytes.next(&lines) {
     line := lines.item
@@ -377,6 +377,8 @@ pub fn smtp_send(arena: *mem.Arena, ob: *const Outbound, url: str, password: str
   msg := mail_text(arena, from, to, subject, body)
   if !smtp_cmd(s, strings.format(arena, "{}.\r\n", msg), 250, "the message", &err) { return err }
   _ = smtp_cmd(s, "QUIT\r\n", 221, "QUIT", &err)
-  if s.tls != nil { tls13.close_notify(s.tls) catch {} }
+  if s.tls != nil {
+    tls13.close_notify(s.tls) catch {}
+  }
   return ""
 }

@@ -391,8 +391,12 @@ fn run_one(lr: *LocalRun, st: *const FlatStep) i32 {
   skip_note: str = ""
   case rs.kind {
     .Approve => return approve_local(lr, st, &rs)
-    .Cmd => { for x in rs.argv { array.push(&argv, x) } }
-    .Sh => { for x in rs.argv { array.push(&argv, x) } }
+    .Cmd => {
+      for x in rs.argv { array.push(&argv, x) }
+    }
+    .Sh => {
+      for x in rs.argv { array.push(&argv, x) }
+    }
     .Dam => {
       built := dam_local_argv(lr, &rs)
       if built.skip.len > 0 { skip_note = built.skip }
@@ -613,6 +617,7 @@ fn spawn_local(lr: *LocalRun, argv: []const str, dir: str, env: []const KV) Loca
   process.close_pipe(errp.output)
   defer process.close(child)
   reds: [2]Redactor = [make_redactor(a, lr.patterns), make_redactor(a, lr.patterns)]
+  emit_out := strings.make_builder(a, 16 * 1024 + 64)
   buf: [16384]u8
   for {
     got := false
@@ -622,7 +627,7 @@ fn spawn_local(lr: *LocalRun, argv: []const str, dir: str, env: []const KV) Loca
       n := process.read_pipe(h, buf[..]) catch 0
       if n > 0 {
         got = true
-        emit(a, &reds[idx], idx, buf[..n], false)
+        emit(&emit_out, &reds[idx], idx, buf[..n], false)
       }
     }
     ex := process.wait(child, true) catch process.Exit{ finished: true, code: 255 }
@@ -633,9 +638,9 @@ fn spawn_local(lr: *LocalRun, argv: []const str, dir: str, env: []const KV) Loca
         for k in 0..64 {
           n := process.read_pipe(h, buf[..]) catch 0
           if n == 0 { break }
-          emit(a, &reds[idx], idx, buf[..n], false)
+          emit(&emit_out, &reds[idx], idx, buf[..n], false)
         }
-        emit(a, &reds[idx], idx, buf[..0], true)
+        emit(&emit_out, &reds[idx], idx, buf[..0], true)
       }
       return LocalExit{ started: true, code: ex.code, signal: ex.signal }
     }
@@ -644,14 +649,14 @@ fn spawn_local(lr: *LocalRun, argv: []const str, dir: str, env: []const KV) Loca
   }
 }
 
-fn emit(arena: *mem.Arena, r: *Redactor, idx: usize, data: []const u8, flush: bool) {
-  out := strings.make_builder(arena, data.len + 64)
+fn emit(out: *strings.Builder, r: *Redactor, idx: usize, data: []const u8, flush: bool) {
+  strings.clear(out)
   if flush {
-    redact_flush(r, &out)
+    redact_flush(r, out)
   } else {
-    redact_feed(r, data, &out)
+    redact_feed(r, data, out)
   }
-  text := strings.bytes(&out)
+  text := strings.bytes(out)
   if text.len == 0 { return }
   if idx == 0 {
     io.write(console.stdout(), text) catch {}

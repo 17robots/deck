@@ -13,6 +13,7 @@
 
 use "core/bytes"
 use "core/io"
+use "core/slice"
 use "heap/container/array"
 use base64 "heap/encoding/base64"
 use json "heap/encoding/json"
@@ -107,14 +108,15 @@ pub fn run_worker(arena: *mem.Arena, cfg: *const WorkerConfig) i32 {
     console.eprintln("deck worker: note: this platform cannot contain jobs: a process a job starts with setsid can outlive it (SECURITY.md)")
   }
   console.println("deck worker {} polling {} as '{}' (dam: {}, git: {})", deck_version(), client.base, cfg.name, cfg.dam, cfg.git)
+  a := mem.arena_alloc(0)
+  defer mem.arena_release(a)
   backoff: i64 = 1
   for !stop_requested(&w) {
-    a := mem.arena_alloc(0)
+    mem.arena_reset(a)
     body := strings.format(a, "{{\"name\":{},\"wait_secs\":{}}}", json_str(a, cfg.name), cfg.poll_wait_secs)
     empty_r := Reply{}
     rep := call(a, client, "POST", "/v1/worker/poll", body) catch empty_r
     if rep.status == 0 || rep.status >= 500 {
-      mem.arena_release(a)
       console.eprintln("deck worker: server unreachable or busy; retrying in {}s", backoff)
       sleep_unless_stopped(&w, backoff)
       if backoff < 30 { backoff *= 2 }
@@ -123,28 +125,21 @@ pub fn run_worker(arena: *mem.Arena, cfg: *const WorkerConfig) i32 {
     backoff = 1
     if rep.status == 401 || rep.status == 403 {
       console.eprintln("deck worker: the server refused this worker token ({}): {}", rep.status, rep.body)
-      mem.arena_release(a)
       return 2
     }
-    if rep.status == 204 {
-      mem.arena_release(a)
-      continue
-    }
+    if rep.status == 204 { continue }
     if rep.status != 200 {
       console.eprintln("deck worker: poll answered {}: {}", rep.status, rep.body)
-      mem.arena_release(a)
       sleep_unless_stopped(&w, 2)
       continue
     }
     spec := json.unmarshal<JobSpec>(a, rep.body) catch {
       console.eprintln("deck worker: cannot read the job the server sent")
-      mem.arena_release(a)
       continue
     }
     console.println("deck worker: run {} ({} {}, stack {})", spec.run_id, spec.run_type, spec.phase, spec.stack)
     result := run_job(a, &w, &spec)
     console.println("deck worker: run {} {}", spec.run_id, result)
-    mem.arena_release(a)
     if cfg.once { break }
   }
   console.println("deck worker stopping")
@@ -164,6 +159,8 @@ struct Job {
   w: *Worker,
   spec: *const JobSpec,
   arena: *mem.Arena,
+  /// Scratch arena reused and reset on every heartbeat so streaming logs stay O(chunk_size).
+  beat_arena: *mem.Arena,
   /// Output not yet sent to the server, already redacted.
   pending: strings.Builder,
   last_beat: i64,
@@ -192,7 +189,7 @@ struct Job {
 }
 
 fn log_line(job: *Job, text: str) {
-  strings.push(&job.pending, redact_all(job.arena, job.patterns, text))
+  redact_into(job.patterns, text, &job.pending)
   strings.push(&job.pending, "\n")
 }
 
@@ -210,9 +207,9 @@ fn contains(hay: []const u8, needle: []const u8) bool {
 const MaxHeldLog: usize = 256 * 1024
 
 /// Takes the pending output up to its last newline (all of it when `all`, or when no newline
-/// came for MaxHeldLog bytes). The output is redacted as it is read, so cutting it anywhere
-/// cannot split a secret past redaction.
-fn take_log(job: *Job, all: bool) str {
+/// came for MaxHeldLog bytes), copying the taken chunk into `out_arena` and shifting any
+/// trailing partial line in place so streaming logs never accumulate in `job.arena`.
+fn take_log_into(out_arena: *mem.Arena, job: *Job, all: bool) str {
   data := strings.bytes(&job.pending)
   if data.len == 0 { return "" }
   cut := data.len
@@ -229,11 +226,17 @@ fn take_log(job: *Job, all: bool) str {
     if cut == 0 && data.len >= MaxHeldLog { cut = data.len }
   }
   if cut == 0 { return "" }
-  out := strings.clone(job.arena, data[..cut])
-  rest := strings.clone(job.arena, data[cut..])
-  strings.clear(&job.pending)
-  strings.push(&job.pending, rest)
+  out := strings.clone(out_arena, data[..cut])
+  rem := data.len - cut
+  if rem > 0 {
+    _ = slice.move(job.pending.storage[..rem], job.pending.storage[cut..data.len])
+  }
+  job.pending.length = rem
   return out
+}
+
+fn take_log(job: *Job, all: bool) str {
+  return take_log_into(job.arena, job, all)
 }
 
 /// Sends a heartbeat with the output so far. Sets `abort` when the run was canceled or the
@@ -242,9 +245,14 @@ fn heartbeat(job: *Job, state: str, force: bool) {
   now := time.monotonic_ns()
   if !force && now - job.last_beat < job.spec.heartbeat_secs * time.Second && strings.len(&job.pending) < 64 * 1024 { return }
   job.last_beat = now
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
-  body := json.marshal<ProgressIn>(a, ProgressIn{ lease: job.spec.lease, state: state, commit_sha: job.commit_sha, log: take_log(job, false) }) catch no_body()
+  a := job.beat_arena
+  if a != nil {
+    mem.arena_reset(a)
+  } else {
+    a = mem.arena_alloc(0)
+  }
+  defer if job.beat_arena == nil { mem.arena_release(a) }
+  body := json.marshal<ProgressIn>(a, ProgressIn{ lease: job.spec.lease, state: state, commit_sha: job.commit_sha, log: take_log_into(a, job, false) }) catch no_body()
   rep := call(a, job.w.client, "POST", strings.format(a, "/v1/worker/runs/{}/progress", job.spec.run_id), body) catch {
     // The server is unreachable: keep going; the lease runs out if it stays that way.
     return
@@ -438,7 +446,7 @@ fn job_env(arena: *mem.Arena, w: *Worker, spec: *const JobSpec, ws: str) [][]con
   base_env(arena, w, spec, ws, &env)
   for *v in spec.env { array.push(&env, strings.format(arena, "{}={}", v.name, v.value)) }
   for *v in spec.secrets { array.push(&env, strings.format(arena, "{}={}", v.name, v.value)) }
-  return env.items
+  return finish_array<[]const u8>(arena, &env)
 }
 
 /// git's environment: the base and, with a git_token, an askpass helper that answers git's
@@ -454,7 +462,7 @@ fn git_env(arena: *mem.Arena, w: *Worker, spec: *const JobSpec, ws: str, askpass
     array.push(&env, strings.format(arena, "DECK_GIT_USERNAME={}", user))
     array.push(&env, strings.format(arena, "DECK_GIT_TOKEN={}", spec.git_token))
   }
-  return env.items
+  return finish_array<[]const u8>(arena, &env)
 }
 
 pub const AskpassScript: str = "#!/bin/sh\n# deck: answers git's credential prompts from the environment.\ncase \"$1\" in\n  Username*) printf '%s\\n' \"$DECK_GIT_USERNAME\" ;;\n  *) printf '%s\\n' \"$DECK_GIT_TOKEN\" ;;\nesac\n"
@@ -477,6 +485,7 @@ fn join_path(arena: *mem.Arena, a: str, b: str) str {
 /// saved none).
 fn bundle_dir(arena: *mem.Arena, dir: str) str!io.IoErr {
   files := array.make_borrowing<BundleFile>(arena)
+  defer array.release(&files)
   if fs.exists(dir) {
     entries := try fs.list(arena, dir)
     for *e in entries {
@@ -528,19 +537,24 @@ fn job_failed(job: *Job, msg: str) JobOutcome {
 
 /// Every secret of the job, for redaction: the stack's secrets and the git token.
 fn job_secrets(arena: *mem.Arena, spec: *const JobSpec) []str {
-  list := array.make_borrowing<str>(arena)
-  for *s in spec.secrets { array.push(&list, s.value) }
-  if spec.git_token.len > 0 { array.push(&list, spec.git_token) }
-  return list.items
+  n := spec.secrets.len
+  if spec.git_token.len > 0 { n += 1 }
+  out := mem.push_array<str>(arena, n)
+  for i in 0..spec.secrets.len { out[i] = spec.secrets[i].value }
+  if spec.git_token.len > 0 { out[spec.secrets.len] = spec.git_token }
+  return out
 }
 
 /// Runs one claimed job and reports its result. Returns a word for the console.
 fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
   ws := strings.format(arena, "{}/{}-{}", w.cfg.work_dir, spec.run_id, random_hex(arena, 4))
+  beat_arena := mem.arena_alloc(0)
+  defer mem.arena_release(beat_arena)
   job := Job{
     w: w,
     spec: spec,
     arena: arena,
+    beat_arena: beat_arena,
     pending: strings.make_builder(arena, 4096),
     last_beat: time.monotonic_ns(),
     deadline: time.monotonic_ns() + spec.timeout_secs * time.Second,
@@ -552,10 +566,10 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
   if recipe {
     // A recipe hands values to the pipelines that run after it by writing NAME=value lines
     // to this file (outside the checkout, so never an artifact).
-    with_out := array.make_borrowing<[]const u8>(arena)
-    array.push_all(&with_out, job.env)
-    array.push(&with_out, strings.format(arena, "DECK_OUTPUT={}", out_file))
-    job.env = with_out.items
+    with_out := mem.push_array<[]const u8>(arena, job.env.len + 1)
+    for i in 0..job.env.len { with_out[i] = job.env[i] }
+    with_out[job.env.len] = strings.format(arena, "DECK_OUTPUT={}", out_file)
+    job.env = with_out
   }
   log_line(&job, strings.format(arena, "deck worker {} ({}): {} run {}, {} phase", w.cfg.name, deck_version(), spec.run_type, spec.run_id, spec.phase))
   out := JobOutcome{ outcome: "failed", error: "the job did not run" }
@@ -581,7 +595,9 @@ fn run_job(arena: *mem.Arena, w: *Worker, spec: *const JobSpec) str {
   }
   job_cgroup_close(arena, &job.cg)
   _ = sweep_descendants(w.ps)
-  if !w.cfg.keep_workspaces { fs.remove_tree_in(arena, ws) catch {} }
+  if !w.cfg.keep_workspaces {
+    fs.remove_tree_in(arena, ws) catch {}
+  }
   if out.error.len > 0 { log_line(&job, strings.format(arena, "deck: {}", out.error)) }
   if job.abort.len > 0 && bytes.starts_with(job.abort, "lost the run") {
     // Another worker or the reaper owns the run now: report nothing.
@@ -660,6 +676,7 @@ const StackBranchRef: str = "refs/deck/stack-branch"
 
 fn git_ok(job: *Job, src: str, ws: str, args: []const []const u8, mode: Out) StepResult {
   argv := array.make_borrowing<[]const u8>(job.arena)
+  defer array.release(&argv)
   array.push(&argv, job.w.cfg.git)
   array.push(&argv, "-C")
   array.push(&argv, src)
@@ -690,6 +707,7 @@ fn checkout(job: *Job, ws: str, src: str) str {
   if !exited_ok(&r) { return "git init failed" }
   if !valid_branch(spec.branch) || !valid_branch(spec.stack_branch) { return "the run's branch name is not valid" }
   fetch := array.make_borrowing<[]const u8>(a)
+  defer array.release(&fetch)
   for x in ["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--", spec.repo_url] { array.push(&fetch, x) }
   array.push(&fetch, strings.format(a, "+refs/heads/{}:{}", spec.branch, RunBranchRef))
   if !bytes.equal(spec.branch, spec.stack_branch) {
@@ -745,6 +763,7 @@ fn commit_range(job: *Job, ws: str, src: str, want: str) str {
   a := job.arena
   spec := job.spec
   args := array.make_borrowing<[]const u8>(a)
+  defer array.release(&args)
   for x in ["log", "--no-mailmap", "--format=%H%x09%ae%x09%ce", strings.format(a, "--max-count={}", MaxRangeCommits + 1), want] { array.push(&args, x) }
   if spec.base_sha.len > 0 {
     probe: [4][]const u8 = ["rev-parse", "--verify", "--quiet", strings.format(a, "{}^{{commit}}", spec.base_sha)]
@@ -766,17 +785,14 @@ fn commit_range(job: *Job, ws: str, src: str, want: str) str {
   if !found {
     // A rollback's commit is an ancestor of the applied one: the range is empty, the commit
     // itself still counts.
-    one: [4][]const u8 = ["log", "--no-mailmap", "-1", "--format=%H%x09%ae%x09%ce"]
-    argv := array.make_borrowing<[]const u8>(a)
-    for x in one { array.push(&argv, x) }
-    array.push(&argv, want)
-    h := git_ok(job, src, ws, argv.items, .Capture)
+    one: [5][]const u8 = ["log", "--no-mailmap", "-1", "--format=%H%x09%ae%x09%ce", want]
+    h := git_ok(job, src, ws, one[..], .Capture)
     head := parse_commit_log(a, h.stdout)
     if head.len != 1 { return "cannot read the planned commit's author" }
-    merged := array.make_borrowing<RunCommit>(a)
-    array.push(&merged, head[0])
-    for *c in list { array.push(&merged, c.*) }
-    list = merged.items
+    merged := mem.push_array<RunCommit>(a, list.len + 1)
+    merged[0] = head[0]
+    for i in 0..list.len { merged[i + 1] = list[i] }
+    list = merged
     if list.len > MaxRangeCommits {
       job.commits_truncated = true
       list = list[..MaxRangeCommits]
@@ -804,7 +820,7 @@ pub fn parse_commit_log(arena: *mem.Arena, out: []const u8) []RunCommit {
     if !valid_commit_sha(sha) { continue }
     array.push(&list, RunCommit{ sha: strings.clone(arena, sha), author: strings.clone(arena, rest[..t2]), committer: strings.clone(arena, trim_ascii(rest[t2 + 1..])) })
   }
-  return list.items
+  return finish_array<RunCommit>(arena, &list)
 }
 
 /// The policy files to pass to dam, written into the workspace: deck's own copy of the
@@ -844,6 +860,7 @@ fn job_steps(job: *Job, ws: str) JobOutcome {
   why := checkout(job, ws, src)
   if why.len > 0 || job.abort.len > 0 { return job_failed(job, why) }
   policies := array.make_borrowing<[]const u8>(a)
+  defer array.release(&policies)
   why = policy_paths(job, ws, src, &policies)
   if why.len > 0 || job.abort.len > 0 { return job_failed(job, why) }
   state: str = ""
@@ -901,6 +918,7 @@ fn stack_plan(job: *Job, ws: str, dir: str, policies: []const []const u8) JobOut
   out := JobOutcome{ outcome: "ok", plan: data }
   if policies.len > 0 {
     pargs := array.make_borrowing<[]const u8>(a)
+    defer array.release(&pargs)
     for x in [cfg.dam, "policy", "check", job.spec.target] { array.push(&pargs, x) }
     push_policies(&pargs, policies)
     for x in ["--plan", plan_path, "--json"] { array.push(&pargs, x) }
@@ -919,12 +937,12 @@ fn policy_lines(arena: *mem.Arena, raw: str) str {
   d := json.get<i64>(v, "denies") catch 0
   wn := json.get<i64>(v, "warns") catch 0
   b := strings.make_builder(arena, 256)
-  strings.push(&b, strings.format(arena, "{} deny, {} warn", d, wn))
+  strings.push_format(&b, "{} deny, {} warn", d, wn)
   list := json.object_get(v, "violations")
   if json.kind(list) == .Array {
     for i in 0..json.count(list) {
       e := json.at(list, i)
-      strings.push(&b, strings.format(arena, "\n  [{}] {} ({}): {}", json.get<str>(e, "severity") catch "", json.get<str>(e, "rule") catch "", json.get<str>(e, "address") catch "", json.get<str>(e, "message") catch ""))
+      strings.push_format(&b, "\n  [{}] {} ({}): {}", json.get<str>(e, "severity") catch "", json.get<str>(e, "rule") catch "", json.get<str>(e, "address") catch "", json.get<str>(e, "message") catch "")
     }
   }
   return strings.bytes(&b)
@@ -960,6 +978,7 @@ pub struct PolicyReport {
 /// --policy-json` prints among its other output. "" when it printed none.
 pub fn merge_policy_reports(arena: *mem.Arena, stdout: []const u8) str {
   all := array.make_borrowing<PolicyViolation>(arena)
+  defer array.release(&all)
   total := PolicyReport{ ok: true }
   found := false
   start: usize = 0
@@ -990,6 +1009,7 @@ fn project_plan(job: *Job, ws: str, dir: str, policies: []const []const u8) JobO
   cfg := job.w.cfg
   out_dir := strings.format(a, "{}/plans", ws)
   args := array.make_borrowing<[]const u8>(a)
+  defer array.release(&args)
   for x in [cfg.dam, "project", "plan", "--project", job.spec.target, "--out", out_dir, "--detailed-exitcode"] { array.push(&args, x) }
   mode := Out.Log
   if policies.len > 0 {
@@ -1021,6 +1041,7 @@ fn apply_phase(job: *Job, ws: str, dir: str, project: bool, policies: []const []
   cfg := job.w.cfg
   spec := job.spec
   args := array.make_borrowing<[]const u8>(a)
+  defer array.release(&args)
   array.push(&args, cfg.dam)
   if bytes.equal(spec.run_type, TypeDestroy) {
     if project {

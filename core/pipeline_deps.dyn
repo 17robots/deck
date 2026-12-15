@@ -391,7 +391,7 @@ pub fn trigger_downstream(arena: *mem.Arena, d: *Deck, run_id: str) {
     }
     o := create_run(arena, d, &req)
     if !o.ok {
-      record_audit(d.store, req.actor, "run_trigger", name, "failed", strings.format(arena, "upstream run={} error={}", r.id, clip(o.error, 300))) catch {}
+      record_audit(arena, d.store, req.actor, "run_trigger", name, "failed", strings.format(arena, "upstream run={} error={}", r.id, clip(o.error, 300))) catch {}
     }
   }
 }
