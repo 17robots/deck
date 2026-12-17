@@ -14,8 +14,6 @@
 
 use "core/bytes"
 use base64 "heap/encoding/base64"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 
 pub const Redacted: str = "[redacted]"
@@ -25,24 +23,24 @@ pub const MinSecretLen: usize = 3
 const MinEncodedLen: usize = 6
 
 /// Every pattern to remove for `secrets`, longest first, without duplicates.
-pub fn redaction_patterns(arena: *mem.Arena, secrets: []const str) []str {
-  list := array.make_borrowing<str>(arena)
+pub fn redaction_patterns(secrets: []const str) []str in region {
+  list: [..]str
   for s in secrets {
     if s.len < MinSecretLen { continue }
     add_pattern(&list, s, MinSecretLen)
-    add_pattern(&list, json_escaped(arena, s, false), MinSecretLen)
-    add_pattern(&list, json_escaped(arena, s, true), MinSecretLen)
-    add_pattern(&list, url_encoded(arena, s, true, false), MinSecretLen)
-    add_pattern(&list, url_encoded(arena, s, false, false), MinSecretLen)
-    add_pattern(&list, url_encoded(arena, s, true, true), MinSecretLen)
+    add_pattern(&list, json_escaped(s, false), MinSecretLen)
+    add_pattern(&list, json_escaped(s, true), MinSecretLen)
+    add_pattern(&list, url_encoded(s, true, false), MinSecretLen)
+    add_pattern(&list, url_encoded(s, false, false), MinSecretLen)
+    add_pattern(&list, url_encoded(s, true, true), MinSecretLen)
     for k in 0..3 {
-      b := base64_core(arena, s, k)
+      b := base64_core(s, k)
       add_pattern(&list, b, MinEncodedLen)
-      add_pattern(&list, url_alphabet(arena, b), MinEncodedLen)
+      add_pattern(&list, url_alphabet(b), MinEncodedLen)
     }
   }
   // Longest first, so a value is replaced whole even when a shorter pattern is its prefix.
-  items := finish_array<str>(arena, &list)
+  items := list[..]
   for i in 1..items.len {
     j := i
     for j > 0 && items[j - 1].len < items[j].len {
@@ -55,20 +53,20 @@ pub fn redaction_patterns(arena: *mem.Arena, secrets: []const str) []str {
   return items
 }
 
-fn add_pattern(list: *array.Array<str>, p: str, min: usize) {
+fn add_pattern(list: *[..]str, p: str, min: usize) in region {
   if p.len < min { return }
-  for *q in list.items {
-    if q.* == p { return }
+  for q in list.*[..] {
+    if q == p { return }
   }
-  array.push(list, p)
+  #push(list, p)
 }
 
 const HexUpper: str = "0123456789ABCDEF"
 const HexLower: str = "0123456789abcdef"
 
 /// `s` as it appears inside a JSON string (with or without `/` escaped as `\/`).
-pub fn json_escaped(arena: *mem.Arena, s: str, slash: bool) str {
-  b := strings.make_builder(arena, s.len + 8)
+pub fn json_escaped(s: str, slash: bool) str in region {
+  b := strings.make_builder(s.len + 8)
   for c in s {
     if c == '"' {
       strings.push(&b, "\\\"")
@@ -95,9 +93,9 @@ pub fn json_escaped(arena: *mem.Arena, s: str, slash: bool) str {
 
 /// `s` percent-encoded (every byte but the unreserved ones), with upper or lower case hex;
 /// `form` encodes a space as `+`.
-pub fn url_encoded(arena: *mem.Arena, s: str, upper: bool, form: bool) str {
+pub fn url_encoded(s: str, upper: bool, form: bool) str in region {
   hex := if upper { HexUpper } else { HexLower }
-  b := strings.make_builder(arena, s.len * 3)
+  b := strings.make_builder(s.len * 3)
   for c in s {
     if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' {
       strings.push_byte(&b, c)
@@ -114,11 +112,11 @@ pub fn url_encoded(arena: *mem.Arena, s: str, upper: bool, form: bool) str {
 
 /// The base64 characters that depend only on `s` when it is encoded after `k` other bytes:
 /// whatever comes before or after it in the encoded text, these appear.
-pub fn base64_core(arena: *mem.Arena, s: str, k: usize) str {
-  buf := strings.make_builder(arena, s.len + 2)
+pub fn base64_core(s: str, k: usize) str in region {
+  buf := strings.make_builder(s.len + 2)
   for i in 0..k { strings.push_byte(&buf, 0) }
   strings.push(&buf, s)
-  enc := base64.encode_str(arena, strings.bytes(&buf))
+  enc := base64.encode_str(strings.bytes(&buf))
   first := (8 * k + 5) / 6
   last := (8 * (k + s.len)) / 6
   if last > enc.len { last = enc.len }
@@ -126,8 +124,8 @@ pub fn base64_core(arena: *mem.Arena, s: str, k: usize) str {
   return enc[first..last]
 }
 
-fn url_alphabet(arena: *mem.Arena, b: str) str {
-  out := strings.make_builder(arena, b.len)
+fn url_alphabet(b: str) str in region {
+  out := strings.make_builder(b.len)
   for c in b {
     strings.push_byte(&out, case c {
       '+' => '-'
@@ -157,7 +155,7 @@ fn match_at(patterns: []const str, data: []const u8, i: usize) usize {
 
 /// Copies `data` into `out` with every pattern replaced, stopping before the last `keep` bytes
 /// (unless a match runs into them). Returns where it stopped.
-fn scan(patterns: []const str, starts: []const bool, data: []const u8, keep: usize, out: *strings.Builder) usize {
+fn scan(patterns: []const str, starts: []const bool, data: []const u8, keep: usize, out: *strings.Builder) usize in region {
   stop := if data.len > keep { data.len - keep } else { 0 }
   i: usize = 0
   lit: usize = 0
@@ -179,7 +177,7 @@ fn scan(patterns: []const str, starts: []const bool, data: []const u8, keep: usi
 }
 
 /// Appends `text` into `out` with every pattern replaced.
-pub fn redact_into(patterns: []const str, text: str, out: *strings.Builder) {
+pub fn redact_into(patterns: []const str, text: str, out: *strings.Builder) in region {
   if text.len == 0 { return }
   if patterns.len == 0 {
     strings.push(out, text)
@@ -190,15 +188,15 @@ pub fn redact_into(patterns: []const str, text: str, out: *strings.Builder) {
 }
 
 /// `text` with every pattern replaced.
-pub fn redact_all(arena: *mem.Arena, patterns: []const str, text: str) str {
+pub fn redact_all(patterns: []const str, text: str) str in region {
   if patterns.len == 0 || text.len == 0 { return text }
-  b := strings.make_builder(arena, text.len)
+  b := strings.make_builder(text.len)
   starts := build_starts(patterns)
   _ = scan(patterns, starts[..], text, 0, &b)
   return strings.text(&b)
 }
 
-pub struct Redactor {
+pub nocopy struct Redactor {
   patterns: []const str,
   starts: [256]bool,
   longest: usize,
@@ -206,7 +204,7 @@ pub struct Redactor {
   scratch: strings.Builder,
 }
 
-pub fn make_redactor(arena: *mem.Arena, patterns: []const str) Redactor {
+pub fn make_redactor(patterns: []const str) Redactor in region {
   longest: usize = 0
   for p in patterns {
     if p.len > longest { longest = p.len }
@@ -215,13 +213,13 @@ pub fn make_redactor(arena: *mem.Arena, patterns: []const str) Redactor {
     patterns: patterns,
     starts: build_starts(patterns),
     longest: longest,
-    carry: strings.make_builder(arena, longest),
-    scratch: strings.make_builder(arena, 4096),
+    carry: strings.make_builder(longest),
+    scratch: strings.make_builder(4096),
   }
 }
 
 /// Redacts the next piece of a stream into `out`, holding back a tail that may start a secret.
-pub fn redact_feed(r: *Redactor, chunk: []const u8, out: *strings.Builder) {
+pub fn redact_feed(r: *Redactor, chunk: []const u8, out: *strings.Builder) in region {
   if r.longest == 0 {
     strings.push_bytes(out, chunk)
     return
@@ -236,7 +234,7 @@ pub fn redact_feed(r: *Redactor, chunk: []const u8, out: *strings.Builder) {
 }
 
 /// Ends the stream: what was held back, redacted, into `out`.
-pub fn redact_flush(r: *Redactor, out: *strings.Builder) {
+pub fn redact_flush(r: *Redactor, out: *strings.Builder) in region {
   data := strings.bytes(&r.carry)
   if data.len == 0 { return }
   _ = scan(r.patterns, r.starts[..], data, 0, out)

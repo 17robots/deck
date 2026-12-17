@@ -4,10 +4,8 @@
 
 use "core/bytes"
 use "core/io"
-use "heap/container/array"
 use "heap/encoding/base64"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/sync"
 use db "../db"
@@ -93,10 +91,10 @@ pub fn default_stack(name: str) StackRecord {
 }
 
 /// Why a stack's settings are unacceptable, or "".
-pub fn validate_stack(arena: *mem.Arena, s: *const StackRecord) str {
+pub fn validate_stack(s: *const StackRecord) str in region {
   if !valid_name(s.name) { return "name must be 1-63 characters of a-z, 0-9, '.', '_' and '-', starting with a letter or digit" }
   if !valid_repo_url(s.repo_url) { return "repo must be an https://, http://, ssh://, file://, git@host:path URL or an absolute path" }
-  if !valid_branch(s.branch) { return strings.format(arena, "branch '{}' is not a valid branch name", clip(s.branch, 80)) }
+  if !valid_branch(s.branch) { return strings.format("branch '{}' is not a valid branch name", clip(s.branch, 80)) }
   if !valid_rel_path(s.path) { return "path must be relative to the repository root, without '..'" }
   if s.target_kind == TargetRecipe {
     if !valid_recipe_name(s.target) { return "recipe must be a recipe name: letters, digits, '_', '-' and '.'" }
@@ -106,15 +104,15 @@ pub fn validate_stack(arena: *mem.Arena, s: *const StackRecord) str {
     if s.target.len == 0 || !valid_rel_path(s.target) { return "stack_file / project_file must be a path relative to the stack path, without '..'" }
     if s.protected_steps.len > 0 { return "protected_steps is for recipe pipelines" }
   }
-  why := protected_steps_error(arena, s.protected_steps)
+  why := protected_steps_error(s.protected_steps)
   if why.len > 0 { return why }
   if !valid_rel_path(s.policy_file) { return "policy_file must be a path relative to the repository root, without '..'" }
-  if s.policy.len > MaxPolicyBytes { return strings.format(arena, "policy is longer than {} bytes", MaxPolicyBytes) }
+  if s.policy.len > MaxPolicyBytes { return strings.format("policy is longer than {} bytes", MaxPolicyBytes) }
   for b in s.policy {
     if b == 0 { return "policy holds a NUL byte" }
   }
   if s.required_approvals < 1 || s.required_approvals > 10 { return "required_approvals must be between 1 and 10" }
-  if s.drift_schedule.len > 0 && !cron_valid(s.drift_schedule) { return strings.format(arena, "drift_schedule '{}' is not a 5-field cron expression (UTC)", clip(s.drift_schedule, 80)) }
+  if s.drift_schedule.len > 0 && !cron_valid(s.drift_schedule) { return strings.format("drift_schedule '{}' is not a 5-field cron expression (UTC)", clip(s.drift_schedule, 80)) }
   if s.drift_remediate && s.drift_schedule.len == 0 { return "drift_remediate needs a drift_schedule" }
   if !valid_name(s.worker_pool) { return "worker_pool must be a valid name" }
   if !valid_name(s.proposed_pool) { return "proposed_pool must be a valid name" }
@@ -125,7 +123,7 @@ pub fn validate_stack(arena: *mem.Arena, s: *const StackRecord) str {
 }
 
 /// The protected step names in a stack's comma-separated list.
-pub fn protected_list(arena: *mem.Arena, csv: str) []str {
+pub fn protected_list(csv: str) []str in region {
   count: usize = 0
   start: usize = 0
   for i in 0..csv.len + 1 {
@@ -138,7 +136,7 @@ pub fn protected_list(arena: *mem.Arena, csv: str) []str {
     empty: []str
     return empty
   }
-  out := mem.push_array<str>(arena, count)
+  out := #alloc([]str, count)
   idx: usize = 0
   start = 0
   for i in 0..csv.len + 1 {
@@ -153,15 +151,15 @@ pub fn protected_list(arena: *mem.Arena, csv: str) []str {
   return out
 }
 
-fn protected_steps_error(arena: *mem.Arena, csv: str) str {
+fn protected_steps_error(csv: str) str in region {
   if csv.len > 4096 { return "protected_steps is too long" }
-  for n in protected_list(arena, csv) {
+  for n in protected_list(csv) {
     if n == "*" { continue }
     slash := find_byte(n, '/')
     if slash < n.len {
       if valid_recipe_name(n[..slash]) && valid_recipe_name(n[slash + 1..]) { continue }
     } else if valid_recipe_name(n) { continue }
-    return strings.format(arena, "protected step '{}' must be '*', a recipe name or recipe/step", clip(n, 80))
+    return strings.format("protected step '{}' must be '*', a recipe name or recipe/step", clip(n, 80))
   }
   return ""
 }
@@ -169,12 +167,11 @@ fn protected_steps_error(arena: *mem.Arena, csv: str) str {
 // --- JSON bodies (strict: a wrong type is an error, never a silent default) ---
 
 pub struct BodyCheck {
-  arena: *mem.Arena,
   error: str,
 }
 
-fn bc_fail(c: *BodyCheck, key: str, msg: str) {
-  if c.error.len == 0 { c.error = strings.format(c.arena, "field '{}' {}", key, msg) }
+fn bc_fail(c: *BodyCheck, key: str, msg: str) in region {
+  if c.error.len == 0 { c.error = strings.format("field '{}' {}", key, msg) }
 }
 
 pub fn bc_present(obj: *const json.Value, key: str) bool {
@@ -182,7 +179,7 @@ pub fn bc_present(obj: *const json.Value, key: str) bool {
   return k != .Missing && k != .Null
 }
 
-pub fn bc_str(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str {
+pub fn bc_str(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) str in region {
   v := json.object_get(obj, key)
   k := json.kind(v)
   if k == .Missing || k == .Null { return fallback }
@@ -193,7 +190,7 @@ pub fn bc_str(c: *BodyCheck, obj: *const json.Value, key: str, fallback: str) st
   return v.text
 }
 
-pub fn bc_bool(c: *BodyCheck, obj: *const json.Value, key: str, fallback: bool) bool {
+pub fn bc_bool(c: *BodyCheck, obj: *const json.Value, key: str, fallback: bool) bool in region {
   v := json.object_get(obj, key)
   k := json.kind(v)
   if k == .Missing || k == .Null { return fallback }
@@ -204,7 +201,7 @@ pub fn bc_bool(c: *BodyCheck, obj: *const json.Value, key: str, fallback: bool) 
   return v.boolean
 }
 
-pub fn bc_i64(c: *BodyCheck, obj: *const json.Value, key: str, fallback: i64) i64 {
+pub fn bc_i64(c: *BodyCheck, obj: *const json.Value, key: str, fallback: i64) i64 in region {
   v := json.object_get(obj, key)
   k := json.kind(v)
   if k == .Missing || k == .Null { return fallback }
@@ -225,7 +222,7 @@ pub struct StackChanges {
   unset: []str,
 }
 
-pub fn apply_stack_json(c: *BodyCheck, s: *StackRecord, obj: *const json.Value) StackChanges {
+pub fn apply_stack_json(c: *BodyCheck, s: *StackRecord, obj: *const json.Value) StackChanges in region {
   s.repo_url = bc_str(c, obj, "repo", s.repo_url)
   s.branch = bc_str(c, obj, "branch", s.branch)
   s.path = bc_str(c, obj, "path", s.path)
@@ -259,40 +256,40 @@ pub fn apply_stack_json(c: *BodyCheck, s: *StackRecord, obj: *const json.Value) 
   s.github_comments = bc_bool(c, obj, "github_comments", s.github_comments)
   af := json.object_get(obj, "after")
   if json.kind(af) == .Array {
-    names := array.make_borrowing<str>(c.arena)
-    defer array.release(&names)
+    names: [..]str
+    #reserve(&names, json.count(af))
     for i in 0..json.count(af) {
       e := json.at(af, i)
       if json.kind(e) != .String || !valid_name(e.text) {
         bc_fail(c, "after", "must be a list of pipeline names")
         break
       }
-      array.push(&names, e.text)
+      #push(&names, e.text)
     }
-    s.upstreams = strings.join(c.arena, names.items, ",")
+    s.upstreams = strings.join(names[..], ",")
   } else if json.kind(af) != .Missing && json.kind(af) != .Null {
     bc_fail(c, "after", "must be a list of pipeline names")
   }
   ps := json.object_get(obj, "protected_steps")
   if json.kind(ps) == .Array {
-    names := array.make_borrowing<str>(c.arena)
-    defer array.release(&names)
+    names: [..]str
+    #reserve(&names, json.count(ps))
     for i in 0..json.count(ps) {
       e := json.at(ps, i)
       if json.kind(e) != .String {
         bc_fail(c, "protected_steps", "must be a list of step names")
         break
       }
-      array.push(&names, e.text)
+      #push(&names, e.text)
     }
-    s.protected_steps = strings.join(c.arena, names.items, ",")
+    s.protected_steps = strings.join(names[..], ",")
   } else if json.kind(ps) != .Missing && json.kind(ps) != .Null {
     bc_fail(c, "protected_steps", "must be a list of step names")
   }
-  vars := array.make_borrowing<StackVar>(c.arena)
+  vars: [..]StackVar
   read_var_map(c, obj, "env", false, &vars)
   read_var_map(c, obj, "secrets", true, &vars)
-  unset := array.make_borrowing<str>(c.arena)
+  unset: [..]str
   u := json.object_get(obj, "unset")
   k := json.kind(u)
   if k == .Array {
@@ -302,15 +299,15 @@ pub fn apply_stack_json(c: *BodyCheck, s: *StackRecord, obj: *const json.Value) 
         bc_fail(c, "unset", "must be a list of variable names")
         break
       }
-      array.push(&unset, e.text)
+      #push(&unset, e.text)
     }
   } else if k != .Missing && k != .Null {
     bc_fail(c, "unset", "must be a list of variable names")
   }
-  return .{ set: finish_array<StackVar>(c.arena, &vars), unset: finish_array<str>(c.arena, &unset) }
+  return .{ set: vars[..], unset: unset[..] }
 }
 
-fn read_var_map(c: *BodyCheck, obj: *const json.Value, key: str, secret: bool, out: *array.Array<StackVar>) {
+fn read_var_map(c: *BodyCheck, obj: *const json.Value, key: str, secret: bool, out: *[..]StackVar) in region {
   m := json.object_get(obj, key)
   k := json.kind(m)
   if k == .Missing || k == .Null { return }
@@ -321,7 +318,7 @@ fn read_var_map(c: *BodyCheck, obj: *const json.Value, key: str, secret: bool, o
   e := m.first
   for e != nil {
     if json.kind(e) == .String {
-      array.push(out, .{ name: e.key, value: e.text, secret: secret })
+      #push(out, .{ name: e.key, value: e.text, secret: secret })
     } else if secret && json.kind(e) == .Object {
       // {"value": "...", "plan_safe": true}: a secret proposed runs may also have.
       val := json.object_get(e, "value")
@@ -330,7 +327,7 @@ fn read_var_map(c: *BodyCheck, obj: *const json.Value, key: str, secret: bool, o
         return
       }
       safe := bc_bool(c, e, "plan_safe", false)
-      array.push(out, .{ name: e.key, value: val.text, secret: true, plan_safe: safe })
+      #push(out, .{ name: e.key, value: val.text, secret: true, plan_safe: safe })
     } else {
       bc_fail(c, key, "values must be strings")
       return
@@ -339,40 +336,40 @@ fn read_var_map(c: *BodyCheck, obj: *const json.Value, key: str, secret: bool, o
   }
 }
 
-fn validate_var(arena: *mem.Arena, v: *const StackVar) str {
-  if !valid_env_name(v.name) { return strings.format(arena, "variable name '{}' must match [A-Za-z_][A-Za-z0-9_]*", clip(v.name, 80)) }
-  if reserved_env_name(v.name) { return strings.format(arena, "variable '{}' is set by the worker (PATH, HOME, TMPDIR and DECK_* are reserved)", v.name) }
-  if v.value.len > MaxVarValueBytes { return strings.format(arena, "variable '{}' is longer than {} bytes", v.name, MaxVarValueBytes) }
+fn validate_var(v: *const StackVar) str in region {
+  if !valid_env_name(v.name) { return strings.format("variable name '{}' must match [A-Za-z_][A-Za-z0-9_]*", clip(v.name, 80)) }
+  if reserved_env_name(v.name) { return strings.format("variable '{}' is set by the worker (PATH, HOME, TMPDIR and DECK_* are reserved)", v.name) }
+  if v.value.len > MaxVarValueBytes { return strings.format("variable '{}' is longer than {} bytes", v.name, MaxVarValueBytes) }
   for b in v.value {
-    if b == 0 { return strings.format(arena, "variable '{}' holds a NUL byte", v.name) }
+    if b == 0 { return strings.format("variable '{}' holds a NUL byte", v.name) }
   }
   return ""
 }
 
 /// Creates (create = true) or updates a stack from a JSON body, recording it in the audit log.
-pub fn save_stack(arena: *mem.Arena, d: *Deck, p: *const Principal, name: str, obj: *const json.Value, create: bool) Outcome {
+pub fn save_stack(d: *Deck, p: *const Principal, name: str, obj: *const json.Value, create: bool) Outcome in region {
   if !is_admin(p) { return outcome_err(403, "admin role required") }
   s := default_stack(name)
   if !create {
-    s = get_stack(arena, d.store, name) catch { return outcome_err(404, "stack not found") }
+    s = get_stack(d.store, name) catch { return outcome_err(404, "stack not found") }
   }
-  c := BodyCheck{ arena: arena }
+  c := BodyCheck{}
   ch := apply_stack_json(&c, &s, obj)
   if c.error.len > 0 { return outcome_err(400, c.error) }
   if create && !bc_present(obj, "repo") { return outcome_err(400, "field 'repo' is required") }
   if bc_present(obj, "after") {
-    why_after := check_upstreams(arena, d, name, upstream_list(arena, s.upstreams))
+    why_after := check_upstreams(d, name, upstream_list(s.upstreams))
     if why_after.len > 0 { return outcome_err(400, why_after) }
   }
-  why := validate_stack(arena, &s)
+  why := validate_stack(&s)
   if why.len > 0 { return outcome_err(400, why) }
   for *v in ch.set {
-    vw := validate_var(arena, v)
+    vw := validate_var(v)
     if vw.len > 0 { return outcome_err(400, vw) }
   }
-  existing := list_stack_vars(arena, d.store, name) catch []
+  existing := list_stack_vars(d.store, name) catch []
   if !create && existing.len + ch.set.len > MaxVarsPerStack + ch.unset.len {
-    return outcome_err(400, strings.format(arena, "a stack holds at most {} variables", MaxVarsPerStack))
+    return outcome_err(400, strings.format("a stack holds at most {} variables", MaxVarsPerStack))
   }
   if create {
     insert_stack(d.store, &s) catch err {
@@ -384,42 +381,42 @@ pub fn save_stack(arena: *mem.Arena, d: *Deck, p: *const Principal, name: str, o
     // is refused at apply.
     update_stack(d.store, &s) catch { return outcome_err(500, "cannot save the stack") }
   }
-  names := array.make_borrowing<str>(arena)
-  defer array.release(&names)
+  names: [..]str
+  #reserve(&names, ch.set.len + ch.unset.len)
   for *v in ch.set {
     stored := StackVar{ name: v.name, value: v.value, secret: v.secret, plan_safe: v.plan_safe }
     if v.secret {
-      stored.value = seal_secret(arena, &d.store.master_key, name, v.name, v.value) catch { return outcome_err(500, "cannot seal the secret") }
+      stored.value = seal_secret(&d.store.master_key, name, v.name, v.value) catch { return outcome_err(500, "cannot seal the secret") }
     }
     set_stack_var(d.store, name, &stored) catch { return outcome_err(500, "cannot save a variable") }
     kind := if v.plan_safe { "secret(plan_safe)" } else if v.secret { "secret" } else { "env" }
-    array.push(&names, strings.format(arena, "{}:{}", kind, v.name))
+    #push(&names, strings.format("{}:{}", kind, v.name))
   }
   for u in ch.unset {
-    if unset_stack_var(d.store, name, u) catch false { array.push(&names, strings.format(arena, "unset:{}", u)) }
+    if unset_stack_var(d.store, name, u) catch false { #push(&names, strings.format("unset:{}", u)) }
   }
   action := if create { "stack_create" } else { "stack_update" }
-  detail := strings.format(arena, "repo={} branch={} path={} {}={} policy_file={} policy_sha256={} autodeploy={} approvals={} self_approval={} unmapped_authors={} drift='{}' remediate={} pool={} proposed_pool={} timeout={} after=[{}] github={} comments={} vars=[{}]", display_url(arena, s.repo_url), s.branch, s.path, s.target_kind, s.target, s.policy_file, policy_digest(arena, s.policy), s.autodeploy, s.required_approvals, s.allow_self_approval, s.allow_unmapped_authors, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.timeout_secs, s.upstreams, s.github_repo, s.github_comments, strings.join(arena, names.items, ","))
-  record_audit(arena, d.store, actor_name(arena, p), action, name, "ok", detail) catch {}
+  detail := strings.format("repo={} branch={} path={} {}={} policy_file={} policy_sha256={} autodeploy={} approvals={} self_approval={} unmapped_authors={} drift='{}' remediate={} pool={} proposed_pool={} timeout={} after=[{}] github={} comments={} vars=[{}]", display_url(s.repo_url), s.branch, s.path, s.target_kind, s.target, s.policy_file, policy_digest(s.policy), s.autodeploy, s.required_approvals, s.allow_self_approval, s.allow_unmapped_authors, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.timeout_secs, s.upstreams, s.github_repo, s.github_comments, strings.join(names[..], ","))
+  record_audit(d.store, actor_name(p), action, name, "ok", detail) catch {}
   return outcome_ok(name)
 }
 
-fn policy_digest(arena: *mem.Arena, policy: str) str {
+fn policy_digest(policy: str) str in region {
   if policy.len == 0 { return "-" }
-  return sha256_str(arena, policy)
+  return sha256_str(policy)
 }
 
-pub fn remove_stack(arena: *mem.Arena, d: *Deck, p: *const Principal, name: str) Outcome {
+pub fn remove_stack(d: *Deck, p: *const Principal, name: str) Outcome in region {
   if !is_admin(p) { return outcome_err(403, "admin role required") }
-  active := list_runs(arena, d.store, name, "", 1000) catch []
+  active := list_runs(d.store, name, "", 1000) catch []
   for *r in active {
-    if worker_state(r.state) { return outcome_err(409, strings.format(arena, "run {} is {}; cancel it first", r.id, r.state)) }
+    if worker_state(r.state) { return outcome_err(409, strings.format("run {} is {}; cancel it first", r.id, r.state)) }
   }
-  downs := downstream_of(arena, d, name)
-  if downs.len > 0 { return outcome_err(409, strings.format(arena, "{} run(s) after this pipeline; take it out of their 'after' first", strings.join(arena, downs, ", "))) }
+  downs := downstream_of(d, name)
+  if downs.len > 0 { return outcome_err(409, strings.format("{} run(s) after this pipeline; take it out of their 'after' first", strings.join(downs, ", "))) }
   found := delete_stack(d.store, name) catch { return outcome_err(500, "cannot delete the stack") }
   if !found { return outcome_err(404, "stack not found") }
-  record_audit(arena, d.store, actor_name(arena, p), "stack_delete", name, "ok", "") catch {}
+  record_audit(d.store, actor_name(p), "stack_delete", name, "ok", "") catch {}
   return outcome_ok(name)
 }
 
@@ -455,7 +452,7 @@ pub struct RunRequest {
 }
 
 /// Reads an optional "args" list of strings from a run trigger body.
-pub fn bc_args(c: *BodyCheck, obj: *const json.Value) []str {
+pub fn bc_args(c: *BodyCheck, obj: *const json.Value) []str in region {
   empty: []str
   v := json.object_get(obj, "args")
   k := json.kind(v)
@@ -466,15 +463,15 @@ pub fn bc_args(c: *BodyCheck, obj: *const json.Value) []str {
   }
   n := json.count(v)
   if n > MaxRunArgs {
-    bc_fail(c, "args", strings.format(c.arena, "takes at most {} arguments", MaxRunArgs))
+    bc_fail(c, "args", strings.format("takes at most {} arguments", MaxRunArgs))
     return empty
   }
   if n == 0 { return empty }
-  out := mem.push_array<str>(c.arena, n)
+  out := #alloc([]str, n)
   for i in 0..n {
     e := json.at(v, i)
     if json.kind(e) != .String || e.text.len > MaxRunArgBytes {
-      bc_fail(c, "args", strings.format(c.arena, "must be strings of at most {} bytes", MaxRunArgBytes))
+      bc_fail(c, "args", strings.format("must be strings of at most {} bytes", MaxRunArgBytes))
       return empty
     }
     for b in e.text {
@@ -489,14 +486,14 @@ pub fn bc_args(c: *BodyCheck, obj: *const json.Value) []str {
 }
 
 /// Queues a run. The caller has checked the requester may trigger runs of the stack.
-pub fn create_run(arena: *mem.Arena, d: *Deck, req: *const RunRequest) Outcome {
-  s := get_stack(arena, d.store, req.stack) catch { return outcome_err(404, "stack not found") }
+pub fn create_run(d: *Deck, req: *const RunRequest) Outcome in region {
+  s := get_stack(d.store, req.stack) catch { return outcome_err(404, "stack not found") }
   if !valid_run_type(req.run_type) { return outcome_err(400, "type must be tracked, proposed, drift or destroy") }
   branch := req.branch
   if branch.len == 0 { branch = s.branch }
   if !valid_branch(branch) { return outcome_err(400, "branch is not a valid branch name") }
   if req.run_type != TypeProposed && branch != s.branch {
-    return outcome_err(400, strings.format(arena, "{} runs use the stack's branch '{}'; only proposed runs take another branch", req.run_type, s.branch))
+    return outcome_err(400, strings.format("{} runs use the stack's branch '{}'; only proposed runs take another branch", req.run_type, s.branch))
   }
   sha := req.commit_sha
   if sha.len > 0 && !valid_commit_sha(sha) { return outcome_err(400, "commit_sha must be a full 40- or 64-digit lowercase hex commit id") }
@@ -509,17 +506,17 @@ pub fn create_run(arena: *mem.Arena, d: *Deck, req: *const RunRequest) Outcome {
   if recipe && req.run_type == TypeDestroy { return outcome_err(400, "a recipe pipeline has no destroy runs; write a recipe that tears down, and run it") }
   if !recipe && req.args.len > 0 { return outcome_err(400, "args are for recipe pipelines") }
   if recipe && req.check_args {
-    why := check_run_args(arena, s.target, stack_params(arena, &s), req.args)
+    why := check_run_args(s.target, stack_params(&s), req.args)
     if why.len > 0 { return outcome_err(400, why) }
   }
   args_json: str = ""
-  if req.args.len > 0 { args_json = json.marshal<[]str>(arena, req.args) catch "" }
+  if req.args.len > 0 { args_json = json.marshal<[]str>(req.args) catch "" }
   if req.rollback {
     if req.run_type != TypeTracked { return outcome_err(400, "only tracked runs can be rollbacks") }
     if sha.len == 0 { return outcome_err(400, "a rollback names the commit_sha to go back to") }
   }
   r := RunRecord{
-    id: strings.format(arena, "run-{}", random_hex(arena, 8)),
+    id: strings.format("run-{}", random_hex(8)),
     stack: s.name,
     run_type: req.run_type,
     state: StateQueued,
@@ -538,23 +535,23 @@ pub fn create_run(arena: *mem.Arena, d: *Deck, req: *const RunRequest) Outcome {
   }
   insert_run(d.store, &r) catch { return outcome_err(500, "cannot queue the run") }
   notify_work(d)
-  github_run_status(arena, d, r.id)
-  detail := strings.format(arena, "run={} type={} trigger={} branch={} sha={} pr={} rollback={} args={}", r.id, r.run_type, r.trigger, r.branch, r.commit_sha, r.pr_number, r.rollback, clip(r.args, 300))
-  record_audit(arena, d.store, r.triggered_by, "run_trigger", s.name, "ok", detail) catch {}
+  github_run_status(d, r.id)
+  detail := strings.format("run={} type={} trigger={} branch={} sha={} pr={} rollback={} args={}", r.id, r.run_type, r.trigger, r.branch, r.commit_sha, r.pr_number, r.rollback, clip(r.args, 300))
+  record_audit(d.store, r.triggered_by, "run_trigger", s.name, "ok", detail) catch {}
   if r.rollback {
-    record_audit(arena, d.store, r.triggered_by, "run_rollback", s.name, "ok", strings.format(arena, "run={} sha={} last_applied={}", r.id, r.commit_sha, s.last_applied_sha)) catch {}
+    record_audit(d.store, r.triggered_by, "run_rollback", s.name, "ok", strings.format("run={} sha={} last_applied={}", r.id, r.commit_sha, s.last_applied_sha)) catch {}
   }
   return outcome_ok(r.id)
 }
 
-pub fn trigger_run(arena: *mem.Arena, d: *Deck, p: *const Principal, stack: str, obj: *const json.Value) Outcome {
+pub fn trigger_run(d: *Deck, p: *const Principal, stack: str, obj: *const json.Value) Outcome in region {
   if !can_operate(p, stack) { return outcome_err(403, "you may not trigger runs of this stack") }
-  c := BodyCheck{ arena: arena }
+  c := BodyCheck{}
   req := RunRequest{
     stack: stack,
     run_type: bc_str(&c, obj, "type", TypeTracked),
     trigger: "manual",
-    actor: actor_name(arena, p),
+    actor: actor_name(p),
     author: p.subject,
     rollback: bc_bool(&c, obj, "rollback", false),
     branch: bc_str(&c, obj, "branch", ""),
@@ -565,7 +562,7 @@ pub fn trigger_run(arena: *mem.Arena, d: *Deck, p: *const Principal, stack: str,
   req.args = bc_args(&c, obj)
   if c.error.len > 0 { return outcome_err(400, c.error) }
   if req.rollback && !is_admin(p) { return outcome_err(403, "only an admin can ask for a rollback run") }
-  return create_run(arena, d, &req)
+  return create_run(d, &req)
 }
 
 /// A worker's claim on a run.
@@ -587,36 +584,35 @@ fn contains_name(names: []const str, n: str) bool {
 /// while another such run of its stack is past queued, and behind older ones of its stack;
 /// proposed and drift runs never wait. A confirmed run whose stack changed since it was
 /// planned fails here instead of applying.
-pub fn claim_next(arena: *mem.Arena, d: *Deck, pool: str, worker: str, now: i64) Claim {
-  candidates := list_claimable_runs(arena, d.store, pool) catch []
+pub fn claim_next(d: *Deck, pool: str, worker: str, now: i64) Claim in region {
+  candidates := list_claimable_runs(d.store, pool) catch []
   if candidates.len == 0 { return .{} }
-  held := array.make_borrowing<str>(arena)
-  defer array.release(&held)
+  held: [..]str
   held_loaded := false
   for *c in candidates {
     r := RunRecord{ id: c.id, stack: c.stack, run_type: c.run_type, state: c.state, commit_sha: c.commit_sha }
     to := StatePreparing
     if c.state == StateConfirmed {
       if c.config_version != c.stack_config_version {
-        _ = move_run(arena, d, &r, StateFailed, "the stack's settings changed after this run was planned; trigger a new run") catch false
+        _ = move_run(d, &r, StateFailed, "the stack's settings changed after this run was planned; trigger a new run") catch false
         continue
       }
       to = StateApplying
     } else if type_applies(c.run_type) {
       if !held_loaded {
-        hs := list_held_stacks(arena, d.store) catch []
-        for sname in hs { array.push(&held, sname) }
+        hs := list_held_stacks(d.store) catch []
+        for sname in hs { #push(&held, sname) }
         held_loaded = true
       }
-      if contains_name(held.items, c.stack) { continue }
-      array.push(&held, c.stack)
+      if contains_name(held[..], c.stack) { continue }
+      #push(&held, c.stack)
     }
-    lease := random_hex(arena, 24)
-    won := claim_run(d.store, &r, to, clip(worker, 100), pool, sha256_str(arena, lease), now + d.lease_secs) catch false
+    lease := random_hex(24)
+    won := claim_run(d.store, &r, to, clip(worker, 100), pool, sha256_str(lease), now + d.lease_secs) catch false
     if !won { continue }
     applying := to == StateApplying
     if applying {
-      record_audit(arena, d.store, strings.format(arena, "worker:{}", clip(worker, 100)), "run_apply_start", c.stack, "ok", strings.format(arena, "run={} sha={}", c.id, c.commit_sha)) catch {}
+      record_audit(d.store, strings.format("worker:{}", clip(worker, 100)), "run_apply_start", c.stack, "ok", strings.format("run={} sha={}", c.id, c.commit_sha)) catch {}
     }
     return .{ ok: true, run_id: c.id, lease: lease, applying: applying }
   }
@@ -678,14 +674,12 @@ pub struct JobSpec {
   required_approvals: i64,
 }
 
-pub fn job_spec(arena: *mem.Arena, d: *Deck, run_id: str, lease: str) JobSpec!io.IoErr {
-  r := try get_run(arena, d.store, run_id)
-  s := try get_stack(arena, d.store, r.stack)
-  vars := try list_stack_vars(arena, d.store, s.name)
-  env := array.make_borrowing<JobVar>(arena)
-  errdefer array.release(&env)
-  secrets := array.make_borrowing<JobVar>(arena)
-  errdefer array.release(&secrets)
+pub fn job_spec(d: *Deck, run_id: str, lease: str) JobSpec!io.IoErr in region {
+  r := try get_run(d.store, run_id)
+  s := try get_stack(d.store, r.stack)
+  vars := try list_stack_vars(d.store, s.name)
+  env: [..]JobVar
+  secrets: [..]JobVar
   proposed := r.run_type == TypeProposed
   git_token: str = ""
   git_user: str = ""
@@ -695,22 +689,22 @@ pub fn job_spec(arena: *mem.Arena, d: *Deck, run_id: str, lease: str) JobSpec!io
       // (the git_token too).
       if proposed && !v.plan_safe { continue }
       if v.name == GitTokenVar {
-        git_token = try open_secret(arena, &d.store.master_key, s.name, v.name, v.value)
+        git_token = try open_secret(&d.store.master_key, s.name, v.name, v.value)
         continue
       }
-      plain := try open_secret(arena, &d.store.master_key, s.name, v.name, v.value)
-      array.push(&secrets, .{ name: v.name, value: plain })
+      plain := try open_secret(&d.store.master_key, s.name, v.name, v.value)
+      #push(&secrets, .{ name: v.name, value: plain })
     } else if v.name == GitUserVar {
       git_user = v.value
     } else {
-      array.push(&env, .{ name: v.name, value: v.value })
+      #push(&env, .{ name: v.name, value: v.value })
     }
   }
   if r.inputs.len > 0 && r.run_type == TypeTracked {
     // What the upstream run handed on, after the stack's own variables (DECK_ names are
     // reserved, so neither can set the other's).
-    inp := run_inputs(arena, &r)
-    for *v in input_env(arena, &inp) { array.push(&env, v.*) }
+    inp := run_inputs(&r)
+    for *v in input_env(&inp) { #push(&env, v.*) }
   }
   base: str = ""
   if r.run_type == TypeTracked { base = s.last_applied_sha }
@@ -736,20 +730,20 @@ pub fn job_spec(arena: *mem.Arena, d: *Deck, run_id: str, lease: str) JobSpec!io
     policy_file: s.policy_file,
     timeout_secs: s.timeout_secs,
     heartbeat_secs: hb,
-    env: finish_array<JobVar>(arena, &env),
-    secrets: finish_array<JobVar>(arena, &secrets),
+    env: env[..],
+    secrets: secrets[..],
     applied_sha: s.last_applied_sha,
-    protected_steps: protected_list(arena, s.protected_steps),
+    protected_steps: protected_list(s.protected_steps),
     required_approvals: s.required_approvals,
   }
   if r.args.len > 0 {
-    spec.args = json.unmarshal<[]str>(arena, r.args) catch { fail .InvalidInput }
+    spec.args = json.unmarshal<[]str>(r.args) catch { fail .InvalidInput }
   }
   if r.state == StateApplying {
     spec.phase = "apply"
     if r.run_type == TypeTracked {
-      art := try get_artifact(arena, d.store, r.id)
-      spec.plan_b64 = base64.encode_str(arena, art.data)
+      art := try get_artifact(d.store, r.id)
+      spec.plan_b64 = base64.encode_str(art.data)
       spec.plan_sha256 = art.sha256
     }
   }
@@ -763,11 +757,11 @@ struct LeasedRun {
   run: RunRecord,
 }
 
-fn leased_run(arena: *mem.Arena, d: *Deck, run_id: str, lease: str, pool: str) LeasedRun {
-  r := get_run(arena, d.store, run_id) catch { return .{ outcome: outcome_err(404, "run not found") } }
+fn leased_run(d: *Deck, run_id: str, lease: str, pool: str) LeasedRun in region {
+  r := get_run(d.store, run_id) catch { return .{ outcome: outcome_err(404, "run not found") } }
   if r.pool != pool { return .{ outcome: outcome_err(403, "this run belongs to another worker pool") } }
-  if !worker_state(r.state) || r.lease_hash.len == 0 { return .{ outcome: outcome_err(409, strings.format(arena, "run is {}; this worker no longer holds it", r.state)) } }
-  if !ct_equal(sha256_str(arena, lease), r.lease_hash) { return .{ outcome: outcome_err(403, "lease does not match: another worker holds this run") } }
+  if !worker_state(r.state) || r.lease_hash.len == 0 { return .{ outcome: outcome_err(409, strings.format("run is {}; this worker no longer holds it", r.state)) } }
+  if !ct_equal(sha256_str(lease), r.lease_hash) { return .{ outcome: outcome_err(403, "lease does not match: another worker holds this run") } }
   return .{ ok: true, run: r }
 }
 
@@ -786,14 +780,14 @@ pub struct ProgressOut {
   cancel: bool,
 }
 
-fn append_run_log(arena: *mem.Arena, d: *Deck, r: *RunRecord, text: str) {
+fn append_run_log(d: *Deck, r: *RunRecord, text: str) in region {
   if text.len == 0 { return }
   size := r.log_bytes
   if size >= MaxRunLogBytes { return }
   phase := if r.state == StateApplying { "apply" } else { "plan" }
   t := text
   if size + #cast(i64, t.len) > MaxRunLogBytes {
-    t = strings.format(arena, "{}\n[deck: log limit reached; later output dropped]\n", t[..#cast(usize, MaxRunLogBytes - size)])
+    t = strings.format("{}\n[deck: log limit reached; later output dropped]\n", t[..#cast(usize, MaxRunLogBytes - size)])
   }
   append_log(d.store, r.id, phase, t) catch { return }
   r.log_bytes += #cast(i64, t.len)
@@ -801,24 +795,24 @@ fn append_run_log(arena: *mem.Arena, d: *Deck, r: *RunRecord, text: str) {
 
 /// A worker's heartbeat: log output, the commit it checked out, and the start of planning.
 /// Answers whether the run was canceled.
-pub fn worker_progress(arena: *mem.Arena, d: *Deck, run_id: str, pool: str, inp: *const ProgressIn, now: i64) ProgressOut {
-  lr := leased_run(arena, d, run_id, inp.lease, pool)
+pub fn worker_progress(d: *Deck, run_id: str, pool: str, inp: *const ProgressIn, now: i64) ProgressOut in region {
+  lr := leased_run(d, run_id, inp.lease, pool)
   if !lr.ok { return .{ status: lr.outcome.status, error: lr.outcome.error } }
   r := lr.run
   if inp.commit_sha.len > 0 {
     if !valid_commit_sha(inp.commit_sha) { return .{ status: 400, error: "commit_sha is not a commit id" } }
     if r.commit_sha.len > 0 && r.commit_sha != inp.commit_sha {
-      return .{ status: 409, error: strings.format(arena, "the run is pinned to commit {}, not {}", r.commit_sha, inp.commit_sha) }
+      return .{ status: 409, error: strings.format("the run is pinned to commit {}, not {}", r.commit_sha, inp.commit_sha) }
     }
     if r.commit_sha.len == 0 {
       set_run_commit(d.store, r.id, inp.commit_sha) catch {}
       r.commit_sha = inp.commit_sha
     }
   }
-  append_run_log(arena, d, &r, inp.log)
+  append_run_log(d, &r, inp.log)
   if inp.state == StatePlanning && r.state == StatePreparing {
     if r.commit_sha.len == 0 { return .{ status: 400, error: "report the checked-out commit before planning" } }
-    _ = move_run(arena, d, &r, StatePlanning, "") catch false
+    _ = move_run(d, &r, StatePlanning, "") catch false
   }
   extend_lease(d.store, r.id, now + d.lease_secs) catch {}
   return .{ ok: true, status: 200, cancel: r.cancel_requested }
@@ -857,53 +851,53 @@ pub struct CompleteIn {
 pub const MaxRangeCommits: usize = 1000
 
 /// A worker's result for the phase it holds.
-pub fn worker_complete(arena: *mem.Arena, d: *Deck, run_id: str, pool: str, inp: *const CompleteIn) Outcome {
-  lr := leased_run(arena, d, run_id, inp.lease, pool)
+pub fn worker_complete(d: *Deck, run_id: str, pool: str, inp: *const CompleteIn) Outcome in region {
+  lr := leased_run(d, run_id, inp.lease, pool)
   if !lr.ok { return lr.outcome }
   r := lr.run
-  append_run_log(arena, d, &r, inp.log)
+  append_run_log(d, &r, inp.log)
   if inp.recipe_params.len > 0 && r.run_type == TypeTracked {
     // Only the apply pool's tracked runs, which run commits of the tracked branch, say what
     // the UI's form offers; a pull request's recipe does not.
-    clean := clean_recipe_params(arena, inp.recipe_params)
+    clean := clean_recipe_params(inp.recipe_params)
     if clean.len > 0 {
       set_stack_params(d.store, r.stack, clean) catch {}
     }
   }
   if inp.outputs.len > 0 && r.run_type == TypeTracked && inp.outcome == "ok" {
-    record_outputs(arena, d, &r, inp.outputs)
+    record_outputs(d, &r, inp.outputs)
   }
-  worker_actor := strings.format(arena, "worker:{}", r.worker)
+  worker_actor := strings.format("worker:{}", r.worker)
   applying := r.state == StateApplying
   if inp.outcome == "canceled" {
-    _ = move_run(arena, d, &r, StateCanceled, "canceled") catch false
+    _ = move_run(d, &r, StateCanceled, "canceled") catch false
     if applying {
-      record_audit(arena, d.store, worker_actor, "run_apply", r.stack, "canceled", strings.format(arena, "run={}", r.id)) catch {}
+      record_audit(d.store, worker_actor, "run_apply", r.stack, "canceled", strings.format("run={}", r.id)) catch {}
     }
     return outcome_ok(r.id)
   }
   if inp.outcome != "ok" {
     msg := clip(inp.error, 2000)
     if msg.len == 0 { msg = "the worker reported a failure" }
-    _ = move_run(arena, d, &r, StateFailed, msg) catch false
+    _ = move_run(d, &r, StateFailed, msg) catch false
     if applying {
-      record_audit(arena, d.store, worker_actor, "run_apply", r.stack, "failed", strings.format(arena, "run={} error={}", r.id, clip(msg, 300))) catch {}
+      record_audit(d.store, worker_actor, "run_apply", r.stack, "failed", strings.format("run={} error={}", r.id, clip(msg, 300))) catch {}
     }
     return outcome_ok(r.id)
   }
   if applying {
-    if inp.plan_b64.len > 0 { return recipe_apply_gate(arena, d, &r, inp) }
-    if !(move_run(arena, d, &r, StateFinished, "") catch false) { return outcome_err(409, "run changed state") }
-    mark_applied(arena, d, &r, true)
-    record_audit(arena, d.store, worker_actor, "run_apply", r.stack, "ok", strings.format(arena, "run={} sha={}", r.id, r.commit_sha)) catch {}
+    if inp.plan_b64.len > 0 { return recipe_apply_gate(d, &r, inp) }
+    if !(move_run(d, &r, StateFinished, "") catch false) { return outcome_err(409, "run changed state") }
+    mark_applied(d, &r, true)
+    record_audit(d.store, worker_actor, "run_apply", r.stack, "ok", strings.format("run={} sha={}", r.id, r.commit_sha)) catch {}
     return outcome_ok(r.id)
   }
-  return plan_complete(arena, d, &r, inp)
+  return plan_complete(d, &r, inp)
 }
 
-fn plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, inp: *const CompleteIn) Outcome {
+fn plan_complete(d: *Deck, run: *const RunRecord, inp: *const CompleteIn) Outcome in region {
   r := run.*
-  s := get_stack(arena, d.store, r.stack) catch { return outcome_err(404, "stack not found") }
+  s := get_stack(d.store, r.stack) catch { return outcome_err(404, "stack not found") }
   if inp.commit_sha.len > 0 && r.commit_sha.len == 0 && valid_commit_sha(inp.commit_sha) {
     set_run_commit(d.store, r.id, inp.commit_sha) catch {}
     r.commit_sha = inp.commit_sha
@@ -913,29 +907,29 @@ fn plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, inp: *const
     // Who wrote the commits this run would apply, for the self-approval rule.
     if inp.commits.len == 0 { return outcome_err(400, "the worker did not report the run's commit range") }
     if inp.commits.len > MaxRangeCommits { return outcome_err(400, "too many commits in the range report") }
-    clean := mem.push_array<RunCommit>(arena, inp.commits.len)
+    clean := #alloc([]RunCommit, inp.commits.len)
     head_seen := false
     for i in 0..inp.commits.len {
       c := &inp.commits[i]
       if !valid_commit_sha(c.sha) { return outcome_err(400, "the range report has an invalid commit id") }
       if c.sha == r.commit_sha { head_seen = true }
-      clean[i] = RunCommit{ sha: c.sha, author: clean_email(arena, c.author), committer: clean_email(arena, c.committer) }
+      clean[i] = RunCommit{ sha: c.sha, author: clean_email(c.author), committer: clean_email(c.committer) }
     }
     if !head_seen { return outcome_err(400, "the range report does not include the planned commit") }
     set_run_range(d.store, r.id, clean, inp.commits_truncated) catch { return outcome_err(500, "cannot store the commit range") }
   }
-  if s.target_kind == TargetRecipe { return recipe_plan_complete(arena, d, &r, &s, inp) }
+  if s.target_kind == TargetRecipe { return recipe_plan_complete(d, &r, &s, inp) }
   needs_plan := r.run_type == TypeTracked || r.run_type == TypeProposed || r.run_type == TypeDrift
   has_changes := r.run_type == TypeDestroy
   summary: str = "destroy every resource of the stack"
   if needs_plan {
-    data := base64.decode_str(arena, inp.plan_b64) catch { return outcome_err(400, "plan_b64 is not base64") }
+    data := base64.decode_str(inp.plan_b64) catch { return outcome_err(400, "plan_b64 is not base64") }
     if data.len == 0 { return outcome_err(400, "the plan artifact is missing") }
     if data.len > MaxArtifactBytes { return outcome_err(413, "the plan artifact is too large") }
-    sha := sha256_hex(arena, data)
+    sha := sha256_hex(data)
     if sha != inp.plan_sha256 { return outcome_err(400, "plan_sha256 does not match the plan artifact") }
-    facts := plan_facts(arena, data)
-    if !facts.ok { return outcome_err(400, strings.format(arena, "the plan artifact is not a plan deck can read: {}", facts.error)) }
+    facts := plan_facts(data)
+    if !facts.ok { return outcome_err(400, strings.format("the plan artifact is not a plan deck can read: {}", facts.error)) }
     put_artifact(d.store, r.id, sha, data) catch { return outcome_err(500, "cannot store the plan artifact") }
     has_changes = facts.has_changes
     summary = facts.summary
@@ -944,7 +938,7 @@ fn plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, inp: *const
   warns: i64 = 0
   policy := ""
   if inp.policy_json.len > 0 {
-    pc := policy_counts(arena, inp.policy_json)
+    pc := policy_counts(inp.policy_json)
     if !pc.ok { return outcome_err(400, "policy_json is not a policy report") }
     denies = pc.denies
     warns = pc.warns
@@ -955,34 +949,34 @@ fn plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, inp: *const
   f := PlanFields{ has_changes: has_changes, plan_summary: clip(summary, 2000), policy_json: clip(policy, 256 * 1024), policy_denies: denies, policy_warns: warns }
   set_run_plan(d.store, r.id, &f) catch { return outcome_err(500, "cannot store the plan result") }
   if r.state == StatePreparing {
-    if !(move_run(arena, d, &r, StatePlanning, "") catch false) { return outcome_err(409, "run changed state") }
+    if !(move_run(d, &r, StatePlanning, "") catch false) { return outcome_err(409, "run changed state") }
     r.state = StatePlanning
   }
   next := state_after_plan(r.run_type, .{ has_changes: has_changes, policy_denies: denies, policy_warns: warns }, s.autodeploy)
-  err_text := if denies > 0 { strings.format(arena, "policy denied the plan ({} deny, {} warn)", denies, warns) } else { "" }
-  if !(move_run(arena, d, &r, next, err_text) catch false) { return outcome_err(409, "run changed state") }
+  err_text := if denies > 0 { strings.format("policy denied the plan ({} deny, {} warn)", denies, warns) } else { "" }
+  if !(move_run(d, &r, next, err_text) catch false) { return outcome_err(409, "run changed state") }
   if denies > 0 {
-    record_audit(arena, d.store, "deck", "run_policy_deny", r.stack, "denied", strings.format(arena, "run={} denies={} warns={}", r.id, denies, warns)) catch {}
+    record_audit(d.store, "deck", "run_policy_deny", r.stack, "denied", strings.format("run={} denies={} warns={}", r.id, denies, warns)) catch {}
   }
   if next == StateConfirmed {
-    record_audit(arena, d.store, "deck:autodeploy", "run_approve", r.stack, "ok", strings.format(arena, "run={} autodeploy", r.id)) catch {}
+    record_audit(d.store, "deck:autodeploy", "run_approve", r.stack, "ok", strings.format("run={} autodeploy", r.id)) catch {}
   }
   if r.run_type == TypeTracked && next == StateFinished {
     // Nothing to apply: the commit is applied as it is.
-    mark_applied(arena, d, &r, false)
+    mark_applied(d, &r, false)
   }
   if r.run_type == TypeDrift && denies == 0 {
     set_stack_drift(d.store, r.stack, has_changes) catch {}
     if has_changes {
-      record_audit(arena, d.store, "deck:drift", "stack_drifted", r.stack, "drifted", strings.format(arena, "run={} {}", r.id, clip(summary, 300))) catch {}
-      mark_drifted(arena, d, &r)
+      record_audit(d.store, "deck:drift", "stack_drifted", r.stack, "drifted", strings.format("run={} {}", r.id, clip(summary, 300))) catch {}
+      mark_drifted(d, &r)
       if s.drift_remediate {
         // Pinned to the branch head the drift check fetched (or the drifted commit), so what
         // reviewers approve is one known commit range.
         pin := r.commit_sha
         if valid_commit_sha(inp.branch_head) { pin = inp.branch_head }
-        req := RunRequest{ stack: s.name, run_type: TypeTracked, trigger: "drift_remediation", actor: "deck:drift", author: "deck:drift", branch: s.branch, commit_sha: pin, message: strings.format(arena, "remediate drift found by {}", r.id) }
-        _ = create_run(arena, d, &req)
+        req := RunRequest{ stack: s.name, run_type: TypeTracked, trigger: "drift_remediation", actor: "deck:drift", author: "deck:drift", branch: s.branch, commit_sha: pin, message: strings.format("remediate drift found by {}", r.id) }
+        _ = create_run(d, &req)
       }
     }
   }
@@ -993,41 +987,43 @@ fn plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, inp: *const
 /// stored and bound (its SHA-256); a tracked run with steps after the gate waits for approval,
 /// one without finishes (everything ran), proposed and drift runs finish.
 /// Whether a manifest's arguments are the run's (stored as a JSON array, or empty for none).
-fn manifest_args_match(arena: *mem.Arena, stored: str, got: []const str) bool {
+fn manifest_args_match(stored: str, got: []const str) bool {
   if stored.len == 0 { return got.len == 0 }
-  want := json.unmarshal<[]str>(arena, stored) catch { return false }
-  if want.len != got.len { return false }
-  for i in 0..want.len {
-    if want[i] != got[i] { return false }
+  region {
+    want := json.unmarshal<[]str>(stored) catch { return false }
+    if want.len != got.len { return false }
+    for i in 0..want.len {
+      if want[i] != got[i] { return false }
+    }
+    return true
   }
-  return true
 }
 
-fn recipe_plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, s: *const StackRecord, inp: *const CompleteIn) Outcome {
+fn recipe_plan_complete(d: *Deck, run: *const RunRecord, s: *const StackRecord, inp: *const CompleteIn) Outcome in region {
   r := run.*
-  data := base64.decode_str(arena, inp.plan_b64) catch { return outcome_err(400, "plan_b64 is not base64") }
+  data := base64.decode_str(inp.plan_b64) catch { return outcome_err(400, "plan_b64 is not base64") }
   if data.len == 0 { return outcome_err(400, "the run's artifact is missing") }
   if data.len > MaxArtifactBytes { return outcome_err(413, "the run's artifact is too large") }
-  sha := sha256_hex(arena, data)
+  sha := sha256_hex(data)
   if sha != inp.plan_sha256 { return outcome_err(400, "plan_sha256 does not match the artifact") }
-  br := read_artifact_bundle(arena, data)
-  if !br.ok { return outcome_err(400, strings.format(arena, "the run's artifact: {}", br.error)) }
+  br := read_artifact_bundle(data)
+  if !br.ok { return outcome_err(400, strings.format("the run's artifact: {}", br.error)) }
   m := &br.bundle.manifest
   if m.recipe != s.target { return outcome_err(400, "the artifact is for another recipe") }
-  if !manifest_args_match(arena, r.args, m.args) { return outcome_err(400, "the artifact was made with other arguments than the run's") }
+  if !manifest_args_match(r.args, m.args) { return outcome_err(400, "the artifact was made with other arguments than the run's") }
   // The worker places the gate; the server still holds it to the admin's protected steps.
-  protected := protected_list(arena, s.protected_steps)
+  protected := protected_list(s.protected_steps)
   for i in 0..m.steps.len {
     if #cast(i64, i) >= m.gate { break }
     if m.steps[i].ran && protected_match(protected, m.steps[i].key) {
-      return outcome_err(400, strings.format(arena, "the artifact ran protected step {} before approval", clip(m.steps[i].key, 130)))
+      return outcome_err(400, strings.format("the artifact ran protected step {} before approval", clip(m.steps[i].key, 130)))
     }
   }
   put_artifact(d.store, r.id, sha, data) catch { return outcome_err(500, "cannot store the artifact") }
   waiting := manifest_waits(m)
   has_changes := m.changes
   if r.run_type == TypeTracked { has_changes = waiting }
-  summary := manifest_summary(arena, &br.bundle)
+  summary := manifest_summary(&br.bundle)
   f := PlanFields{ has_changes: has_changes, plan_summary: clip(summary, 2000) }
   set_run_plan(d.store, r.id, &f) catch { return outcome_err(500, "cannot store the plan result") }
   approvals := if m.approvals < s.required_approvals { s.required_approvals } else { m.approvals }
@@ -1035,29 +1031,29 @@ fn recipe_plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, s: *
     set_run_gate(d.store, r.id, approvals, m.gate_index, clip(m.gate_question, 300)) catch { return outcome_err(500, "cannot store the gate") }
   }
   if r.state == StatePreparing {
-    if !(move_run(arena, d, &r, StatePlanning, "") catch false) { return outcome_err(409, "run changed state") }
+    if !(move_run(d, &r, StatePlanning, "") catch false) { return outcome_err(409, "run changed state") }
     r.state = StatePlanning
   }
   next := StateFinished
   if r.run_type == TypeTracked && waiting { next = StateUnconfirmed }
-  if !(move_run(arena, d, &r, next, "") catch false) { return outcome_err(409, "run changed state") }
+  if !(move_run(d, &r, next, "") catch false) { return outcome_err(409, "run changed state") }
   if r.run_type == TypeTracked {
-    record_audit(arena, d.store, "deck", "run_gate", r.stack, "ok", strings.format(arena, "run={} gate_index={} gate={}/{} approvals={} reason={} artifact_sha256={}", r.id, m.gate_index, m.gate, m.total, approvals, clip(m.reason, 200), sha)) catch {}
+    record_audit(d.store, "deck", "run_gate", r.stack, "ok", strings.format("run={} gate_index={} gate={}/{} approvals={} reason={} artifact_sha256={}", r.id, m.gate_index, m.gate, m.total, approvals, clip(m.reason, 200), sha)) catch {}
     if !waiting {
-      mark_applied(arena, d, &r, true)
-      record_audit(arena, d.store, strings.format(arena, "worker:{}", r.worker), "run_apply", r.stack, "ok", strings.format(arena, "run={} sha={} (no gate)", r.id, r.commit_sha)) catch {}
+      mark_applied(d, &r, true)
+      record_audit(d.store, strings.format("worker:{}", r.worker), "run_apply", r.stack, "ok", strings.format("run={} sha={} (no gate)", r.id, r.commit_sha)) catch {}
     }
   }
   if r.run_type == TypeDrift {
     set_stack_drift(d.store, r.stack, has_changes) catch {}
     if has_changes {
-      record_audit(arena, d.store, "deck:drift", "stack_drifted", r.stack, "drifted", strings.format(arena, "run={} {}", r.id, clip(summary, 300))) catch {}
-      mark_drifted(arena, d, &r)
+      record_audit(d.store, "deck:drift", "stack_drifted", r.stack, "drifted", strings.format("run={} {}", r.id, clip(summary, 300))) catch {}
+      mark_drifted(d, &r)
       if s.drift_remediate {
         pin := r.commit_sha
         if valid_commit_sha(inp.branch_head) { pin = inp.branch_head }
-        req := RunRequest{ stack: s.name, run_type: TypeTracked, trigger: "drift_remediation", actor: "deck:drift", author: "deck:drift", branch: s.branch, commit_sha: pin, message: strings.format(arena, "remediate drift found by {}", r.id) }
-        _ = create_run(arena, d, &req)
+        req := RunRequest{ stack: s.name, run_type: TypeTracked, trigger: "drift_remediation", actor: "deck:drift", author: "deck:drift", branch: s.branch, commit_sha: pin, message: strings.format("remediate drift found by {}", r.id) }
+        _ = create_run(d, &req)
       }
     }
   }
@@ -1068,109 +1064,109 @@ fn recipe_plan_complete(arena: *mem.Arena, d: *Deck, run: *const RunRecord, s: *
 /// artifact bundle against the previous gate's steps (no step mutation, strict forward gate
 /// progress), stores the updated artifact and active gate, and moves the run back to
 /// `unconfirmed` for fresh approvals.
-fn recipe_apply_gate(arena: *mem.Arena, d: *Deck, run: *const RunRecord, inp: *const CompleteIn) Outcome {
+fn recipe_apply_gate(d: *Deck, run: *const RunRecord, inp: *const CompleteIn) Outcome in region out {
   r := run.*
-  s := get_stack(arena, d.store, r.stack) catch { return outcome_err(404, "stack not found") }
+  s := get_stack(d.store, r.stack) catch { return outcome_err(404, "stack not found") }
   if s.target_kind != TargetRecipe || r.run_type != TypeTracked {
     return outcome_err(400, "only tracked recipe runs may pause at another gate during apply")
   }
-  data := base64.decode_str(arena, inp.plan_b64) catch { return outcome_err(400, "plan_b64 is not base64") }
+  data := base64.decode_str(inp.plan_b64) catch { return outcome_err(400, "plan_b64 is not base64") }
   if data.len == 0 { return outcome_err(400, "the run's artifact is missing") }
   if data.len > MaxArtifactBytes { return outcome_err(413, "the run's artifact is too large") }
-  sha := sha256_hex(arena, data)
+  sha := sha256_hex(data)
   if sha != inp.plan_sha256 { return outcome_err(400, "plan_sha256 does not match the artifact") }
-  br := read_artifact_bundle(arena, data)
-  if !br.ok { return outcome_err(400, strings.format(arena, "the run's artifact: {}", br.error)) }
+  br := read_artifact_bundle(data)
+  if !br.ok { return outcome_err(400, strings.format("the run's artifact: {}", br.error)) }
   m := &br.bundle.manifest
   if m.recipe != s.target { return outcome_err(400, "the artifact is for another recipe") }
-  if !manifest_args_match(arena, r.args, m.args) { return outcome_err(400, "the artifact was made with other arguments than the run's") }
+  if !manifest_args_match(r.args, m.args) { return outcome_err(400, "the artifact was made with other arguments than the run's") }
   if !manifest_waits(m) { return outcome_err(400, "the artifact does not wait at a gate") }
-  pa := mem.arena_alloc(0)
-  defer mem.arena_release(pa)
-  prev_art := get_artifact(pa, d.store, r.id) catch { return outcome_err(409, "previous gate artifact not found") }
-  prev_br := read_artifact_bundle(pa, prev_art.data)
-  if !prev_br.ok { return outcome_err(409, "previous gate artifact is unreadable") }
-  pm := &prev_br.bundle.manifest
-  if m.total != pm.total { return outcome_err(400, "the recipe's steps changed between gates") }
-  for i in 0..m.steps.len {
-    if m.steps[i].canon_sha256 != pm.steps[i].canon_sha256 {
-      return outcome_err(400, strings.format(arena, "step {} changed between gates", clip(m.steps[i].key, 130)))
+  region prev {
+    prev_art := get_artifact(d.store, r.id) catch { return outcome_err(409, "previous gate artifact not found") }
+    prev_br := read_artifact_bundle(prev_art.data)
+    if !prev_br.ok { return outcome_err(409, "previous gate artifact is unreadable") }
+    pm := &prev_br.bundle.manifest
+    if m.total != pm.total { return outcome_err(400, "the recipe's steps changed between gates") }
+    for i in 0..m.steps.len {
+      if m.steps[i].canon_sha256 != pm.steps[i].canon_sha256 {
+        in out { return outcome_err(400, strings.format("step {} changed between gates", clip(m.steps[i].key, 130))) }
+      }
+    }
+    if m.gate_index != r.gate_index + 1 {
+      return outcome_err(400, "the artifact's gate_index does not advance by one")
+    }
+    if m.gate <= pm.gate && !(m.gate == m.total && m.wait) {
+      return outcome_err(400, "the artifact's gate did not advance")
     }
   }
-  if m.gate_index != r.gate_index + 1 {
-    return outcome_err(400, "the artifact's gate_index does not advance by one")
-  }
-  if m.gate <= pm.gate && !(m.gate == m.total && m.wait) {
-    return outcome_err(400, "the artifact's gate did not advance")
-  }
   put_artifact(d.store, r.id, sha, data) catch { return outcome_err(500, "cannot store the artifact") }
-  summary := manifest_summary(arena, &br.bundle)
+  summary := manifest_summary(&br.bundle)
   f := PlanFields{ has_changes: true, plan_summary: clip(summary, 2000) }
   set_run_plan(d.store, r.id, &f) catch { return outcome_err(500, "cannot store the plan result") }
   approvals := m.approvals
   if approvals < s.required_approvals { approvals = s.required_approvals }
   set_run_gate(d.store, r.id, approvals, m.gate_index, clip(m.gate_question, 300)) catch { return outcome_err(500, "cannot store the gate") }
-  if !(move_run(arena, d, &r, StateUnconfirmed, "") catch false) { return outcome_err(409, "run changed state") }
-  record_audit(arena, d.store, "deck", "run_gate", r.stack, "ok", strings.format(arena, "run={} gate_index={} gate={}/{} approvals={} reason={} artifact_sha256={}", r.id, m.gate_index, m.gate, m.total, approvals, clip(m.reason, 200), sha)) catch {}
+  if !(move_run(d, &r, StateUnconfirmed, "") catch false) { return outcome_err(409, "run changed state") }
+  record_audit(d.store, "deck", "run_gate", r.stack, "ok", strings.format("run={} gate_index={} gate={}/{} approvals={} reason={} artifact_sha256={}", r.id, m.gate_index, m.gate, m.total, approvals, clip(m.reason, 200), sha)) catch {}
   return outcome_ok(r.id)
 }
 
 // --- Decisions ---
 
 /// approve, reject, discard or cancel a run as principal `p`.
-pub fn decide_run(arena: *mem.Arena, d: *Deck, p: *const Principal, run_id: str, action: str, note: str) Outcome {
-  r := get_run(arena, d.store, run_id) catch { return outcome_err(404, "run not found") }
+pub fn decide_run(d: *Deck, p: *const Principal, run_id: str, action: str, note: str) Outcome in region {
+  r := get_run(d.store, run_id) catch { return outcome_err(404, "run not found") }
   if !can_operate(p, r.stack) { return outcome_err(403, "you may not act on runs of this stack") }
-  actor := actor_name(arena, p)
+  actor := actor_name(p)
   n := clip(note, 500)
   if action == "approve" || action == "reject" {
-    if r.state != StateUnconfirmed { return outcome_err(409, strings.format(arena, "run is {}, not unconfirmed", r.state)) }
-    s := get_stack(arena, d.store, r.stack) catch { return outcome_err(404, "stack not found") }
+    if r.state != StateUnconfirmed { return outcome_err(409, strings.format("run is {}, not unconfirmed", r.state)) }
+    s := get_stack(d.store, r.stack) catch { return outcome_err(404, "stack not found") }
     if action == "approve" && r.config_version != s.config_version {
-      _ = move_run(arena, d, &r, StateFailed, "the stack's settings changed after this run was planned; trigger a new run") catch false
+      _ = move_run(d, &r, StateFailed, "the stack's settings changed after this run was planned; trigger a new run") catch false
       return outcome_err(409, "the stack's settings changed after this run was planned; it was failed, trigger a new run")
     }
     if action == "approve" && !s.allow_self_approval {
-      why := approval_conflict(arena, d, &r, &s, p.subject)
+      why := approval_conflict(d, &r, &s, p.subject)
       if why.len > 0 { return outcome_err(403, why) }
     }
     decision := if action == "reject" { "reject" } else { "approve" }
     added := add_approval(d.store, r.id, r.gate_index, p.subject, decision, n) catch { return outcome_err(500, "cannot record the decision") }
-    if !added { return outcome_err(409, strings.format(arena, "{} already decided on this run; approvals must come from distinct people", p.subject)) }
+    if !added { return outcome_err(409, strings.format("{} already decided on this run; approvals must come from distinct people", p.subject)) }
     if decision == "reject" {
-      _ = move_run(arena, d, &r, StateDiscarded, strings.format(arena, "rejected by {}", p.subject)) catch false
-      record_audit(arena, d.store, actor, "run_reject", r.stack, "ok", strings.format(arena, "run={} gate={} note={}", r.id, r.gate_index + 1, n)) catch {}
+      _ = move_run(d, &r, StateDiscarded, strings.format("rejected by {}", p.subject)) catch false
+      record_audit(d.store, actor, "run_reject", r.stack, "ok", strings.format("run={} gate={} note={}", r.id, r.gate_index + 1, n)) catch {}
       return outcome_ok(r.id)
     }
     count := count_approvals(d.store, r.id, r.gate_index) catch 0
     need := s.required_approvals
     if r.gate_approvals > need { need = r.gate_approvals }
-    record_audit(arena, d.store, actor, "run_approve", r.stack, "ok", strings.format(arena, "run={} gate={} approvals={}/{} note={}", r.id, r.gate_index + 1, count, need, n)) catch {}
+    record_audit(d.store, actor, "run_approve", r.stack, "ok", strings.format("run={} gate={} approvals={}/{} note={}", r.id, r.gate_index + 1, count, need, n)) catch {}
     if approvals_met(count, need) {
-      _ = move_run(arena, d, &r, StateConfirmed, "") catch false
+      _ = move_run(d, &r, StateConfirmed, "") catch false
       return outcome_ok(r.id)
     }
     o := outcome_ok(r.id)
-    o.note = strings.format(arena, "{} of {} approvals", count, need)
+    o.note = strings.format("{} of {} approvals", count, need)
     return o
   }
   if action == "discard" {
-    if r.state != StateUnconfirmed { return outcome_err(409, strings.format(arena, "run is {}; only unconfirmed runs are discarded", r.state)) }
-    _ = move_run(arena, d, &r, StateDiscarded, strings.format(arena, "discarded by {}", p.subject)) catch false
-    record_audit(arena, d.store, actor, "run_discard", r.stack, "ok", strings.format(arena, "run={} note={}", r.id, n)) catch {}
+    if r.state != StateUnconfirmed { return outcome_err(409, strings.format("run is {}; only unconfirmed runs are discarded", r.state)) }
+    _ = move_run(d, &r, StateDiscarded, strings.format("discarded by {}", p.subject)) catch false
+    record_audit(d.store, actor, "run_discard", r.stack, "ok", strings.format("run={} note={}", r.id, n)) catch {}
     return outcome_ok(r.id)
   }
   if action == "cancel" {
-    if terminal_state(r.state) { return outcome_err(409, strings.format(arena, "run is already {}", r.state)) }
+    if terminal_state(r.state) { return outcome_err(409, strings.format("run is already {}", r.state)) }
     if r.state == StateUnconfirmed { return outcome_err(409, "an unconfirmed run is discarded or rejected, not canceled") }
-    record_audit(arena, d.store, actor, "run_cancel", r.stack, "ok", strings.format(arena, "run={} state={} note={}", r.id, r.state, n)) catch {}
+    record_audit(d.store, actor, "run_cancel", r.stack, "ok", strings.format("run={} state={} note={}", r.id, r.state, n)) catch {}
     if worker_state(r.state) {
       set_run_cancel(d.store, r.id) catch { return outcome_err(500, "cannot record the cancel") }
       o := outcome_ok(r.id)
       o.note = "cancel requested: the worker stops the job at its next heartbeat"
       return o
     }
-    _ = move_run(arena, d, &r, StateCanceled, strings.format(arena, "canceled by {}", p.subject)) catch false
+    _ = move_run(d, &r, StateCanceled, strings.format("canceled by {}", p.subject)) catch false
     return outcome_ok(r.id)
   }
   return outcome_err(400, "action must be approve, reject, discard or cancel")
@@ -1188,8 +1184,8 @@ fn system_author(a: str) bool {
   return a.len == 0 || a == "webhook" || strings.starts_with(a, "deck:") || a == "deck"
 }
 
-fn clean_email(arena: *mem.Arena, e: str) str {
-  out := strings.make_builder(arena, e.len)
+fn clean_email(e: str) str in region {
+  out := strings.make_builder(e.len)
   for c in trim_ascii(clip(e, 254)) {
     if c < 0x20 || c == 0x7f { continue }
     strings.push_byte(&out, bytes.ascii_lower(c))
@@ -1204,9 +1200,8 @@ fn clean_email(arena: *mem.Arena, e: str) str {
 /// whatever triggered the run. External identities count through the admin-managed identity
 /// map; one with no mapping fails the approval closed unless the stack allows unmapped
 /// authors.
-pub fn approval_conflict(arena: *mem.Arena, d: *Deck, r: *const RunRecord, s: *const StackRecord, approver: str) str {
-  externals := array.make_borrowing<str>(arena)
-  defer array.release(&externals)
+pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, approver: str) str in region {
+  externals: [..]str
   if !system_author(r.author) {
     if strings.starts_with(r.author, "github:") {
       add_unique(&externals, r.author)
@@ -1215,48 +1210,47 @@ pub fn approval_conflict(arena: *mem.Arena, d: *Deck, r: *const RunRecord, s: *c
     }
   }
   if r.run_type == TypeTracked {
-    rng := get_run_range(arena, d.store, r.id) catch { return "cannot read the run's commit range" }
+    rng := get_run_range(d.store, r.id) catch { return "cannot read the run's commit range" }
     if !rng.reported { return "the run has no commit range report, so its authors are unknown; trigger a new run" }
-    repo := normalize_repo_url(arena, s.repo_url)
+    repo := normalize_repo_url(s.repo_url)
     for *c in rng.commits {
-      if c.author.len > 0 { add_unique(&externals, strings.format(arena, "email:{}", c.author)) }
-      if c.committer.len > 0 { add_unique(&externals, strings.format(arena, "email:{}", c.committer)) }
-      pushers := pushers_of(arena, d.store, repo, c.sha) catch []
+      if c.author.len > 0 { add_unique(&externals, strings.format("email:{}", c.author)) }
+      if c.committer.len > 0 { add_unique(&externals, strings.format("email:{}", c.committer)) }
+      pushers := pushers_of(d.store, repo, c.sha) catch []
       for x in pushers { add_unique(&externals, x) }
     }
     if rng.truncated && !s.allow_unmapped_authors {
-      return strings.format(arena, "the run spans more than {} commits, so not all of their authors are known; apply it in smaller steps, or an admin sets allow_unmapped_authors on the stack", MaxRangeCommits)
+      return strings.format("the run spans more than {} commits, so not all of their authors are known; apply it in smaller steps, or an admin sets allow_unmapped_authors on the stack", MaxRangeCommits)
     }
   }
-  unmapped := array.make_borrowing<str>(arena)
-  defer array.release(&unmapped)
-  for x in externals.items {
-    who := identity_subject(arena, d.store, x) catch { return "cannot read the identity map" }
+  unmapped: [..]str
+  for x in externals[..] {
+    who := identity_subject(d.store, x) catch { return "cannot read the identity map" }
     if who.len == 0 {
-      array.push(&unmapped, x)
+      #push(&unmapped, x)
       continue
     }
     if who == approver {
-      return strings.format(arena, "you are {} in this run (its author, or a pusher or author of its commits); another person must approve it", x)
+      return strings.format("you are {} in this run (its author, or a pusher or author of its commits); another person must approve it", x)
     }
   }
-  if unmapped.items.len > 0 && !s.allow_unmapped_authors {
-    return strings.format(arena, "cannot tell whether you wrote this change: {} has no deck identity; an admin maps it with `deck identity map IDENTITY SUBJECT` (or sets allow_unmapped_authors on the stack)", strings.join(arena, unmapped.items, ", "))
+  if unmapped.len > 0 && !s.allow_unmapped_authors {
+    return strings.format("cannot tell whether you wrote this change: {} has no deck identity; an admin maps it with `deck identity map IDENTITY SUBJECT` (or sets allow_unmapped_authors on the stack)", strings.join(unmapped[..], ", "))
   }
   return ""
 }
 
-fn add_unique(list: *array.Array<str>, x: str) {
-  for y in list.items {
+fn add_unique(list: *[..]str, x: str) in region {
+  for y in list.*[..] {
     if y == x { return }
   }
-  array.push(list, x)
+  #push(list, x)
 }
 
 // --- Identity map ---
 
 /// An external identity deck can map: `github:<login>` or `email:<address>`, lowercased.
-pub fn normalize_identity(arena: *mem.Arena, raw: str) str {
+pub fn normalize_identity(raw: str) str in region {
   t := trim_ascii(raw)
   if strings.starts_with(t, "github:") {
     login := t[7..]
@@ -1264,7 +1258,7 @@ pub fn normalize_identity(arena: *mem.Arena, raw: str) str {
     for c in login {
       if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') { return "" }
     }
-    return strings.format(arena, "github:{}", clean_email(arena, login))
+    return strings.format("github:{}", clean_email(login))
   }
   if strings.starts_with(t, "email:") {
     addr := t[6..]
@@ -1272,73 +1266,70 @@ pub fn normalize_identity(arena: *mem.Arena, raw: str) str {
     for c in addr {
       if c <= ' ' || c == 127 || c == ',' { return "" }
     }
-    return strings.format(arena, "email:{}", clean_email(arena, addr))
+    return strings.format("email:{}", clean_email(addr))
   }
   if strings.starts_with(t, "oidc:") {
     // `oidc:<sub>` or `oidc:<issuer>#<sub>`. A subject is case-sensitive: kept as it is.
     id := split_oidc_identity(t)
     if !valid_oidc_sub(id.sub) { return "" }
     if id.scoped && (!oidc_url_ok(id.issuer) || !valid_oidc_sub(id.issuer)) { return "" }
-    return strings.clone(arena, t)
+    return #clone(t)
   }
   return ""
 }
 
-pub fn map_identity(arena: *mem.Arena, d: *Deck, p: *const Principal, raw: str, subject: str) Outcome {
+pub fn map_identity(d: *Deck, p: *const Principal, raw: str, subject: str) Outcome in region {
   if !is_admin(p) { return outcome_err(403, "admin role required") }
-  norm := normalize_identity(arena, raw)
+  norm := normalize_identity(raw)
   if norm.len == 0 { return outcome_err(400, "the identity must be github:<login>, email:<address>, oidc:<sub> or oidc:<issuer>#<sub>") }
-  scoped := scope_oidc_identity(arena, d, norm, true)
+  scoped := scope_oidc_identity(d, norm, true)
   if !scoped.ok { return scoped }
   ext := scoped.id
   sub := trim_ascii(subject)
   if sub.len == 0 || sub.len > 200 { return outcome_err(400, "subject must be a deck subject (1-200 characters)") }
-  set_identity(d.store, ext, sub, actor_name(arena, p)) catch { return outcome_err(500, "cannot store the mapping") }
-  record_audit(arena, d.store, actor_name(arena, p), "identity_map", ext, "ok", strings.format(arena, "subject={}", sub)) catch {}
+  set_identity(d.store, ext, sub, actor_name(p)) catch { return outcome_err(500, "cannot store the mapping") }
+  record_audit(d.store, actor_name(p), "identity_map", ext, "ok", strings.format("subject={}", sub)) catch {}
   return outcome_ok(ext)
 }
 
-pub fn unmap_identity(arena: *mem.Arena, d: *Deck, p: *const Principal, raw: str) Outcome {
+pub fn unmap_identity(d: *Deck, p: *const Principal, raw: str) Outcome in region {
   if !is_admin(p) { return outcome_err(403, "admin role required") }
-  norm := normalize_identity(arena, raw)
+  norm := normalize_identity(raw)
   if norm.len == 0 { return outcome_err(400, "the identity must be github:<login>, email:<address>, oidc:<sub> or oidc:<issuer>#<sub>") }
-  scoped := scope_oidc_identity(arena, d, norm, false)
+  scoped := scope_oidc_identity(d, norm, false)
   if !scoped.ok { return scoped }
   ext := scoped.id
   gone := delete_identity(d.store, ext) catch { return outcome_err(500, "cannot remove the mapping") }
   if !gone { return outcome_err(404, "no such mapping") }
-  record_audit(arena, d.store, actor_name(arena, p), "identity_unmap", ext, "ok", "") catch {}
+  record_audit(d.store, actor_name(p), "identity_unmap", ext, "ok", "") catch {}
   return outcome_ok(ext)
 }
 
 /// Warnings about pools that run stacks of more than one repository: a job can leave
 /// something behind on a worker that the next job (another repository's) then meets.
-pub fn shared_pool_warnings(arena: *mem.Arena, d: *Deck) []str {
-  stacks := list_stacks(arena, d.store) catch []
-  out := array.make_borrowing<str>(arena)
-  pools := array.make_borrowing<str>(arena)
-  defer array.release(&pools)
+pub fn shared_pool_warnings(d: *Deck) []str in region {
+  stacks := list_stacks(d.store) catch []
+  out: [..]str
+  pools: [..]str
   for *s in stacks {
     add_unique(&pools, s.worker_pool)
     add_unique(&pools, s.proposed_pool)
   }
-  for pool in pools.items {
-    repos := array.make_borrowing<str>(arena)
-    defer array.release(&repos)
-    names := array.make_borrowing<str>(arena)
-    defer array.release(&names)
+  for pool in pools[..] {
+    repos: [..]str
+    names: [..]str
     for *s in stacks {
       if s.worker_pool != pool && s.proposed_pool != pool { continue }
-      n := normalize_repo_url(arena, s.repo_url)
-      before := repos.items.len
+      n := normalize_repo_url(s.repo_url)
+      before := repos.len
       add_unique(&repos, n)
-      if repos.items.len > before { array.push(&names, s.name) }
+      if repos.len > before { #push(&names, s.name) }
     }
-    if repos.items.len > 1 {
-      array.push(&out, strings.format(arena, "worker pool '{}' runs stacks of {} repositories (stacks {}): anyone who can change one repository's code can reach jobs of the others on those workers; give each repository (trust boundary) its own pools", pool, repos.items.len, strings.join(arena, names.items, ", ")))
+    if repos.len > 1 {
+      #push(&out, strings.format("worker pool '{}' runs stacks of {} repositories (stacks {}): anyone who can change one repository's code can reach jobs of the others on those workers; give each repository (trust boundary) its own pools", pool, repos.len, strings.join(names[..], ", ")))
     }
   }
-  return finish_array<str>(arena, &out)
+  return out[..]
 }
 
 // --- Background work ---
@@ -1354,76 +1345,84 @@ fn unclaimed_state(r: *const RunRecord) str {
 /// Gives back a claim whose job never reached its worker (the section that hands it out did
 /// not commit): the run is queued again (an approved apply stays approved). False when the
 /// run moved on, or its job was handed out.
-pub fn release_unhanded_claim(arena: *mem.Arena, d: *Deck, run_id: str, lease: str, why: str) bool {
-  r := get_run(arena, d.store, run_id) catch { return false }
-  if r.handed_at != 0 || !ct_equal(r.lease_hash, sha256_str(arena, lease)) { return false }
-  return requeue_claimed(arena, d, &r, why)
+pub fn release_unhanded_claim(d: *Deck, run_id: str, lease: str, why: str) bool {
+  region {
+    r := get_run(d.store, run_id) catch { return false }
+    if r.handed_at != 0 || !ct_equal(r.lease_hash, sha256_str(lease)) { return false }
+    return requeue_claimed(d, &r, why)
+  }
 }
 
-fn requeue_claimed(arena: *mem.Arena, d: *Deck, r: *const RunRecord, why: str) bool {
+fn requeue_claimed(d: *Deck, r: *const RunRecord, why: str) bool in region {
   to := unclaimed_state(r)
   if to.len == 0 { return false }
   if !(unclaim_run(d.store, r.id, r.state, to, r.lease_hash) catch false) { return false }
   notify_work(d)
-  record_audit(arena, d.store, "deck", "run_requeue", r.stack, "ok", strings.format(arena, "run={} from={} to={}: {}", r.id, r.state, to, why)) catch {}
-  github_run_status(arena, d, r.id)
+  record_audit(d.store, "deck", "run_requeue", r.stack, "ok", strings.format("run={} from={} to={}: {}", r.id, r.state, to, why)) catch {}
+  github_run_status(d, r.id)
   return true
 }
 
 /// Ends runs whose worker stopped sending heartbeats. A claim whose job never reached a worker
 /// (handed_at 0) is not a lost worker: that run is queued again, approvals kept. Returns how
 /// many it ended or requeued.
-pub fn reap_expired_leases(arena: *mem.Arena, d: *Deck, now: i64) i64 {
-  runs := list_runs_in_states(arena, d.store, "'preparing','planning','applying'") catch []
-  n: i64 = 0
-  for *r in runs {
-    if r.lease_expires == 0 || r.lease_expires > now { continue }
-    if r.cancel_requested {
-      if move_run(arena, d, r, StateCanceled, "canceled (the worker stopped responding)") catch false { n += 1 }
-      continue
-    }
-    if r.handed_at == 0 && requeue_claimed(arena, d, r, "the job never reached its worker before the lease expired") {
-      n += 1
-      continue
-    }
-    msg: str = "worker lost: no heartbeat before the lease expired"
-    if r.state == StateApplying {
-      msg = "worker lost during apply: no heartbeat before the lease expired; the stack's state may be partly applied, so check it and trigger a new run"
-    }
-    if move_run(arena, d, r, StateFailed, msg) catch false {
-      n += 1
+pub fn reap_expired_leases(d: *Deck, now: i64) i64 {
+  region {
+    runs := list_runs_in_states(d.store, "'preparing','planning','applying'") catch []
+    n: i64 = 0
+    for *r in runs {
+      if r.lease_expires == 0 || r.lease_expires > now { continue }
+      if r.cancel_requested {
+        if move_run(d, r, StateCanceled, "canceled (the worker stopped responding)") catch false { n += 1 }
+        continue
+      }
+      if r.handed_at == 0 && requeue_claimed(d, r, "the job never reached its worker before the lease expired") {
+        n += 1
+        continue
+      }
+      msg: str = "worker lost: no heartbeat before the lease expired"
       if r.state == StateApplying {
-        record_audit(arena, d.store, "deck", "run_apply", r.stack, "failed", strings.format(arena, "run={} worker lost", r.id)) catch {}
+        msg = "worker lost during apply: no heartbeat before the lease expired; the stack's state may be partly applied, so check it and trigger a new run"
+      }
+      if move_run(d, r, StateFailed, msg) catch false {
+        n += 1
+        if r.state == StateApplying {
+          record_audit(d.store, "deck", "run_apply", r.stack, "failed", strings.format("run={} worker lost", r.id)) catch {}
+        }
       }
     }
+    return n
   }
-  return n
 }
 
 /// Queues the drift runs that are due by each stack's schedule. Returns how many it queued.
 /// A schedule that matched several minutes since the last check fires once; a stack that
 /// already has a drift run, or a tracked or destroy run that has not ended, is skipped
 /// for that minute (that run plans the stack anyway).
-pub fn drift_tick(arena: *mem.Arena, d: *Deck, now: i64) i64 {
-  stacks := list_stacks(arena, d.store) catch []
-  n: i64 = 0
-  for *s in stacks {
-    if s.drift_schedule.len == 0 { continue }
-    since := s.drift_checked_at + 1
-    if s.drift_checked_at == 0 { since = s.created_at }
-    due := latest_cron_minute(s.drift_schedule, since, now)
-    if due < 0 || due <= s.drift_checked_at { continue }
-    set_stack_drift_checked(d.store, s.name, due) catch { continue }
-    if stack_busy_for_drift(arena, d, s.name) { continue }
-    req := RunRequest{ stack: s.name, run_type: TypeDrift, trigger: "drift", actor: "deck:scheduler", author: "deck:scheduler", branch: s.branch, message: "scheduled drift detection" }
-    o := create_run(arena, d, &req)
-    if o.ok { n += 1 }
+pub fn drift_tick(d: *Deck, now: i64) i64 {
+  region {
+    stacks := list_stacks(d.store) catch []
+    n: i64 = 0
+    for *s in stacks {
+      if s.drift_schedule.len == 0 { continue }
+      since := s.drift_checked_at + 1
+      if s.drift_checked_at == 0 { since = s.created_at }
+      due := latest_cron_minute(s.drift_schedule, since, now)
+      if due < 0 || due <= s.drift_checked_at { continue }
+      set_stack_drift_checked(d.store, s.name, due) catch { continue }
+      region scratch {
+        if stack_busy_for_drift(d, s.name) { continue }
+        req := RunRequest{ stack: s.name, run_type: TypeDrift, trigger: "drift", actor: "deck:scheduler", author: "deck:scheduler", branch: s.branch, message: "scheduled drift detection" }
+        o := create_run(d, &req)
+        if o.ok { n += 1 }
+      }
+    }
+    return n
   }
-  return n
 }
 
-fn stack_busy_for_drift(arena: *mem.Arena, d: *Deck, stack: str) bool {
-  runs := list_runs(arena, d.store, stack, "", 50) catch []
+fn stack_busy_for_drift(d: *Deck, stack: str) bool in region {
+  runs := list_runs(d.store, stack, "", 50) catch []
   for *r in runs {
     if terminal_state(r.state) { continue }
     if r.run_type == TypeDrift { return true }
@@ -1442,7 +1441,7 @@ pub struct NewToken {
   raw: str,
 }
 
-pub fn create_token(arena: *mem.Arena, d: *Deck, p: *const Principal, subject: str, role: str, stacks: str, pool: str, ttl_secs: i64) NewToken {
+pub fn create_token(d: *Deck, p: *const Principal, subject: str, role: str, stacks: str, pool: str, ttl_secs: i64) NewToken in region {
   if !is_admin(p) { return .{ status: 403, error: "admin role required" } }
   if subject.len == 0 || subject.len > 100 { return .{ status: 400, error: "subject must be 1-100 characters" } }
   for c in subject {
@@ -1450,7 +1449,7 @@ pub fn create_token(arena: *mem.Arena, d: *Deck, p: *const Principal, subject: s
   }
   if strings.starts_with(subject, "deck") || strings.starts_with(subject, "worker:") { return .{ status: 400, error: "subjects starting with 'deck' or 'worker:' are reserved" } }
   if !valid_role(role) { return .{ status: 400, error: "role must be admin, writer, reader or worker" } }
-  if ttl_secs < 0 || ttl_secs > MaxTokenTtlSecs { return .{ status: 400, error: strings.format(arena, "ttl_secs must be between 0 (no expiry) and {}", MaxTokenTtlSecs) } }
+  if ttl_secs < 0 || ttl_secs > MaxTokenTtlSecs { return .{ status: 400, error: strings.format("ttl_secs must be between 0 (no expiry) and {}", MaxTokenTtlSecs) } }
   st := trim_ascii(stacks)
   if role == RoleWriter && st.len == 0 { return .{ status: 400, error: "a writer token needs stacks: the names or globs it may operate ('*' for every stack)" } }
   pl := pool
@@ -1461,34 +1460,38 @@ pub fn create_token(arena: *mem.Arena, d: *Deck, p: *const Principal, subject: s
     pl = ""
   }
   exp: i64 = if ttl_secs > 0 { now_unix_secs() + ttl_secs } else { 0 }
-  rec := TokenRecord{ id: strings.format(arena, "tok-{}", random_hex(arena, 6)), subject: subject, role: role, stacks: st, pool: pl, expires_at: exp }
-  raw := new_token(arena)
-  upsert_token(arena, d.store, &rec, raw) catch { return .{ status: 500, error: "cannot store the token" } }
-  record_audit(arena, d.store, actor_name(arena, p), "token_create", rec.id, "ok", strings.format(arena, "subject={} role={} stacks={} pool={} expires_at={}", subject, role, st, pl, exp)) catch {}
+  rec := TokenRecord{ id: strings.format("tok-{}", random_hex(6)), subject: subject, role: role, stacks: st, pool: pl, expires_at: exp }
+  raw := new_token()
+  upsert_token(d.store, &rec, raw) catch { return .{ status: 500, error: "cannot store the token" } }
+  record_audit(d.store, actor_name(p), "token_create", rec.id, "ok", strings.format("subject={} role={} stacks={} pool={} expires_at={}", subject, role, st, pl, exp)) catch {}
   return .{ ok: true, status: 200, record: rec, raw: raw }
 }
 
-pub fn revoke_token_by(arena: *mem.Arena, d: *Deck, p: *const Principal, id: str) Outcome {
+pub fn revoke_token_by(d: *Deck, p: *const Principal, id: str) Outcome {
   if !is_admin(p) { return outcome_err(403, "admin role required") }
   found := revoke_token(d.store, id) catch { return outcome_err(500, "cannot revoke the token") }
   if !found { return outcome_err(404, "token not found") }
-  record_audit(arena, d.store, actor_name(arena, p), "token_revoke", id, "ok", "") catch {}
+  region {
+    record_audit(d.store, actor_name(p), "token_revoke", id, "ok", "") catch {}
+  }
   return outcome_ok(id)
 }
 
 /// Installs the server's bootstrap admin token (`--admin-token`, DECK_ADMIN_TOKEN) as token id
 /// "admin". False, changing nothing, when that exact value was revoked: a revocation survives
 /// restarts. A different value is a rotation.
-pub fn install_admin_token(arena: *mem.Arena, d: *Deck, raw: str) bool!io.IoErr {
-  if try token_value_revoked(arena, d.store, "admin", raw) { return false }
-  rec := TokenRecord{ id: "admin", subject: "admin", role: RoleAdmin, stacks: "*" }
-  try upsert_token(arena, d.store, &rec, raw)
-  return true
+pub fn install_admin_token(d: *Deck, raw: str) bool!io.IoErr {
+  region {
+    if try token_value_revoked(d.store, "admin", raw) { return false }
+    rec := TokenRecord{ id: "admin", subject: "admin", role: RoleAdmin, stacks: "*" }
+    try upsert_token(d.store, &rec, raw)
+    return true
+  }
 }
 
 /// The principal behind a raw API token (not ok for an unknown, revoked or expired one).
-pub fn authenticate_token(arena: *mem.Arena, d: *Deck, raw: str) Principal {
-  t := lookup_token(arena, d.store, raw) catch { return .{} }
+pub fn authenticate_token(d: *Deck, raw: str) Principal in region {
+  t := lookup_token(d.store, raw) catch { return .{} }
   return principal_from_token(&t)
 }
 
@@ -1496,27 +1499,29 @@ pub fn authenticate_token(arena: *mem.Arena, d: *Deck, raw: str) Principal {
 
 /// Moves a run to `to` (see transition_run) and queues what follows from the move: the
 /// notifications of a run that waits for approval or failed.
-pub fn move_run(arena: *mem.Arena, d: *Deck, r: *const RunRecord, to: str, err_text: str) bool!io.IoErr {
+pub fn move_run(d: *Deck, r: *const RunRecord, to: str, err_text: str) bool!io.IoErr {
   moved := try transition_run(d.store, r, to, err_text)
   if !moved { return false }
   if to == StateConfirmed || terminal_state(to) { notify_work(d) }
-  github_run_status(arena, d, r.id)
-  if to == StateUnconfirmed { notify_run(arena, d, EventWaiting, r.id) }
-  if to == StateFailed { notify_run(arena, d, EventFailed, r.id) }
+  region {
+    github_run_status(d, r.id)
+    if to == StateUnconfirmed { notify_run(d, EventWaiting, r.id) }
+    if to == StateFailed { notify_run(d, EventFailed, r.id) }
+  }
   return true
 }
 
 /// A tracked (or destroy) run applied what it planned: records the commit as the last
 /// applied one and, when the run changed something, tells the channels that want it.
-fn mark_applied(arena: *mem.Arena, d: *Deck, r: *const RunRecord, changed: bool) {
+fn mark_applied(d: *Deck, r: *const RunRecord, changed: bool) {
   set_stack_applied(d.store, r.stack, r.commit_sha) catch {}
   if changed {
-    notify_run(arena, d, EventApplied, r.id)
-    trigger_downstream(arena, d, r.id)
+    notify_run(d, EventApplied, r.id)
+    trigger_downstream(d, r.id)
   }
 }
 
 /// A drift check found changes.
-fn mark_drifted(arena: *mem.Arena, d: *Deck, r: *const RunRecord) {
-  notify_run(arena, d, EventDrifted, r.id)
+fn mark_drifted(d: *Deck, r: *const RunRecord) {
+  notify_run(d, EventDrifted, r.id)
 }

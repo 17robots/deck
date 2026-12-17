@@ -1,7 +1,5 @@
 // deck CLI: dispatch, usage, shell completions, shared flag helpers, and local recipe commands.
 
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -22,21 +20,21 @@ fn find_flag(args: []const str, flag: str, fallback: str) str {
 }
 
 /// Every value of a repeatable flag.
-fn all_flags(arena: *mem.Arena, args: []const str, flag: str) []str {
-  out := array.make_borrowing<str>(arena)
+fn all_flags(args: []const str, flag: str) []str in region {
+  out: [..]str
   i: usize = 0
   for i < args.len {
     if args[i] == flag && i + 1 < args.len {
-      array.push(&out, args[i + 1])
+      #push(&out, args[i + 1])
       i += 1
     }
     i += 1
   }
-  return out.items
+  return out[..]
 }
 
-fn env_or(arena: *mem.Arena, key: str, fallback: str) str {
-  return strings.trim(kit.env_or(arena, key, fallback))
+fn env_or(key: str, fallback: str) str in region {
+  return strings.trim(kit.env_or(key, fallback))
 }
 
 /// The first argument that is not a flag or a flag's value; `bool_flags` take no value.
@@ -59,19 +57,19 @@ fn positional(args: []const str, bool_flags: []const str) str {
 }
 
 /// A secret value from a flag, a file (`--x-file`) or an environment variable (`--x-env`).
-fn secret_input(arena: *mem.Arena, args: []const str, flag: str, env_name: str) str {
+fn secret_input(args: []const str, flag: str, env_name: str) str in region {
   v := kit.find_flag(args, flag)
   if v.len > 0 { return v }
-  file := find_flag(args, strings.format(arena, "{}-file", flag), "")
+  file := find_flag(args, strings.format("{}-file", flag), "")
   if file.len > 0 {
-    data := fs.read_text_bounded(arena, file, 64 * 1024) catch ""
+    data := fs.read_text_bounded(file, 64 * 1024) catch ""
     return strings.trim(data)
   }
-  if env_name.len > 0 { return env_or(arena, env_name, "") }
+  if env_name.len > 0 { return env_or(env_name, "") }
   return ""
 }
 
-pub fn run(arena: *mem.Arena, args: []const str) i32 {
+pub fn run(args: []const str) i32 {
   if args.len < 2 {
     print_usage()
     return 0
@@ -79,61 +77,63 @@ pub fn run(arena: *mem.Arena, args: []const str) i32 {
   cmd := args[1]
   rest := args[2..]
   core.ignore_sigpipe()
-  // The local runner first: a recipe's own arguments may look like deck's flags.
-  if cmd == "run" { return cmd_run_any(arena, rest) }
-  if cmd == "r" { return cmd_run_local(arena, rest) }
-  if cmd == "list" || cmd == "--list" || cmd == "-l" { return cmd_list(arena, rest) }
-  if cmd == "show" { return cmd_show(arena, rest) }
-  if cmd == "init" { return cmd_init(arena, rest) }
-  if cmd == "schemas" { return cmd_schemas(arena, rest) }
-  if cmd == "help" || cmd == "-h" || cmd == "--help" {
-    print_usage()
-    return 0
-  }
-  if cmd == "version" || cmd == "--version" || cmd == "-V" {
-    console.println("deck {}", core.deck_version())
-    return 0
-  }
-  if cmd == "self-update" {
-    return kit.run_self_update(arena, "17robots/deck", "deck", core.deck_version(), SelfUpdateMinSigned, rest, "Restart running deck servers and workers to pick up the new binary.")
-  }
-  if cmd == "completions" { return cmd_completions(arena, rest) }
-  if is_server_cmd(cmd) {
+  region cli_mem {
+    // The local runner first: a recipe's own arguments may look like deck's flags.
+    if cmd == "run" { return cmd_run_any(rest) }
+    if cmd == "r" { return cmd_run_local(rest) }
+    if cmd == "list" || cmd == "--list" || cmd == "-l" { return cmd_list(rest) }
+    if cmd == "show" { return cmd_show(rest) }
+    if cmd == "init" { return cmd_init(rest) }
+    if cmd == "schemas" { return cmd_schemas(rest) }
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+      print_usage()
+      return 0
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+      console.println("deck {}", core.deck_version())
+      return 0
+    }
+    if cmd == "self-update" {
+      return kit.run_self_update("17robots/deck", "deck", core.deck_version(), SelfUpdateMinSigned, rest, "Restart running deck servers and workers to pick up the new binary.")
+    }
+    if cmd == "completions" { return cmd_completions(rest) }
+    if is_server_cmd(cmd) {
+      if kit.has_flag(rest, "--help") || kit.has_flag(rest, "-h") {
+        print_usage()
+        return 0
+      }
+      if cmd == "server" { return cmd_server(rest) }
+      if cmd == "worker" { return cmd_worker(rest) }
+      if cmd == "stack" { return cmd_stack(rest) }
+      if cmd == "runs" { return cmd_run(rest) }
+      if cmd == "pipeline" { return cmd_stack(rest) }
+      if cmd == "token" { return cmd_token(rest) }
+      if cmd == "identity" { return cmd_identity(rest) }
+      if cmd == "user" || cmd == "users" { return cmd_user(rest) }
+      if cmd == "notify" { return cmd_notify(rest) }
+      if cmd == "audit" { return cmd_audit(rest) }
+    }
+    // Shorthand `deck <recipe> [arg...]`: only when deck.dcf defines a matching recipe or alias,
+    // so built-ins always win and typos still report an unknown command.
+    if !strings.starts_with(cmd, "-") {
+      cwd := core.working_dir()
+      path := core.find_recipe_path(cwd, "")
+      if path.len > 0 {
+        l := core.load_recipe_path(path, cwd)
+        if l.ok && core.find_recipe(&l.file, cmd) != nil {
+          opts := core.LocalOptions{ recipe: cmd, args: rest }
+          return core.run_local(&opts)
+        }
+      }
+    }
     if kit.has_flag(rest, "--help") || kit.has_flag(rest, "-h") {
       print_usage()
       return 0
     }
-    if cmd == "server" { return cmd_server(arena, rest) }
-    if cmd == "worker" { return cmd_worker(arena, rest) }
-    if cmd == "stack" { return cmd_stack(arena, rest) }
-    if cmd == "runs" { return cmd_run(arena, rest) }
-    if cmd == "pipeline" { return cmd_stack(arena, rest) }
-    if cmd == "token" { return cmd_token(arena, rest) }
-    if cmd == "identity" { return cmd_identity(arena, rest) }
-    if cmd == "user" || cmd == "users" { return cmd_user(arena, rest) }
-    if cmd == "notify" { return cmd_notify(arena, rest) }
-    if cmd == "audit" { return cmd_audit(arena, rest) }
-  }
-  // Shorthand `deck <recipe> [arg...]`: only when deck.dcf defines a matching recipe or alias,
-  // so built-ins always win and typos still report an unknown command.
-  if !strings.starts_with(cmd, "-") {
-    cwd := core.working_dir(arena)
-    path := core.find_recipe_path(arena, cwd, "")
-    if path.len > 0 {
-      l := core.load_recipe_path(arena, path, cwd)
-      if l.ok && core.find_recipe(&l.file, cmd) != nil {
-        opts := core.LocalOptions{ recipe: cmd, args: rest }
-        return core.run_local(arena, &opts)
-      }
-    }
-  }
-  if kit.has_flag(rest, "--help") || kit.has_flag(rest, "-h") {
+    console.eprintln("deck: unknown command '{}'", cmd)
     print_usage()
-    return 0
+    return 2
   }
-  console.eprintln("deck: unknown command '{}'", cmd)
-  print_usage()
-  return 2
 }
 
 fn is_server_cmd(cmd: str) bool {
@@ -211,8 +211,8 @@ struct LocalArgs {
   code: i32,
 }
 
-fn local_options(arena: *mem.Arena, args: []const str, opts: *core.LocalOptions) LocalArgs {
-  sets := array.make_borrowing<core.KV>(arena)
+fn local_options(args: []const str, opts: *core.LocalOptions) LocalArgs in region {
+  sets: [..]core.KV
   i: usize = 0
   for i < args.len {
     a := args[i]
@@ -252,7 +252,7 @@ fn local_options(arena: *mem.Arena, args: []const str, opts: *core.LocalOptions)
           console.eprintln("deck: --set takes NAME=VALUE")
           return .{ stop: true, code: 2 }
         }
-        array.push(&sets, .{ name: kv[..eq], value: kv[eq + 1..] })
+        #push(&sets, core.KV{ name: kv[..eq], value: kv[eq + 1..] })
         i += 1
       }
       "--help", "-h" => {
@@ -266,59 +266,62 @@ fn local_options(arena: *mem.Arena, args: []const str, opts: *core.LocalOptions)
     }
     i += 1
   }
-  opts.overrides = sets.items
+  opts.overrides = sets[..]
   return .{ next: i }
 }
 
-fn cmd_run_local(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_run_local(args: []const str) i32 in region {
   opts := core.LocalOptions{}
-  la := local_options(arena, args, &opts)
+  la := local_options(args, &opts)
   if la.stop { return la.code }
   if la.next < args.len {
     opts.recipe = args[la.next]
     opts.args = args[la.next + 1..]
   }
-  return core.run_local(arena, &opts)
+  return core.run_local(&opts)
 }
 
 /// `deck run`: a local recipe, or (for compatibility) `deck run list|show|...` against the
 /// server when no recipe has that name.
-fn cmd_run_any(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_run_any(args: []const str) i32 in region {
   if args.len > 0 {
     for sub in RemoteRunSubs {
       if args[0] != sub { continue }
-      cwd := core.working_dir(arena)
-      path := core.find_recipe_path(arena, cwd, "")
-      if path.len == 0 { return cmd_run(arena, args) }
-      l := core.load_recipe_path(arena, path, cwd)
-      if !l.ok || core.find_recipe(&l.file, sub) == nil { return cmd_run(arena, args) }
+      region scratch {
+        cwd := core.working_dir()
+        path := core.find_recipe_path(cwd, "")
+        if path.len == 0 { return cmd_run(args) }
+        l := core.load_recipe_path(path, cwd)
+        if !l.ok || core.find_recipe(&l.file, sub) == nil { return cmd_run(args) }
+      }
+      break
     }
   }
-  return cmd_run_local(arena, args)
+  return cmd_run_local(args)
 }
 
-fn cmd_list(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_list(args: []const str) i32 in region {
   opts := core.LocalOptions{}
-  la := local_options(arena, args, &opts)
+  la := local_options(args, &opts)
   if la.stop { return la.code }
-  return core.list_recipes(arena, &opts)
+  return core.list_recipes(&opts)
 }
 
-fn cmd_show(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_show(args: []const str) i32 in region {
   opts := core.LocalOptions{}
-  la := local_options(arena, args, &opts)
+  la := local_options(args, &opts)
   if la.stop { return la.code }
   if la.next >= args.len {
     console.eprintln("usage: deck show RECIPE")
     return 2
   }
   opts.recipe = args[la.next]
-  return core.show_recipe(arena, &opts)
+  return core.show_recipe(&opts)
 }
 
 const StarterRecipes: str = "//@schema $deck/deck.schema.dcf\n// Recipes for `deck run` (docs: https://github.com/17robots/deck/blob/main/docs/recipes.md).\nshell = [bash, \"-euo\", pipefail, \"-c\"]\n\nrecipes {\n  build {\n    doc = \"Build the project\"\n    cmd = [echo, \"building...\"]\n  }\n  test {\n    doc = \"Run the tests\"\n    deps = [build]\n    sh = \"\"\"\n      echo \"testing $DECK_RECIPE\"\n      \"\"\"\n  }\n}\n"
 
-fn cmd_init(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_init(args: []const str) i32 {
   path := if args.len > 0 { args[0] } else { core.RecipeFileName }
   if fs.exists(path) {
     console.eprintln("deck: {} already exists", path)
@@ -332,13 +335,13 @@ fn cmd_init(arena: *mem.Arena, args: []const str) i32 {
   return 0
 }
 
-fn cmd_schemas(arena: *mem.Arena, args: []const str) i32 {
-  return kit.run_schemas_cmd(arena, "deck", core.deck_version(), "deck", "deck.schema.dcf", [
+fn cmd_schemas(args: []const str) i32 {
+  return kit.run_schemas_cmd("deck", core.deck_version(), "deck", "deck.schema.dcf", [
     .{ rel_path: "deck.schema.dcf", content: core.recipe_schema_source() },
   ], args)
 }
 
-fn cmd_completions(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_completions(args: []const str) i32 {
   cmds: [20]kit.CompletionCmd = [
     .{ name: "run", desc: "Run a recipe from deck.dcf" },
     .{ name: "r", desc: "Short alias for run" },
@@ -375,6 +378,6 @@ fn cmd_completions(arena: *mem.Arena, args: []const str) i32 {
     dynamic_fish: "deck list 2>/dev/null | string match -r \"^    [^ ]+\" | string trim",
     dynamic_subcmds: ["r", "run", "show"],
   }
-  return kit.run_completions_cmd(arena, &spec, args)
+  return kit.run_completions_cmd(&spec, args)
 }
 

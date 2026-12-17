@@ -7,7 +7,6 @@
 //   reader - read stacks (never secret values), runs, logs and plans.
 //   worker - only the worker endpoints, and only for jobs of its own pool.
 
-use "heap/mem"
 use "heap/strings"
 
 pub const RoleAdmin: str = "admin"
@@ -61,7 +60,7 @@ pub fn can_operate(p: *const Principal, stack: str) bool {
 }
 
 /// The identity recorded for a principal in runs, approvals and the audit log.
-pub fn actor_name(arena: *mem.Arena, p: *const Principal) str {
+pub fn actor_name(p: *const Principal) str in region {
   if p.token_id.len == 0 { return p.subject }
-  return strings.format(arena, "{} ({})", p.subject, p.token_id)
+  return strings.format("{} ({})", p.subject, p.token_id)
 }

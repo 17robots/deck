@@ -4,8 +4,6 @@
 
 use base64 "heap/encoding/base64"
 use json "heap/encoding/json"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 
 /// The plan format dam applies (`dam plan --out`). dam's unrefreshed and snapshot plans are
@@ -64,15 +62,20 @@ struct SavedPlan {
   actions: []SavedAction,
 }
 
-pub fn counts_text(arena: *mem.Arena, c: *const PlanCounts) str {
-  return strings.format(arena, "{} to create, {} to update, {} to move, {} drifted, {} to destroy, {} unchanged", c.creates, c.updates, c.moves, c.drifts, c.destroys, c.unchanged)
+pub fn counts_text(c: *const PlanCounts) str in region {
+  return strings.format("{} to create, {} to update, {} to move, {} drifted, {} to destroy, {} unchanged", c.creates, c.updates, c.moves, c.drifts, c.destroys, c.unchanged)
 }
 
-fn add_plan(arena: *mem.Arena, data: []const u8, f: *PlanFacts, actions: *array.Array<PlanAction>) str {
-  p := json.unmarshal_bytes<SavedPlan>(arena, data) catch { return "a plan file is not JSON" }
-  if p.format != DamPlanFormat { return strings.format(arena, "a plan file has format '{}', not {}", clip(p.format, 40), DamPlanFormat) }
+struct AddPlanResult {
+  ok: bool,
+  error: str,
+}
+
+fn add_plan(data: []const u8, f: *PlanFacts, actions: *[..]PlanAction) AddPlanResult in region {
+  p := json.unmarshal_bytes<SavedPlan>(data) catch { return .{ error: "a plan file is not JSON" } }
+  if p.format != DamPlanFormat { return .{ error: strings.format("a plan file has format '{}', not {}", clip(p.format, 40), DamPlanFormat) } }
   c := &f.counts
-  if p.summary.creates < 0 || p.summary.updates < 0 || p.summary.moves < 0 || p.summary.drifts < 0 || p.summary.destroys < 0 || p.summary.unchanged < 0 { return "a plan file has negative counts" }
+  if p.summary.creates < 0 || p.summary.updates < 0 || p.summary.moves < 0 || p.summary.drifts < 0 || p.summary.destroys < 0 || p.summary.unchanged < 0 { return .{ error: "a plan file has negative counts" } }
   c.creates += p.summary.creates
   c.updates += p.summary.updates
   c.moves += p.summary.moves
@@ -80,35 +83,34 @@ fn add_plan(arena: *mem.Arena, data: []const u8, f: *PlanFacts, actions: *array.
   c.destroys += p.summary.destroys
   c.unchanged += p.summary.unchanged
   for *a in p.actions {
-    array.push(actions, .{ stack: p.stack_name, address: a.address, action: a.action, kind: a.kind, summary: a.summary })
+    #push(actions, .{ stack: p.stack_name, address: a.address, action: a.action, kind: a.kind, summary: a.summary })
     if a.action != "noop" && a.action != "unchanged" { f.has_changes = true }
   }
-  return ""
+  return .{ ok: true }
 }
 
 /// What a stored plan artifact (one dam plan, or a bundle of a project's plans) would do.
-pub fn plan_facts(arena: *mem.Arena, data: []const u8) PlanFacts {
+pub fn plan_facts(data: []const u8) PlanFacts in region {
   f := PlanFacts{}
-  actions := array.make_borrowing<PlanAction>(arena)
-  defer array.release(&actions)
-  probe := json.parse_borrowed_bytes(arena, data) catch { return .{ error: "the plan artifact is not JSON" } }
+  actions: [..]PlanAction
+  probe := json.parse_borrowed_bytes(data) catch { return .{ error: "the plan artifact is not JSON" } }
   format := json.get<str>(probe, "format") catch ""
   if format == BundleFormat {
-    b := json.unmarshal_bytes<Bundle>(arena, data) catch { return .{ error: "the plan bundle is malformed" } }
+    b := json.unmarshal_bytes<Bundle>(data) catch { return .{ error: "the plan bundle is malformed" } }
     for *file in b.files {
-      raw := base64.decode_str(arena, file.data_b64) catch { return .{ error: "a bundled plan is not base64" } }
-      why := add_plan(arena, raw, &f, &actions)
-      if why.len > 0 { return .{ error: why } }
+      raw := base64.decode_str(file.data_b64) catch { return .{ error: "a bundled plan is not base64" } }
+      res := add_plan(raw, &f, &actions)
+      if !res.ok { return .{ error: res.error } }
     }
   } else {
-    why := add_plan(arena, data, &f, &actions)
-    if why.len > 0 { return .{ error: why } }
+    res := add_plan(data, &f, &actions)
+    if !res.ok { return .{ error: res.error } }
   }
   c := &f.counts
   if c.creates + c.updates + c.moves + c.drifts + c.destroys > 0 { f.has_changes = true }
   f.ok = true
-  f.summary = counts_text(arena, c)
-  f.actions = finish_array<PlanAction>(arena, &actions)
+  f.summary = counts_text(c)
+  f.actions = actions[..]
   return f
 }
 
@@ -121,23 +123,25 @@ pub struct PolicyCounts {
 /// Deny and warning counts of a policy report (`dam policy check --json`, or the worker's
 /// merge of a project's reports): the larger of the report's own totals and its violations by
 /// severity, so a report cannot under-count what it lists.
-pub fn policy_counts(arena: *mem.Arena, raw: str) PolicyCounts {
-  v := json.parse_borrowed(arena, raw) catch { return .{} }
-  if json.kind(v) != .Object { return .{} }
-  r := PolicyCounts{ ok: true }
-  r.denies = json.get<i64>(v, "denies") catch 0
-  r.warns = json.get<i64>(v, "warns") catch 0
-  list := json.object_get(v, "violations")
-  if json.kind(list) == .Array {
-    d: i64 = 0
-    w: i64 = 0
-    for i in 0..json.count(list) {
-      sev := json.get<str>(json.at(list, i), "severity") catch ""
-      if sev == "deny" { d += 1 } else if sev == "warn" { w += 1 }
+pub fn policy_counts(raw: str) PolicyCounts {
+  region scratch {
+    v := json.parse_borrowed(raw) catch { return .{} }
+    if json.kind(v) != .Object { return .{} }
+    r := PolicyCounts{ ok: true }
+    r.denies = json.get<i64>(v, "denies") catch 0
+    r.warns = json.get<i64>(v, "warns") catch 0
+    list := json.object_get(v, "violations")
+    if json.kind(list) == .Array {
+      d: i64 = 0
+      w: i64 = 0
+      for i in 0..json.count(list) {
+        sev := json.get<str>(json.at(list, i), "severity") catch ""
+        if sev == "deny" { d += 1 } else if sev == "warn" { w += 1 }
+      }
+      if d > r.denies { r.denies = d }
+      if w > r.warns { r.warns = w }
     }
-    if d > r.denies { r.denies = d }
-    if w > r.warns { r.warns = w }
+    if r.denies < 0 || r.warns < 0 { return .{} }
+    return r
   }
-  if r.denies < 0 || r.warns < 0 { return .{} }
-  return r
 }

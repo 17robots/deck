@@ -12,7 +12,7 @@ const HeroRecipeSample: str = "//@schema $deck/deck.schema.dcf\nshell = [bash, \
 
 const HeroServerSample: str = "# The same recipe as a pipeline: deck queues it on every push,\n# runs the steps before the gate, then waits for two people.\ndeck pipeline create app --repo https://github.com/acme/app.git \\\n  --recipe release --protect release/ship --approvals 2\n\n# Workers dial out to the server, so they run anywhere.\nDECK_WORKER_TOKEN=deck_... deck worker --server https://deck.acme.example\n\ndeck runs trigger app --arg prod\ndeck runs approve run-0123abcd --note \"reviewed\"\n"
 
-fn render_home(o: *kitsite.Out, site: *const kitsite.Site) {
+fn render_home(o: *kitsite.Out, site: *const kitsite.Site) in region {
   kitsite.head(o, "", "deck — recipes on your machine, gated pipelines on a server", Tagline)
   kitsite.raw(o, "<body class=\"home\">\n")
   kitsite.top_bar(o, site.cfg, "", "", false)

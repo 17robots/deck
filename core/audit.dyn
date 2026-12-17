@@ -12,8 +12,6 @@
 use "core/crypto/hmac"
 use "core/io"
 use "core/parse"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use db "../db"
@@ -58,18 +56,18 @@ pub struct AuditCache {
   head_len: usize,
 }
 
-fn lp_field(b: *strings.Builder, field: str) {
+fn lp_field(b: *strings.Builder, field: str) in region {
   strings.push_format(b, "{}:", field.len)
   strings.push(b, field)
   strings.push(b, ";")
 }
 
-pub fn audit_preimage(arena: *mem.Arena, id: i64, prev_hash: str, ts: i64, subject: str, action: str, target: str, outcome: str, detail: str) str {
-  b := strings.Builder{ arena: arena }
+pub fn audit_preimage(id: i64, prev_hash: str, ts: i64, subject: str, action: str, target: str, outcome: str, detail: str) str in region {
+  b: strings.Builder
   strings.push(&b, "deck-audit-v2;")
-  lp_field(&b, strings.format(arena, "{}", id))
+  lp_field(&b, strings.format("{}", id))
   lp_field(&b, prev_hash)
-  lp_field(&b, strings.format(arena, "{}", ts))
+  lp_field(&b, strings.format("{}", ts))
   lp_field(&b, subject)
   lp_field(&b, action)
   lp_field(&b, target)
@@ -86,48 +84,48 @@ fn audit_key(store: *const Store) [32]u8 {
   return k
 }
 
-pub fn audit_entry_mac(arena: *mem.Arena, store: *const Store, preimage: str) str {
+pub fn audit_entry_mac(store: *const Store, preimage: str) str in region {
   k := audit_key(store)
-  return hmac_sha256_hex(arena, k[..], preimage)
+  return hmac_sha256_hex(k[..], preimage)
 }
 
-fn checkpoint_mac(arena: *mem.Arena, store: *const Store, last_id: i64, count: i64, head: str) str {
-  return audit_entry_mac(arena, store, strings.format(arena, "deck-audit-checkpoint-v1;{};{};{}", last_id, count, head))
+fn checkpoint_mac(store: *const Store, last_id: i64, count: i64, head: str) str in region {
+  return audit_entry_mac(store, strings.format("deck-audit-checkpoint-v1;{};{};{}", last_id, count, head))
 }
 
-fn format_checkpoint(arena: *mem.Arena, store: *const Store, ck: *const AuditCheckpoint) str {
-  return strings.format(arena, "{} {} {} {}", ck.last_id, ck.count, ck.head_hash, checkpoint_mac(arena, store, ck.last_id, ck.count, ck.head_hash))
+fn format_checkpoint(store: *const Store, ck: *const AuditCheckpoint) str in region {
+  return strings.format("{} {} {} {}", ck.last_id, ck.count, ck.head_hash, checkpoint_mac(store, ck.last_id, ck.count, ck.head_hash))
 }
 
 /// A checkpoint line, or not present when it is malformed or its MAC is wrong.
-fn parse_checkpoint(arena: *mem.Arena, store: *const Store, raw: str) AuditCheckpoint {
-  parts := strings.split(arena, trim_ascii(raw), " ")
+fn parse_checkpoint(store: *const Store, raw: str) AuditCheckpoint in region {
+  parts := strings.split(trim_ascii(raw), " ")
   if parts.len != 4 { return .{} }
   lid := parse.value<i64>(parts[0]) catch -1
   cnt := parse.value<i64>(parts[1]) catch -1
   if lid <= 0 || cnt <= 0 || parts[2].len == 0 { return .{} }
-  if !ct_equal(checkpoint_mac(arena, store, lid, cnt, parts[2]), parts[3]) { return .{ forged: true } }
+  if !ct_equal(checkpoint_mac(store, lid, cnt, parts[2]), parts[3]) { return .{ forged: true } }
   return .{ present: true, last_id: lid, count: cnt, head_hash: parts[2] }
 }
 
-fn read_checkpoint(arena: *mem.Arena, store: *const Store) AuditCheckpoint!io.IoErr {
+fn read_checkpoint(store: *const Store) AuditCheckpoint!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT value FROM meta WHERE key = 'audit_checkpoint'")
   defer db.finalize(&q.statement)
   if !(try db.next(&q.statement)) { return .{} }
-  return parse_checkpoint(arena, store, db.text(arena, &q.statement, 0))
+  return parse_checkpoint(store, db.text(&q.statement, 0))
 }
 
-fn write_checkpoint(arena: *mem.Arena, store: *const Store, ck: *const AuditCheckpoint) !io.IoErr {
+fn write_checkpoint(store: *const Store, ck: *const AuditCheckpoint) !io.IoErr in region {
   p := try db.prepare(store.db, "INSERT INTO meta (key, value) VALUES ('audit_checkpoint', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, format_checkpoint(arena, store, ck))
+  try db.run(&p.statement, format_checkpoint(store, ck))
 }
 
-fn read_tip(arena: *mem.Arena, store: *const Store) AuditCheckpoint!io.IoErr {
+fn read_tip(store: *const Store) AuditCheckpoint!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT id, entry_hash FROM audit_log ORDER BY id DESC LIMIT 1")
   defer db.finalize(&q.statement)
   if !(try db.next(&q.statement)) { return .{} }
-  return .{ present: true, last_id: db.integer(&q.statement, 0), head_hash: db.text(arena, &q.statement, 1) }
+  return .{ present: true, last_id: db.integer(&q.statement, 0), head_hash: db.text(&q.statement, 1) }
 }
 
 fn count_audit_rows(store: *const Store) i64!io.IoErr {
@@ -142,109 +140,108 @@ fn checkpoint_is_head(ck: *const AuditCheckpoint, head: *const AuditCheckpoint) 
 }
 
 /// Appends one row to the chain and advances the checkpoint, in one transaction.
-pub fn record_audit(arena: *mem.Arena, store: *const Store, subject_in: str, action_in: str, target_in: str, outcome_in: str, detail_in: str) !io.IoErr {
-  mark := mem.arena_mark(arena)
-  defer mem.arena_rewind(arena, mark)
-  // The MAC covers the text as stored: valid UTF-8 without NUL, which both databases keep
-  // byte for byte (PostgreSQL would change anything else).
-  subject := db.clean_text(arena, subject_in)
-  action := db.clean_text(arena, action_in)
-  target := db.clean_text(arena, target_in)
-  outcome := db.clean_text(arena, outcome_in)
-  detail := db.clean_text(arena, detail_in)
-  try db.begin(store.db)
-  errdefer db.rollback(store.db) catch {}
-  prev := try read_tip(arena, store)
-  old := try read_checkpoint(arena, store)
-  if prev.present {
-    if old.present && !old.forged && old.last_id == prev.last_id && old.head_hash == prev.head_hash {
-      // O(1) path: tip matches the verified checkpoint, so reuse its row count without COUNT(*).
-      prev.count = old.count
-    } else {
-      prev.count = try count_audit_rows(store)
+pub fn record_audit(store: *const Store, subject_in: str, action_in: str, target_in: str, outcome_in: str, detail_in: str) !io.IoErr {
+  region scratch {
+    // The MAC covers the text as stored: valid UTF-8 without NUL, which both databases keep
+    // byte for byte (PostgreSQL would change anything else).
+    subject := db.clean_text(subject_in)
+    action := db.clean_text(action_in)
+    target := db.clean_text(target_in)
+    outcome := db.clean_text(outcome_in)
+    detail := db.clean_text(detail_in)
+    try db.begin(store.db)
+    errdefer db.rollback(store.db) catch {}
+    prev := try read_tip(store)
+    old := try read_checkpoint(store)
+    if prev.present {
+      if old.present && !old.forged && old.last_id == prev.last_id && old.head_hash == prev.head_hash {
+        // O(1) path: tip matches the verified checkpoint, so reuse its row count without COUNT(*).
+        prev.count = old.count
+      } else {
+        prev.count = try count_audit_rows(store)
+      }
     }
+    prev_hash: str = "genesis"
+    if prev.present { prev_hash = prev.head_hash }
+    ts := now_unix_secs()
+    ins := try db.prepare(store.db, "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    defer db.finalize(&ins.statement)
+    try db.run(&ins.statement, subject, action, target, outcome, detail, ts, prev_hash)
+    id := try db.last_insert_rowid(store.db)
+    eh := audit_entry_mac(store, audit_preimage(id, prev_hash, ts, subject, action, target, outcome, detail))
+    upd := try db.prepare(store.db, "UPDATE audit_log SET entry_hash = ? WHERE id = ?")
+    defer db.finalize(&upd.statement)
+    try db.run(&upd.statement, eh, id)
+    // Advance the checkpoint only while it still describes the head this row chains onto: a
+    // checkpoint that no longer matches (rows dropped or rewritten) stays, so verify keeps failing.
+    advanced := false
+    ck := AuditCheckpoint{ present: true, last_id: id, count: prev.count + 1, head_hash: eh }
+    if !old.forged && (!old.present || checkpoint_is_head(&old, &prev)) {
+      try write_checkpoint(store, &ck)
+      advanced = true
+    }
+    try db.commit(store.db)
+    if advanced && store.audit_anchor.len > 0 { write_anchor(store, &ck) }
   }
-  prev_hash: str = "genesis"
-  if prev.present { prev_hash = prev.head_hash }
-  ts := now_unix_secs()
-  ins := try db.prepare(store.db, "INSERT INTO audit_log (subject, action, target, outcome, detail, created_at, prev_hash) VALUES (?, ?, ?, ?, ?, ?, ?)")
-  defer db.finalize(&ins.statement)
-  try db.run(&ins.statement, subject, action, target, outcome, detail, ts, prev_hash)
-  id := try db.last_insert_rowid(store.db)
-  eh := audit_entry_mac(arena, store, audit_preimage(arena, id, prev_hash, ts, subject, action, target, outcome, detail))
-  upd := try db.prepare(store.db, "UPDATE audit_log SET entry_hash = ? WHERE id = ?")
-  defer db.finalize(&upd.statement)
-  try db.run(&upd.statement, eh, id)
-  // Advance the checkpoint only while it still describes the head this row chains onto: a
-  // checkpoint that no longer matches (rows dropped or rewritten) stays, so verify keeps failing.
-  advanced := false
-  ck := AuditCheckpoint{ present: true, last_id: id, count: prev.count + 1, head_hash: eh }
-  if !old.forged && (!old.present || checkpoint_is_head(&old, &prev)) {
-    try write_checkpoint(arena, store, &ck)
-    advanced = true
-  }
-  try db.commit(store.db)
-  if advanced && store.audit_anchor.len > 0 { write_anchor(arena, store, &ck) }
 }
 
 /// Mirrors the checkpoint to the anchor file (written to a temporary file, then renamed).
-fn write_anchor(arena: *mem.Arena, store: *const Store, ck: *const AuditCheckpoint) {
-  tmp := strings.format(arena, "{}.tmp", store.audit_anchor)
-  fs.write_atomic_text(store.audit_anchor, tmp, strings.format(arena, "{}\n", format_checkpoint(arena, store, ck))) catch {}
+fn write_anchor(store: *const Store, ck: *const AuditCheckpoint) in region {
+  tmp := strings.format("{}.tmp", store.audit_anchor)
+  fs.write_atomic_text(store.audit_anchor, tmp, strings.format("{}\n", format_checkpoint(store, ck))) catch {}
 }
 
 /// Checks the chain against an anchor file written by a server with --audit-anchor: the
 /// database must still hold the anchored row with the anchored hash. "" when it does.
-pub fn check_audit_anchor(arena: *mem.Arena, store: *const Store, anchor_path: str) str {
-  raw := fs.read_text_bounded(arena, anchor_path, 4096) catch ""
-  if raw.len == 0 { return strings.format(arena, "cannot read the audit anchor {}", anchor_path) }
-  ck := parse_checkpoint(arena, store, raw)
+pub fn check_audit_anchor(store: *const Store, anchor_path: str) str in region {
+  raw := fs.read_text_bounded(anchor_path, 4096) catch ""
+  if raw.len == 0 { return strings.format("cannot read the audit anchor {}", anchor_path) }
+  ck := parse_checkpoint(store, raw)
   if ck.forged { return "the audit anchor's MAC does not verify (not written with this master key, or edited)" }
   if !ck.present { return "the audit anchor is malformed" }
   q := db.prepare(store.db, "SELECT entry_hash, (SELECT COUNT(*) FROM audit_log WHERE id <= ?) FROM audit_log WHERE id = ?") catch { return "cannot read the audit log" }
   defer db.finalize(&q.statement)
   found := db.first(&q.statement, ck.last_id, ck.last_id) catch false
-  if !found { return strings.format(arena, "the audit log has no row {} (the anchor's head): rows were removed or the database was restored from an older copy", ck.last_id) }
-  if db.text(arena, &q.statement, 0) != ck.head_hash || db.integer(&q.statement, 1) != ck.count {
-    return strings.format(arena, "row {} does not match the anchor: the log was rewritten", ck.last_id)
+  if !found { return strings.format("the audit log has no row {} (the anchor's head): rows were removed or the database was restored from an older copy", ck.last_id) }
+  if db.text(&q.statement, 0) != ck.head_hash || db.integer(&q.statement, 1) != ck.count {
+    return strings.format("row {} does not match the anchor: the log was rewritten", ck.last_id)
   }
   return ""
 }
 
 /// The newest audit rows, newest first.
-pub fn list_audit(arena: *mem.Arena, store: *const Store, limit: i64) []AuditRecord!io.IoErr {
+pub fn list_audit(store: *const Store, limit: i64) []AuditRecord!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?")
   defer db.finalize(&q.statement)
   try db.query(&q.statement, limit)
-  rows := array.make_borrowing<AuditRecord>(arena)
-  errdefer array.release(&rows)
+  rows: [..]AuditRecord
   for try db.next(&q.statement) {
-    array.push(&rows, read_audit_row(arena, &q.statement))
+    #push(&rows, read_audit_row(&q.statement))
   }
-  return finish_array<AuditRecord>(arena, &rows)
+  return rows[..]
 }
 
-fn read_audit_row(arena: *mem.Arena, st: *const db.Statement) AuditRecord {
+fn read_audit_row(st: *const db.Statement) AuditRecord in region {
   return .{
     id: db.integer(st, 0),
-    subject: db.text(arena, st, 1),
-    action: db.text(arena, st, 2),
-    target: db.text(arena, st, 3),
-    outcome: db.text(arena, st, 4),
-    detail: db.text(arena, st, 5),
+    subject: db.text(st, 1),
+    action: db.text(st, 2),
+    target: db.text(st, 3),
+    outcome: db.text(st, 4),
+    detail: db.text(st, 5),
     created_at: db.integer(st, 6),
-    prev_hash: db.text(arena, st, 7),
-    entry_hash: db.text(arena, st, 8),
+    prev_hash: db.text(st, 7),
+    entry_hash: db.text(st, 8),
   }
 }
+
+enum AuditWalkFail { None, ReadCheckpoint, ReadLog, ReadRows, Broken, Tampered }
 
 /// A walk of the chain in steps: the checkpoint and the log's last id are read together
 /// (one snapshot), then rows up to that id in chunks, each checked without the lock, so a
 /// long log never holds the deck lock (or, on PostgreSQL, every server) for the whole walk.
 /// Rows are only ever appended, so the rows up to that id stay as they were.
 pub struct AuditWalk {
-  /// Holds the checkpoint and any failure (outlives the chunks' arenas).
-  arena: *mem.Arena,
   ck: AuditCheckpoint,
   /// The log's last id when the walk began.
   upto: i64,
@@ -257,6 +254,7 @@ pub struct AuditWalk {
   /// Set when the walk is over (a failure, or every row checked).
   done: bool,
   failed: AuditVerifyResult,
+  fail_kind: AuditWalkFail,
   has_failed: bool,
 }
 
@@ -264,16 +262,16 @@ pub struct AuditWalk {
 pub const AuditChunk: i64 = 2000
 
 /// Starts a walk (under the lock). Fails when the log cannot be read.
-pub fn audit_walk_start(arena: *mem.Arena, store: *const Store, w: *AuditWalk) bool {
-  w.* = .{ arena: arena }
+pub fn audit_walk_start(store: *const Store, w: *AuditWalk) bool in region {
+  w.* = .{}
   for c, i in "genesis" { w.expected_prev[i] = c }
   w.prev_len = 7
-  w.ck = read_checkpoint(arena, store) catch {
-    audit_walk_fail(w, .{ ok: false, error: "cannot read the audit checkpoint" })
+  w.ck = read_checkpoint(store) catch {
+    audit_walk_fail(w, .ReadCheckpoint, .{ ok: false })
     return false
   }
   q := db.prepare(store.db, "SELECT COALESCE(MAX(id), 0) FROM audit_log") catch {
-    audit_walk_fail(w, .{ ok: false, error: "cannot read the audit log" })
+    audit_walk_fail(w, .ReadLog, .{ ok: false })
     return false
   }
   defer db.finalize(&q.statement)
@@ -282,20 +280,21 @@ pub fn audit_walk_start(arena: *mem.Arena, store: *const Store, w: *AuditWalk) b
   return true
 }
 
-fn audit_walk_fail(w: *AuditWalk, r: AuditVerifyResult) {
+fn audit_walk_fail(w: *AuditWalk, kind: AuditWalkFail, r: AuditVerifyResult) {
   w.failed = r
+  w.fail_kind = kind
   w.has_failed = true
   w.done = true
 }
 
-/// The next rows of the walk (under the lock), into `arena`.
-pub fn audit_walk_rows(arena: *mem.Arena, store: *const Store, w: *AuditWalk) []AuditRecord {
+/// The next rows of the walk (under the lock), into the active region.
+pub fn audit_walk_rows(store: *const Store, w: *AuditWalk) []AuditRecord in region {
   q := db.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?") catch {
-    audit_walk_fail(w, .{ ok: false, checked: w.checked, last_id: w.last_id, error: strings.format(w.arena, "cannot read the audit log after id {}", w.last_id) })
+    audit_walk_fail(w, .ReadRows, .{ ok: false, checked: w.checked, last_id: w.last_id })
     return []
   }
   defer db.finalize(&q.statement)
-  rows := array.make_borrowing<AuditRecord>(arena)
+  rows: [..]AuditRecord
   ok := true
   db.query(&q.statement, w.last_id, w.upto, AuditChunk) catch { ok = false }
   for ok {
@@ -304,29 +303,30 @@ pub fn audit_walk_rows(arena: *mem.Arena, store: *const Store, w: *AuditWalk) []
       break
     }
     if !has { break }
-    array.push(&rows, read_audit_row(arena, &q.statement))
+    #push(&rows, read_audit_row(&q.statement))
   }
   if !ok {
-    array.release(&rows)
-    audit_walk_fail(w, .{ ok: false, checked: w.checked, last_id: w.last_id, error: strings.format(w.arena, "cannot read the audit log after id {}", w.last_id) })
+    audit_walk_fail(w, .ReadRows, .{ ok: false, checked: w.checked, last_id: w.last_id })
     return []
   }
-  if rows.items.len == 0 { w.done = true }
-  return finish_array<AuditRecord>(arena, &rows)
+  if rows.len == 0 { w.done = true }
+  return rows[..]
 }
 
 /// Checks rows read by audit_walk_rows (no lock needed: only the master key is used).
-pub fn audit_walk_check(arena: *mem.Arena, store: *const Store, w: *AuditWalk, rows: []const AuditRecord) {
+pub fn audit_walk_check(store: *const Store, w: *AuditWalk, rows: []const AuditRecord) {
   for *r in rows {
     if w.done { return }
     if r.prev_hash != #cast(str, w.expected_prev[..w.prev_len]) {
-      audit_walk_fail(w, .{ ok: false, checked: w.checked, broken_id: r.id, last_id: w.last_id, error: strings.format(w.arena, "chain broken at id {}: a row before it was removed or changed", r.id) })
+      audit_walk_fail(w, .Broken, .{ ok: false, checked: w.checked, broken_id: r.id, last_id: w.last_id })
       return
     }
-    want := audit_entry_mac(arena, store, audit_preimage(arena, r.id, r.prev_hash, r.created_at, r.subject, r.action, r.target, r.outcome, r.detail))
-    if want != r.entry_hash || r.entry_hash.len > w.expected_prev.len {
-      audit_walk_fail(w, .{ ok: false, checked: w.checked, broken_id: r.id, last_id: w.last_id, error: strings.format(w.arena, "entry tampered at id {}", r.id) })
-      return
+    region scratch {
+      want := audit_entry_mac(store, audit_preimage(r.id, r.prev_hash, r.created_at, r.subject, r.action, r.target, r.outcome, r.detail))
+      if want != r.entry_hash || r.entry_hash.len > w.expected_prev.len {
+        audit_walk_fail(w, .Tampered, .{ ok: false, checked: w.checked, broken_id: r.id, last_id: w.last_id })
+        return
+      }
     }
     for c, i in r.entry_hash { w.expected_prev[i] = c }
     w.prev_len = r.entry_hash.len
@@ -341,22 +341,33 @@ pub fn audit_walk_check(arena: *mem.Arena, store: *const Store, w: *AuditWalk, r
 }
 
 /// The walk's verdict, comparing the chain's head with the checkpoint.
-pub fn audit_walk_result(arena: *mem.Arena, w: *const AuditWalk) AuditVerifyResult {
-  if w.has_failed { return w.failed }
+pub fn audit_walk_result(w: *const AuditWalk) AuditVerifyResult in region {
+  if w.has_failed {
+    r := w.failed
+    r.error = case w.fail_kind {
+      .ReadCheckpoint => "cannot read the audit checkpoint"
+      .ReadLog => "cannot read the audit log"
+      .ReadRows => strings.format("cannot read the audit log after id {}", r.last_id)
+      .Broken => strings.format("chain broken at id {}: a row before it was removed or changed", r.broken_id)
+      .Tampered => strings.format("entry tampered at id {}", r.broken_id)
+      .None => r.error
+    }
+    return r
+  }
   checked := w.checked
   last_id := w.last_id
-  head := if checked > 0 { strings.clone(arena, #cast(str, w.expected_prev[..w.prev_len])) } else { "" }
+  head := if checked > 0 { #clone(#cast(str, w.expected_prev[..w.prev_len])) } else { "" }
   ck := &w.ck
   if ck.forged {
     return .{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: head, error: "audit checkpoint forged: its MAC does not verify under this server's master key" }
   }
   if ck.present {
     msg := if ck.last_id > last_id {
-      strings.format(arena, "audit log truncated: the checkpoint is at id {} but the log ends at id {}", ck.last_id, last_id)
+      strings.format("audit log truncated: the checkpoint is at id {} but the log ends at id {}", ck.last_id, last_id)
     } else if !w.ck_seen || !w.ck_matched {
-      strings.format(arena, "audit log rewritten: the checkpoint at id {} does not match", ck.last_id)
+      strings.format("audit log rewritten: the checkpoint at id {} does not match", ck.last_id)
     } else if ck.last_id != last_id {
-      strings.format(arena, "audit checkpoint is stale: at id {}, log head at id {} (rows were added without it)", ck.last_id, last_id)
+      strings.format("audit checkpoint is stale: at id {}, log head at id {} (rows were added without it)", ck.last_id, last_id)
     } else {
       ""
     }
@@ -371,25 +382,21 @@ pub fn audit_walk_result(arena: *mem.Arena, w: *const AuditWalk) AuditVerifyResu
 
 /// Walks the whole chain and compares its head with the checkpoint (the caller holds the
 /// store to itself: the CLI, tests).
-pub fn verify_audit_chain(arena: *mem.Arena, store: *const Store) AuditVerifyResult {
+pub fn verify_audit_chain(store: *const Store) AuditVerifyResult in region {
   w := AuditWalk{}
-  _ = audit_walk_start(arena, store, &w)
-  if !w.done {
-    a := mem.arena_alloc(0)
-    defer mem.arena_release(a)
-    for !w.done {
-      mem.arena_reset(a)
-      rows := audit_walk_rows(a, store, &w)
-      audit_walk_check(a, store, &w, rows)
+  _ = audit_walk_start(store, &w)
+  for !w.done {
+    region chunk {
+      rows := audit_walk_rows(store, &w)
+      audit_walk_check(store, &w, rows)
     }
   }
-  return audit_walk_result(arena, &w)
+  return audit_walk_result(&w)
 }
 
 /// Initializes an incremental walk starting right after a cached verified tip.
-pub fn audit_walk_from_cache(arena: *mem.Arena, w: *AuditWalk, cache: *const AuditCache, ck: AuditCheckpoint, upto: i64) {
+pub fn audit_walk_from_cache(w: *AuditWalk, cache: *const AuditCache, ck: AuditCheckpoint, upto: i64) {
   w.* = .{
-    arena: arena,
     ck: ck,
     upto: upto,
     checked: cache.checked,

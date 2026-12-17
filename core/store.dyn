@@ -8,8 +8,6 @@
 // the store).
 
 use "core/io"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use db "../db"
@@ -286,12 +284,12 @@ fn parent_dir_of(path: str) str {
 
 /// Opens (creating) the database at `db_path` (":memory:" for tests) and brings its schema
 /// up to date.
-pub fn open_store(arena: *mem.Arena, db_path: str, master_key: [32]u8) Store!io.IoErr {
+pub fn open_store(db_path: str, master_key: [32]u8) Store!io.IoErr in region {
   if db_path != ":memory:" {
     dir := parent_dir_of(db_path)
     if dir != "." { try fs.make_directory_all(dir) }
   }
-  conn := try db.open_sqlite(arena, db_path)
+  conn := try db.open_sqlite(db_path)
   store := Store{ db: conn, open: true, master_key: master_key }
   errdefer close_store(&store)
   try exec_sql(&store, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")
@@ -301,8 +299,8 @@ pub fn open_store(arena: *mem.Arena, db_path: str, master_key: [32]u8) Store!io.
 
 /// A store in a PostgreSQL database that several servers share. `schema` ("" for the
 /// user's default) is for tests.
-pub fn open_pg_store(arena: *mem.Arena, url: db.PgUrl, ca_file: str, master_key: [32]u8, app_name: str, schema: str) Store!io.IoErr {
-  conn := try db.open_postgres(arena, url, ca_file, app_name, schema)
+pub fn open_pg_store(url: db.PgUrl, ca_file: str, master_key: [32]u8, app_name: str, schema: str) Store!io.IoErr in region {
+  conn := try db.open_postgres(url, ca_file, app_name, schema)
   store := Store{ db: conn, open: true, master_key: master_key }
   errdefer close_store(&store)
   try migrate(&store)
@@ -310,14 +308,14 @@ pub fn open_pg_store(arena: *mem.Arena, url: db.PgUrl, ca_file: str, master_key:
 }
 
 /// Why a PostgreSQL store does not open, for the operator.
-pub fn pg_open_error(arena: *mem.Arena, url: db.PgUrl, ca_file: str, err: io.IoErr) str {
+pub fn pg_open_error(url: db.PgUrl, ca_file: str, err: io.IoErr) str in region {
   if err == .PermissionDenied { return "this server's master key is not the one the database was set up with: every server sharing a database needs the same DECK_MASTER_KEY" }
   if err == .Unsupported {
-    why := db.dial_error(arena, url, ca_file)
+    why := db.dial_error(url, ca_file)
     if why.len > 0 { return why }
     return "the database is reachable but refused the schema setup"
   }
-  return strings.format(arena, "the schema setup failed ({})", io.text(err))
+  return strings.format("the schema setup failed ({})", io.text(err))
 }
 
 pub fn close_store(store: *Store) {
@@ -384,53 +382,53 @@ pub fn migrate(store: *const Store) !io.IoErr {
 /// Every server sharing a database must hold the same master key (it seals secrets and keys
 /// the audit chain): the first one records a MAC of a fixed text, the others must match it.
 fn check_master_key(store: *const Store) !io.IoErr {
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
-  want := audit_entry_mac(a, store, "deck: master key check v1")
-  q := try db.prepare(store.db, "SELECT value FROM meta WHERE key = 'master_key_check'")
-  defer db.finalize(&q.statement)
-  if try db.first(&q.statement) {
-    if !ct_equal(db.text(a, &q.statement, 0), want) { fail .PermissionDenied }
-    return
+  region scratch {
+    want := audit_entry_mac(store, "deck: master key check v1")
+    q := try db.prepare(store.db, "SELECT value FROM meta WHERE key = 'master_key_check'")
+    defer db.finalize(&q.statement)
+    if try db.first(&q.statement) {
+      if !ct_equal(db.text(&q.statement, 0), want) { fail .PermissionDenied }
+      return
+    }
+    ins := try db.prepare(store.db, "INSERT INTO meta (key, value) VALUES ('master_key_check', ?)")
+    defer db.finalize(&ins.statement)
+    try db.run(&ins.statement, want)
   }
-  ins := try db.prepare(store.db, "INSERT INTO meta (key, value) VALUES ('master_key_check', ?)")
-  defer db.finalize(&ins.statement)
-  try db.run(&ins.statement, want)
 }
 
 // --- Stacks ---
 
 const StackCols: str = "name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, drifted, drift_checked_at, last_applied_sha, config_version, created_at, updated_at, proposed_pool, allow_self_approval, policy, allow_unmapped_authors, protected_steps, recipe_params, upstreams, github_repo, github_comments"
 
-fn read_stack_row(arena: *mem.Arena, st: *const db.Statement) StackRecord {
+fn read_stack_row(st: *const db.Statement) StackRecord in region {
   return .{
-    name: db.text(arena, st, 0),
-    repo_url: db.text(arena, st, 1),
-    branch: db.text(arena, st, 2),
-    path: db.text(arena, st, 3),
-    target_kind: db.text(arena, st, 4),
-    target: db.text(arena, st, 5),
-    policy_file: db.text(arena, st, 6),
+    name: db.text(st, 0),
+    repo_url: db.text(st, 1),
+    branch: db.text(st, 2),
+    path: db.text(st, 3),
+    target_kind: db.text(st, 4),
+    target: db.text(st, 5),
+    policy_file: db.text(st, 6),
     autodeploy: db.integer(st, 7) != 0,
     required_approvals: db.integer(st, 8),
-    drift_schedule: db.text(arena, st, 9),
+    drift_schedule: db.text(st, 9),
     drift_remediate: db.integer(st, 10) != 0,
-    worker_pool: db.text(arena, st, 11),
+    worker_pool: db.text(st, 11),
     timeout_secs: db.integer(st, 12),
     drifted: db.integer(st, 13) != 0,
     drift_checked_at: db.integer(st, 14),
-    last_applied_sha: db.text(arena, st, 15),
+    last_applied_sha: db.text(st, 15),
     config_version: db.integer(st, 16),
     created_at: db.integer(st, 17),
     updated_at: db.integer(st, 18),
-    proposed_pool: db.text(arena, st, 19),
+    proposed_pool: db.text(st, 19),
     allow_self_approval: db.integer(st, 20) != 0,
-    policy: db.text(arena, st, 21),
+    policy: db.text(st, 21),
     allow_unmapped_authors: db.integer(st, 22) != 0,
-    protected_steps: db.text(arena, st, 23),
-    recipe_params: db.text(arena, st, 24),
-    upstreams: db.text(arena, st, 25),
-    github_repo: db.text(arena, st, 26),
+    protected_steps: db.text(st, 23),
+    recipe_params: db.text(st, 24),
+    upstreams: db.text(st, 25),
+    github_repo: db.text(st, 26),
     github_comments: db.integer(st, 27) != 0,
   }
 }
@@ -467,22 +465,21 @@ pub fn bump_stack_config(store: *const Store, name: str) !io.IoErr {
   try db.run(&p.statement, now_unix_secs(), name)
 }
 
-pub fn get_stack(arena: *mem.Arena, store: *const Store, name: str) StackRecord!io.IoErr {
-  q := try db.prepare(store.db, strings.format(arena, "SELECT {} FROM stacks WHERE name = ?", StackCols))
+pub fn get_stack(store: *const Store, name: str) StackRecord!io.IoErr in region {
+  q := try db.prepare(store.db, strings.format("SELECT {} FROM stacks WHERE name = ?", StackCols))
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, name)) { fail .NotFound }
-  return read_stack_row(arena, &q.statement)
+  return read_stack_row(&q.statement)
 }
 
-pub fn list_stacks(arena: *mem.Arena, store: *const Store) []StackRecord!io.IoErr {
-  q := try db.prepare(store.db, strings.format(arena, "SELECT {} FROM stacks ORDER BY name", StackCols))
+pub fn list_stacks(store: *const Store) []StackRecord!io.IoErr in region {
+  q := try db.prepare(store.db, strings.format("SELECT {} FROM stacks ORDER BY name", StackCols))
   defer db.finalize(&q.statement)
-  rows := array.make_borrowing<StackRecord>(arena)
-  errdefer array.release(&rows)
+  rows: [..]StackRecord
   for try db.next(&q.statement) {
-    array.push(&rows, read_stack_row(arena, &q.statement))
+    #push(&rows, read_stack_row(&q.statement))
   }
-  return finish_array<StackRecord>(arena, &rows)
+  return rows[..]
 }
 
 /// Deletes a stack with its variables, runs, logs, artifacts and approvals.
@@ -543,59 +540,58 @@ pub fn unset_stack_var(store: *const Store, stack: str, name: str) bool!io.IoErr
   return db.changes(store.db) > 0
 }
 
-pub fn list_stack_vars(arena: *mem.Arena, store: *const Store, stack: str) []StackVar!io.IoErr {
+pub fn list_stack_vars(store: *const Store, stack: str) []StackVar!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT name, value, secret, plan_safe FROM stack_vars WHERE stack = ? ORDER BY name")
   defer db.finalize(&q.statement)
   try db.query(&q.statement, stack)
-  rows := array.make_borrowing<StackVar>(arena)
-  errdefer array.release(&rows)
+  rows: [..]StackVar
   for try db.next(&q.statement) {
-    array.push(&rows, .{ name: db.text(arena, &q.statement, 0), value: db.text(arena, &q.statement, 1), secret: db.integer(&q.statement, 2) != 0, plan_safe: db.integer(&q.statement, 3) != 0 })
+    #push(&rows, .{ name: db.text(&q.statement, 0), value: db.text(&q.statement, 1), secret: db.integer(&q.statement, 2) != 0, plan_safe: db.integer(&q.statement, 3) != 0 })
   }
-  return finish_array<StackVar>(arena, &rows)
+  return rows[..]
 }
 
 // --- Runs ---
 
 const RunCols: str = "id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes"
 
-fn read_run_row(arena: *mem.Arena, st: *const db.Statement) RunRecord {
+fn read_run_row(st: *const db.Statement) RunRecord in region {
   return .{
-    id: db.text(arena, st, 0),
-    stack: db.text(arena, st, 1),
-    run_type: db.text(arena, st, 2),
-    state: db.text(arena, st, 3),
-    trigger: db.text(arena, st, 4),
-    triggered_by: db.text(arena, st, 5),
-    branch: db.text(arena, st, 6),
-    commit_sha: db.text(arena, st, 7),
+    id: db.text(st, 0),
+    stack: db.text(st, 1),
+    run_type: db.text(st, 2),
+    state: db.text(st, 3),
+    trigger: db.text(st, 4),
+    triggered_by: db.text(st, 5),
+    branch: db.text(st, 6),
+    commit_sha: db.text(st, 7),
     pr_number: db.integer(st, 8),
-    message: db.text(arena, st, 9),
+    message: db.text(st, 9),
     config_version: db.integer(st, 10),
     has_changes: db.integer(st, 11) != 0,
-    plan_summary: db.text(arena, st, 12),
-    policy_json: db.text(arena, st, 13),
+    plan_summary: db.text(st, 12),
+    policy_json: db.text(st, 13),
     policy_denies: db.integer(st, 14),
     policy_warns: db.integer(st, 15),
-    error: db.text(arena, st, 16),
-    worker: db.text(arena, st, 17),
-    lease_hash: db.text(arena, st, 18),
+    error: db.text(st, 16),
+    worker: db.text(st, 17),
+    lease_hash: db.text(st, 18),
     lease_expires: db.integer(st, 19),
     cancel_requested: db.integer(st, 20) != 0,
     created_at: db.integer(st, 21),
     updated_at: db.integer(st, 22),
     started_at: db.integer(st, 23),
     finished_at: db.integer(st, 24),
-    author: db.text(arena, st, 25),
+    author: db.text(st, 25),
     rollback: db.integer(st, 26) != 0,
-    pool: db.text(arena, st, 27),
-    args: db.text(arena, st, 28),
+    pool: db.text(st, 27),
+    args: db.text(st, 28),
     gate_approvals: db.integer(st, 29),
-    inputs: db.text(arena, st, 30),
-    outputs: db.text(arena, st, 31),
+    inputs: db.text(st, 30),
+    outputs: db.text(st, 31),
     handed_at: db.integer(st, 32),
     gate_index: db.integer(st, 33),
-    gate_question: db.text(arena, st, 34),
+    gate_question: db.text(st, 34),
     log_bytes: db.integer(st, 35),
   }
 }
@@ -613,41 +609,40 @@ pub fn set_run_outputs(store: *const Store, id: str, outputs: str) !io.IoErr {
   try db.run(&p.statement, outputs, id)
 }
 
-pub fn get_run(arena: *mem.Arena, store: *const Store, id: str) RunRecord!io.IoErr {
-  q := try db.prepare(store.db, strings.format(arena, "SELECT {} FROM runs WHERE id = ?", RunCols))
+pub fn get_run(store: *const Store, id: str) RunRecord!io.IoErr in region {
+  q := try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE id = ?", RunCols))
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, id)) { fail .NotFound }
-  return read_run_row(arena, &q.statement)
+  return read_run_row(&q.statement)
 }
 
 /// Runs, newest first, optionally of one stack and/or in one state.
 /// Queries are split by active filters so SQLite and PostgreSQL use `runs_stack` and `runs_state`.
-pub fn list_runs(arena: *mem.Arena, store: *const Store, stack: str, state: str, limit: i64) []RunRecord!io.IoErr {
+pub fn list_runs(store: *const Store, stack: str, state: str, limit: i64) []RunRecord!io.IoErr in region {
   q: db.Prepared
   if stack.len > 0 && state.len > 0 {
-    q = try db.prepare(store.db, strings.format(arena, "SELECT {} FROM runs WHERE stack = ? AND state = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE stack = ? AND state = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, stack, state, limit)
   } else if stack.len > 0 {
-    q = try db.prepare(store.db, strings.format(arena, "SELECT {} FROM runs WHERE stack = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE stack = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, stack, limit)
   } else if state.len > 0 {
-    q = try db.prepare(store.db, strings.format(arena, "SELECT {} FROM runs WHERE state = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE state = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, state, limit)
   } else {
-    q = try db.prepare(store.db, strings.format(arena, "SELECT {} FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, limit)
   }
   defer db.finalize(&q.statement)
-  rows := array.make_borrowing<RunRecord>(arena)
-  errdefer array.release(&rows)
+  rows: [..]RunRecord
   for try db.next(&q.statement) {
-    array.push(&rows, read_run_row(arena, &q.statement))
+    #push(&rows, read_run_row(&q.statement))
   }
-  return finish_array<RunRecord>(arena, &rows)
+  return rows[..]
 }
 
 /// Number of runs currently in `state` (uses `runs_state`).
@@ -669,49 +664,46 @@ pub struct ClaimCandidate {
   stack_config_version: i64,
 }
 
-pub fn list_claimable_runs(arena: *mem.Arena, store: *const Store, pool: str) []ClaimCandidate!io.IoErr {
+pub fn list_claimable_runs(store: *const Store, pool: str) []ClaimCandidate!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT r.id, r.stack, r.run_type, r.state, r.commit_sha, r.config_version, s.config_version FROM runs r JOIN stacks s ON s.name = r.stack WHERE r.state IN ('queued','confirmed') AND ((r.run_type = 'proposed' AND s.proposed_pool = ?) OR (r.run_type != 'proposed' AND s.worker_pool = ?)) ORDER BY r.created_at ASC, r.rowid ASC")
   defer db.finalize(&q.statement)
   try db.query(&q.statement, pool, pool)
-  rows := array.make_borrowing<ClaimCandidate>(arena)
-  errdefer array.release(&rows)
+  rows: [..]ClaimCandidate
   for try db.next(&q.statement) {
-    array.push(&rows, .{
-      id: db.text(arena, &q.statement, 0),
-      stack: db.text(arena, &q.statement, 1),
-      run_type: db.text(arena, &q.statement, 2),
-      state: db.text(arena, &q.statement, 3),
-      commit_sha: db.text(arena, &q.statement, 4),
+    #push(&rows, .{
+      id: db.text(&q.statement, 0),
+      stack: db.text(&q.statement, 1),
+      run_type: db.text(&q.statement, 2),
+      state: db.text(&q.statement, 3),
+      commit_sha: db.text(&q.statement, 4),
       config_version: db.integer(&q.statement, 5),
       stack_config_version: db.integer(&q.statement, 6),
     })
   }
-  return finish_array<ClaimCandidate>(arena, &rows)
+  return rows[..]
 }
 
 /// Stacks that currently have an active tracked or destroy run past `queued` (excluding
 /// `confirmed`, which is claimed directly).
-pub fn list_held_stacks(arena: *mem.Arena, store: *const Store) []str!io.IoErr {
+pub fn list_held_stacks(store: *const Store) []str!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT DISTINCT stack FROM runs WHERE state IN ('preparing','planning','unconfirmed','applying') AND run_type IN ('tracked','destroy')")
   defer db.finalize(&q.statement)
-  rows := array.make_borrowing<str>(arena)
-  errdefer array.release(&rows)
+  rows: [..]str
   for try db.next(&q.statement) {
-    array.push(&rows, db.text(arena, &q.statement, 0))
+    #push(&rows, db.text(&q.statement, 0))
   }
-  return finish_array<str>(arena, &rows)
+  return rows[..]
 }
 
 /// Runs in `states` (a SQL list such as "'queued','confirmed'"), oldest first.
-pub fn list_runs_in_states(arena: *mem.Arena, store: *const Store, states: str) []RunRecord!io.IoErr {
-  q := try db.prepare(store.db, strings.format(arena, "SELECT {} FROM runs WHERE state IN ({}) ORDER BY created_at ASC, rowid ASC", RunCols, states))
+pub fn list_runs_in_states(store: *const Store, states: str) []RunRecord!io.IoErr in region {
+  q := try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE state IN ({}) ORDER BY created_at ASC, rowid ASC", RunCols, states))
   defer db.finalize(&q.statement)
-  rows := array.make_borrowing<RunRecord>(arena)
-  errdefer array.release(&rows)
+  rows: [..]RunRecord
   for try db.next(&q.statement) {
-    array.push(&rows, read_run_row(arena, &q.statement))
+    #push(&rows, read_run_row(&q.statement))
   }
-  return finish_array<RunRecord>(arena, &rows)
+  return rows[..]
 }
 
 /// Whether a run of `stack` of type `run_type` was ever queued for commit `sha`.
@@ -816,14 +808,14 @@ pub fn artifact_size(store: *const Store, run_id: str) i64!io.IoErr {
   return db.integer(&q.statement, 0)
 }
 
-pub fn get_artifact(arena: *mem.Arena, store: *const Store, run_id: str) ArtifactRecord!io.IoErr {
+pub fn get_artifact(store: *const Store, run_id: str) ArtifactRecord!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT sha256, data FROM run_artifacts WHERE run_id = ?")
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, run_id)) { fail .NotFound }
   raw := db.blob(&q.statement, 1)
-  copy := mem.push_bytes(arena, raw.len)
+  copy := #alloc([]u8, raw.len)
   for b, i in raw { copy[i] = b }
-  return .{ sha256: db.text(arena, &q.statement, 0), data: copy }
+  return .{ sha256: db.text(&q.statement, 0), data: copy }
 }
 
 // --- Logs ---
@@ -846,16 +838,15 @@ pub fn append_log(store: *const Store, run_id: str, phase: str, data: str) !io.I
 }
 
 /// Log entries of a run after entry id `after`, at most `limit`.
-pub fn list_logs(arena: *mem.Arena, store: *const Store, run_id: str, after: i64, limit: i64) []LogEntry!io.IoErr {
+pub fn list_logs(store: *const Store, run_id: str, after: i64, limit: i64) []LogEntry!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT id, phase, data, created_at FROM run_logs WHERE run_id = ? AND id > ? ORDER BY id LIMIT ?")
   defer db.finalize(&q.statement)
   try db.query(&q.statement, run_id, after, limit)
-  rows := array.make_borrowing<LogEntry>(arena)
-  errdefer array.release(&rows)
+  rows: [..]LogEntry
   for try db.next(&q.statement) {
-    array.push(&rows, .{ id: db.integer(&q.statement, 0), phase: db.text(arena, &q.statement, 1), data: db.text(arena, &q.statement, 2), created_at: db.integer(&q.statement, 3) })
+    #push(&rows, .{ id: db.integer(&q.statement, 0), phase: db.text(&q.statement, 1), data: db.text(&q.statement, 2), created_at: db.integer(&q.statement, 3) })
   }
-  return finish_array<LogEntry>(arena, &rows)
+  return rows[..]
 }
 
 pub struct LogTail {
@@ -866,10 +857,9 @@ pub struct LogTail {
 
 /// The newest log entries of `run_id` that fit within `max_bytes`, returned oldest-first.
 /// Reads backwards in bounded batches using `run_logs_run (run_id, id)`.
-pub fn list_log_tail(arena: *mem.Arena, store: *const Store, run_id: str, max_bytes: usize) LogTail!io.IoErr {
+pub fn list_log_tail(store: *const Store, run_id: str, max_bytes: usize) LogTail!io.IoErr in region {
   const Batch: i64 = 500
-  tmp := array.make_borrowing<LogEntry>(arena)
-  defer array.release(&tmp)
+  tmp: [..]LogEntry
   total: usize = 0
   truncated := false
   before_id: i64 = 0
@@ -892,21 +882,25 @@ pub fn list_log_tail(arena: *mem.Arena, store: *const Store, run_id: str, max_by
       count += 1
       eid := db.integer(&q.statement, 0)
       before_id = eid
-      entry := LogEntry{ id: eid, phase: db.text(arena, &q.statement, 1), data: db.text(arena, &q.statement, 2), created_at: db.integer(&q.statement, 3) }
+      entry := LogEntry{ id: eid, phase: db.text(&q.statement, 1), data: db.text(&q.statement, 2), created_at: db.integer(&q.statement, 3) }
       if total + entry.data.len > max_bytes {
         truncated = true
         done = true
         break
       }
       total += entry.data.len
-      array.push(&tmp, entry)
+      #push(&tmp, entry)
     }
     db.finalize(&q.statement)
     if done || count < Batch { break }
   }
-  n := tmp.items.len
-  out := mem.push_array<LogEntry>(arena, n)
-  for i in 0..n { out[i] = tmp.items[n - 1 - i] }
+  n := tmp.len
+  out := tmp[..]
+  for i in 0..n / 2 {
+    t := out[i]
+    out[i] = out[n - 1 - i]
+    out[n - 1 - i] = t
+  }
   return .{ entries: out, bytes: total, truncated: truncated }
 }
 
@@ -920,16 +914,15 @@ pub fn add_approval(store: *const Store, run_id: str, gate_index: i64, subject: 
   return db.changes(store.db) > 0
 }
 
-pub fn list_approvals(arena: *mem.Arena, store: *const Store, run_id: str) []ApprovalRecord!io.IoErr {
+pub fn list_approvals(store: *const Store, run_id: str) []ApprovalRecord!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT gate_index, subject, decision, note, created_at FROM approvals WHERE run_id = ? ORDER BY gate_index, created_at, subject")
   defer db.finalize(&q.statement)
   try db.query(&q.statement, run_id)
-  rows := array.make_borrowing<ApprovalRecord>(arena)
-  errdefer array.release(&rows)
+  rows: [..]ApprovalRecord
   for try db.next(&q.statement) {
-    array.push(&rows, .{ gate_index: db.integer(&q.statement, 0), subject: db.text(arena, &q.statement, 1), decision: db.text(arena, &q.statement, 2), note: db.text(arena, &q.statement, 3), created_at: db.integer(&q.statement, 4) })
+    #push(&rows, .{ gate_index: db.integer(&q.statement, 0), subject: db.text(&q.statement, 1), decision: db.text(&q.statement, 2), note: db.text(&q.statement, 3), created_at: db.integer(&q.statement, 4) })
   }
-  return finish_array<ApprovalRecord>(arena, &rows)
+  return rows[..]
 }
 
 pub fn count_approvals(store: *const Store, run_id: str, gate_index: i64) i64!io.IoErr {
@@ -943,14 +936,14 @@ pub fn count_approvals(store: *const Store, run_id: str, gate_index: i64) i64!io
 
 const TokenCols: str = "id, subject, role, stacks, pool, token_hash, expires_at, revoked, created_at"
 
-fn read_token_row(arena: *mem.Arena, st: *const db.Statement) TokenRecord {
+fn read_token_row(st: *const db.Statement) TokenRecord in region {
   return .{
-    id: db.text(arena, st, 0),
-    subject: db.text(arena, st, 1),
-    role: db.text(arena, st, 2),
-    stacks: db.text(arena, st, 3),
-    pool: db.text(arena, st, 4),
-    token_hash: db.text(arena, st, 5),
+    id: db.text(st, 0),
+    subject: db.text(st, 1),
+    role: db.text(st, 2),
+    stacks: db.text(st, 3),
+    pool: db.text(st, 4),
+    token_hash: db.text(st, 5),
     expires_at: db.integer(st, 6),
     revoked: db.integer(st, 7) != 0,
     created_at: db.integer(st, 8),
@@ -959,10 +952,12 @@ fn read_token_row(arena: *mem.Arena, st: *const db.Statement) TokenRecord {
 
 /// Stores a token by the SHA-256 of `raw`. Re-storing the same value under an id keeps a
 /// revocation; a different value (a rotation) replaces the row and is usable.
-pub fn upsert_token(arena: *mem.Arena, store: *const Store, t: *const TokenRecord, raw: str) !io.IoErr {
+pub fn upsert_token(store: *const Store, t: *const TokenRecord, raw: str) !io.IoErr {
   p := try db.prepare(store.db, "INSERT INTO tokens (id, subject, role, stacks, pool, token_hash, expires_at, revoked, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET subject = excluded.subject, role = excluded.role, stacks = excluded.stacks, pool = excluded.pool, token_hash = excluded.token_hash, expires_at = excluded.expires_at, revoked = CASE WHEN tokens.token_hash = excluded.token_hash THEN tokens.revoked ELSE 0 END")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, t.id, t.subject, t.role, t.stacks, t.pool, sha256_str(arena, raw), t.expires_at, now_unix_secs())
+  region scratch {
+    try db.run(&p.statement, t.id, t.subject, t.role, t.stacks, t.pool, sha256_str(raw), t.expires_at, now_unix_secs())
+  }
 }
 
 fn token_usable(t: *const TokenRecord, now: i64) bool {
@@ -972,41 +967,42 @@ fn token_usable(t: *const TokenRecord, now: i64) bool {
 
 /// The usable token whose value is `raw`; PermissionDenied for an unknown, revoked or expired
 /// one.
-pub fn lookup_token(arena: *mem.Arena, store: *const Store, raw: str) TokenRecord!io.IoErr {
+pub fn lookup_token(store: *const Store, raw: str) TokenRecord!io.IoErr in region {
   if raw.len == 0 { fail .PermissionDenied }
-  q := try db.prepare(store.db, strings.format(arena, "SELECT {} FROM tokens WHERE token_hash = ?", TokenCols))
+  q := try db.prepare(store.db, strings.format("SELECT {} FROM tokens WHERE token_hash = ?", TokenCols))
   defer db.finalize(&q.statement)
-  if !(try db.first(&q.statement, sha256_str(arena, raw))) { fail .PermissionDenied }
-  t := read_token_row(arena, &q.statement)
+  if !(try db.first(&q.statement, sha256_str(raw))) { fail .PermissionDenied }
+  t := read_token_row(&q.statement)
   if !token_usable(&t, now_unix_secs()) { fail .PermissionDenied }
   return t
 }
 
-pub fn get_usable_token(arena: *mem.Arena, store: *const Store, id: str) TokenRecord!io.IoErr {
-  q := try db.prepare(store.db, strings.format(arena, "SELECT {} FROM tokens WHERE id = ?", TokenCols))
+pub fn get_usable_token(store: *const Store, id: str) TokenRecord!io.IoErr in region {
+  q := try db.prepare(store.db, strings.format("SELECT {} FROM tokens WHERE id = ?", TokenCols))
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, id)) { fail .NotFound }
-  t := read_token_row(arena, &q.statement)
+  t := read_token_row(&q.statement)
   if !token_usable(&t, now_unix_secs()) { fail .PermissionDenied }
   return t
 }
 
-pub fn token_value_revoked(arena: *mem.Arena, store: *const Store, id: str, raw: str) bool!io.IoErr {
+pub fn token_value_revoked(store: *const Store, id: str, raw: str) bool!io.IoErr {
   q := try db.prepare(store.db, "SELECT token_hash, revoked FROM tokens WHERE id = ?")
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, id)) { return false }
-  return db.integer(&q.statement, 1) != 0 && db.text(arena, &q.statement, 0) == sha256_str(arena, raw)
+  region scratch {
+    return db.integer(&q.statement, 1) != 0 && db.text(&q.statement, 0) == sha256_str(raw)
+  }
 }
 
-pub fn list_tokens(arena: *mem.Arena, store: *const Store) []TokenRecord!io.IoErr {
-  q := try db.prepare(store.db, strings.format(arena, "SELECT {} FROM tokens ORDER BY created_at DESC, id", TokenCols))
+pub fn list_tokens(store: *const Store) []TokenRecord!io.IoErr in region {
+  q := try db.prepare(store.db, strings.format("SELECT {} FROM tokens ORDER BY created_at DESC, id", TokenCols))
   defer db.finalize(&q.statement)
-  rows := array.make_borrowing<TokenRecord>(arena)
-  errdefer array.release(&rows)
+  rows: [..]TokenRecord
   for try db.next(&q.statement) {
-    array.push(&rows, read_token_row(arena, &q.statement))
+    #push(&rows, read_token_row(&q.statement))
   }
-  return finish_array<TokenRecord>(arena, &rows)
+  return rows[..]
 }
 
 /// Revokes a token and ends its UI sessions; false when there is no such token.
@@ -1024,10 +1020,12 @@ pub fn revoke_token(store: *const Store, id: str) bool!io.IoErr {
 // --- UI sessions ---
 
 /// Opens a UI session for a token (`token_id`) or a person who signed in (`subject`).
-pub fn create_session(arena: *mem.Arena, store: *const Store, raw_id: str, token_id: str, subject: str, csrf: str, expires_at: i64) !io.IoErr {
+pub fn create_session(store: *const Store, raw_id: str, token_id: str, subject: str, csrf: str, expires_at: i64) !io.IoErr {
   p := try db.prepare(store.db, "INSERT INTO sessions (id_hash, token_id, subject, csrf, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, sha256_str(arena, raw_id), token_id, subject, csrf, expires_at, now_unix_secs())
+  region scratch {
+    try db.run(&p.statement, sha256_str(raw_id), token_id, subject, csrf, expires_at, now_unix_secs())
+  }
 }
 
 pub struct SessionRecord {
@@ -1039,19 +1037,21 @@ pub struct SessionRecord {
   expires_at: i64,
 }
 
-pub fn get_session(arena: *mem.Arena, store: *const Store, raw_id: str) SessionRecord!io.IoErr {
+pub fn get_session(store: *const Store, raw_id: str) SessionRecord!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT token_id, csrf, expires_at, subject FROM sessions WHERE id_hash = ?")
   defer db.finalize(&q.statement)
-  if !(try db.first(&q.statement, sha256_str(arena, raw_id))) { fail .NotFound }
-  s := SessionRecord{ token_id: db.text(arena, &q.statement, 0), csrf: db.text(arena, &q.statement, 1), expires_at: db.integer(&q.statement, 2), subject: db.text(arena, &q.statement, 3) }
+  if !(try db.first(&q.statement, sha256_str(raw_id))) { fail .NotFound }
+  s := SessionRecord{ token_id: db.text(&q.statement, 0), csrf: db.text(&q.statement, 1), expires_at: db.integer(&q.statement, 2), subject: db.text(&q.statement, 3) }
   if now_unix_secs() >= s.expires_at { fail .NotFound }
   return s
 }
 
-pub fn delete_session(arena: *mem.Arena, store: *const Store, raw_id: str) !io.IoErr {
+pub fn delete_session(store: *const Store, raw_id: str) !io.IoErr {
   p := try db.prepare(store.db, "DELETE FROM sessions WHERE id_hash = ? OR expires_at < ?")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, sha256_str(arena, raw_id), now_unix_secs())
+  region scratch {
+    try db.run(&p.statement, sha256_str(raw_id), now_unix_secs())
+  }
 }
 
 // --- Webhook deliveries ---
@@ -1115,23 +1115,22 @@ pub fn end_unscoped_oidc_sessions(store: *const Store) i64!io.IoErr {
   return db.changes(store.db)
 }
 
-pub fn list_identities(arena: *mem.Arena, store: *const Store) []IdentityRecord!io.IoErr {
+pub fn list_identities(store: *const Store) []IdentityRecord!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT external, subject, created_by, created_at FROM identities ORDER BY external")
   defer db.finalize(&q.statement)
-  rows := array.make_borrowing<IdentityRecord>(arena)
-  errdefer array.release(&rows)
+  rows: [..]IdentityRecord
   for try db.next(&q.statement) {
-    array.push(&rows, .{ external: db.text(arena, &q.statement, 0), subject: db.text(arena, &q.statement, 1), created_by: db.text(arena, &q.statement, 2), created_at: db.integer(&q.statement, 3) })
+    #push(&rows, .{ external: db.text(&q.statement, 0), subject: db.text(&q.statement, 1), created_by: db.text(&q.statement, 2), created_at: db.integer(&q.statement, 3) })
   }
-  return finish_array<IdentityRecord>(arena, &rows)
+  return rows[..]
 }
 
 /// The deck subject `external` maps to, or "" when it has none.
-pub fn identity_subject(arena: *mem.Arena, store: *const Store, external: str) str!io.IoErr {
+pub fn identity_subject(store: *const Store, external: str) str!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT subject FROM identities WHERE external = ?")
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, external)) { return "" }
-  return db.text(arena, &q.statement, 0)
+  return db.text(&q.statement, 0)
 }
 
 /// Records that `identity` (a verified `github:<login>`) pushed commit `sha` to `repo` (a
@@ -1143,14 +1142,13 @@ pub fn record_pusher(store: *const Store, repo: str, sha: str, identity: str) !i
 }
 
 /// Everyone recorded as having pushed `sha` to `repo`.
-pub fn pushers_of(arena: *mem.Arena, store: *const Store, repo: str, sha: str) []str!io.IoErr {
+pub fn pushers_of(store: *const Store, repo: str, sha: str) []str!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT identity FROM commit_pushers WHERE repo = ? AND sha = ? ORDER BY identity")
   defer db.finalize(&q.statement)
   try db.query(&q.statement, repo, sha)
-  rows := array.make_borrowing<str>(arena)
-  errdefer array.release(&rows)
-  for try db.next(&q.statement) { array.push(&rows, db.text(arena, &q.statement, 0)) }
-  return finish_array<str>(arena, &rows)
+  rows: [..]str
+  for try db.next(&q.statement) { #push(&rows, db.text(&q.statement, 0)) }
+  return rows[..]
 }
 
 /// One commit of a run's range (from the last applied commit to the planned one).
@@ -1187,7 +1185,7 @@ pub fn set_run_range(store: *const Store, run_id: str, commits: []const RunCommi
   try db.commit(store.db)
 }
 
-pub fn get_run_range(arena: *mem.Arena, store: *const Store, run_id: str) RunRange!io.IoErr {
+pub fn get_run_range(store: *const Store, run_id: str) RunRange!io.IoErr in region {
   out := RunRange{}
   q := try db.prepare(store.db, "SELECT truncated FROM run_ranges WHERE run_id = ?")
   defer db.finalize(&q.statement)
@@ -1197,12 +1195,11 @@ pub fn get_run_range(arena: *mem.Arena, store: *const Store, run_id: str) RunRan
   c := try db.prepare(store.db, "SELECT sha, author, committer FROM run_commits WHERE run_id = ? ORDER BY sha")
   defer db.finalize(&c.statement)
   try db.query(&c.statement, run_id)
-  rows := array.make_borrowing<RunCommit>(arena)
-  errdefer array.release(&rows)
+  rows: [..]RunCommit
   for try db.next(&c.statement) {
-    array.push(&rows, .{ sha: db.text(arena, &c.statement, 0), author: db.text(arena, &c.statement, 1), committer: db.text(arena, &c.statement, 2) })
+    #push(&rows, .{ sha: db.text(&c.statement, 0), author: db.text(&c.statement, 1), committer: db.text(&c.statement, 2) })
   }
-  out.commits = finish_array<RunCommit>(arena, &rows)
+  out.commits = rows[..]
   return out
 }
 
@@ -1232,11 +1229,11 @@ pub struct ChannelRecord {
 
 const ChannelCols: str = "name, kind, target, secret, display, events, stacks, email_from, email_to, created_by, created_at, updated_at"
 
-fn read_channel_row(arena: *mem.Arena, st: *const db.Statement) ChannelRecord {
+fn read_channel_row(st: *const db.Statement) ChannelRecord in region {
   return .{
-    name: db.text(arena, st, 0), kind: db.text(arena, st, 1), target: db.text(arena, st, 2), secret: db.text(arena, st, 3),
-    display: db.text(arena, st, 4), events: db.text(arena, st, 5), stacks: db.text(arena, st, 6), email_from: db.text(arena, st, 7),
-    email_to: db.text(arena, st, 8), created_by: db.text(arena, st, 9), created_at: db.integer(st, 10), updated_at: db.integer(st, 11),
+    name: db.text(st, 0), kind: db.text(st, 1), target: db.text(st, 2), secret: db.text(st, 3),
+    display: db.text(st, 4), events: db.text(st, 5), stacks: db.text(st, 6), email_from: db.text(st, 7),
+    email_to: db.text(st, 8), created_by: db.text(st, 9), created_at: db.integer(st, 10), updated_at: db.integer(st, 11),
   }
 }
 
@@ -1247,20 +1244,19 @@ pub fn put_channel(store: *const Store, c: *const ChannelRecord) !io.IoErr {
   try db.run(&p.statement, c.name, c.kind, c.target, c.secret, c.display, c.events, c.stacks, c.email_from, c.email_to, c.created_by, now, now)
 }
 
-pub fn get_channel(arena: *mem.Arena, store: *const Store, name: str) ChannelRecord!io.IoErr {
-  q := try db.prepare(store.db, strings.format(arena, "SELECT {} FROM channels WHERE name = ?", ChannelCols))
+pub fn get_channel(store: *const Store, name: str) ChannelRecord!io.IoErr in region {
+  q := try db.prepare(store.db, strings.format("SELECT {} FROM channels WHERE name = ?", ChannelCols))
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, name)) { fail .NotFound }
-  return read_channel_row(arena, &q.statement)
+  return read_channel_row(&q.statement)
 }
 
-pub fn list_channels(arena: *mem.Arena, store: *const Store) []ChannelRecord!io.IoErr {
-  q := try db.prepare(store.db, strings.format(arena, "SELECT {} FROM channels ORDER BY name", ChannelCols))
+pub fn list_channels(store: *const Store) []ChannelRecord!io.IoErr in region {
+  q := try db.prepare(store.db, strings.format("SELECT {} FROM channels ORDER BY name", ChannelCols))
   defer db.finalize(&q.statement)
-  rows := array.make_borrowing<ChannelRecord>(arena)
-  errdefer array.release(&rows)
-  for try db.next(&q.statement) { array.push(&rows, read_channel_row(arena, &q.statement)) }
-  return finish_array<ChannelRecord>(arena, &rows)
+  rows: [..]ChannelRecord
+  for try db.next(&q.statement) { #push(&rows, read_channel_row(&q.statement)) }
+  return rows[..]
 }
 
 pub fn delete_channel(store: *const Store, name: str) bool!io.IoErr {
@@ -1296,12 +1292,12 @@ pub struct OutboxRecord {
 
 const OutboxCols: str = "id, kind, channel, event, stack, run_id, payload, attempts, next_at, state, last_error, created_at, updated_at, claim"
 
-fn read_outbox_row(arena: *mem.Arena, st: *const db.Statement) OutboxRecord {
+fn read_outbox_row(st: *const db.Statement) OutboxRecord in region {
   return .{
-    id: db.integer(st, 0), kind: db.text(arena, st, 1), channel: db.text(arena, st, 2), event: db.text(arena, st, 3),
-    stack: db.text(arena, st, 4), run_id: db.text(arena, st, 5), payload: db.text(arena, st, 6), attempts: db.integer(st, 7),
-    next_at: db.integer(st, 8), state: db.text(arena, st, 9), last_error: db.text(arena, st, 10), created_at: db.integer(st, 11),
-    updated_at: db.integer(st, 12), claim: db.text(arena, st, 13),
+    id: db.integer(st, 0), kind: db.text(st, 1), channel: db.text(st, 2), event: db.text(st, 3),
+    stack: db.text(st, 4), run_id: db.text(st, 5), payload: db.text(st, 6), attempts: db.integer(st, 7),
+    next_at: db.integer(st, 8), state: db.text(st, 9), last_error: db.text(st, 10), created_at: db.integer(st, 11),
+    updated_at: db.integer(st, 12), claim: db.text(st, 13),
   }
 }
 
@@ -1315,16 +1311,15 @@ pub fn enqueue_outbox(store: *const Store, o: *const OutboxRecord) !io.IoErr {
 /// Pending deliveries that are due, oldest first, each claimed for `hold_secs` under a new
 /// claim token (a dispatcher that dies mid-delivery leaves them to be retried then; one that
 /// comes back late finds its claim gone).
-pub fn claim_outbox(arena: *mem.Arena, store: *const Store, now: i64, limit: i64, hold_secs: i64) []OutboxRecord!io.IoErr {
-  q := try db.prepare(store.db, strings.format(arena, "SELECT {} FROM outbox WHERE state = 'pending' AND next_at <= ? ORDER BY next_at, id LIMIT ?", OutboxCols))
+pub fn claim_outbox(store: *const Store, now: i64, limit: i64, hold_secs: i64) []OutboxRecord!io.IoErr in region {
+  q := try db.prepare(store.db, strings.format("SELECT {} FROM outbox WHERE state = 'pending' AND next_at <= ? ORDER BY next_at, id LIMIT ?", OutboxCols))
   defer db.finalize(&q.statement)
   try db.query(&q.statement, now, limit)
-  rows := array.make_borrowing<OutboxRecord>(arena)
-  errdefer array.release(&rows)
-  for try db.next(&q.statement) { array.push(&rows, read_outbox_row(arena, &q.statement)) }
-  out := finish_array<OutboxRecord>(arena, &rows)
+  rows: [..]OutboxRecord
+  for try db.next(&q.statement) { #push(&rows, read_outbox_row(&q.statement)) }
+  out := rows[..]
   if out.len == 0 { return out }
-  claim := random_hex(arena, 16)
+  claim := random_hex(16)
   for *r in out {
     u := try db.prepare(store.db, "UPDATE outbox SET next_at = ?, updated_at = ?, claim = ? WHERE id = ? AND state = 'pending'")
     defer db.finalize(&u.statement)
@@ -1359,22 +1354,21 @@ pub fn finish_outbox(store: *const Store, id: i64, claim: str, state: str, attem
 }
 
 /// Deliveries, newest first, optionally of one run.
-pub fn list_outbox(arena: *mem.Arena, store: *const Store, run_id: str, limit: i64) []OutboxRecord!io.IoErr {
+pub fn list_outbox(store: *const Store, run_id: str, limit: i64) []OutboxRecord!io.IoErr in region {
   q: db.Prepared
   if run_id.len > 0 {
-    q = try db.prepare(store.db, strings.format(arena, "SELECT {} FROM outbox WHERE run_id = ? ORDER BY id DESC LIMIT ?", OutboxCols))
+    q = try db.prepare(store.db, strings.format("SELECT {} FROM outbox WHERE run_id = ? ORDER BY id DESC LIMIT ?", OutboxCols))
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, run_id, limit)
   } else {
-    q = try db.prepare(store.db, strings.format(arena, "SELECT {} FROM outbox ORDER BY id DESC LIMIT ?", OutboxCols))
+    q = try db.prepare(store.db, strings.format("SELECT {} FROM outbox ORDER BY id DESC LIMIT ?", OutboxCols))
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, limit)
   }
   defer db.finalize(&q.statement)
-  rows := array.make_borrowing<OutboxRecord>(arena)
-  errdefer array.release(&rows)
-  for try db.next(&q.statement) { array.push(&rows, read_outbox_row(arena, &q.statement)) }
-  return finish_array<OutboxRecord>(arena, &rows)
+  rows: [..]OutboxRecord
+  for try db.next(&q.statement) { #push(&rows, read_outbox_row(&q.statement)) }
+  return rows[..]
 }
 
 /// Drops finished deliveries older than `before`.
@@ -1427,23 +1421,22 @@ pub fn put_grant(store: *const Store, g: *const GrantRecord) !io.IoErr {
   try db.run(&p.statement, g.subject, g.role, g.stacks, g.created_by, now, now)
 }
 
-pub fn get_grant(arena: *mem.Arena, store: *const Store, subject: str) GrantRecord!io.IoErr {
+pub fn get_grant(store: *const Store, subject: str) GrantRecord!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT subject, role, stacks, created_by, created_at, updated_at FROM user_grants WHERE subject = ?")
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, subject)) { fail .NotFound }
-  return .{ subject: db.text(arena, &q.statement, 0), role: db.text(arena, &q.statement, 1), stacks: db.text(arena, &q.statement, 2), created_by: db.text(arena, &q.statement, 3), created_at: db.integer(&q.statement, 4), updated_at: db.integer(&q.statement, 5) }
+  return .{ subject: db.text(&q.statement, 0), role: db.text(&q.statement, 1), stacks: db.text(&q.statement, 2), created_by: db.text(&q.statement, 3), created_at: db.integer(&q.statement, 4), updated_at: db.integer(&q.statement, 5) }
 }
 
-pub fn list_grants(arena: *mem.Arena, store: *const Store) []GrantRecord!io.IoErr {
+pub fn list_grants(store: *const Store) []GrantRecord!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT subject, role, stacks, created_by, created_at, updated_at FROM user_grants ORDER BY subject")
   defer db.finalize(&q.statement)
   try db.query(&q.statement)
-  rows := array.make_borrowing<GrantRecord>(arena)
-  errdefer array.release(&rows)
+  rows: [..]GrantRecord
   for try db.next(&q.statement) {
-    array.push(&rows, .{ subject: db.text(arena, &q.statement, 0), role: db.text(arena, &q.statement, 1), stacks: db.text(arena, &q.statement, 2), created_by: db.text(arena, &q.statement, 3), created_at: db.integer(&q.statement, 4), updated_at: db.integer(&q.statement, 5) })
+    #push(&rows, .{ subject: db.text(&q.statement, 0), role: db.text(&q.statement, 1), stacks: db.text(&q.statement, 2), created_by: db.text(&q.statement, 3), created_at: db.integer(&q.statement, 4), updated_at: db.integer(&q.statement, 5) })
   }
-  return finish_array<GrantRecord>(arena, &rows)
+  return rows[..]
 }
 
 /// Removes a person's grant and ends their sessions; false when there was none.
@@ -1460,12 +1453,14 @@ pub fn delete_grant(store: *const Store, subject: str) bool!io.IoErr {
 
 /// Marks a sign-in's state used, until `expires_at` (when its cookie stops opening anyway);
 /// false when it already was, so a callback works once. Rows past their time are dropped.
-pub fn use_oidc_state(arena: *mem.Arena, store: *const Store, state: str, expires_at: i64) bool!io.IoErr {
+pub fn use_oidc_state(store: *const Store, state: str, expires_at: i64) bool!io.IoErr {
   old := try db.prepare(store.db, "DELETE FROM oidc_used WHERE expires_at < ?")
   defer db.finalize(&old.statement)
   try db.run(&old.statement, now_unix_secs())
   p := try db.prepare(store.db, "INSERT INTO oidc_used (state_hash, expires_at) VALUES (?, ?) ON CONFLICT (state_hash) DO NOTHING")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, sha256_str(arena, state), expires_at)
+  region scratch {
+    try db.run(&p.statement, sha256_str(state), expires_at)
+  }
   return db.changes(store.db) > 0
 }

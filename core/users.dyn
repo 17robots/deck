@@ -4,8 +4,6 @@
 // reader). No mapping or no grant: no access.
 
 use "core/io"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use db "../db"
 
@@ -23,8 +21,8 @@ pub fn valid_oidc_sub(sub: str) bool {
 
 /// A person's key in the identity map and on their sessions: `oidc:<issuer>#<sub>`. An
 /// issuer has no fragment, so the first `#` ends it.
-pub fn oidc_identity(arena: *mem.Arena, issuer: str, sub: str) str {
-  return strings.format(arena, "oidc:{}#{}", issuer, sub)
+pub fn oidc_identity(issuer: str, sub: str) str in region {
+  return strings.format("oidc:{}#{}", issuer, sub)
 }
 
 /// An `oidc:` identity taken apart: `oidc:<issuer>#<sub>` (scoped) or `oidc:<sub>`.
@@ -48,17 +46,17 @@ pub fn split_oidc_identity(ext: str) OidcIdentity {
 /// server's issuer. `oidc:<issuer>#<sub>` must name this server's issuer to be mapped (a
 /// mapping for another issuer would let whoever holds that `sub` there in, should the
 /// issuer change); any may be unmapped.
-pub fn scope_oidc_identity(arena: *mem.Arena, d: *const Deck, ext: str, mapping: bool) Outcome {
+pub fn scope_oidc_identity(d: *const Deck, ext: str, mapping: bool) Outcome in region {
   if !strings.starts_with(ext, "oidc:") { return outcome_ok(ext) }
   id := split_oidc_identity(ext)
   if id.scoped {
     if !mapping { return outcome_ok(ext) }
     if d.oidc == nil { return outcome_err(400, "OpenID Connect is not set up on this server (--oidc-issuer)") }
-    if id.issuer != d.oidc.cfg.issuer { return outcome_err(400, strings.format(arena, "that identity is for the issuer {}, but this server signs people in with {}", id.issuer, d.oidc.cfg.issuer)) }
+    if id.issuer != d.oidc.cfg.issuer { return outcome_err(400, strings.format("that identity is for the issuer {}, but this server signs people in with {}", id.issuer, d.oidc.cfg.issuer)) }
     return outcome_ok(ext)
   }
   if d.oidc == nil { return outcome_err(400, "OpenID Connect is not set up on this server, so oidc:<sub> has no issuer; give oidc:<issuer>#<sub>") }
-  return outcome_ok(oidc_identity(arena, d.oidc.cfg.issuer, id.sub))
+  return outcome_ok(oidc_identity(d.oidc.cfg.issuer, id.sub))
 }
 
 /// Who may hold a grant: the same rules as a token's subject.
@@ -72,25 +70,30 @@ fn grant_subject_error(subject: str) str {
 }
 
 /// Grants (or changes) a person's role (admin).
-pub fn grant_user(arena: *mem.Arena, d: *Deck, p: *const Principal, subject: str, role: str, stacks: str) Outcome {
+pub fn grant_user(d: *Deck, p: *const Principal, subject: str, role: str, stacks: str) Outcome {
   if !is_admin(p) { return outcome_err(403, "admin role required") }
   why := grant_subject_error(subject)
   if why.len > 0 { return outcome_err(400, why) }
   if role != RoleAdmin && role != RoleWriter && role != RoleReader { return outcome_err(400, "role must be admin, writer or reader") }
   st := if role == RoleWriter { trim_ascii(stacks) } else { "" }
   if role == RoleWriter && st.len == 0 { return outcome_err(400, "a writer needs stacks: the pipelines (names or globs) they may operate ('*' for all)") }
-  g := GrantRecord{ subject: subject, role: role, stacks: st, created_by: actor_name(arena, p) }
-  put_grant(d.store, &g) catch { return outcome_err(500, "cannot save the grant") }
-  record_audit(arena, d.store, actor_name(arena, p), "user_grant", subject, "ok", strings.format(arena, "role={} stacks={}", role, st)) catch {}
+  region scratch {
+    actor := actor_name(p)
+    g := GrantRecord{ subject: subject, role: role, stacks: st, created_by: actor }
+    put_grant(d.store, &g) catch { return outcome_err(500, "cannot save the grant") }
+    record_audit(d.store, actor, "user_grant", subject, "ok", strings.format("role={} stacks={}", role, st)) catch {}
+  }
   return outcome_ok(subject)
 }
 
 /// Takes a person's role away and ends their sessions (admin).
-pub fn revoke_user(arena: *mem.Arena, d: *Deck, p: *const Principal, subject: str) Outcome {
+pub fn revoke_user(d: *Deck, p: *const Principal, subject: str) Outcome {
   if !is_admin(p) { return outcome_err(403, "admin role required") }
   found := delete_grant(d.store, subject) catch { return outcome_err(500, "cannot remove the grant") }
   if !found { return outcome_err(404, "no grant for that subject") }
-  record_audit(arena, d.store, actor_name(arena, p), "user_revoke", subject, "ok", "") catch {}
+  region scratch {
+    record_audit(d.store, actor_name(p), "user_revoke", subject, "ok", "") catch {}
+  }
   return outcome_ok(subject)
 }
 
@@ -104,21 +107,21 @@ pub struct PersonAccess {
 
 /// The principal of a person whose identity provider (this server's issuer) vouched for
 /// `sub` (under the lock).
-pub fn person_access(arena: *mem.Arena, d: *Deck, sub: str) PersonAccess {
+pub fn person_access(d: *Deck, sub: str) PersonAccess in region {
   if d.oidc == nil { return .{ why: "OpenID Connect is not set up on this server" } }
-  return person_access_key(arena, d, oidc_identity(arena, d.oidc.cfg.issuer, sub))
+  return person_access_key(d, oidc_identity(d.oidc.cfg.issuer, sub))
 }
 
 /// The principal of a person's identity `oidc:<issuer>#<sub>` (a session's subject), under the
 /// lock: none unless the issuer is this server's, and the identity is mapped and granted.
-pub fn person_access_key(arena: *mem.Arena, d: *Deck, ext: str) PersonAccess {
+pub fn person_access_key(d: *Deck, ext: str) PersonAccess in region {
   if d.oidc == nil { return .{ why: "OpenID Connect is not set up on this server" } }
   id := split_oidc_identity(ext)
   if !id.scoped || id.issuer != d.oidc.cfg.issuer { return .{ why: "the identity is not from this server's identity provider" } }
   if !valid_oidc_sub(id.sub) { return .{ why: "the identity provider's subject is not usable" } }
-  subject := identity_subject(arena, d.store, ext) catch ""
-  if subject.len == 0 { return .{ why: strings.format(arena, "{} is not mapped to a deck subject", ext) } }
-  g := get_grant(arena, d.store, subject) catch { return .{ subject: subject, why: strings.format(arena, "{} has no role in deck", subject) } }
+  subject := identity_subject(d.store, ext) catch ""
+  if subject.len == 0 { return .{ why: strings.format("{} is not mapped to a deck subject", ext) } }
+  g := get_grant(d.store, subject) catch { return .{ subject: subject, why: strings.format("{} has no role in deck", subject) } }
   return .{ subject: subject, principal: person_principal(&g) }
 }
 
@@ -127,32 +130,34 @@ pub fn person_access_key(arena: *mem.Arena, d: *Deck, ext: str) PersonAccess {
 /// sessions under the old keys end (audited). Runs at startup when OpenID Connect is set
 /// up; returns how many mappings moved. Fails as a whole (the caller's section must then
 /// not commit, and the server does not start) when any step fails.
-pub fn rescope_oidc_identities(arena: *mem.Arena, d: *Deck) i64!io.IoErr {
+pub fn rescope_oidc_identities(d: *Deck) i64!io.IoErr {
   if d.oidc == nil { return 0 }
   // One transaction (a savepoint inside a PostgreSQL section): all of it or none. The audit
   // rows follow (the audit chain has a transaction of its own).
-  moved := array.make_borrowing<str>(arena)
-  ended: i64 = 0
-  {
-    try db.begin(d.store.db)
-    errdefer db.rollback(d.store.db) catch {}
-    ids := try list_identities(arena, d.store)
-    for *r in ids {
-      id := split_oidc_identity(r.external)
-      if !strings.starts_with(r.external, "oidc:") || id.scoped { continue }
-      to := oidc_identity(arena, d.oidc.cfg.issuer, id.sub)
-      if !(try rename_identity(d.store, r.external, to)) { continue }
-      array.push(&moved, strings.format(arena, "{}\x00from={} subject={}", to, r.external, r.subject))
+  region scratch {
+    moved: [..]str
+    ended: i64 = 0
+    {
+      try db.begin(d.store.db)
+      errdefer db.rollback(d.store.db) catch {}
+      ids := try list_identities(d.store)
+      for *r in ids {
+        id := split_oidc_identity(r.external)
+        if !strings.starts_with(r.external, "oidc:") || id.scoped { continue }
+        to := oidc_identity(d.oidc.cfg.issuer, id.sub)
+        if !(try rename_identity(d.store, r.external, to)) { continue }
+        #push(&moved, strings.format("{}\x00from={} subject={}", to, r.external, r.subject))
+      }
+      ended = try end_unscoped_oidc_sessions(d.store)
+      try db.commit(d.store.db)
     }
-    ended = try end_unscoped_oidc_sessions(d.store)
-    try db.commit(d.store.db)
+    for m in moved[..] {
+      z := find_byte(m, 0)
+      try record_audit(d.store, "deck", "identity_rescope", m[..z], "ok", m[z + 1..])
+    }
+    if ended > 0 { try record_audit(d.store, "deck", "session_end", "oidc", "ok", strings.format("{} sessions under identities that named no issuer", ended)) }
+    return #cast(i64, moved.len)
   }
-  for m in moved.items {
-    z := find_byte(m, 0)
-    try record_audit(arena, d.store, "deck", "identity_rescope", m[..z], "ok", m[z + 1..])
-  }
-  if ended > 0 { try record_audit(arena, d.store, "deck", "session_end", "oidc", "ok", strings.format(arena, "{} sessions under identities that named no issuer", ended)) }
-  return #cast(i64, moved.items.len)
 }
 
 /// The principal of a person's grant (audited as "<subject> (oidc)").

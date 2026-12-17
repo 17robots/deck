@@ -1,7 +1,6 @@
 #target(kernel: linux)
 // The /proc reading behind the worker's process-tree kill on Linux.
 
-use "heap/mem"
 use "std/fs"
 use "std/process"
 use "heap/strings"
@@ -20,86 +19,88 @@ fn test_proc_stat_parses_odd_command_names() {
 }
 
 fn test_descendants_walks_the_tree_only() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  procs: [6]ProcStat = [
-    .{ ok: true, pid: 10, ppid: 1, pgrp: 10, start: 1 },
-    .{ ok: true, pid: 11, ppid: 10, pgrp: 10, start: 2 },
-    .{ ok: true, pid: 12, ppid: 11, pgrp: 12, start: 3 },
-    .{ ok: true, pid: 13, ppid: 12, pgrp: 12, start: 4 },
-    .{ ok: true, pid: 20, ppid: 1, pgrp: 20, start: 5 },
-    .{ ok: true, pid: 21, ppid: 20, pgrp: 20, start: 6 },
-  ]
-  tree := descendants(arena, procs[..], 10)
-  testing.expect(tree.len == 3 && tree[0].pid == 11 && tree[1].pid == 12 && tree[2].pid == 13, "children and grandchildren, not the root or strangers")
-  testing.expect(descendants(arena, procs[..], 13).len == 0, "a leaf")
+  region {
+    procs: [6]ProcStat = [
+      .{ ok: true, pid: 10, ppid: 1, pgrp: 10, start: 1 },
+      .{ ok: true, pid: 11, ppid: 10, pgrp: 10, start: 2 },
+      .{ ok: true, pid: 12, ppid: 11, pgrp: 12, start: 3 },
+      .{ ok: true, pid: 13, ppid: 12, pgrp: 12, start: 4 },
+      .{ ok: true, pid: 20, ppid: 1, pgrp: 20, start: 5 },
+      .{ ok: true, pid: 21, ppid: 20, pgrp: 20, start: 6 },
+    ]
+    tree := descendants(procs[..], 10)
+    testing.expect(tree.len == 3 && tree[0].pid == 11 && tree[1].pid == 12 && tree[2].pid == 13, "children and grandchildren, not the root or strangers")
+    testing.expect(descendants(procs[..], 13).len == 0, "a leaf")
+  }
 }
 
 fn test_this_process_reads_its_own_stat() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  procs := snapshot(arena)
-  testing.expect(procs.len > 1, "/proc lists processes")
-  for *p in procs {
-    testing.expect(p.ok && p.pid > 0 && p.start > 0 || p.pid == 1, "parsed")
+  region {
+    procs := snapshot()
+    testing.expect(procs.len > 1, "/proc lists processes")
+    for *p in procs {
+      testing.expect(p.ok && p.pid > 0 && p.start > 0 || p.pid == 1, "parsed")
+    }
   }
 }
 
 fn test_subreaper_sweep_kills_escaped_daemons() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  testing.expect(become_subreaper(), "subreaper")
-  // A job step that leaves a daemon in a session of its own and exits.
-  child := process.spawn(arena, "/bin/sh", ["/bin/sh", "-c", "setsid sleep 60 </dev/null >/dev/null 2>&1 &"], .{}) catch {
-    testing.expect(false, "spawn")
-    return
-  }
-  _ = process.wait(child, false) catch .{}
-  process.close(child)
-  found: isize = 0
-  for i in 0..100 {
-    tree := descendants(arena, snapshot(arena), process.process_id())
-    for *d in tree {
-      if d.state != 'Z' { found = d.pid }
+  region {
+    testing.expect(become_subreaper(), "subreaper")
+    // A job step that leaves a daemon in a session of its own and exits.
+    child := process.spawn("/bin/sh", ["/bin/sh", "-c", "setsid sleep 60 </dev/null >/dev/null 2>&1 &"], .{}) catch {
+      testing.expect(false, "spawn")
+      return
     }
-    if found != 0 { break }
-    time.sleep(10 * time.Millisecond)
+    _ = process.wait(child, false) catch .{}
+    process.close(child)
+    found: isize = 0
+    for i in 0..100 {
+      region scratch {
+        tree := descendants(snapshot(), process.process_id())
+        for *d in tree {
+          if d.state != 'Z' { found = d.pid }
+        }
+      }
+      if found != 0 { break }
+      time.sleep(10 * time.Millisecond)
+    }
+    testing.expect(found != 0, "the daemon was reparented to the worker")
+    killed := sweep_descendants("")
+    testing.expect(killed >= 1, "swept")
+    gone := false
+    unix.send_signal(found, 0) catch { gone = true }
+    left := descendants(snapshot(), process.process_id())
+    testing.expect(gone && left.len == 0, "nothing left, zombies reaped")
   }
-  testing.expect(found != 0, "the daemon was reparented to the worker")
-  killed := sweep_descendants("")
-  testing.expect(killed >= 1, "swept")
-  gone := false
-  unix.send_signal(found, 0) catch { gone = true }
-  left := descendants(arena, snapshot(arena), process.process_id())
-  testing.expect(gone && left.len == 0, "nothing left, zombies reaped")
 }
 
 fn test_a_dead_workers_job_cgroups_are_swept() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  base := cgroup_base(arena)
-  if base.len == 0 { return } // no delegated cgroup v2 here
-  // A job cgroup of a worker that no longer exists (no pid is this large), and one of ours.
-  stale := strings.format(arena, "{}/deck-job-4194399999-run-test", base)
-  fs.make_directory(stale) catch {
-    testing.expect(false, "mkdir")
-    return
+  region {
+    base := cgroup_base()
+    if base.len == 0 { return } // no delegated cgroup v2 here
+    // A job cgroup of a worker that no longer exists (no pid is this large), and one of ours.
+    stale := strings.format("{}/deck-job-4194399999-run-test", base)
+    fs.make_directory(stale) catch {
+      testing.expect(false, "mkdir")
+      return
+    }
+    mine := job_cgroup_open(base, "run-test-live")
+    testing.expect(mine.ok, "open")
+    testing.expect(sweep_stale_cgroups(base) == 1, "one stale cgroup")
+    testing.expect(!fs.exists(stale), "the stale cgroup is gone")
+    testing.expect(fs.exists(mine.path), "a live worker's cgroup is kept")
+    job_cgroup_close(&mine)
+    testing.expect(!fs.exists(mine.path), "closed")
   }
-  mine := job_cgroup_open(arena, base, "run-test-live")
-  testing.expect(mine.ok, "open")
-  testing.expect(sweep_stale_cgroups(arena, base) == 1, "one stale cgroup")
-  testing.expect(!fs.exists(stale), "the stale cgroup is gone")
-  testing.expect(fs.exists(mine.path), "a live worker's cgroup is kept")
-  job_cgroup_close(arena, &mine)
-  testing.expect(!fs.exists(mine.path), "closed")
 }
 
 fn test_own_environment_block_is_found() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  // The block /proc/self/stat points at is this process's environment: scanning it for a
-  // name nobody sets changes nothing and reports success.
-  testing.expect(scrub_own_environment(arena, ["DECK_TEST_NEVER_SET_0d1e"]), "env_start..env_end of /proc/self/stat")
-  data := fs.read_all(arena, "/proc/self/environ", 64 * mem.MiB) catch { return }
-  testing.expect(data.len > 0, "the environment is intact")
+  region {
+    // The block /proc/self/stat points at is this process's environment: scanning it for a
+    // name nobody sets changes nothing and reports success.
+    testing.expect(scrub_own_environment(["DECK_TEST_NEVER_SET_0d1e"]), "env_start..env_end of /proc/self/stat")
+    data := fs.read_all("/proc/self/environ", 64 * MiB) catch { return }
+    testing.expect(data.len > 0, "the environment is intact")
+  }
 }

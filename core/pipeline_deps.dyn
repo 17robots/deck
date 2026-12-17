@@ -3,9 +3,7 @@
 // pipeline downstream of it, handing on what the upstream's recipe wrote to DECK_OUTPUT.
 
 use "core/bytes"
-use "heap/container/array"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 
 pub const MaxUpstreams: usize = 16
@@ -48,15 +46,15 @@ fn valid_output_value(v: str) bool {
   return true
 }
 
-fn put_output(list: *array.Array<JobVar>, name: str, value: str) bool {
-  for *v in list.items {
+fn put_output(list: *[..]JobVar, name: str, value: str) bool in region {
+  for *v in list {
     if v.name == name {
       v.value = value
       return true
     }
   }
-  if list.items.len >= MaxOutputs { return false }
-  array.push(list, .{ name: name, value: value })
+  if list.len >= MaxOutputs { return false }
+  #push(list, .{ name: name, value: value })
   return true
 }
 
@@ -68,9 +66,9 @@ pub struct ParsedOutputs {
 
 /// Reads a DECK_OUTPUT file: NAME=value lines (blank lines and lines starting with # are
 /// skipped; a later NAME replaces an earlier one). Bad lines are skipped with a warning.
-pub fn parse_outputs(arena: *mem.Arena, data: []const u8) ParsedOutputs {
-  vars := array.make_borrowing<JobVar>(arena)
-  warns := array.make_borrowing<str>(arena)
+pub fn parse_outputs(data: []const u8) ParsedOutputs in region {
+  vars: [..]JobVar
+  warns: [..]str
   lines := strings.splitter(#cast(str, data), "\n")
   n := 0
   for strings.next(&lines) {
@@ -86,23 +84,23 @@ pub fn parse_outputs(arena: *mem.Arena, data: []const u8) ParsedOutputs {
       name := trim_ascii(line[..eq])
       value := line[eq + 1..]
       if !valid_output_name(name) {
-        why = strings.format(arena, "'{}' is not a name (letters, digits and _, at most {})", clip(name, 40), MaxOutputNameBytes)
+        why = strings.format("'{}' is not a name (letters, digits and _, at most {})", clip(name, 40), MaxOutputNameBytes)
       } else if !valid_output_value(value) {
-        why = strings.format(arena, "the value of {} is longer than {} bytes or holds a NUL", name, MaxOutputValueBytes)
-      } else if !put_output(&vars, strings.clone(arena, name), strings.clone(arena, value)) {
-        why = strings.format(arena, "more than {} outputs", MaxOutputs)
+        why = strings.format("the value of {} is longer than {} bytes or holds a NUL", name, MaxOutputValueBytes)
+      } else if !put_output(&vars, #clone(name), #clone(value)) {
+        why = strings.format("more than {} outputs", MaxOutputs)
       }
     }
-    if why.len > 0 && warns.items.len < 5 { array.push(&warns, strings.format(arena, "DECK_OUTPUT line {}: {}; skipped", n, why)) }
+    if why.len > 0 && warns.len < 5 { #push(&warns, strings.format("DECK_OUTPUT line {}: {}; skipped", n, why)) }
   }
-  return .{ vars: vars.items, warnings: warns.items }
+  return .{ vars: vars[..], warnings: warns[..] }
 }
 
 /// Normalizes a `dam` output name into an uppercase environment-variable suffix (replacing `-`
 /// with `_`). Returns "" when the result is not a valid output name.
-pub fn normalize_dam_output_name(arena: *mem.Arena, raw: str) str {
+pub fn normalize_dam_output_name(raw: str) str in region {
   if raw.len == 0 || raw.len > MaxOutputNameBytes { return "" }
-  out := strings.make_builder(arena, raw.len)
+  out := strings.make_builder(raw.len)
   for c in raw {
     strings.push_byte(&out, if c == '-' { '_' } else { bytes.ascii_upper(c) })
   }
@@ -120,26 +118,26 @@ fn dam_scalar_value(v: *const json.Value) str {
   }
 }
 
-fn add_dam_output(arena: *mem.Arena, raw_name: str, val_node: *const json.Value, vars: *array.Array<JobVar>, warns: *array.Array<str>) {
+fn add_dam_output(raw_name: str, val_node: *const json.Value, vars: *[..]JobVar, warns: *[..]str) in region {
   val := dam_scalar_value(val_node)
   if val.len == 0 { return }
-  name := normalize_dam_output_name(arena, raw_name)
+  name := normalize_dam_output_name(raw_name)
   why := if name.len == 0 {
-    strings.format(arena, "'{}' is not a valid output name", clip(raw_name, 40))
+    strings.format("'{}' is not a valid output name", clip(raw_name, 40))
   } else if !valid_output_value(val) {
-    strings.format(arena, "the value of {} is longer than {} bytes or holds a newline/NUL", name, MaxOutputValueBytes)
-  } else if !put_output(vars, name, strings.clone(arena, val)) {
-    strings.format(arena, "more than {} outputs", MaxOutputs)
+    strings.format("the value of {} is longer than {} bytes or holds a newline/NUL", name, MaxOutputValueBytes)
+  } else if !put_output(vars, name, #clone(val)) {
+    strings.format("more than {} outputs", MaxOutputs)
   } else {
     ""
   }
-  if why.len > 0 && warns.items.len < 5 { array.push(warns, strings.format(arena, "dam output {}: {}; skipped", clip(raw_name, 40), why)) }
+  if why.len > 0 && warns.len < 5 { #push(warns, strings.format("dam output {}: {}; skipped", clip(raw_name, 40), why)) }
 }
 
-fn parse_dam_json_doc(arena: *mem.Arena, raw: []const u8) *const json.Value {
+fn parse_dam_json_doc(raw: []const u8) *const json.Value in region {
   t := trim_ascii(#cast(str, raw))
   if t.len == 0 { return &json.Nil }
-  doc := json.parse_borrowed(arena, t) catch &json.Nil
+  doc := json.parse_borrowed(t) catch &json.Nil
   if json.kind(doc) == .Object { return doc }
   // Fall back to scanning lines for the last JSON object line (in case a tool printed text before JSON).
   last: *const json.Value = &json.Nil
@@ -147,7 +145,7 @@ fn parse_dam_json_doc(arena: *mem.Arena, raw: []const u8) *const json.Value {
   for strings.next(&lines) {
     line := trim_ascii(lines.item)
     if line.len < 2 || line[0] != '{' { continue }
-    cand := json.parse_borrowed(arena, line) catch &json.Nil
+    cand := json.parse_borrowed(line) catch &json.Nil
     if json.kind(cand) == .Object { last = cand }
   }
   return last
@@ -157,10 +155,10 @@ fn parse_dam_json_doc(arena: *mem.Arena, raw: []const u8) *const json.Value {
 /// json`, or `dam output --json`. Sensitive, empty, non-scalar, invalidly named, or oversized
 /// values are skipped safely while respecting MaxOutputs and MaxOutputValueBytes. Names are
 /// uppercased so downstream `after` pipelines receive `DECK_IN_<UPPERCASE_NAME>`.
-pub fn parse_dam_outputs(arena: *mem.Arena, raw: []const u8) ParsedOutputs {
-  vars := array.make_borrowing<JobVar>(arena)
-  warns := array.make_borrowing<str>(arena)
-  doc := parse_dam_json_doc(arena, raw)
+pub fn parse_dam_outputs(raw: []const u8) ParsedOutputs in region {
+  vars: [..]JobVar
+  warns: [..]str
+  doc := parse_dam_json_doc(raw)
   if json.kind(doc) != .Object { return .{} }
   items := json.object_get(doc, "items")
   if json.kind(items) == .Array && json.count(items) > 0 {
@@ -171,18 +169,18 @@ pub fn parse_dam_outputs(arena: *mem.Arena, raw: []const u8) ParsedOutputs {
       if json.kind(sens) == .Bool && sens.boolean { continue }
       nm := json.object_get(it, "name")
       if json.kind(nm) != .String { continue }
-      add_dam_output(arena, nm.text, json.object_get(it, "value"), &vars, &warns)
+      add_dam_output(nm.text, json.object_get(it, "value"), &vars, &warns)
     }
-    return .{ vars: vars.items, warnings: warns.items }
+    return .{ vars: vars[..], warnings: warns[..] }
   }
   outs := json.object_get(doc, "outputs")
   if json.kind(outs) == .Object {
     e := outs.first
     for e != nil {
-      add_dam_output(arena, e.key, e, &vars, &warns)
+      add_dam_output(e.key, e, &vars, &warns)
       e = e.next
     }
-    return .{ vars: vars.items, warnings: warns.items }
+    return .{ vars: vars[..], warnings: warns[..] }
   }
   stacks := json.object_get(doc, "stacks")
   if json.kind(stacks) == .Array {
@@ -200,74 +198,77 @@ pub fn parse_dam_outputs(arena: *mem.Arena, raw: []const u8) ParsedOutputs {
       }
       e := so.first
       for e != nil {
-        key := if prefix.len > 0 { strings.format(arena, "{}_{}", prefix, e.key) } else { e.key }
-        add_dam_output(arena, key, e, &vars, &warns)
+        key := if prefix.len > 0 { strings.format("{}_{}", prefix, e.key) } else { e.key }
+        add_dam_output(key, e, &vars, &warns)
         e = e.next
       }
     }
   }
-  return .{ vars: vars.items, warnings: warns.items }
+  return .{ vars: vars[..], warnings: warns[..] }
 }
 
 /// The outputs a worker reported, checked again on the server.
-pub fn clean_outputs(arena: *mem.Arena, given: []const JobVar) []JobVar {
-  out := array.make_borrowing<JobVar>(arena)
+pub fn clean_outputs(given: []const JobVar) []JobVar in region {
+  out: [..]JobVar
   for *v in given {
     if !valid_output_name(v.name) || !valid_output_value(v.value) { continue }
     _ = put_output(&out, v.name, v.value)
   }
-  return out.items
+  return out[..]
 }
 
 /// A run's stored outputs.
-pub fn run_outputs(arena: *mem.Arena, r: *const RunRecord) []JobVar {
+pub fn run_outputs(r: *const RunRecord) []JobVar in region {
   if r.outputs.len == 0 { return [] }
   empty_o: []JobVar
-  return json.unmarshal<[]JobVar>(arena, r.outputs) catch empty_o
+  return json.unmarshal<[]JobVar>(r.outputs) catch empty_o
 }
 
 /// A run's stored inputs (all empty for a run no upstream queued).
-pub fn run_inputs(arena: *mem.Arena, r: *const RunRecord) RunInputs {
+pub fn run_inputs(r: *const RunRecord) RunInputs in region {
   if r.inputs.len == 0 { return .{} }
-  return json.unmarshal<RunInputs>(arena, r.inputs) catch .{}
+  return json.unmarshal<RunInputs>(r.inputs) catch .{}
 }
 
 /// Adds `more` to the run's outputs (a gated recipe reports some before its gate and the
 /// rest after approval; later values win).
-pub fn record_outputs(arena: *mem.Arena, d: *Deck, r: *const RunRecord, more: []const JobVar) {
-  clean := clean_outputs(arena, more)
-  if clean.len == 0 { return }
-  all := array.make_borrowing<JobVar>(arena)
-  for *v in run_outputs(arena, r) { _ = put_output(&all, v.name, v.value) }
-  for *v in clean { _ = put_output(&all, v.name, v.value) }
-  text := json.marshal<[]JobVar>(arena, all.items) catch { return }
-  set_run_outputs(d.store, r.id, text) catch {}
+pub fn record_outputs(d: *Deck, r: *const RunRecord, more: []const JobVar) {
+  region scratch {
+    clean := clean_outputs(more)
+    if clean.len == 0 { return }
+    all: [..]JobVar
+    for *v in run_outputs(r) { _ = put_output(&all, v.name, v.value) }
+    for *v in clean { _ = put_output(&all, v.name, v.value) }
+    text := json.marshal<[]JobVar>(all[..]) catch { return }
+    set_run_outputs(d.store, r.id, text) catch {}
+  }
 }
 
 /// The environment a downstream run gets: who queued it, and the outputs.
-pub fn input_env(arena: *mem.Arena, inp: *const RunInputs) []JobVar {
-  env := array.make_borrowing<JobVar>(arena)
-  if inp.upstream.len == 0 { return env.items }
-  array.push(&env, .{ name: "DECK_UPSTREAM", value: inp.upstream })
-  array.push(&env, .{ name: "DECK_UPSTREAM_RUN", value: inp.run })
-  array.push(&env, .{ name: "DECK_UPSTREAM_SHA", value: inp.commit_sha })
+pub fn input_env(inp: *const RunInputs) []JobVar in region {
+  env: [..]JobVar
+  if inp.upstream.len == 0 { return env[..] }
+  #reserve(&env, 3 + inp.outputs.len)
+  #push(&env, .{ name: "DECK_UPSTREAM", value: inp.upstream })
+  #push(&env, .{ name: "DECK_UPSTREAM_RUN", value: inp.run })
+  #push(&env, .{ name: "DECK_UPSTREAM_SHA", value: inp.commit_sha })
   for *v in inp.outputs {
     if !valid_output_name(v.name) { continue }
-    array.push(&env, .{ name: strings.format(arena, "{}{}", InputEnvPrefix, v.name), value: v.value })
+    #push(&env, .{ name: strings.format("{}{}", InputEnvPrefix, v.name), value: v.value })
   }
-  return env.items
+  return env[..]
 }
 
 // --- The graph ---
 
-pub fn upstream_list(arena: *mem.Arena, csv: str) []str {
-  out := array.make_borrowing<str>(arena)
+pub fn upstream_list(csv: str) []str in region {
+  out: [..]str
   parts := strings.splitter(csv, ",")
   for strings.next(&parts) {
     n := trim_ascii(parts.item)
-    if n.len > 0 { array.push(&out, n) }
+    if n.len > 0 { #push(&out, n) }
   }
-  return out.items
+  return out[..]
 }
 
 fn has_name(list: []const str, n: str) bool {
@@ -291,97 +292,104 @@ fn node_ups(nodes: []const Node, name: str) []const str {
 
 /// Follows upstream edges from `at`; true (with `path` holding the way) when it reaches
 /// `target`.
-fn reaches(nodes: []const Node, at: str, target: str, path: *array.Array<str>, seen: *array.Array<str>, depth: usize) bool {
+fn reaches(nodes: []const Node, at: str, target: str, path: *[..]str, seen: *[..]str, depth: usize) bool in region {
   if depth > nodes.len + 1 { return false }
   for u in node_ups(nodes, at) {
     if u == target {
-      array.push(path, u)
+      #push(path, u)
       return true
     }
-    if has_name(seen.items, u) { continue }
-    array.push(seen, u)
-    array.push(path, u)
+    if has_name(seen[..], u) { continue }
+    #push(seen, u)
+    #push(path, u)
     if reaches(nodes, u, target, path, seen, depth + 1) { return true }
-    array.truncate(path, path.items.len - 1)
+    _ = #pop(path) catch ""
   }
   return false
 }
 
 /// Why pipeline `name` may not run after `ups` ("" when it may): unknown or repeated names,
 /// itself, too many, or a cycle (named in the message).
-pub fn check_upstreams(arena: *mem.Arena, d: *Deck, name: str, ups: []const str) str {
-  if ups.len > MaxUpstreams { return strings.format(arena, "after: at most {} pipelines", MaxUpstreams) }
-  all := list_stacks(arena, d.store) catch { return "cannot read the pipelines" }
-  nodes := array.make_borrowing<Node>(arena)
+pub fn check_upstreams(d: *Deck, name: str, ups: []const str) str in region {
+  if ups.len > MaxUpstreams { return strings.format("after: at most {} pipelines", MaxUpstreams) }
+  all := list_stacks(d.store) catch { return "cannot read the pipelines" }
+  nodes: [..]Node
+  #reserve(&nodes, all.len + 1)
   for *s in all {
     if s.name == name { continue }
-    array.push(&nodes, .{ name: s.name, ups: upstream_list(arena, s.upstreams) })
+    #push(&nodes, .{ name: s.name, ups: upstream_list(s.upstreams) })
   }
   for i in 0..ups.len {
     u := ups[i]
     if u == name { return "after: a pipeline cannot run after itself" }
-    if has_name(ups[..i], u) { return strings.format(arena, "after: '{}' is listed twice", clip(u, 80)) }
+    if has_name(ups[..i], u) { return strings.format("after: '{}' is listed twice", clip(u, 80)) }
     found := false
     for *s in all {
       if s.name == u { found = true }
     }
-    if !found { return strings.format(arena, "after: no pipeline '{}'", clip(u, 80)) }
+    if !found { return strings.format("after: no pipeline '{}'", clip(u, 80)) }
   }
-  array.push(&nodes, .{ name: name, ups: ups })
-  path := array.make_borrowing<str>(arena)
-  seen := array.make_borrowing<str>(arena)
-  array.push(&path, name)
-  if reaches(nodes.items, name, name, &path, &seen, 0) {
+  #push(&nodes, .{ name: name, ups: ups })
+  path: [..]str
+  seen: [..]str
+  #push(&path, name)
+  found_cycle := reaches(nodes[..], name, name, &path, &seen, 0)
+  _ = seen
+  if found_cycle {
     // path runs name, its upstream, that one's upstream ... back to name; show it in the
     // order runs would go.
-    rev := array.make_borrowing<str>(arena)
-    k := path.items.len
+    rev: [..]str
+    k := path.len
     for k > 0 {
       k -= 1
-      array.push(&rev, path.items[k])
+      #push(&rev, path[k])
     }
-    return strings.format(arena, "after: that makes a cycle: {}", strings.join(arena, rev.items, " -> "))
+    return strings.format("after: that makes a cycle: {}", strings.join(rev[..], " -> "))
   }
   return ""
 }
 
 /// The pipelines that run after `name`.
-pub fn downstream_of(arena: *mem.Arena, d: *Deck, name: str) []str {
-  out := array.make_borrowing<str>(arena)
-  all := list_stacks(arena, d.store) catch []
+pub fn downstream_of(d: *Deck, name: str) []str in region {
+  out: [..]str
+  all := list_stacks(d.store) catch []
   for *s in all {
-    if has_name(upstream_list(arena, s.upstreams), name) { array.push(&out, s.name) }
+    if has_name(upstream_list(s.upstreams), name) { #push(&out, s.name) }
   }
-  return out.items
+  return out[..]
 }
 
 /// Queues a tracked run of every pipeline downstream of run `run_id`'s, which applied a
 /// change, with its outputs. Runs under the caller's critical section; a run that cannot
 /// be queued is recorded in the audit log.
-pub fn trigger_downstream(arena: *mem.Arena, d: *Deck, run_id: str) {
-  r := get_run(arena, d.store, run_id) catch { return }
-  if r.run_type != TypeTracked { return }
-  downs := downstream_of(arena, d, r.stack)
-  if downs.len == 0 { return }
-  inp := RunInputs{ upstream: r.stack, run: r.id, commit_sha: r.commit_sha, outputs: run_outputs(arena, &r) }
-  inputs := json.marshal<RunInputs>(arena, inp) catch { return }
-  sha := r.commit_sha
-  if sha.len > 12 { sha = sha[..12] }
-  for name in downs {
-    req := RunRequest{
-      stack: name,
-      run_type: TypeTracked,
-      trigger: TriggerUpstream,
-      actor: strings.format(arena, "upstream:{}", r.stack),
-      // The upstream's author stays the author: whoever caused the change upstream cannot
-      // approve what it sets off downstream either (unless the pipeline allows it).
-      author: r.author,
-      message: clip(strings.format(arena, "after {} run {} ({})", r.stack, r.id, sha), 500),
-      inputs: inputs,
-    }
-    o := create_run(arena, d, &req)
-    if !o.ok {
-      record_audit(arena, d.store, req.actor, "run_trigger", name, "failed", strings.format(arena, "upstream run={} error={}", r.id, clip(o.error, 300))) catch {}
+pub fn trigger_downstream(d: *Deck, run_id: str) {
+  region scratch {
+    r := get_run(d.store, run_id) catch { return }
+    if r.run_type != TypeTracked { return }
+    downs := downstream_of(d, r.stack)
+    if downs.len == 0 { return }
+    inp := RunInputs{ upstream: r.stack, run: r.id, commit_sha: r.commit_sha, outputs: run_outputs(&r) }
+    inputs := json.marshal<RunInputs>(inp) catch { return }
+    sha := r.commit_sha
+    if sha.len > 12 { sha = sha[..12] }
+    for name in downs {
+      region iter {
+        req := RunRequest{
+          stack: name,
+          run_type: TypeTracked,
+          trigger: TriggerUpstream,
+          actor: strings.format("upstream:{}", r.stack),
+          // The upstream's author stays the author: whoever caused the change upstream cannot
+          // approve what it sets off downstream either (unless the pipeline allows it).
+          author: r.author,
+          message: clip(strings.format("after {} run {} ({})", r.stack, r.id, sha), 500),
+          inputs: inputs,
+        }
+        o := create_run(d, &req)
+        if !o.ok {
+          record_audit(d.store, req.actor, "run_trigger", name, "failed", strings.format("upstream run={} error={}", r.id, clip(o.error, 300))) catch {}
+        }
+      }
     }
   }
 }

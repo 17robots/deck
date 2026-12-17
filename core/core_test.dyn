@@ -2,7 +2,6 @@
 // migrations, and the audit chain.
 
 use "core/bytes"
-use "heap/mem"
 use "heap/strings"
 use "std/fs"
 use "std/process"
@@ -16,43 +15,43 @@ fn fixed_key() [32]u8 {
   return k
 }
 
-fn opens(arena: *mem.Arena, k: *const [32]u8, stack: str, name: str, sealed: str) bool {
-  _ = open_secret(arena, k, stack, name, sealed) catch { return false }
+fn opens(k: *const [32]u8, stack: str, name: str, sealed: str) bool in region {
+  _ = open_secret(k, stack, name, sealed) catch { return false }
   return true
 }
 
-fn parses_key(arena: *mem.Arena, text: str) bool {
-  _ = parse_master_key(arena, text) catch { return false }
+fn parses_key(text: str) bool {
+  _ = parse_master_key(text) catch { return false }
   return true
 }
 
-fn token_found(arena: *mem.Arena, st: *const Store, raw: str) bool {
-  _ = lookup_token(arena, st, raw) catch { return false }
+fn token_found(st: *const Store, raw: str) bool in region {
+  _ = lookup_token(st, raw) catch { return false }
   return true
 }
 
 /// A fresh store: in memory, or with DECK_TEST_PG_URL a new schema in that PostgreSQL
 /// database (so every query also runs on PostgreSQL).
-fn open_test_store(arena: *mem.Arena) *Store {
-  s := mem.push<Store>(arena)
-  pg := process.environment(arena, "DECK_TEST_PG_URL") catch ""
+fn open_test_store() *Store in region {
+  s := #alloc(Store)
+  pg := process.environment("DECK_TEST_PG_URL") catch ""
   if pg.len > 0 {
-    url := db.parse_pg_url(arena, pg)
+    url := db.parse_pg_url(pg)
     testing.expect(url.ok, url.error)
-    schema := strings.format(arena, "t_{}", random_hex(arena, 8))
-    admin := db.open_postgres(arena, url, "", "deck-test", "") catch {
+    schema := strings.format("t_{}", random_hex(8))
+    admin := db.open_postgres(url, "", "deck-test", "") catch {
       testing.expect(false, "connect to DECK_TEST_PG_URL")
       return nil
     }
-    db.execute(admin, strings.format(arena, "CREATE SCHEMA {}", schema)) catch { testing.expect(false, db.last_error(admin)) }
+    db.execute(admin, strings.format("CREATE SCHEMA {}", schema)) catch { testing.expect(false, db.last_error(admin)) }
     db.close(admin)
-    s.* = open_pg_store(arena, url, "", fixed_key(), "deck-test", schema) catch {
+    s.* = open_pg_store(url, "", fixed_key(), "deck-test", schema) catch {
       testing.expect(false, "open a PostgreSQL store")
       return nil
     }
     return s
   }
-  s.* = open_store(arena, ":memory:", fixed_key()) catch {
+  s.* = open_store(":memory:", fixed_key()) catch {
     testing.expect(false, "open an in-memory store")
     return nil
   }
@@ -75,15 +74,15 @@ fn test_names_and_paths() {
 }
 
 fn test_normalize_repo_url() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  want := "github.com/acme/infra"
-  testing.expect(normalize_repo_url(arena, "https://github.com/acme/infra.git") == want, "clone url")
-  testing.expect(normalize_repo_url(arena, "git@GitHub.com:acme/infra.git") == want, "ssh url")
-  testing.expect(normalize_repo_url(arena, "https://x-token@github.com/acme/infra/") == want, "user and slash")
-  testing.expect(normalize_repo_url(arena, "ssh://git@github.com/acme/infra") == want, "ssh scheme")
-  testing.expect(normalize_repo_url(arena, "file:///srv/Git/r.git") == "/srv/Git/r", "local path keeps case")
-  testing.expect(normalize_repo_url(arena, "https://github.com/acme/Infra") != want, "path case matters")
+  region {
+    want := "github.com/acme/infra"
+    testing.expect(normalize_repo_url("https://github.com/acme/infra.git") == want, "clone url")
+    testing.expect(normalize_repo_url("git@GitHub.com:acme/infra.git") == want, "ssh url")
+    testing.expect(normalize_repo_url("https://x-token@github.com/acme/infra/") == want, "user and slash")
+    testing.expect(normalize_repo_url("ssh://git@github.com/acme/infra") == want, "ssh scheme")
+    testing.expect(normalize_repo_url("file:///srv/Git/r.git") == "/srv/Git/r", "local path keeps case")
+    testing.expect(normalize_repo_url("https://github.com/acme/Infra") != want, "path case matters")
+  }
 }
 
 fn test_csv_globs() {
@@ -92,71 +91,69 @@ fn test_csv_globs() {
 }
 
 fn test_secret_sealing() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  k := fixed_key()
-  sealed := seal_secret(arena, &k, "app", "TOKEN", "s3cr3t") catch ""
-  testing.expect(strings.starts_with(sealed, "v1:") && !strings.contains(sealed, "s3cr3t"), "sealed form")
-  back := open_secret(arena, &k, "app", "TOKEN", sealed) catch ""
-  testing.expect(back == "s3cr3t", "round trip")
-  again := seal_secret(arena, &k, "app", "TOKEN", "s3cr3t") catch ""
-  testing.expect(sealed != again, "fresh nonce per seal")
-  moved_ok := opens(arena, &k, "other", "TOKEN", sealed)
-  testing.expect(!moved_ok, "a secret cannot move to another stack")
-  renamed_ok := opens(arena, &k, "app", "OTHER", sealed)
-  testing.expect(!renamed_ok, "a secret cannot move to another name")
-  k2 := k
-  k2[0] ^= 1
-  wrong_ok := opens(arena, &k2, "app", "TOKEN", sealed)
-  testing.expect(!wrong_ok, "the wrong master key fails")
-  flipped := mem.push_bytes(arena, sealed.len)
-  for i in 0..sealed.len { flipped[i] = sealed[i] }
-  last := flipped.len - 1
-  flipped[last] = if flipped[last] == '0' { '1' } else { '0' }
-  tamper_ok := opens(arena, &k, "app", "TOKEN", #cast(str, flipped))
-  testing.expect(!tamper_ok, "tampered ciphertext fails")
+  region {
+    k := fixed_key()
+    sealed := seal_secret(&k, "app", "TOKEN", "s3cr3t") catch ""
+    testing.expect(strings.starts_with(sealed, "v1:") && !strings.contains(sealed, "s3cr3t"), "sealed form")
+    back := open_secret(&k, "app", "TOKEN", sealed) catch ""
+    testing.expect(back == "s3cr3t", "round trip")
+    again := seal_secret(&k, "app", "TOKEN", "s3cr3t") catch ""
+    testing.expect(sealed != again, "fresh nonce per seal")
+    moved_ok := opens(&k, "other", "TOKEN", sealed)
+    testing.expect(!moved_ok, "a secret cannot move to another stack")
+    renamed_ok := opens(&k, "app", "OTHER", sealed)
+    testing.expect(!renamed_ok, "a secret cannot move to another name")
+    k2 := k
+    k2[0] ^= 1
+    wrong_ok := opens(&k2, "app", "TOKEN", sealed)
+    testing.expect(!wrong_ok, "the wrong master key fails")
+    flipped := #alloc([]u8, sealed.len)
+    for i in 0..sealed.len { flipped[i] = sealed[i] }
+    last := flipped.len - 1
+    flipped[last] = if flipped[last] == '0' { '1' } else { '0' }
+    tamper_ok := opens(&k, "app", "TOKEN", #cast(str, flipped))
+    testing.expect(!tamper_ok, "tampered ciphertext fails")
+  }
 }
 
 fn test_master_key_parsing() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
   good := "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-  k := parse_master_key(arena, good) catch fixed_key()
+  k := parse_master_key(good) catch fixed_key()
   testing.expect(k[1] == 1 && k[31] == 31, "hex key")
-  short_ok := parses_key(arena, "abcd")
+  short_ok := parses_key("abcd")
   testing.expect(!short_ok, "a short key is refused")
-  pass_ok := parses_key(arena, "correct horse battery staple")
+  pass_ok := parses_key("correct horse battery staple")
   testing.expect(!pass_ok, "a passphrase is refused")
 }
 
 fn test_hmac_signatures() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  // RFC 4231 test case 2.
-  testing.expect(hmac_sha256_hex(arena, "Jefe", "what do ya want for nothing?") == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "RFC 4231 vector")
-  body: []const u8 = "{\"ref\":\"refs/heads/main\"}"
-  sig := strings.format(arena, "sha256={}", hmac_sha256_hex(arena, "hook-secret", body))
-  testing.expect(verify_hmac_signature(arena, "hook-secret", body, sig), "valid signature")
-  upper := mem.push_bytes(arena, sig.len)
-  for c, i in sig { upper[i] = c }
-  for i in 7..upper.len { upper[i] = bytes.ascii_upper(upper[i]) }
-  testing.expect(verify_hmac_signature(arena, "hook-secret", body, #cast(str, upper)), "hex case does not matter")
-  testing.expect(!verify_hmac_signature(arena, "other", body, sig), "wrong secret")
-  testing.expect(!verify_hmac_signature(arena, "hook-secret", "{\"ref\":\"refs/heads/evil\"}", sig), "changed body")
-  testing.expect(!verify_hmac_signature(arena, "", body, sig), "no secret never verifies")
-  testing.expect(!verify_hmac_signature(arena, "hook-secret", body, sig[7..]), "missing prefix")
-  testing.expect(!verify_hmac_signature(arena, "hook-secret", body, "sha256=abcd"), "short signature")
-  testing.expect(!verify_hmac_signature(arena, "hook-secret", body, ""), "no header")
+  region {
+    // RFC 4231 test case 2.
+    testing.expect(hmac_sha256_hex("Jefe", "what do ya want for nothing?") == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "RFC 4231 vector")
+    body: []const u8 = "{\"ref\":\"refs/heads/main\"}"
+    sig := strings.format("sha256={}", hmac_sha256_hex("hook-secret", body))
+    testing.expect(verify_hmac_signature("hook-secret", body, sig), "valid signature")
+    upper := #alloc([]u8, sig.len)
+    for c, i in sig { upper[i] = c }
+    for i in 7..upper.len { upper[i] = bytes.ascii_upper(upper[i]) }
+    testing.expect(verify_hmac_signature("hook-secret", body, #cast(str, upper)), "hex case does not matter")
+    testing.expect(!verify_hmac_signature("other", body, sig), "wrong secret")
+    testing.expect(!verify_hmac_signature("hook-secret", "{\"ref\":\"refs/heads/evil\"}", sig), "changed body")
+    testing.expect(!verify_hmac_signature("", body, sig), "no secret never verifies")
+    testing.expect(!verify_hmac_signature("hook-secret", body, sig[7..]), "missing prefix")
+    testing.expect(!verify_hmac_signature("hook-secret", body, "sha256=abcd"), "short signature")
+    testing.expect(!verify_hmac_signature("hook-secret", body, ""), "no header")
+  }
 }
 
 fn test_tokens_are_random() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  a := new_token(arena)
-  b := new_token(arena)
-  testing.expect(strings.starts_with(a, "deck_") && a.len == 45, "token shape")
-  testing.expect(a != b, "tokens differ")
-  testing.expect(ct_equal("abc", "abc") && !ct_equal("abc", "abd") && !ct_equal("abc", "ab"), "ct_equal")
+  region {
+    a := new_token()
+    b := new_token()
+    testing.expect(strings.starts_with(a, "deck_") && a.len == 45, "token shape")
+    testing.expect(a != b, "tokens differ")
+    testing.expect(ct_equal("abc", "abc") && !ct_equal("abc", "abd") && !ct_equal("abc", "ab"), "ct_equal")
+  }
 }
 
 fn unix_at(year: i32, month: u8, day: u8, hour: i64, minute: i64) i64 {
@@ -208,100 +205,100 @@ fn test_state_machine() {
 }
 
 fn test_migrations_are_idempotent() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  dir := testing.temporary_directory(arena, "deck-mig") catch {
-    testing.expect(false, "temp dir")
-    return
+  region {
+    dir := testing.temporary_directory("deck-mig") catch {
+      testing.expect(false, "temp dir")
+      return
+    }
+    defer testing.remove_temporary_in(&dir) catch {}
+    path := strings.format("{}/state/deck.db", dir.path)
+    s1 := open_store(path, fixed_key()) catch {
+      testing.expect(false, "first open")
+      return
+    }
+    v1 := schema_version(&s1) catch -1
+    close_store(&s1)
+    s2 := open_store(path, fixed_key()) catch {
+      testing.expect(false, "second open")
+      return
+    }
+    defer close_store(&s2)
+    testing.expect(v1 >= 1 && (schema_version(&s2) catch -2) == v1, "reopening applies nothing twice")
+    // A database from a newer deck is refused.
+    exec_sql(&s2, "INSERT INTO schema_migrations (version, applied_at) VALUES (9999, 0)") catch {}
+    newer_ok := true
+    _ = migrate(&s2) catch { newer_ok = false }
+    testing.expect(!newer_ok, "a newer schema is refused")
   }
-  defer testing.remove_temporary_in(arena, &dir) catch {}
-  path := strings.format(arena, "{}/state/deck.db", dir.path)
-  s1 := open_store(arena, path, fixed_key()) catch {
-    testing.expect(false, "first open")
-    return
-  }
-  v1 := schema_version(&s1) catch -1
-  close_store(&s1)
-  s2 := open_store(arena, path, fixed_key()) catch {
-    testing.expect(false, "second open")
-    return
-  }
-  defer close_store(&s2)
-  testing.expect(v1 >= 1 && (schema_version(&s2) catch -2) == v1, "reopening applies nothing twice")
-  // A database from a newer deck is refused.
-  exec_sql(&s2, "INSERT INTO schema_migrations (version, applied_at) VALUES (9999, 0)") catch {}
-  newer_ok := true
-  _ = migrate(&s2) catch { newer_ok = false }
-  testing.expect(!newer_ok, "a newer schema is refused")
 }
 
 fn test_audit_chain_detects_tampering() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  st := open_test_store(arena)
-  defer close_store(st)
-  empty := verify_audit_chain(arena, st)
-  testing.expect(empty.ok && empty.checked == 0, "an empty chain verifies")
-  for i in 0..5 {
-    record_audit(arena, st, "alice", "run_approve", "app", "ok", strings.format(arena, "run=r{}", i)) catch {}
+  region {
+    st := open_test_store()
+    defer close_store(st)
+    empty := verify_audit_chain(st)
+    testing.expect(empty.ok && empty.checked == 0, "an empty chain verifies")
+    for i in 0..5 {
+      record_audit(st, "alice", "run_approve", "app", "ok", strings.format("run=r{}", i)) catch {}
+    }
+    good := verify_audit_chain(st)
+    testing.expect(good.ok && good.checked == 5, good.error)
+    exec_sql(st, "UPDATE audit_log SET detail = 'run=forged' WHERE id = 3") catch {}
+    bad := verify_audit_chain(st)
+    testing.expect(!bad.ok && bad.broken_id == 3 && strings.contains(bad.error, "tampered"), bad.error)
   }
-  good := verify_audit_chain(arena, st)
-  testing.expect(good.ok && good.checked == 5, good.error)
-  exec_sql(st, "UPDATE audit_log SET detail = 'run=forged' WHERE id = 3") catch {}
-  bad := verify_audit_chain(arena, st)
-  testing.expect(!bad.ok && bad.broken_id == 3 && strings.contains(bad.error, "tampered"), bad.error)
 }
 
 fn test_audit_chain_detects_truncation_and_deletion() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  st := open_test_store(arena)
-  defer close_store(st)
-  for i in 0..4 {
-    record_audit(arena, st, "bob", "stack_update", "app", "ok", strings.format(arena, "n={}", i)) catch {}
-  }
-  exec_sql(st, "DELETE FROM audit_log WHERE id = 4") catch {}
-  tr := verify_audit_chain(arena, st)
-  testing.expect(!tr.ok && strings.contains(tr.error, "truncated"), tr.error)
-  // Later rows do not silently re-anchor over the truncation.
-  record_audit(arena, st, "bob", "stack_update", "app", "ok", "after") catch {}
-  still := verify_audit_chain(arena, st)
-  testing.expect(!still.ok, "verify keeps failing after more rows")
+  region {
+    st := open_test_store()
+    defer close_store(st)
+    for i in 0..4 {
+      record_audit(st, "bob", "stack_update", "app", "ok", strings.format("n={}", i)) catch {}
+    }
+    exec_sql(st, "DELETE FROM audit_log WHERE id = 4") catch {}
+    tr := verify_audit_chain(st)
+    testing.expect(!tr.ok && strings.contains(tr.error, "truncated"), tr.error)
+    // Later rows do not silently re-anchor over the truncation.
+    record_audit(st, "bob", "stack_update", "app", "ok", "after") catch {}
+    still := verify_audit_chain(st)
+    testing.expect(!still.ok, "verify keeps failing after more rows")
 
-  st2 := open_test_store(arena)
-  defer close_store(st2)
-  for i in 0..4 {
-    record_audit(arena, st2, "bob", "x", "y", "ok", strings.format(arena, "n={}", i)) catch {}
+    st2 := open_test_store()
+    defer close_store(st2)
+    for i in 0..4 {
+      record_audit(st2, "bob", "x", "y", "ok", strings.format("n={}", i)) catch {}
+    }
+    exec_sql(st2, "DELETE FROM audit_log WHERE id = 2") catch {}
+    mid := verify_audit_chain(st2)
+    testing.expect(!mid.ok && mid.broken_id == 3, mid.error)
   }
-  exec_sql(st2, "DELETE FROM audit_log WHERE id = 2") catch {}
-  mid := verify_audit_chain(arena, st2)
-  testing.expect(!mid.ok && mid.broken_id == 3, mid.error)
 }
 
 fn test_tokens_in_store() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  st := open_test_store(arena)
-  defer close_store(st)
-  rec := TokenRecord{ id: "t1", subject: "alice", role: RoleWriter, stacks: "app-*" }
-  upsert_token(arena, st, &rec, "deck_raw1") catch {}
-  got := lookup_token(arena, st, "deck_raw1") catch .{}
-  testing.expect(got.subject == "alice" && got.role == RoleWriter, "lookup by value")
-  rows := list_tokens(arena, st) catch []
-  testing.expect(rows.len == 1 && !strings.contains(rows[0].token_hash, "deck_raw1"), "only the hash is stored")
-  _ = revoke_token(st, "t1") catch false
-  gone := token_found(arena, st, "deck_raw1")
-  testing.expect(!gone, "revoked token is refused")
-  upsert_token(arena, st, &rec, "deck_raw1") catch {}
-  still_ok := token_found(arena, st, "deck_raw1")
-  testing.expect(!still_ok, "re-storing the same value keeps the revocation")
-  upsert_token(arena, st, &rec, "deck_raw2") catch {}
-  rotated := lookup_token(arena, st, "deck_raw2") catch .{}
-  testing.expect(rotated.id == "t1", "a rotation is usable")
-  exp := TokenRecord{ id: "t2", subject: "old", role: RoleReader, stacks: "*", expires_at: 1 }
-  upsert_token(arena, st, &exp, "deck_old") catch {}
-  expired_ok := token_found(arena, st, "deck_old")
-  testing.expect(!expired_ok, "an expired token is refused")
+  region {
+    st := open_test_store()
+    defer close_store(st)
+    rec := TokenRecord{ id: "t1", subject: "alice", role: RoleWriter, stacks: "app-*" }
+    upsert_token(st, &rec, "deck_raw1") catch {}
+    got := lookup_token(st, "deck_raw1") catch .{}
+    testing.expect(got.subject == "alice" && got.role == RoleWriter, "lookup by value")
+    rows := list_tokens(st) catch []
+    testing.expect(rows.len == 1 && !strings.contains(rows[0].token_hash, "deck_raw1"), "only the hash is stored")
+    _ = revoke_token(st, "t1") catch false
+    gone := token_found(st, "deck_raw1")
+    testing.expect(!gone, "revoked token is refused")
+    upsert_token(st, &rec, "deck_raw1") catch {}
+    still_ok := token_found(st, "deck_raw1")
+    testing.expect(!still_ok, "re-storing the same value keeps the revocation")
+    upsert_token(st, &rec, "deck_raw2") catch {}
+    rotated := lookup_token(st, "deck_raw2") catch .{}
+    testing.expect(rotated.id == "t1", "a rotation is usable")
+    exp := TokenRecord{ id: "t2", subject: "old", role: RoleReader, stacks: "*", expires_at: 1 }
+    upsert_token(st, &exp, "deck_old") catch {}
+    expired_ok := token_found(st, "deck_old")
+    testing.expect(!expired_ok, "an expired token is refused")
+  }
 }
 
 fn test_auth_roles() {
@@ -318,89 +315,89 @@ fn test_auth_roles() {
 }
 
 fn test_sqlite_constraint_helper() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  st := open_test_store(arena)
-  defer close_store(st)
-  s := default_stack("app")
-  s.repo_url = "/srv/git/app"
-  insert_stack(st, &s) catch {}
-  dup := false
-  insert_stack(st, &s) catch err { dup = db.constraint(err) }
-  testing.expect(dup, "a duplicate stack is a constraint failure")
+  region {
+    st := open_test_store()
+    defer close_store(st)
+    s := default_stack("app")
+    s.repo_url = "/srv/git/app"
+    insert_stack(st, &s) catch {}
+    dup := false
+    insert_stack(st, &s) catch err { dup = db.constraint(err) }
+    testing.expect(dup, "a duplicate stack is a constraint failure")
+  }
 }
 
 fn test_audit_chain_is_keyed() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  st := open_test_store(arena)
-  defer close_store(st)
-  for i in 0..4 {
-    record_audit(arena, st, "alice", "run_approve", "app", "ok", strings.format(arena, "run=r{}", i)) catch {}
+  region {
+    st := open_test_store()
+    defer close_store(st)
+    for i in 0..4 {
+      record_audit(st, "alice", "run_approve", "app", "ok", strings.format("run=r{}", i)) catch {}
+    }
+    rows := list_audit(st, 10) catch []
+    testing.expect(rows.len == 4, "four rows")
+    // Someone with write access to the database but not the master key edits row 2 and
+    // recomputes its hash the way an unkeyed chain would: SHA-256 of the preimage.
+    r2 := rows[2]
+    testing.expect(r2.id == 2, "row 2")
+    pre := audit_preimage(r2.id, r2.prev_hash, r2.created_at, r2.subject, "run_approve", r2.target, r2.outcome, "run=forged")
+    forged_hash := sha256_str(pre)
+    exec_sql(st, strings.format("UPDATE audit_log SET detail = 'run=forged', entry_hash = '{}' WHERE id = 2", forged_hash)) catch {}
+    v := verify_audit_chain(st)
+    testing.expect(!v.ok && v.broken_id == 2 && strings.contains(v.error, "tampered"), v.error)
+    testing.expect(audit_entry_mac(st, pre) != forged_hash, "entry hashes are MACs, not plain hashes")
   }
-  rows := list_audit(arena, st, 10) catch []
-  testing.expect(rows.len == 4, "four rows")
-  // Someone with write access to the database but not the master key edits row 2 and
-  // recomputes its hash the way an unkeyed chain would: SHA-256 of the preimage.
-  r2 := rows[2]
-  testing.expect(r2.id == 2, "row 2")
-  pre := audit_preimage(arena, r2.id, r2.prev_hash, r2.created_at, r2.subject, "run_approve", r2.target, r2.outcome, "run=forged")
-  forged_hash := sha256_str(arena, pre)
-  exec_sql(st, strings.format(arena, "UPDATE audit_log SET detail = 'run=forged', entry_hash = '{}' WHERE id = 2", forged_hash)) catch {}
-  v := verify_audit_chain(arena, st)
-  testing.expect(!v.ok && v.broken_id == 2 && strings.contains(v.error, "tampered"), v.error)
-  testing.expect(audit_entry_mac(arena, st, pre) != forged_hash, "entry hashes are MACs, not plain hashes")
 }
 
 fn test_audit_checkpoint_forgery_is_detected() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  st := open_test_store(arena)
-  defer close_store(st)
-  for i in 0..3 {
-    record_audit(arena, st, "bob", "x", "y", "ok", strings.format(arena, "n={}", i)) catch {}
+  region {
+    st := open_test_store()
+    defer close_store(st)
+    for i in 0..3 {
+      record_audit(st, "bob", "x", "y", "ok", strings.format("n={}", i)) catch {}
+    }
+    rows := list_audit(st, 10) catch []
+    // Dropping the newest row and pointing the checkpoint at the new head needs the checkpoint's
+    // MAC, which only the master key gives.
+    exec_sql(st, "DELETE FROM audit_log WHERE id = 3") catch {}
+    exec_sql(st, strings.format("UPDATE meta SET value = '2 2 {} 00ff' WHERE key = 'audit_checkpoint'", rows[1].entry_hash)) catch {}
+    v := verify_audit_chain(st)
+    testing.expect(!v.ok && strings.contains(v.error, "forged"), v.error)
+    // And a forged checkpoint is never advanced over by new rows.
+    record_audit(st, "bob", "x", "y", "ok", "later") catch {}
+    again := verify_audit_chain(st)
+    testing.expect(!again.ok, "still failing")
   }
-  rows := list_audit(arena, st, 10) catch []
-  // Dropping the newest row and pointing the checkpoint at the new head needs the checkpoint's
-  // MAC, which only the master key gives.
-  exec_sql(st, "DELETE FROM audit_log WHERE id = 3") catch {}
-  exec_sql(st, strings.format(arena, "UPDATE meta SET value = '2 2 {} 00ff' WHERE key = 'audit_checkpoint'", rows[1].entry_hash)) catch {}
-  v := verify_audit_chain(arena, st)
-  testing.expect(!v.ok && strings.contains(v.error, "forged"), v.error)
-  // And a forged checkpoint is never advanced over by new rows.
-  record_audit(arena, st, "bob", "x", "y", "ok", "later") catch {}
-  again := verify_audit_chain(arena, st)
-  testing.expect(!again.ok, "still failing")
 }
 
 fn test_audit_anchor_detects_a_restored_database() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  tmp := testing.temporary_directory(arena, "deck-anchor") catch {
-    testing.expect(false, "temp dir")
-    return
+  region {
+    tmp := testing.temporary_directory("deck-anchor") catch {
+      testing.expect(false, "temp dir")
+      return
+    }
+    defer testing.remove_temporary_in(&tmp) catch {}
+    st := open_test_store()
+    defer close_store(st)
+    st.audit_anchor = strings.format("{}/audit.anchor", tmp.path)
+    for i in 0..3 {
+      record_audit(st, "carol", "x", "y", "ok", strings.format("n={}", i)) catch {}
+    }
+    q_old := read_checkpoint(st) catch .{}
+    old_line := format_checkpoint(st, &q_old)
+    for i in 0..2 {
+      record_audit(st, "carol", "x", "y", "ok", strings.format("m={}", i)) catch {}
+    }
+    testing.expect(check_audit_anchor(st, st.audit_anchor).len == 0, "the anchor matches the live log")
+    // Restore an older copy of the database: rows 4 and 5 gone, the older (valid) checkpoint
+    // back. The chain alone verifies; the anchor outside the database does not.
+    exec_sql(st, "DELETE FROM audit_log WHERE id > 3") catch {}
+    exec_sql(st, strings.format("UPDATE meta SET value = '{}' WHERE key = 'audit_checkpoint'", old_line)) catch {}
+    v := verify_audit_chain(st)
+    testing.expect(v.ok, v.error)
+    why := check_audit_anchor(st, st.audit_anchor)
+    testing.expect(strings.contains(why, "no row 5"), why)
+    fs.write_text(st.audit_anchor, "5 5 abc 00") catch {}
+    testing.expect(strings.contains(check_audit_anchor(st, st.audit_anchor), "MAC"), "an edited anchor")
   }
-  defer testing.remove_temporary_in(arena, &tmp) catch {}
-  st := open_test_store(arena)
-  defer close_store(st)
-  st.audit_anchor = strings.format(arena, "{}/audit.anchor", tmp.path)
-  for i in 0..3 {
-    record_audit(arena, st, "carol", "x", "y", "ok", strings.format(arena, "n={}", i)) catch {}
-  }
-  q_old := read_checkpoint(arena, st) catch .{}
-  old_line := format_checkpoint(arena, st, &q_old)
-  for i in 0..2 {
-    record_audit(arena, st, "carol", "x", "y", "ok", strings.format(arena, "m={}", i)) catch {}
-  }
-  testing.expect(check_audit_anchor(arena, st, st.audit_anchor).len == 0, "the anchor matches the live log")
-  // Restore an older copy of the database: rows 4 and 5 gone, the older (valid) checkpoint
-  // back. The chain alone verifies; the anchor outside the database does not.
-  exec_sql(st, "DELETE FROM audit_log WHERE id > 3") catch {}
-  exec_sql(st, strings.format(arena, "UPDATE meta SET value = '{}' WHERE key = 'audit_checkpoint'", old_line)) catch {}
-  v := verify_audit_chain(arena, st)
-  testing.expect(v.ok, v.error)
-  why := check_audit_anchor(arena, st, st.audit_anchor)
-  testing.expect(strings.contains(why, "no row 5"), why)
-  fs.write_text(st.audit_anchor, "5 5 abc 00") catch {}
-  testing.expect(strings.contains(check_audit_anchor(arena, st, st.audit_anchor), "MAC"), "an edited anchor")
 }

@@ -2,7 +2,6 @@
 
 use "core/io"
 use "core/parse"
-use "heap/mem"
 use "heap/strings"
 use "std/net"
 use dns "std/net/dns"
@@ -64,11 +63,11 @@ pub fn bind_is_loopback(b: *const BindAddr) bool {
 }
 
 /// The address as a URL host: `10.0.0.5`, `[::1]`.
-pub fn bind_url_host(arena: *mem.Arena, b: *const BindAddr) str {
+pub fn bind_url_host(b: *const BindAddr) str in region {
   buf: [64]u8
   t := socket.ip_text(buf[..], b.ip)
-  if b.ipv6 { return strings.format(arena, "[{}]", t) }
-  return strings.clone(arena, t)
+  if b.ipv6 { return strings.format("[{}]", t) }
+  return #clone(t)
 }
 
 /// Listens on `b` (port 0: a free port).

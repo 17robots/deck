@@ -6,13 +6,11 @@
 // filled in by `resolve_step` right before it runs, so nothing a later step needs (a var
 // computed by a shell command, say) runs before a gate in front of it is passed.
 
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 
 /// Runs a var's `sh` command: argv is the file's shell and the command; returns its output.
 pub struct VarShell {
-  run: fn(*mem.Arena, rawptr, []const str, str) ShellOut,
+  run: fn(rawptr, []const str, str) ShellOut in region,
   user: rawptr,
 }
 
@@ -23,8 +21,7 @@ pub struct ShellOut {
 }
 
 /// What interpolation can see.
-pub struct RecipeCtx {
-  arena: *mem.Arena,
+pub nocopy struct RecipeCtx {
   file: *const RecipeFile,
   /// The environment: env.NAME and vars with `env` read it.
   env: []KV,
@@ -36,13 +33,13 @@ pub struct RecipeCtx {
   /// nil: vars with `sh` cannot be computed (an error names them).
   shell: *const VarShell,
   /// Vars computed so far.
-  cache: array.Array<KV>,
+  cache: [..]KV,
 }
 
-pub fn make_recipe_ctx(arena: *mem.Arena, file: *const RecipeFile, env: []KV, overrides: []KV, invocation_dir: str, shell: *const VarShell) RecipeCtx {
+pub fn make_recipe_ctx(file: *const RecipeFile, env: []KV, overrides: []KV, invocation_dir: str, shell: *const VarShell) RecipeCtx {
   return .{
-    arena: arena, file: file, env: env, overrides: overrides, invocation_dir: invocation_dir,
-    os: host_os(), arch: host_arch_name(), shell: shell, cache: array.make_borrowing<KV>(arena),
+    file: file, env: env, overrides: overrides, invocation_dir: invocation_dir,
+    os: host_os(), arch: host_arch_name(), shell: shell,
   }
 }
 
@@ -112,16 +109,15 @@ fn find_var(f: *const RecipeFile, name: str) *const VarDef {
 }
 
 /// A var's value, computed once per invocation.
-pub fn var_value(ctx: *RecipeCtx, name: str, depth: usize) Text {
-  a := ctx.arena
-  for *c in ctx.cache.items {
+pub fn var_value(ctx: *RecipeCtx, name: str, depth: usize) Text in region {
+  for *c in ctx.cache {
     if c.name == name { return text_ok(c.value) }
   }
-  if depth > 16 { return text_err(strings.format(a, "var '{}': vars refer to each other in a loop", name)) }
+  if depth > 16 { return text_err(strings.format("var '{}': vars refer to each other in a loop", name)) }
   o := env_lookup(ctx.overrides, name)
   if o.ok { return cache_var(ctx, name, o.value) }
   v := find_var(ctx.file, name)
-  if v == nil { return text_err(strings.format(a, "'{}' is not a var or an argument", name)) }
+  if v == nil { return text_err(strings.format("'{}' is not a var or an argument", name)) }
   val: str = ""
   if v.plain {
     t := interpolate(ctx, v.value, nil, false, depth + 1)
@@ -143,46 +139,45 @@ pub fn var_value(ctx: *RecipeCtx, name: str, depth: usize) Text {
       got = true
     }
     if !got && v.sh.len > 0 {
-      if ctx.shell == nil { return text_err(strings.format(a, "var '{}' is computed by a shell command, which is not allowed here (on a server, deps and argument defaults are resolved before the approval gate is placed, when no command of the commit's may run)", name)) }
-      argv := mem.push_array<str>(a, ctx.file.shell.len + 1)
+      if ctx.shell == nil { return text_err(strings.format("var '{}' is computed by a shell command, which is not allowed here (on a server, deps and argument defaults are resolved before the approval gate is placed, when no command of the commit's may run)", name)) }
+      argv := #alloc([]str, ctx.file.shell.len + 1)
       for k in 0..ctx.file.shell.len { argv[k] = ctx.file.shell[k] }
       argv[ctx.file.shell.len] = v.sh
-      out := ctx.shell.run(a, ctx.shell.user, argv, ctx.file.dir)
-      if !out.ok { return text_err(strings.format(a, "var '{}': its command failed: {}", name, out.error)) }
+      out := ctx.shell.run(ctx.shell.user, argv, ctx.file.dir)
+      if !out.ok { return text_err(strings.format("var '{}': its command failed: {}", name, out.error)) }
       val = trim_ascii(out.output)
       got = true
     }
-    if !got { return text_err(strings.format(a, "var '{}': environment variable {} is not set and it has no default", name, v.env)) }
+    if !got { return text_err(strings.format("var '{}': environment variable {} is not set and it has no default", name, v.env)) }
   }
-  if v.path && !strings.starts_with(val, "/") { val = join_dir(a, ctx.file.dir, val) }
+  if v.path && !strings.starts_with(val, "/") { val = join_dir(ctx.file.dir, val) }
   return cache_var(ctx, name, val)
 }
 
-fn cache_var(ctx: *RecipeCtx, name: str, val: str) Text {
-  array.push(&ctx.cache, .{ name: name, value: val })
+fn cache_var(ctx: *RecipeCtx, name: str, val: str) Text in region {
+  #push(&ctx.cache, .{ name: name, value: val })
   return text_ok(val)
 }
 
-pub fn join_dir(arena: *mem.Arena, dir: str, rel: str) str {
+pub fn join_dir(dir: str, rel: str) str in region {
   if rel.len == 0 || rel == "." { return dir }
   if strings.starts_with(rel, "/") { return rel }
   if dir.len == 0 { return rel }
-  if strings.ends_with(dir, "/") { return strings.format(arena, "{}{}", dir, rel) }
-  return strings.format(arena, "{}/{}", dir, rel)
+  if strings.ends_with(dir, "/") { return strings.format("{}{}", dir, rel) }
+  return strings.format("{}/{}", dir, rel)
 }
 
 /// The value of {{name}}: an argument (when `bound` is given and `allow_args`), a var, env.NAME
 /// or deck.*.
-fn lookup(ctx: *RecipeCtx, name: str, bound: []const Bound, recipe: *const RecipeDef, allow_args: bool, depth: usize) Text {
-  a := ctx.arena
+fn lookup(ctx: *RecipeCtx, name: str, bound: []const Bound, recipe: *const RecipeDef, allow_args: bool, depth: usize) Text in region {
   b := find_bound(bound, name)
   if b != nil {
-    if !allow_args { return text_err(strings.format(a, "{{{{{}}}}} is an argument, which cannot be pasted here", name)) }
-    return text_ok(strings.join(a, b.values, " "))
+    if !allow_args { return text_err(strings.format("{{{{{}}}}} is an argument, which cannot be pasted here", name)) }
+    return text_ok(strings.join(b.values, " "))
   }
   if strings.starts_with(name, "env.") {
     e := env_lookup(ctx.env, name[4..])
-    if !e.ok { return text_err(strings.format(a, "environment variable {} is not set", name[4..])) }
+    if !e.ok { return text_err(strings.format("environment variable {} is not set", name[4..])) }
     return e
   }
   if name == "deck.dir" { return text_ok(ctx.file.dir) }
@@ -196,10 +191,9 @@ fn lookup(ctx: *RecipeCtx, name: str, bound: []const Bound, recipe: *const Recip
   return var_value(ctx, name, depth)
 }
 
-fn interpolate_in(ctx: *RecipeCtx, s: str, bound: []const Bound, recipe: *const RecipeDef, allow_args: bool, depth: usize) Text {
-  a := ctx.arena
+fn interpolate_in(ctx: *RecipeCtx, s: str, bound: []const Bound, recipe: *const RecipeDef, allow_args: bool, depth: usize) Text in region {
   if !strings.contains(s, "{{") { return text_ok(s) }
-  out := strings.make_builder(a, s.len + 32)
+  out := strings.make_builder(s.len + 32)
   i: usize = 0
   for i < s.len {
     if i + 1 < s.len && s[i] == '{' && s[i + 1] == '{' {
@@ -212,7 +206,7 @@ fn interpolate_in(ctx: *RecipeCtx, s: str, bound: []const Bound, recipe: *const 
         }
         j += 1
       }
-      if !found { return text_err(strings.format(a, "unterminated {{{{ in '{}'", clip(s, 80))) }
+      if !found { return text_err(strings.format("unterminated {{{{ in '{}'", clip(s, 80))) }
       t := lookup(ctx, trim_ascii(s[i + 2..j]), bound, recipe, allow_args, depth)
       if !t.ok { return t }
       strings.push(&out, t.value)
@@ -226,7 +220,7 @@ fn interpolate_in(ctx: *RecipeCtx, s: str, bound: []const Bound, recipe: *const 
 }
 
 /// Fills in {{...}} with vars, env.* and deck.* (no arguments).
-pub fn interpolate(ctx: *RecipeCtx, s: str, recipe: *const RecipeDef, allow_args: bool, depth: usize) Text {
+pub fn interpolate(ctx: *RecipeCtx, s: str, recipe: *const RecipeDef, allow_args: bool, depth: usize) Text in region {
   return interpolate_in(ctx, s, [], recipe, allow_args, depth)
 }
 
@@ -241,27 +235,26 @@ fn bind_err(e: str) Binding {
 }
 
 /// Binds `args` to the recipe's parameters.
-pub fn bind_args(ctx: *RecipeCtx, r: *const RecipeDef, args: []const str) Binding {
-  a := ctx.arena
-  out := mem.push_array<Bound>(a, r.args.len)
+pub fn bind_args(ctx: *RecipeCtx, r: *const RecipeDef, args: []const str) Binding in region {
+  out := #alloc([]Bound, r.args.len)
   out_n: usize = 0
   i: usize = 0
   for *p in r.args {
     if p.variadic != 0 {
       rem := args.len - i
-      if p.variadic == '+' && rem == 0 { return bind_err(arity_error(a, r, args.len)) }
-      rest := mem.push_array<str>(a, rem)
+      if p.variadic == '+' && rem == 0 { return bind_err(arity_error(r, args.len)) }
+      rest := #alloc([]str, rem)
       for k in 0..rem {
         rest[k] = args[i]
         i += 1
-        why := check_arg_value(a, p, rest[k])
-        if why.len > 0 { return bind_err(strings.format(a, "recipe '{}': {}", r.name, why)) }
+        why := check_arg_value(p, rest[k])
+        if why.len > 0 { return bind_err(strings.format("recipe '{}': {}", r.name, why)) }
       }
       out[out_n] = .{ name: p.name, values: rest, variadic: true }
       out_n += 1
       continue
     }
-    one := mem.push_array<str>(a, 1)
+    one := #alloc([]str, 1)
     if i < args.len {
       one[0] = args[i]
       i += 1
@@ -270,20 +263,20 @@ pub fn bind_args(ctx: *RecipeCtx, r: *const RecipeDef, args: []const str) Bindin
       if !t.ok { return bind_err(t.error) }
       one[0] = t.value
     } else {
-      return bind_err(arity_error(a, r, args.len))
+      return bind_err(arity_error(r, args.len))
     }
-    why := check_arg_value(a, p, one[0])
-    if why.len > 0 { return bind_err(strings.format(a, "recipe '{}': {}", r.name, why)) }
+    why := check_arg_value(p, one[0])
+    if why.len > 0 { return bind_err(strings.format("recipe '{}': {}", r.name, why)) }
     out[out_n] = .{ name: p.name, values: one }
     out_n += 1
   }
-  if i < args.len { return bind_err(arity_error(a, r, args.len)) }
+  if i < args.len { return bind_err(arity_error(r, args.len)) }
   return .{ ok: true, bound: out[..out_n] }
 }
 
 /// "recipe NAME takes ARGS" with its parameter list.
-pub fn arity_error(arena: *mem.Arena, r: *const RecipeDef, got: usize) str {
-  return strings.format(arena, "recipe '{}' takes {}; got {} argument(s)", r.name, usage_of(arena, r), got)
+pub fn arity_error(r: *const RecipeDef, got: usize) str in region {
+  return strings.format("recipe '{}' takes {}; got {} argument(s)", r.name, usage_of(r), got)
 }
 
 pub fn variadic_mark(v: u8) str {
@@ -295,104 +288,95 @@ pub fn variadic_mark(v: u8) str {
 }
 
 /// The recipe's parameters as `deck list` shows them.
-pub fn usage_of(arena: *mem.Arena, r: *const RecipeDef) str {
+pub fn usage_of(r: *const RecipeDef) str in region {
   if r.args.len == 0 { return "no arguments" }
-  parts := mem.push_array<str>(arena, r.args.len)
+  parts := #alloc([]str, r.args.len)
   for i in 0..r.args.len {
     p := &r.args[i]
-    t := arg_type_text(arena, p)
-    if t.len > 0 { t = strings.format(arena, ":{}", t) }
+    t := arg_type_text(p)
+    if t.len > 0 { t = strings.format(":{}", t) }
     if p.variadic != 0 {
-      parts[i] = strings.format(arena, "{}{}{}", variadic_mark(p.variadic), p.name, t)
+      parts[i] = strings.format("{}{}{}", variadic_mark(p.variadic), p.name, t)
     } else if p.has_default {
-      parts[i] = strings.format(arena, "{}{}=\"{}\"", p.name, t, p.default)
+      parts[i] = strings.format("{}{}=\"{}\"", p.name, t, p.default)
     } else {
-      parts[i] = strings.format(arena, "{}{}", p.name, t)
+      parts[i] = strings.format("{}{}", p.name, t)
     }
   }
-  return strings.join(arena, parts, " ")
+  return strings.join(parts, " ")
 }
 
-struct Walk {
-  steps: array.Array<FlatStep>,
-  done: array.Array<str>,
-  path: array.Array<str>,
-  secrets: array.Array<str>,
+nocopy struct Walk {
+  steps: [..]FlatStep,
+  done: [..]str,
+  path: [..]str,
+  secrets: [..]str,
 }
 
-fn add_unique_name(list: *array.Array<str>, n: str) {
-  for x in list.items {
+fn add_unique_name(list: *[..]str, n: str) in region {
+  for x in list {
     if x == n { return }
   }
-  array.push(list, n)
+  #push(list, n)
 }
 
-fn visit(ctx: *RecipeCtx, w: *Walk, r: *const RecipeDef, args: []const str) Text {
-  a := ctx.arena
-  for p in w.path.items {
+fn visit(ctx: *RecipeCtx, w: *Walk, r: *const RecipeDef, args: []const str) Text in region {
+  for p in w.path {
     if p == r.name {
-      chain := strings.join(a, w.path.items, " -> ")
-      return text_err(strings.format(a, "dependency cycle: {} -> {}", chain, r.name))
+      chain := strings.join(w.path[..], " -> ")
+      return text_err(strings.format("dependency cycle: {} -> {}", chain, r.name))
     }
   }
-  key := strings.format(a, "{}\u{1f}{}", r.name, strings.join(a, args, "\u{1f}"))
-  for d in w.done.items {
+  key := strings.format("{}\u{1f}{}", r.name, strings.join(args, "\u{1f}"))
+  for d in w.done {
     if d == key { return text_ok("") }
   }
   bb := bind_args(ctx, r, args)
   if !bb.ok { return text_err(bb.error) }
   bound := bb.bound
-  array.push(&w.path, r.name)
+  #push(&w.path, r.name)
   for dep in r.deps {
     t := interpolate_in(ctx, dep, bound, r, true, 0)
     if !t.ok { return t }
-    words := split_words(a, t.value)
-    if words.len == 0 { return text_err(strings.format(a, "recipe '{}': dep '{}' is empty", r.name, dep)) }
+    words := split_words(t.value)
+    if words.len == 0 { return text_err(strings.format("recipe '{}': dep '{}' is empty", r.name, dep)) }
     target := find_recipe(ctx.file, words[0])
-    if target == nil { return text_err(strings.format(a, "recipe '{}': dep '{}' is not a recipe", r.name, words[0])) }
+    if target == nil { return text_err(strings.format("recipe '{}': dep '{}' is not a recipe", r.name, words[0])) }
     t2 := visit(ctx, w, target, words[1..])
     if !t2.ok { return t2 }
   }
-  _ = array.pop(&w.path) catch r.name
-  array.push(&w.done, key)
+  _ = #pop(&w.path) catch r.name
+  #push(&w.done, key)
   for s in r.secrets { add_unique_name(&w.secrets, s) }
-  values := array.make_borrowing<str>(a)
-  defer array.release(&values)
+  values: [..]str
   for *b in bound {
-    for v in b.values { array.push(&values, strings.format(a, "{}={}", b.name, v)) }
+    for v in b.values { #push(&values, strings.format("{}={}", b.name, v)) }
   }
   for *s in r.steps {
-    array.push(&w.steps, .{
+    #push(&w.steps, .{
       recipe: r, step: s, bound: bound, args: args,
-      key: strings.format(a, "{}/{}", r.name, s.name),
-      canon: step_canon(a, ctx.file, r, s, values.items),
+      key: strings.format("{}/{}", r.name, s.name),
+      canon: step_canon(ctx.file, r, s, values[..]),
     })
   }
   return text_ok("")
 }
 
 /// The steps of recipe `name` with `args`, deps first. Nothing runs.
-pub fn flatten(ctx: *RecipeCtx, name: str, args: []const str) FlatPlan {
-  a := ctx.arena
+pub fn flatten(ctx: *RecipeCtx, name: str, args: []const str) FlatPlan in region {
   r := find_recipe(ctx.file, name)
-  if r == nil { return .{ error: strings.format(a, "no recipe '{}' in {}", name, RecipeFileName) } }
-  w := Walk{ steps: array.make_borrowing<FlatStep>(a), done: array.make_borrowing<str>(a), path: array.make_borrowing<str>(a), secrets: array.make_borrowing<str>(a) }
-  defer array.release(&w.done)
-  defer array.release(&w.path)
+  if r == nil { return .{ error: strings.format("no recipe '{}' in {}", name, RecipeFileName) } }
+  w: Walk
   for s in ctx.file.secrets { add_unique_name(&w.secrets, s) }
   t := visit(ctx, &w, r, args)
-  if !t.ok {
-    array.release(&w.steps)
-    array.release(&w.secrets)
-    return .{ error: t.error }
-  }
-  return .{ ok: true, steps: finish_array<FlatStep>(a, &w.steps), secrets: finish_array<str>(a, &w.secrets) }
+  if !t.ok { return .{ error: t.error } }
+  return .{ ok: true, steps: w.steps[..], secrets: w.secrets[..] }
 }
 
 /// `flatten` without running any command: vars computed by `sh` are refused in deps and
 /// argument defaults. A server places a run's gate from this, before anything of the
 /// commit's runs; `sh` vars are computed later, when the step that uses them runs.
-pub fn flatten_for_gate(ctx: *RecipeCtx, name: str, args: []const str) FlatPlan {
+pub fn flatten_for_gate(ctx: *RecipeCtx, name: str, args: []const str) FlatPlan in region {
   shell := ctx.shell
   ctx.shell = nil
   p := flatten(ctx, name, args)
@@ -426,8 +410,7 @@ fn resolved_err(e: str) ResolvedStep {
 }
 
 /// Fills in step `st` right before it runs.
-pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep {
-  a := ctx.arena
+pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep in region res {
   r := st.recipe
   s := st.step
   out := ResolvedStep{ ok: true, kind: s.kind, approve: s.approve, approvals: s.approvals, artifacts: s.artifacts, changes_exit_code: s.changes_exit_code }
@@ -435,22 +418,22 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep {
   if r.dir.len > 0 {
     t := interpolate_in(ctx, r.dir, st.bound, r, true, 0)
     if !t.ok { return resolved_err(t.error) }
-    dir = join_dir(a, dir, t.value)
+    dir = join_dir(dir, t.value)
   }
   if s.dir.len > 0 {
     t := interpolate_in(ctx, s.dir, st.bound, r, true, 0)
     if !t.ok { return resolved_err(t.error) }
-    dir = join_dir(a, dir, t.value)
+    dir = join_dir(dir, t.value)
   }
   out.dir = dir
-  arts := mem.push_array<str>(a, s.artifacts.len)
+  arts := #alloc([]str, s.artifacts.len)
   for i in 0..s.artifacts.len {
     t := interpolate_in(ctx, s.artifacts[i], st.bound, r, true, 0)
     if !t.ok { return resolved_err(t.error) }
     arts[i] = t.value
   }
   out.artifacts = arts
-  env := mem.push_array<KV>(a, ctx.file.env.len + r.env.len + st.bound.len + s.env.len)
+  env := #alloc([]KV, ctx.file.env.len + r.env.len + st.bound.len + s.env.len)
   ei: usize = 0
   for *kv in ctx.file.env {
     t := interpolate(ctx, kv.value, r, false, 0)
@@ -465,7 +448,7 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep {
     ei += 1
   }
   for *b in st.bound {
-    env[ei] = .{ name: b.name, value: strings.join(a, b.values, " ") }
+    env[ei] = .{ name: b.name, value: strings.join(b.values, " ") }
     ei += 1
   }
   for *kv in s.env {
@@ -475,23 +458,28 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep {
     ei += 1
   }
   out.env = env
-  argv := array.make_borrowing<str>(a)
-  defer array.release(&argv)
+  argv: [..]str
   case s.kind {
     .Cmd => {
       for part in s.cmd {
         // "{{rest}}" of a variadic argument: one element per value.
-        names := template_names(a, part)
-        if names.len == 1 && trim_ascii(part) == strings.format(a, "{{{{{}}}}}", names[0]) || names.len == 1 && part == strings.format(a, "{{{{ {} }}}}", names[0]) {
-          b := find_bound(st.bound, names[0])
-          if b != nil && b.variadic {
-            for v in b.values { array.push(&argv, v) }
-            continue
+        expanded := false
+        region scratch {
+          names := template_names(part)
+          if names.len == 1 && trim_ascii(part) == strings.format("{{{{{}}}}}", names[0]) || names.len == 1 && part == strings.format("{{{{ {} }}}}", names[0]) {
+            b := find_bound(st.bound, names[0])
+            if b != nil && b.variadic {
+              in res {
+                for v in b.values { #push(&argv, v) }
+              }
+              expanded = true
+            }
           }
         }
+        if expanded { continue }
         t := interpolate_in(ctx, part, st.bound, r, true, 0)
         if !t.ok { return resolved_err(t.error) }
-        array.push(&argv, t.value)
+        #push(&argv, t.value)
       }
     }
     .Sh => {
@@ -500,12 +488,12 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep {
       shell := ctx.file.shell
       if r.shell.len > 0 { shell = r.shell }
       if s.shell.len > 0 { shell = s.shell }
-      for x in shell { array.push(&argv, x) }
-      array.push(&argv, t.value)
+      for x in shell { #push(&argv, x) }
+      #push(&argv, t.value)
       // $0 is the recipe, "$1".. its arguments, never pasted into the script.
-      array.push(&argv, r.name)
+      #push(&argv, r.name)
       for *b in st.bound {
-        for v in b.values { array.push(&argv, v) }
+        for v in b.values { #push(&argv, v) }
       }
     }
     .Dam => {
@@ -520,7 +508,7 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep {
         if !t.ok { return resolved_err(t.error) }
         d.project = t.value
       }
-      pol := mem.push_array<str>(a, s.dam.policy.len)
+      pol := #alloc([]str, s.dam.policy.len)
       for i in 0..s.dam.policy.len {
         t := interpolate_in(ctx, s.dam.policy[i], st.bound, r, true, 0)
         if !t.ok { return resolved_err(t.error) }
@@ -535,19 +523,19 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep {
       out.approve = t.value
     }
   }
-  out.argv = finish_array<str>(a, &argv)
+  out.argv = argv[..]
   return out
 }
 
 /// Where a dam plan step saves its plan, relative to the recipe file's directory: a later
 /// apply of the same stack applies it, and on the server it is one of the run's artifacts.
-pub fn dam_plan_path(arena: *mem.Arena, d: *const DamDef) str {
+pub fn dam_plan_path(d: *const DamDef) str in region {
   target := if d.stack.len > 0 { d.stack } else { d.project }
-  return strings.format(arena, ".deck/plans/{}.plan", sanitize_path_name(arena, target))
+  return strings.format(".deck/plans/{}.plan", sanitize_path_name(target))
 }
 
-fn sanitize_path_name(arena: *mem.Arena, s: str) str {
-  out := strings.make_builder(arena, s.len)
+fn sanitize_path_name(s: str) str in region {
+  out := strings.make_builder(s.len)
   for c in s {
     strings.push_byte(&out, if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' { c } else { '_' })
   }
@@ -578,10 +566,10 @@ pub struct GateSource {
   closed: bool,
 }
 
-pub fn gate_source(arena: *mem.Arena, label: str, plan: *const FlatPlan) GateSource {
-  canons := mem.push_array<str>(arena, plan.steps.len)
-  keys := mem.push_array<str>(arena, plan.steps.len)
-  gates := array.make_borrowing<GateStop>(arena)
+pub fn gate_source(label: str, plan: *const FlatPlan) GateSource in region {
+  canons := #alloc([]str, plan.steps.len)
+  keys := #alloc([]str, plan.steps.len)
+  gates: [..]GateStop
   g := plan.steps.len
   approvals: i64 = 0
   for i in 0..plan.steps.len {
@@ -592,11 +580,11 @@ pub fn gate_source(arena: *mem.Arena, label: str, plan: *const FlatPlan) GateSou
       if g == plan.steps.len { g = i }
       req := st.step.approvals
       if req < 1 { req = 1 }
-      array.push(&gates, .{ index: i, approvals: req })
+      #push(&gates, .{ index: i, approvals: req })
       if req > approvals { approvals = req }
     }
   }
-  return .{ label: label, canons: canons, keys: keys, gate: g, gates: finish_array<GateStop>(arena, &gates), approvals: approvals }
+  return .{ label: label, canons: canons, keys: keys, gate: g, gates: gates[..], approvals: approvals }
 }
 
 pub struct GateDecision {
@@ -625,8 +613,8 @@ pub fn protected_match(protected: []const str, key: str) bool {
 
 /// Where a run of `commit` (the recipe at the run's own commit) must stop for its first
 /// approval gate. Equivalent to `merge_gate_from(..., 0, 0)`.
-pub fn merge_gate(arena: *mem.Arena, commit: *const GateSource, trusted: []const GateSource, protected: []const str, admin_approvals: i64) GateDecision {
-  return merge_gate_from(arena, commit, trusted, protected, admin_approvals, 0, 0)
+pub fn merge_gate(commit: *const GateSource, trusted: []const GateSource, protected: []const str, admin_approvals: i64) GateDecision in region {
+  return merge_gate_from(commit, trusted, protected, admin_approvals, 0, 0)
 }
 
 /// Where a run of `commit` must stop for gate `gate_index` (0 for the first gate, 1 for the
@@ -646,7 +634,7 @@ pub fn merge_gate(arena: *mem.Arena, commit: *const GateSource, trusted: []const
 ///   of all remaining gates in that trusted source so a higher-approval gate cannot be dodged;
 /// - a trusted recipe that cannot be read or resolved gates every step at gate 0;
 /// - approvals are at least `admin_approvals` and at least one whenever `wait` is true.
-pub fn merge_gate_from(arena: *mem.Arena, commit: *const GateSource, trusted: []const GateSource, protected: []const str, admin_approvals: i64, scan: usize, gate_index: usize) GateDecision {
+pub fn merge_gate_from(commit: *const GateSource, trusted: []const GateSource, protected: []const str, admin_approvals: i64, scan: usize, gate_index: usize) GateDecision in region {
   n := commit.canons.len
   g := n
   approvals: i64 = 0
@@ -675,7 +663,7 @@ pub fn merge_gate_from(arena: *mem.Arena, commit: *const GateSource, trusted: []
         wait = true
         g = 0
         if src.approvals > approvals { approvals = src.approvals }
-        reason = strings.format(arena, "the recipe at the {} cannot be read or resolved", src.label)
+        reason = strings.format("the recipe at the {} cannot be read or resolved", src.label)
         continue
       }
       sg := src.gate
@@ -697,12 +685,12 @@ pub fn merge_gate_from(arena: *mem.Arena, commit: *const GateSource, trusted: []
       if m < g {
         g = m
         if m < sg {
-          reason = strings.format(arena, "step {} differs from the {} recipe, which runs it before its gate", commit.keys[m], src.label)
+          reason = strings.format("step {} differs from the {} recipe, which runs it before its gate", commit.keys[m], src.label)
         } else {
-          reason = strings.format(arena, "the {} recipe has its gate here", src.label)
+          reason = strings.format("the {} recipe has its gate here", src.label)
         }
       } else if g == n && m == n {
-        reason = strings.format(arena, "the recipe ends before the {} recipe's gate: the run waits for approval after its last step", src.label)
+        reason = strings.format("the recipe ends before the {} recipe's gate: the run waits for approval after its last step", src.label)
       }
     } else {
       if src.closed || gate_index >= src.gates.len { continue }
@@ -726,12 +714,12 @@ pub fn merge_gate_from(arena: *mem.Arena, commit: *const GateSource, trusted: []
       if m < g {
         g = m
         if off < src_len {
-          reason = strings.format(arena, "step {} differs from the {} recipe, which runs it before its gate {}", commit.keys[m], src.label, gate_index + 1)
+          reason = strings.format("step {} differs from the {} recipe, which runs it before its gate {}", commit.keys[m], src.label, gate_index + 1)
         } else {
-          reason = strings.format(arena, "the {} recipe has its gate {} here", src.label, gate_index + 1)
+          reason = strings.format("the {} recipe has its gate {} here", src.label, gate_index + 1)
         }
       } else if g == n && m == n {
-        reason = strings.format(arena, "the recipe ends before the {} recipe's gate {}: the run waits for approval after its last step", src.label, gate_index + 1)
+        reason = strings.format("the recipe ends before the {} recipe's gate {}: the run waits for approval after its last step", src.label, gate_index + 1)
       }
     }
   }
@@ -741,7 +729,7 @@ pub fn merge_gate_from(arena: *mem.Arena, commit: *const GateSource, trusted: []
       if protected_match(protected, commit.keys[i]) {
         g = i
         wait = true
-        reason = strings.format(arena, "the pipeline protects step {}", commit.keys[i])
+        reason = strings.format("the pipeline protects step {}", commit.keys[i])
         break
       }
     }

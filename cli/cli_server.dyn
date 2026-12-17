@@ -2,9 +2,7 @@
 // identities, users, notifications, and audit).
 
 use "core/parse"
-use "heap/container/array"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/fs"
@@ -17,10 +15,10 @@ use db "../db"
 
 // --- server ---
 
-fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_server(args: []const str) i32 in region {
   dev := kit.has_flag(args, "--dev")
-  addr := find_flag(args, "--addr", env_or(arena, "DECK_ADDR", "127.0.0.1:9300"))
-  pg_raw := secret_input(arena, args, "--pg-url", "DECK_PG_URL")
+  addr := find_flag(args, "--addr", env_or("DECK_ADDR", "127.0.0.1:9300"))
+  pg_raw := secret_input(args, "--pg-url", "DECK_PG_URL")
   if dev {
     if pg_raw.len > 0 {
       console.eprintln("deck: --dev is for local development only and cannot be used with --pg-url / DECK_PG_URL")
@@ -36,53 +34,53 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
     }
   }
   default_data_dir := if dev { ".deck-dev" } else { "deck-data" }
-  data_dir := find_flag(args, "--data-dir", env_or(arena, "DECK_DATA_DIR", default_data_dir))
+  data_dir := find_flag(args, "--data-dir", env_or("DECK_DATA_DIR", default_data_dir))
   fs.make_directory_all(data_dir) catch {
     console.eprintln("deck: cannot create --data-dir '{}'", data_dir)
     return 1
   }
-  key := core.ensure_master_key(arena, data_dir, env_or(arena, "DECK_MASTER_KEY", "")) catch {
+  key := core.ensure_master_key(data_dir, env_or("DECK_MASTER_KEY", "")) catch {
     console.eprintln("deck: DECK_MASTER_KEY must be 64 hex digits, or {}/master.key must be readable and valid", data_dir)
     return 1
   }
-  store := mem.push<core.Store>(arena)
+  store := #alloc(core.Store)
   ha: *core.Ha = nil
   if pg_raw.len > 0 {
-    url := db.parse_pg_url(arena, pg_raw)
+    url := db.parse_pg_url(pg_raw)
     if !url.ok {
       console.eprintln("deck: --pg-url: {}", url.error)
       return 2
     }
-    pg_ca := find_flag(args, "--pg-ca", env_or(arena, "DECK_PG_CA", ""))
+    pg_ca := find_flag(args, "--pg-ca", env_or("DECK_PG_CA", ""))
     if pg_ca.len > 0 {
-      _ = core.new_outbound(arena, pg_ca, 15) catch {
+      _ = core.new_outbound(pg_ca, 15) catch {
         console.eprintln("deck: --pg-ca must be a readable PEM bundle of CA certificates")
         return 2
       }
     }
-    name := find_flag(args, "--server-name", env_or(arena, "DECK_SERVER_NAME", strings.format(arena, "deck-{}", core.random_hex(arena, 3))))
+    name := find_flag(args, "--server-name", env_or("DECK_SERVER_NAME", strings.format("deck-{}", core.random_hex(3))))
     if !core.valid_name(name) {
       console.eprintln("deck: --server-name must be a lowercase name (letters, digits, '-', '_', '.')")
       return 2
     }
-    store.* = core.open_pg_store(arena, url, pg_ca, key, strings.format(arena, "deck {}", name), "") catch err {
-      console.eprintln("deck: cannot use the PostgreSQL database at {}:{}/{}: {}", url.host, url.port, url.database, core.pg_open_error(arena, url, pg_ca, err))
+    store.* = core.open_pg_store(url, pg_ca, key, strings.format("deck {}", name), "") catch err {
+      console.eprintln("deck: cannot use the PostgreSQL database at {}:{}/{}: {}", url.host, url.port, url.database, core.pg_open_error(url, pg_ca, err))
       return 1
     }
-    ha = core.new_ha(arena, url, pg_ca, name)
+    ha = core.new_ha(url, pg_ca, name)
     console.println("deck: sharing the PostgreSQL database at {}:{}/{} as {}", url.host, url.port, url.database, name)
   } else {
-    db_path := strings.format(arena, "{}/deck.db", data_dir)
-    store.* = core.open_store(arena, db_path, key) catch {
+    db_path := strings.format("{}/deck.db", data_dir)
+    store.* = core.open_store(db_path, key) catch {
       console.eprintln("deck: cannot open the database {} (written by a newer deck?)", db_path)
       return 1
     }
   }
   defer core.close_store(store)
-  anchor := find_flag(args, "--audit-anchor", env_or(arena, "DECK_AUDIT_ANCHOR", ""))
+  anchor := find_flag(args, "--audit-anchor", env_or("DECK_AUDIT_ANCHOR", ""))
   if anchor.len > 0 {
     if fs.exists(anchor) {
-      why := core.check_audit_anchor(arena, store, anchor)
+      why := core.check_audit_anchor(store, anchor)
       if why.len > 0 {
         console.eprintln("deck: audit log check against {} failed: {}", anchor, why)
         console.eprintln("deck: refusing to start; investigate, then move the anchor away to accept the log as it is")
@@ -97,22 +95,22 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
     console.eprintln("deck: --lease-secs must be 5-3600 and --poll-wait-secs 0-120")
     return 2
   }
-  d := mem.push<core.Deck>(arena)
-  public_url := find_flag(args, "--public-url", env_or(arena, "DECK_PUBLIC_URL", ""))
+  d := #alloc(core.Deck)
+  public_url := find_flag(args, "--public-url", env_or("DECK_PUBLIC_URL", ""))
   for public_url.len > 0 && public_url[public_url.len - 1] == '/' { public_url = public_url[..public_url.len - 1] }
   if public_url.len > 0 && (!core.valid_out_url(public_url) || strings.contains(public_url, "?") || strings.contains(public_url, "#")) {
     console.eprintln("deck: --public-url must be the http(s) URL people open deck at, without credentials, query or fragment")
     return 2
   }
-  outbound := core.new_outbound(arena, find_flag(args, "--outbound-ca", env_or(arena, "DECK_OUTBOUND_CA", "")), 15) catch {
+  outbound := core.new_outbound(find_flag(args, "--outbound-ca", env_or("DECK_OUTBOUND_CA", "")), 15) catch {
     console.eprintln("deck: --outbound-ca must be a readable PEM bundle of CA certificates")
     return 2
   }
   gh := core.GitHub{
-    api: find_flag(args, "--github-api", env_or(arena, "DECK_GITHUB_API", core.GitHubApi)),
-    token_file: find_flag(args, "--github-token-file", env_or(arena, "DECK_GITHUB_TOKEN_FILE", "")),
-    token: env_or(arena, "DECK_GITHUB_TOKEN", ""),
-    status_details: kit.has_flag(args, "--github-status-details") || env_or(arena, "DECK_GITHUB_STATUS_DETAILS", "") == "1",
+    api: find_flag(args, "--github-api", env_or("DECK_GITHUB_API", core.GitHubApi)),
+    token_file: find_flag(args, "--github-token-file", env_or("DECK_GITHUB_TOKEN_FILE", "")),
+    token: env_or("DECK_GITHUB_TOKEN", ""),
+    status_details: kit.has_flag(args, "--github-status-details") || env_or("DECK_GITHUB_STATUS_DETAILS", "") == "1",
   }
   for gh.api.len > 0 && gh.api[gh.api.len - 1] == '/' { gh.api = gh.api[..gh.api.len - 1] }
   if !core.valid_out_url(gh.api) || (!strings.starts_with(gh.api, "https://") && !core.is_loopback_host(core.url_host(gh.api))) {
@@ -121,19 +119,19 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
   }
   if gh.token_file.len > 0 {
     gh.token = ""
-    first := fs.read_text_bounded(arena, gh.token_file, 64 * 1024) catch ""
+    first := fs.read_text_bounded(gh.token_file, 64 * 1024) catch ""
     if strings.trim(first).len == 0 {
       console.eprintln("deck: --github-token-file {} is empty or unreadable", gh.token_file)
       return 2
     }
   }
   oidc: *core.Oidc = nil
-  issuer := find_flag(args, "--oidc-issuer", env_or(arena, "DECK_OIDC_ISSUER", ""))
+  issuer := find_flag(args, "--oidc-issuer", env_or("DECK_OIDC_ISSUER", ""))
   if issuer.len > 0 {
     ocfg := core.OidcConfig{
       issuer: issuer,
-      client_id: find_flag(args, "--oidc-client-id", env_or(arena, "DECK_OIDC_CLIENT_ID", "")),
-      client_secret: secret_input(arena, args, "--oidc-client-secret", "DECK_OIDC_CLIENT_SECRET"),
+      client_id: find_flag(args, "--oidc-client-id", env_or("DECK_OIDC_CLIENT_ID", "")),
+      client_secret: secret_input(args, "--oidc-client-secret", "DECK_OIDC_CLIENT_SECRET"),
       scopes: find_flag(args, "--oidc-scopes", "openid email profile"),
       label: find_flag(args, "--oidc-label", "single sign-on"),
       api_tokens: kit.has_flag(args, "--oidc-api-tokens"),
@@ -154,7 +152,7 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
       console.eprintln("deck: --oidc-scopes must include openid")
       return 2
     }
-    oidc = core.new_oidc(arena, ocfg)
+    oidc = core.new_oidc(ocfg)
   }
   d.* = .{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: public_url, outbound: outbound, github: gh, oidc: oidc, ha: ha }
   if oidc != nil {
@@ -162,7 +160,7 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
     // cannot do that does not start (they would otherwise stay unscoped).
     core.lock_deck(d)
     failed := false
-    moved := core.rescope_oidc_identities(arena, d) catch {
+    moved := core.rescope_oidc_identities(d) catch {
       failed = true
       break 0
     }
@@ -173,7 +171,7 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
     }
     if moved > 0 { console.eprintln("deck: {} oidc:<sub> identity mappings now name the issuer {}", moved, oidc.cfg.issuer) }
   }
-  admin := secret_input(arena, args, "--admin-token", "DECK_ADMIN_TOKEN")
+  admin := secret_input(args, "--admin-token", "DECK_ADMIN_TOKEN")
   if dev && admin.len == 0 {
     admin = DevAdminToken
   }
@@ -182,7 +180,7 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
       console.eprintln("deck: the admin token must be at least 24 characters")
       return 2
     }
-    installed := core.install_admin_token(arena, d, admin) catch false
+    installed := core.install_admin_token(d, admin) catch false
     if !installed { console.eprintln("deck: the bootstrap admin token was revoked; it stays revoked (pass a new value to rotate it)") }
   }
   cfg := core.ServerConfig{
@@ -190,8 +188,8 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
     data_dir: data_dir,
     tls_cert: kit.find_flag(args, "--tls-cert"),
     tls_key: kit.find_flag(args, "--tls-key"),
-    github_secret: secret_input(arena, args, "--github-secret", "DECK_GITHUB_WEBHOOK_SECRET"),
-    webhook_secret: secret_input(arena, args, "--webhook-secret", "DECK_WEBHOOK_SECRET"),
+    github_secret: secret_input(args, "--github-secret", "DECK_GITHUB_WEBHOOK_SECRET"),
+    webhook_secret: secret_input(args, "--webhook-secret", "DECK_WEBHOOK_SECRET"),
     poll_wait_secs: wait,
     secure_cookies: kit.has_flag(args, "--secure-cookies"),
     port_file: kit.find_flag(args, "--port-file"),
@@ -204,22 +202,22 @@ fn cmd_server(arena: *mem.Arena, args: []const str) i32 {
 
 // --- worker ---
 
-fn cmd_worker(arena: *mem.Arena, args: []const str) i32 {
-  server := find_flag(args, "--server", env_or(arena, "DECK_SERVER", ""))
+fn cmd_worker(args: []const str) i32 in region {
+  server := find_flag(args, "--server", env_or("DECK_SERVER", ""))
   if kit.find_flag(args, "--token").len > 0 {
     console.eprintln("deck worker: --token puts the token in the process list, where jobs can read it; use --token-file or DECK_WORKER_TOKEN")
     return 2
   }
-  token := secret_input(arena, args, "--token", "DECK_WORKER_TOKEN")
+  token := secret_input(args, "--token", "DECK_WORKER_TOKEN")
   if server.len == 0 || token.len == 0 {
     console.eprintln("deck worker: --server (DECK_SERVER) and --token-file (DECK_WORKER_TOKEN) are required")
     return 2
   }
-  host := env_or(arena, "HOSTNAME", "worker")
+  host := env_or("HOSTNAME", "worker")
   dam := kit.find_flag(args, "--dam")
-  if dam.len == 0 { dam = process.find_executable(arena, "dam") catch "" }
+  if dam.len == 0 { dam = process.find_executable("dam") catch "" }
   git := kit.find_flag(args, "--git")
-  if git.len == 0 { git = process.find_executable(arena, "git") catch "" }
+  if git.len == 0 { git = process.find_executable("git") catch "" }
   if dam.len == 0 || git.len == 0 {
     console.eprintln("deck worker: cannot find dam and git on PATH (pass --dam and --git)")
     return 2
@@ -229,30 +227,30 @@ fn cmd_worker(arena: *mem.Arena, args: []const str) i32 {
     console.eprintln("deck worker: --poll-wait-secs must be 1-120")
     return 2
   }
-  default_dir := strings.format(arena, "{}/deck-worker", env_or(arena, "TMPDIR", "/tmp"))
+  default_dir := strings.format("{}/deck-worker", env_or("TMPDIR", "/tmp"))
   cfg := core.WorkerConfig{
     server: server,
     token: token,
-    name: find_flag(args, "--name", env_or(arena, "DECK_WORKER_NAME", host)),
+    name: find_flag(args, "--name", env_or("DECK_WORKER_NAME", host)),
     work_dir: find_flag(args, "--work-dir", default_dir),
     dam: dam,
     git: git,
-    ca_file: find_flag(args, "--ca", env_or(arena, "DECK_CA", "")),
+    ca_file: find_flag(args, "--ca", env_or("DECK_CA", "")),
     inherit_env: kit.find_flag(args, "--inherit-env"),
     once: kit.has_flag(args, "--once"),
     poll_wait_secs: wait,
     keep_workspaces: kit.has_flag(args, "--keep-workspaces"),
     no_cgroup: kit.has_flag(args, "--no-cgroup"),
   }
-  return core.run_worker(arena, &cfg)
+  return core.run_worker(&cfg)
 }
 
 // --- client plumbing ---
 
-fn client_for(arena: *mem.Arena, args: []const str) *core.Client {
-  server := find_flag(args, "--server", env_or(arena, "DECK_SERVER", DefaultServer))
-  token := secret_input(arena, args, "--token", "DECK_TOKEN")
-  c := core.new_client(arena, server, token, find_flag(args, "--ca", env_or(arena, "DECK_CA", "")), 60) catch {
+fn client_for(args: []const str) *core.Client in region {
+  server := find_flag(args, "--server", env_or("DECK_SERVER", DefaultServer))
+  token := secret_input(args, "--token", "DECK_TOKEN")
+  c := core.new_client(server, token, find_flag(args, "--ca", env_or("DECK_CA", "")), 60) catch {
     console.eprintln("deck: --server must be an http:// or https:// URL, and --ca a readable PEM bundle")
     return nil
   }
@@ -261,14 +259,14 @@ fn client_for(arena: *mem.Arena, args: []const str) *core.Client {
 
 /// Sends a request and prints a failure. Returns the reply (status 0 when it did not reach the
 /// server).
-fn request(arena: *mem.Arena, c: *core.Client, method: str, path: str, body: str) core.Reply {
-  r := core.call(arena, c, method, path, body) catch err {
+fn request(c: *core.Client, method: str, path: str, body: str) core.Reply in region {
+  r := core.call(c, method, path, body) catch err {
     console.eprintln("deck: cannot reach {}: {}", c.base, err)
     break .{}
   }
   if r.status != 0 && (r.status < 200 || r.status >= 300) {
     msg := #cast(str, r.body)
-    v := json.parse_borrowed_bytes(arena, r.body) catch nil
+    v := json.parse_borrowed_bytes(r.body) catch nil
     if v != nil {
       e := json.get<str>(v, "error") catch ""
       if e.len > 0 { msg = e }
@@ -298,8 +296,8 @@ fn json_or_print(args: []const str, r: *const core.Reply) bool {
   return false
 }
 
-fn url_part(arena: *mem.Arena, s: str) str {
-  b := strings.make_builder(arena, s.len)
+fn url_part(s: str) str in region {
+  b := strings.make_builder(s.len)
   hex := "0123456789ABCDEF"
   for c in s {
     if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
@@ -321,20 +319,20 @@ struct StackList {
 
 const StackBoolFlags: [3]str = ["--json", "--help", "--clear-policy-local"]
 
-fn cmd_stack(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_stack(args: []const str) i32 in region {
   if args.len == 0 {
     console.eprintln("usage: deck stack list|show|create|update|delete")
     return 2
   }
   sub := args[0]
   rest := args[1..]
-  c := client_for(arena, rest)
+  c := client_for(rest)
   if c == nil { return 2 }
   defer core.close_client(c)
   if sub == "list" {
-    r := request(arena, c, "GET", "/v1/stacks", "")
+    r := request(c, "GET", "/v1/stacks", "")
     if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
-    l := json.unmarshal_bytes<StackList>(arena, r.body) catch .{}
+    l := json.unmarshal_bytes<StackList>(r.body) catch .{}
     if l.stacks.len == 0 {
       console.println("no stacks")
       return 0
@@ -354,24 +352,24 @@ fn cmd_stack(arena: *mem.Arena, args: []const str) i32 {
     console.eprintln("usage: deck stack {} NAME", sub)
     return 2
   }
-  path := strings.format(arena, "/v1/stacks/{}", url_part(arena, name))
+  path := strings.format("/v1/stacks/{}", url_part(name))
   if sub == "show" {
-    r := request(arena, c, "GET", path, "")
+    r := request(c, "GET", path, "")
     if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
-    s := json.unmarshal_bytes<core.StackView>(arena, r.body) catch .{}
-    print_stack(arena, &s)
+    s := json.unmarshal_bytes<core.StackView>(r.body) catch .{}
+    print_stack(&s)
     return 0
   }
   if sub == "delete" {
-    r := request(arena, c, "POST", strings.format(arena, "{}/delete", path), "{}")
+    r := request(c, "POST", strings.format("{}/delete", path), "{}")
     if ok_reply(&r) { console.println("deleted stack {}", name) }
     return exit_for(&r)
   }
   if sub == "create" || sub == "update" {
-    body := stack_body(arena, rest, name, sub == "create")
+    body := stack_body(rest, name, sub == "create")
     if body.len == 0 { return 2 }
     target := if sub == "update" { path } else { "/v1/stacks" }
-    r := request(arena, c, "POST", target, body)
+    r := request(c, "POST", target, body)
     if ok_reply(&r) { console.println("{}d stack {}", sub, name) }
     return exit_for(&r)
   }
@@ -379,17 +377,17 @@ fn cmd_stack(arena: *mem.Arena, args: []const str) i32 {
   return 2
 }
 
-fn print_stack(arena: *mem.Arena, s: *const core.StackView) {
+fn print_stack(s: *const core.StackView) in region {
   console.println("name:               {}", s.name)
   console.println("repo:               {}", s.repo)
   console.println("branch:             {}", s.branch)
   console.println("path:               {}", s.path)
   console.println("target:             {} {}", s.target_kind, s.target)
-  if s.protected_steps.len > 0 { console.println("protected steps:    {}", strings.join(arena, s.protected_steps, ", ")) }
-  if s.after.len > 0 { console.println("runs after:         {}", strings.join(arena, s.after, ", ")) }
+  if s.protected_steps.len > 0 { console.println("protected steps:    {}", strings.join(s.protected_steps, ", ")) }
+  if s.after.len > 0 { console.println("runs after:         {}", strings.join(s.after, ", ")) }
   if s.github_repo.len > 0 { console.println("github repo:        {} (comments: {})", s.github_repo, s.github_comments) }
   console.println("policy file:        {} (read from the head of {})", s.policy_file, s.branch)
-  pol := if s.policy_sha256.len > 0 { strings.format(arena, "set in deck, sha256 {}", s.policy_sha256) } else { "-" }
+  pol := if s.policy_sha256.len > 0 { strings.format("set in deck, sha256 {}", s.policy_sha256) } else { "-" }
   console.println("policy (deck):      {}", pol)
   console.println("autodeploy:         {}", s.autodeploy)
   console.println("approvals needed:   {}", s.required_approvals)
@@ -419,12 +417,12 @@ fn split_kv(s: str) core.VarView {
 
 /// The JSON body of a stack create or update from flags; "" (after printing why) when a flag
 /// is malformed.
-fn stack_body(arena: *mem.Arena, args: []const str, name: str, create: bool) str {
-  b := strings.make_builder(arena, 512)
+fn stack_body(args: []const str, name: str, create: bool) str in region {
+  b := strings.make_builder(512)
   strings.push(&b, "{")
   first := true
   if create {
-    strings.push_format(&b, "\"name\":{}", core.json_str(arena, name))
+    strings.push_format(&b, "\"name\":{}", core.json_str(name))
     first = false
   }
   str_flags: [11][2]str = [
@@ -436,7 +434,7 @@ fn stack_body(arena: *mem.Arena, args: []const str, name: str, create: bool) str
     if !kit.has_flag(args, f[0]) { continue }
     if !first { strings.push(&b, ",") }
     first = false
-    strings.push_format(&b, "{}:{}", core.json_str(arena, f[1]), core.json_str(arena, kit.find_flag(args, f[0])))
+    strings.push_format(&b, "{}:{}", core.json_str(f[1]), core.json_str(kit.find_flag(args, f[0])))
   }
   bool_flags: [5][2]str = [["--autodeploy", "autodeploy"], ["--drift-remediate", "drift_remediate"], ["--allow-self-approval", "allow_self_approval"], ["--allow-unmapped-authors", "allow_unmapped_authors"], ["--github-comments", "github_comments"]]
   for f in bool_flags {
@@ -462,24 +460,24 @@ fn stack_body(arena: *mem.Arena, args: []const str, name: str, create: bool) str
     strings.push_format(&b, "\"{}\":{}", f[1], n)
   }
   if kit.has_flag(args, "--protect") {
-    names := core.protected_list(arena, kit.find_flag(args, "--protect"))
+    names := core.protected_list(kit.find_flag(args, "--protect"))
     if !first { strings.push(&b, ",") }
     first = false
     strings.push(&b, "\"protected_steps\":[")
     for i in 0..names.len {
       if i > 0 { strings.push(&b, ",") }
-      strings.push(&b, core.json_str(arena, names[i]))
+      strings.push(&b, core.json_str(names[i]))
     }
     strings.push(&b, "]")
   }
   if kit.has_flag(args, "--after") {
-    names := core.upstream_list(arena, kit.find_flag(args, "--after"))
+    names := core.upstream_list(kit.find_flag(args, "--after"))
     if !first { strings.push(&b, ",") }
     first = false
     strings.push(&b, "\"after\":[")
     for i in 0..names.len {
       if i > 0 { strings.push(&b, ",") }
-      strings.push(&b, core.json_str(arena, names[i]))
+      strings.push(&b, core.json_str(names[i]))
     }
     strings.push(&b, "]")
   }
@@ -487,7 +485,7 @@ fn stack_body(arena: *mem.Arena, args: []const str, name: str, create: bool) str
     text: str = ""
     if kit.has_flag(args, "--policy-local") {
       f := kit.find_flag(args, "--policy-local")
-      text = fs.read_text_bounded(arena, f, 64 * 1024) catch ""
+      text = fs.read_text_bounded(f, 64 * 1024) catch ""
       if text.len == 0 {
         console.eprintln("deck: cannot read policy file '{}' (or it is empty or larger than 64 KiB)", f)
         return ""
@@ -495,9 +493,9 @@ fn stack_body(arena: *mem.Arena, args: []const str, name: str, create: bool) str
     }
     if !first { strings.push(&b, ",") }
     first = false
-    strings.push_format(&b, "\"policy\":{}", core.json_str(arena, text))
+    strings.push_format(&b, "\"policy\":{}", core.json_str(text))
   }
-  env := all_flags(arena, args, "--env")
+  env := all_flags(args, "--env")
   if env.len > 0 {
     if !first { strings.push(&b, ",") }
     first = false
@@ -505,68 +503,73 @@ fn stack_body(arena: *mem.Arena, args: []const str, name: str, create: bool) str
     for i in 0..env.len {
       kv := split_kv(env[i])
       if i > 0 { strings.push(&b, ",") }
-      strings.push_format(&b, "{}:{}", core.json_str(arena, kv.name), core.json_str(arena, kv.value))
+      strings.push_format(&b, "{}:{}", core.json_str(kv.name), core.json_str(kv.value))
     }
     strings.push(&b, "}")
   }
-  secrets := array.make_borrowing<core.VarView>(arena)
-  defer array.release(&secrets)
-  safe := array.make_borrowing<core.VarView>(arena)
-  defer array.release(&safe)
-  for s in all_flags(arena, args, "--secret") { array.push(&secrets, split_kv(s)) }
-  for s in all_flags(arena, args, "--plan-safe-secret") { array.push(&safe, split_kv(s)) }
-  for s in all_flags(arena, args, "--plan-safe-secret-file") {
+  secrets: [..]core.VarView
+  safe: [..]core.VarView
+  sec_flags := all_flags(args, "--secret")
+  safe_flags := all_flags(args, "--plan-safe-secret")
+  safe_file_flags := all_flags(args, "--plan-safe-secret-file")
+  sec_file_flags := all_flags(args, "--secret-file")
+  sec_env_flags := all_flags(args, "--secret-env")
+  #reserve(&secrets, sec_flags.len + sec_file_flags.len + sec_env_flags.len)
+  #reserve(&safe, safe_flags.len + safe_file_flags.len)
+  for s in sec_flags { #push(&secrets, split_kv(s)) }
+  for s in safe_flags { #push(&safe, split_kv(s)) }
+  for s in safe_file_flags {
     kv := split_kv(s)
-    data := fs.read_text_bounded(arena, kv.value, 64 * 1024) catch ""
+    data := fs.read_text_bounded(kv.value, 64 * 1024) catch ""
     if data.len == 0 {
       console.eprintln("deck: cannot read secret file '{}'", kv.value)
       return ""
     }
-    array.push(&safe, .{ name: kv.name, value: strings.trim(data) })
+    #push(&safe, core.VarView{ name: kv.name, value: strings.trim(data) })
   }
-  for s in all_flags(arena, args, "--secret-file") {
+  for s in sec_file_flags {
     kv := split_kv(s)
-    data := fs.read_text_bounded(arena, kv.value, 64 * 1024) catch ""
+    data := fs.read_text_bounded(kv.value, 64 * 1024) catch ""
     if data.len == 0 {
       console.eprintln("deck: cannot read secret file '{}'", kv.value)
       return ""
     }
-    array.push(&secrets, .{ name: kv.name, value: strings.trim(data) })
+    #push(&secrets, core.VarView{ name: kv.name, value: strings.trim(data) })
   }
-  for s in all_flags(arena, args, "--secret-env") {
+  for s in sec_env_flags {
     kv := split_kv(s)
-    v := env_or(arena, kv.value, "")
+    v := env_or(kv.value, "")
     if v.len == 0 {
       console.eprintln("deck: environment variable '{}' is empty or unset", kv.value)
       return ""
     }
-    array.push(&secrets, .{ name: kv.name, value: v })
+    #push(&secrets, core.VarView{ name: kv.name, value: v })
   }
-  if secrets.items.len > 0 || safe.items.len > 0 {
+  if secrets.len > 0 || safe.len > 0 {
     if !first { strings.push(&b, ",") }
     first = false
     strings.push(&b, "\"secrets\":{")
     n: usize = 0
-    for *kv in secrets.items {
+    for *kv in secrets[..] {
       if n > 0 { strings.push(&b, ",") }
       n += 1
-      strings.push_format(&b, "{}:{}", core.json_str(arena, kv.name), core.json_str(arena, kv.value))
+      strings.push_format(&b, "{}:{}", core.json_str(kv.name), core.json_str(kv.value))
     }
-    for *kv in safe.items {
+    for *kv in safe[..] {
       if n > 0 { strings.push(&b, ",") }
       n += 1
-      strings.push_format(&b, "{}:{{\"value\":{},\"plan_safe\":true}}", core.json_str(arena, kv.name), core.json_str(arena, kv.value))
+      strings.push_format(&b, "{}:{{\"value\":{},\"plan_safe\":true}}", core.json_str(kv.name), core.json_str(kv.value))
     }
     strings.push(&b, "}")
   }
-  unset := all_flags(arena, args, "--unset")
+  unset := all_flags(args, "--unset")
   if unset.len > 0 {
     if !first { strings.push(&b, ",") }
     first = false
     strings.push(&b, "\"unset\":[")
     for i in 0..unset.len {
       if i > 0 { strings.push(&b, ",") }
-      strings.push(&b, core.json_str(arena, unset[i]))
+      strings.push(&b, core.json_str(unset[i]))
     }
     strings.push(&b, "]")
   }
@@ -590,21 +593,21 @@ struct LogPage {
 const RunBoolFlags: [4]str = ["--json", "--follow", "--help", "--rollback"]
 
 
-fn cmd_run(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_run(args: []const str) i32 in region {
   if args.len == 0 {
     console.eprintln("usage: deck runs list|show|logs|plan|trigger|approve|reject|cancel|discard")
     return 2
   }
   sub := args[0]
   rest := args[1..]
-  c := client_for(arena, rest)
+  c := client_for(rest)
   if c == nil { return 2 }
   defer core.close_client(c)
   if sub == "list" {
-    q := strings.format(arena, "/v1/runs?stack={}&state={}&limit={}", url_part(arena, kit.find_flag(rest, "--stack")), url_part(arena, kit.find_flag(rest, "--state")), url_part(arena, find_flag(rest, "--limit", "50")))
-    r := request(arena, c, "GET", q, "")
+    q := strings.format("/v1/runs?stack={}&state={}&limit={}", url_part(kit.find_flag(rest, "--stack")), url_part(kit.find_flag(rest, "--state")), url_part(find_flag(rest, "--limit", "50")))
+    r := request(c, "GET", q, "")
     if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
-    l := json.unmarshal_bytes<RunList>(arena, r.body) catch .{}
+    l := json.unmarshal_bytes<RunList>(r.body) catch .{}
     if l.runs.len == 0 {
       console.println("no runs")
       return 0
@@ -624,14 +627,14 @@ fn cmd_run(arena: *mem.Arena, args: []const str) i32 {
       console.eprintln("usage: deck runs trigger STACK [--type T] [--branch B] [--commit SHA] [--message M] [--arg VALUE]...")
       return 2
     }
-    run_args := all_flags(arena, rest, "--arg")
-    args_json := if run_args.len > 0 { json.marshal<[]str>(arena, run_args) catch "[]" } else { "[]" }
-    body := strings.format(arena, "{{\"rollback\":{},\"type\":{},\"branch\":{},\"commit_sha\":{},\"message\":{},\"args\":{}}}", core.bool_text(kit.has_flag(rest, "--rollback")),
-      core.json_str(arena, find_flag(rest, "--type", "tracked")), core.json_str(arena, kit.find_flag(rest, "--branch")),
-      core.json_str(arena, kit.find_flag(rest, "--commit")), core.json_str(arena, kit.find_flag(rest, "--message")), args_json)
-    r := request(arena, c, "POST", strings.format(arena, "/v1/stacks/{}/runs", url_part(arena, stack)), body)
+    run_args := all_flags(rest, "--arg")
+    args_json := if run_args.len > 0 { json.marshal<[]str>(run_args) catch "[]" } else { "[]" }
+    body := strings.format("{{\"rollback\":{},\"type\":{},\"branch\":{},\"commit_sha\":{},\"message\":{},\"args\":{}}}", core.bool_text(kit.has_flag(rest, "--rollback")),
+      core.json_str(find_flag(rest, "--type", "tracked")), core.json_str(kit.find_flag(rest, "--branch")),
+      core.json_str(kit.find_flag(rest, "--commit")), core.json_str(kit.find_flag(rest, "--message")), args_json)
+    r := request(c, "POST", strings.format("/v1/stacks/{}/runs", url_part(stack)), body)
     if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
-    id := json_field(arena, r.body, "id")
+    id := json_field(r.body, "id")
     console.println("{}", id)
     return 0
   }
@@ -640,17 +643,17 @@ fn cmd_run(arena: *mem.Arena, args: []const str) i32 {
     console.eprintln("usage: deck run {} ID", sub)
     return 2
   }
-  path := strings.format(arena, "/v1/runs/{}", url_part(arena, id))
+  path := strings.format("/v1/runs/{}", url_part(id))
   if sub == "show" {
-    r := request(arena, c, "GET", path, "")
+    r := request(c, "GET", path, "")
     if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
-    dt := json.unmarshal_bytes<core.RunDetail>(arena, r.body) catch .{}
+    dt := json.unmarshal_bytes<core.RunDetail>(r.body) catch .{}
     print_run(&dt)
     return 0
   }
-  if sub == "logs" { return run_logs(arena, c, path, kit.has_flag(rest, "--follow")) }
+  if sub == "logs" { return run_logs(c, path, kit.has_flag(rest, "--follow")) }
   if sub == "plan" {
-    r := request(arena, c, "GET", strings.format(arena, "{}/plan", path), "")
+    r := request(c, "GET", strings.format("{}/plan", path), "")
     if !ok_reply(&r) { return exit_for(&r) }
     out := kit.find_flag(rest, "--out")
     if out.len == 0 {
@@ -661,15 +664,15 @@ fn cmd_run(arena: *mem.Arena, args: []const str) i32 {
       console.eprintln("deck: cannot write {}", out)
       return 1
     }
-    console.println("wrote {} ({} bytes, sha256 {})", out, r.body.len, kit.sha256_hex(arena, r.body))
+    console.println("wrote {} ({} bytes, sha256 {})", out, r.body.len, kit.sha256_hex(r.body))
     return 0
   }
   if sub == "approve" || sub == "reject" || sub == "cancel" || sub == "discard" {
-    body := strings.format(arena, "{{\"note\":{}}}", core.json_str(arena, kit.find_flag(rest, "--note")))
-    r := request(arena, c, "POST", strings.format(arena, "{}/{}", path, sub), body)
+    body := strings.format("{{\"note\":{}}}", core.json_str(kit.find_flag(rest, "--note")))
+    r := request(c, "POST", strings.format("{}/{}", path, sub), body)
     if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
-    note := json_field(arena, r.body, "note")
-    console.println("{}: {}", id, json_field(arena, r.body, "state"))
+    note := json_field(r.body, "note")
+    console.println("{}: {}", id, json_field(r.body, "state"))
     if note.len > 0 { console.println("{}", note) }
     return 0
   }
@@ -677,8 +680,8 @@ fn cmd_run(arena: *mem.Arena, args: []const str) i32 {
   return 2
 }
 
-fn json_field(arena: *mem.Arena, body: []const u8, key: str) str {
-  v := json.parse_borrowed_bytes(arena, body) catch { return "" }
+fn json_field(body: []const u8, key: str) str in region {
+  v := json.parse_borrowed_bytes(body) catch { return "" }
   return json.get<str>(v, key) catch ""
 }
 
@@ -730,22 +733,20 @@ fn print_run(dt: *const core.RunDetail) {
   }
 }
 
-fn run_logs(arena: *mem.Arena, c: *core.Client, path: str, follow: bool) i32 {
+fn run_logs(c: *core.Client, path: str, follow: bool) i32 {
   after: i64 = 0
   for {
-    a := mem.arena_alloc(0)
-    r := request(a, c, "GET", strings.format(a, "{}/logs?after={}", path, after), "")
-    if !ok_reply(&r) {
-      code := exit_for(&r)
-      mem.arena_release(a)
-      return code
+    finished := false
+    more := false
+    region page {
+      r := request(c, "GET", strings.format("{}/logs?after={}", path, after), "")
+      if !ok_reply(&r) { return exit_for(&r) }
+      pg := json.unmarshal_bytes<LogPage>(r.body) catch .{}
+      for *e in pg.entries { console.print("{}", e.data) }
+      after = pg.next
+      finished = core.terminal_state(pg.state)
+      more = pg.entries.len > 0
     }
-    pg := json.unmarshal_bytes<LogPage>(a, r.body) catch .{}
-    for *e in pg.entries { console.print("{}", e.data) }
-    after = pg.next
-    finished := core.terminal_state(pg.state)
-    more := pg.entries.len > 0
-    mem.arena_release(a)
     if more { continue }
     if !follow || finished { return 0 }
     time.sleep(time.Second)
@@ -758,32 +759,32 @@ struct TokenList {
   tokens: []core.TokenView,
 }
 
-fn cmd_token(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_token(args: []const str) i32 in region {
   if args.len == 0 {
     console.eprintln("usage: deck token create|list|revoke")
     return 2
   }
   sub := args[0]
   rest := args[1..]
-  c := client_for(arena, rest)
+  c := client_for(rest)
   if c == nil { return 2 }
   defer core.close_client(c)
   if sub == "create" {
     ttl := parse.value<i64>(find_flag(rest, "--ttl", "0")) catch -1
-    body := strings.format(arena, "{{\"subject\":{},\"role\":{},\"stacks\":{},\"pool\":{},\"ttl_secs\":{}}}",
-      core.json_str(arena, kit.find_flag(rest, "--subject")), core.json_str(arena, find_flag(rest, "--role", "reader")),
-      core.json_str(arena, kit.find_flag(rest, "--stacks")), core.json_str(arena, kit.find_flag(rest, "--pool")), ttl)
-    r := request(arena, c, "POST", "/v1/tokens", body)
+    body := strings.format("{{\"subject\":{},\"role\":{},\"stacks\":{},\"pool\":{},\"ttl_secs\":{}}}",
+      core.json_str(kit.find_flag(rest, "--subject")), core.json_str(find_flag(rest, "--role", "reader")),
+      core.json_str(kit.find_flag(rest, "--stacks")), core.json_str(kit.find_flag(rest, "--pool")), ttl)
+    r := request(c, "POST", "/v1/tokens", body)
     if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
-    console.println("id:    {}", json_field(arena, r.body, "id"))
-    console.println("token: {}", json_field(arena, r.body, "token"))
+    console.println("id:    {}", json_field(r.body, "id"))
+    console.println("token: {}", json_field(r.body, "token"))
     console.eprintln("deck: the token is shown once; store it now")
     return 0
   }
   if sub == "list" {
-    r := request(arena, c, "GET", "/v1/tokens", "")
+    r := request(c, "GET", "/v1/tokens", "")
     if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
-    l := json.unmarshal_bytes<TokenList>(arena, r.body) catch .{}
+    l := json.unmarshal_bytes<TokenList>(r.body) catch .{}
     console.println("{:<14} {:<24} {:<7} {:<16} {:<10} {}", "ID", "SUBJECT", "ROLE", "STACKS", "POOL", "STATUS")
     for *t in l.tokens {
       status := if t.revoked {
@@ -803,7 +804,7 @@ fn cmd_token(arena: *mem.Arena, args: []const str) i32 {
       console.eprintln("usage: deck token revoke ID")
       return 2
     }
-    r := request(arena, c, "POST", strings.format(arena, "/v1/tokens/{}/revoke", url_part(arena, id)), "{}")
+    r := request(c, "POST", strings.format("/v1/tokens/{}/revoke", url_part(id)), "{}")
     if ok_reply(&r) { console.println("revoked {}", id) }
     return exit_for(&r)
   }
@@ -817,20 +818,20 @@ struct IdentityList {
   identities: []core.IdentityRecord,
 }
 
-fn cmd_identity(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_identity(args: []const str) i32 in region {
   if args.len == 0 {
     console.eprintln("usage: deck identity list | map IDENTITY SUBJECT | unmap IDENTITY")
     return 2
   }
   sub := args[0]
   rest := args[1..]
-  c := client_for(arena, rest)
+  c := client_for(rest)
   if c == nil { return 2 }
   defer core.close_client(c)
   if sub == "list" {
-    r := request(arena, c, "GET", "/v1/identities", "")
+    r := request(c, "GET", "/v1/identities", "")
     if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
-    l := json.unmarshal_bytes<IdentityList>(arena, r.body) catch .{}
+    l := json.unmarshal_bytes<IdentityList>(r.body) catch .{}
     if l.identities.len == 0 {
       console.println("no identities mapped")
       return 0
@@ -839,7 +840,7 @@ fn cmd_identity(arena: *mem.Arena, args: []const str) i32 {
     for *x in l.identities { console.println("{:<40} {:<24} {}", x.external, x.subject, x.created_by) }
     return 0
   }
-  plain := array.make_borrowing<str>(arena)
+  plain: [..]str
   i: usize = 0
   for i < rest.len {
     if strings.starts_with(rest[i], "--") {
@@ -847,26 +848,26 @@ fn cmd_identity(arena: *mem.Arena, args: []const str) i32 {
       i += 1
       continue
     }
-    array.push(&plain, rest[i])
+    #push(&plain, rest[i])
     i += 1
   }
   if sub == "map" {
-    if plain.items.len != 2 {
+    if plain.len != 2 {
       console.eprintln("usage: deck identity map github:LOGIN|email:ADDRESS|oidc:SUB SUBJECT")
       return 2
     }
-    body := strings.format(arena, "{{\"identity\":{},\"subject\":{}}}", core.json_str(arena, plain.items[0]), core.json_str(arena, plain.items[1]))
-    r := request(arena, c, "POST", "/v1/identities", body)
-    if ok_reply(&r) { console.println("mapped {} to {}", json_field(arena, r.body, "identity"), plain.items[1]) }
+    body := strings.format("{{\"identity\":{},\"subject\":{}}}", core.json_str(plain[0]), core.json_str(plain[1]))
+    r := request(c, "POST", "/v1/identities", body)
+    if ok_reply(&r) { console.println("mapped {} to {}", json_field(r.body, "identity"), plain[1]) }
     return exit_for(&r)
   }
   if sub == "unmap" {
-    if plain.items.len != 1 {
+    if plain.len != 1 {
       console.eprintln("usage: deck identity unmap IDENTITY")
       return 2
     }
-    r := request(arena, c, "POST", "/v1/identities/delete", strings.format(arena, "{{\"identity\":{}}}", core.json_str(arena, plain.items[0])))
-    if ok_reply(&r) { console.println("unmapped {}", json_field(arena, r.body, "identity")) }
+    r := request(c, "POST", "/v1/identities/delete", strings.format("{{\"identity\":{}}}", core.json_str(plain[0])))
+    if ok_reply(&r) { console.println("unmapped {}", json_field(r.body, "identity")) }
     return exit_for(&r)
   }
   console.eprintln("deck: unknown identity command '{}'", sub)
@@ -879,20 +880,20 @@ struct UserList {
   users: []core.GrantRecord,
 }
 
-fn cmd_user(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_user(args: []const str) i32 in region {
   if args.len == 0 {
     console.eprintln("usage: deck user list | grant SUBJECT --role admin|writer|reader [--stacks GLOBS] | revoke SUBJECT")
     return 2
   }
   sub := args[0]
   rest := args[1..]
-  c := client_for(arena, rest)
+  c := client_for(rest)
   if c == nil { return 2 }
   defer core.close_client(c)
   if sub == "list" {
-    r := request(arena, c, "GET", "/v1/users", "")
+    r := request(c, "GET", "/v1/users", "")
     if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
-    l := json.unmarshal_bytes<UserList>(arena, r.body) catch .{}
+    l := json.unmarshal_bytes<UserList>(r.body) catch .{}
     if l.users.len == 0 {
       console.println("no roles granted to people (map their oidc:<sub> identity, then deck user grant)")
       return 0
@@ -907,13 +908,13 @@ fn cmd_user(arena: *mem.Arena, args: []const str) i32 {
   }
   subject := rest[0]
   if sub == "grant" {
-    body := strings.format(arena, "{{\"subject\":{},\"role\":{},\"stacks\":{}}}", core.json_str(arena, subject), core.json_str(arena, kit.find_flag(rest, "--role")), core.json_str(arena, kit.find_flag(rest, "--stacks")))
-    r := request(arena, c, "POST", "/v1/users", body)
+    body := strings.format("{{\"subject\":{},\"role\":{},\"stacks\":{}}}", core.json_str(subject), core.json_str(kit.find_flag(rest, "--role")), core.json_str(kit.find_flag(rest, "--stacks")))
+    r := request(c, "POST", "/v1/users", body)
     if ok_reply(&r) { console.println("granted {} the {} role", subject, kit.find_flag(rest, "--role")) }
     return exit_for(&r)
   }
   if sub == "revoke" {
-    r := request(arena, c, "POST", "/v1/users/revoke", strings.format(arena, "{{\"subject\":{}}}", core.json_str(arena, subject)))
+    r := request(c, "POST", "/v1/users/revoke", strings.format("{{\"subject\":{}}}", core.json_str(subject)))
     if ok_reply(&r) { console.println("revoked {}'s role and ended their sessions", subject) }
     return exit_for(&r)
   }
@@ -927,31 +928,31 @@ struct AuditList {
   audit: []core.AuditRecord,
 }
 
-fn cmd_audit(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_audit(args: []const str) i32 in region {
   verify := kit.has_flag(args, "--verify")
   data_dir := kit.find_flag(args, "--data-dir")
   if verify && data_dir.len > 0 {
     // Offline: check the database file itself, without trusting a running server.
-    key := core.ensure_master_key(arena, data_dir, env_or(arena, "DECK_MASTER_KEY", "")) catch {
+    key := core.ensure_master_key(data_dir, env_or("DECK_MASTER_KEY", "")) catch {
       console.eprintln("deck: cannot read the master key of {}", data_dir)
       return 1
     }
-    db_path := strings.format(arena, "{}/deck.db", data_dir)
+    db_path := strings.format("{}/deck.db", data_dir)
     if !fs.exists(db_path) {
       console.eprintln("deck: no database at {}", db_path)
       return 1
     }
-    store := core.open_store(arena, db_path, key) catch {
+    store := core.open_store(db_path, key) catch {
       console.eprintln("deck: cannot open {}", db_path)
       return 1
     }
-    res := core.verify_audit_chain(arena, &store)
+    res := core.verify_audit_chain(&store)
     anchor := kit.find_flag(args, "--anchor")
     if res.ok && anchor.len > 0 {
-      why := core.check_audit_anchor(arena, &store, anchor)
+      why := core.check_audit_anchor(&store, anchor)
       if why.len > 0 {
         res.ok = false
-        res.error = strings.format(arena, "anchor {}: {}", anchor, why)
+        res.error = strings.format("anchor {}: {}", anchor, why)
       }
     }
     core.close_store(&store)
@@ -959,11 +960,11 @@ fn cmd_audit(arena: *mem.Arena, args: []const str) i32 {
     if code == 0 && anchor.len > 0 { console.println("audit anchor {} matches", anchor) }
     return code
   }
-  c := client_for(arena, args)
+  c := client_for(args)
   if c == nil { return 2 }
   defer core.close_client(c)
   if verify {
-    r := core.call(arena, c, "GET", "/v1/audit/verify", "") catch .{}
+    r := core.call(c, "GET", "/v1/audit/verify", "") catch .{}
     if r.status == 0 {
       console.eprintln("deck: cannot reach {}", c.base)
       return 1
@@ -973,12 +974,12 @@ fn cmd_audit(arena: *mem.Arena, args: []const str) i32 {
       return exit_for(&r)
     }
     if kit.has_flag(args, "--json") { console.println("{}", #cast(str, r.body)) }
-    res := json.unmarshal_bytes<core.AuditVerifyResult>(arena, r.body) catch .{}
+    res := json.unmarshal_bytes<core.AuditVerifyResult>(r.body) catch .{}
     return print_verify(&res)
   }
-  r := request(arena, c, "GET", strings.format(arena, "/v1/audit?limit={}", url_part(arena, find_flag(args, "--limit", "100"))), "")
+  r := request(c, "GET", strings.format("/v1/audit?limit={}", url_part(find_flag(args, "--limit", "100"))), "")
   if json_or_print(args, &r) || !ok_reply(&r) { return exit_for(&r) }
-  l := json.unmarshal_bytes<AuditList>(arena, r.body) catch .{}
+  l := json.unmarshal_bytes<AuditList>(r.body) catch .{}
   for *e in l.audit {
     console.println("#{} {} {} {} {} {} {}", e.id, e.created_at, e.subject, e.action, e.target, e.outcome, e.detail)
   }
@@ -1004,33 +1005,33 @@ struct DeliveryList {
   deliveries: []core.DeliveryView,
 }
 
-fn cmd_notify(arena: *mem.Arena, args: []const str) i32 {
+fn cmd_notify(args: []const str) i32 in region {
   if args.len == 0 {
     console.eprintln("usage: deck notify list | set NAME ... | delete NAME | test NAME | deliveries")
     return 2
   }
   sub := args[0]
   rest := args[1..]
-  c := client_for(arena, rest)
+  c := client_for(rest)
   if c == nil { return 2 }
   defer core.close_client(c)
   if sub == "list" {
-    r := request(arena, c, "GET", "/v1/channels", "")
+    r := request(c, "GET", "/v1/channels", "")
     if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
-    l := json.unmarshal_bytes<ChannelList>(arena, r.body) catch .{}
+    l := json.unmarshal_bytes<ChannelList>(r.body) catch .{}
     if l.channels.len == 0 {
       console.println("no notification channels")
       return 0
     }
     console.println("{:<20} {:<8} {:<40} {:<40} {}", "NAME", "KIND", "TARGET", "EVENTS", "PIPELINES")
-    for *x in l.channels { console.println("{:<20} {:<8} {:<40} {:<40} {}", x.name, x.kind, x.target, strings.join(arena, x.events, ","), x.stacks) }
+    for *x in l.channels { console.println("{:<20} {:<8} {:<40} {:<40} {}", x.name, x.kind, x.target, strings.join(x.events, ","), x.stacks) }
     return 0
   }
   if sub == "deliveries" {
     limit := find_flag(rest, "--limit", "50")
-    r := request(arena, c, "GET", strings.format(arena, "/v1/deliveries?limit={}&run={}", url_part(arena, limit), url_part(arena, kit.find_flag(rest, "--run"))), "")
+    r := request(c, "GET", strings.format("/v1/deliveries?limit={}&run={}", url_part(limit), url_part(kit.find_flag(rest, "--run"))), "")
     if json_or_print(rest, &r) || !ok_reply(&r) { return exit_for(&r) }
-    l := json.unmarshal_bytes<DeliveryList>(arena, r.body) catch .{}
+    l := json.unmarshal_bytes<DeliveryList>(r.body) catch .{}
     console.println("{:<6} {:<14} {:<16} {:<14} {:<18} {:<10} {:<4} {}", "ID", "KIND", "CHANNEL", "EVENT", "RUN", "STATE", "TRY", "LAST ERROR")
     for *x in l.deliveries { console.println("{:<6} {:<14} {:<16} {:<14} {:<18} {:<10} {:<4} {}", x.id, x.kind, x.channel, x.event, x.run_id, x.state, x.attempts, x.last_error) }
     return 0
@@ -1042,7 +1043,7 @@ fn cmd_notify(arena: *mem.Arena, args: []const str) i32 {
   name := rest[0]
   if sub == "delete" || sub == "test" {
     path := if sub == "test" { "test" } else { "delete" }
-    r := request(arena, c, "POST", strings.format(arena, "/v1/channels/{}/{}", url_part(arena, name), path), "{}")
+    r := request(c, "POST", strings.format("/v1/channels/{}/{}", url_part(name), path), "{}")
     if ok_reply(&r) {
       if sub == "test" { console.println("queued a test notification on {} (deck notify deliveries shows how it went)", name) } else { console.println("deleted {}", name) }
     }
@@ -1052,19 +1053,19 @@ fn cmd_notify(arena: *mem.Arena, args: []const str) i32 {
     console.eprintln("deck: unknown notify command '{}'", sub)
     return 2
   }
-  url := secret_input(arena, rest, "--url", "")
-  if url.len == 0 { url = env_or(arena, kit.find_flag(rest, "--url-env"), "") }
-  secret := secret_input(arena, rest, "--secret", "")
+  url := secret_input(rest, "--url", "")
+  if url.len == 0 { url = env_or(kit.find_flag(rest, "--url-env"), "") }
+  secret := secret_input(rest, "--secret", "")
   if kit.find_flag(rest, "--secret").len > 0 {
     console.eprintln("deck: give the secret with --secret-file or --secret-env, not on the command line")
     return 2
   }
-  if secret.len == 0 && kit.find_flag(rest, "--secret-env").len > 0 { secret = env_or(arena, kit.find_flag(rest, "--secret-env"), "") }
-  body := strings.format(arena, "{{\"name\":{},\"kind\":{},\"url\":{},\"secret\":{},\"events\":{},\"stacks\":{},\"from\":{},\"to\":{}}}",
-    core.json_str(arena, name), core.json_str(arena, kit.find_flag(rest, "--kind")), core.json_str(arena, url), core.json_str(arena, secret),
-    core.json_str(arena, kit.find_flag(rest, "--events")), core.json_str(arena, find_flag(rest, "--stacks", "*")),
-    core.json_str(arena, kit.find_flag(rest, "--from")), core.json_str(arena, kit.find_flag(rest, "--to")))
-  r := request(arena, c, "POST", "/v1/channels", body)
+  if secret.len == 0 && kit.find_flag(rest, "--secret-env").len > 0 { secret = env_or(kit.find_flag(rest, "--secret-env"), "") }
+  body := strings.format("{{\"name\":{},\"kind\":{},\"url\":{},\"secret\":{},\"events\":{},\"stacks\":{},\"from\":{},\"to\":{}}}",
+    core.json_str(name), core.json_str(kit.find_flag(rest, "--kind")), core.json_str(url), core.json_str(secret),
+    core.json_str(kit.find_flag(rest, "--events")), core.json_str(find_flag(rest, "--stacks", "*")),
+    core.json_str(kit.find_flag(rest, "--from")), core.json_str(kit.find_flag(rest, "--to")))
+  r := request(c, "POST", "/v1/channels", body)
   if ok_reply(&r) { console.println("saved channel {}", name) }
   return exit_for(&r)
 }

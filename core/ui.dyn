@@ -9,7 +9,6 @@ use "core/bytes"
 use fmt "core/fmt"
 use "core/io"
 use html "core/html"
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/net/http"
@@ -60,9 +59,10 @@ pub fn valid_ui_theme(raw: str) str {
 
 /// Active theme for the current request: `?theme=dark|light|warm` preview override first,
 /// then the `deck_theme` cookie; empty string when unset so OS `prefers-color-scheme` applies.
-fn ui_theme(arena: *mem.Arena, req: *const http.Request, st: *const ServerState) str {
+fn ui_theme(req: *const http.Request, st: *const ServerState) str {
   if req != nil {
-    q := valid_ui_theme(trim_ascii(http.query_or(req, "theme", mem.push_bytes(arena, 32), "") catch ""))
+    buf: [32]u8
+    q := valid_ui_theme(trim_ascii(http.query_or(req, "theme", buf[..], "") catch ""))
     if q.len > 0 { return q }
     c := valid_ui_theme(trim_ascii(http.cookie(req, cookie_name(st, ThemeCookie)) catch ""))
     if c.len > 0 { return c }
@@ -91,8 +91,8 @@ pub fn safe_ui_next(raw: str) str {
   }
   return raw
 }
-/// Initial HTML builder capacity; grows dynamically in-place in the request arena.
-const PageInitialBytes: usize = 16 * mem.KiB
+/// Initial HTML builder capacity; grows dynamically in-place in the active region.
+const PageInitialBytes: usize = 16 * KiB
 /// The tail of a run's log a page shows.
 const PageLogBytes: usize = 512 * 1024
 
@@ -104,13 +104,12 @@ const PageHeaders: [5]http.Header = [
   .{ name: "X-Frame-Options", value: "DENY" },
 ]
 
-struct Page {
-  arena: *mem.Arena,
+nocopy struct Page {
   b: strings.Builder,
   current_path: str,
 }
 
-fn pg_write_escaped(b: *strings.Builder, text: str) {
+fn pg_write_escaped(b: *strings.Builder, text: str) in region {
   start: usize = 0
   for i in 0..text.len {
     ent := html.entity(text[i])
@@ -123,11 +122,11 @@ fn pg_write_escaped(b: *strings.Builder, text: str) {
   if start < text.len { strings.push(b, text[start..]) }
 }
 
-fn pg_text(pg: *Page, text: str) {
+fn pg_text(pg: *Page, text: str) in region {
   pg_write_escaped(&pg.b, text)
 }
 
-fn pg_write_value(pg: *Page, value: any) {
+fn pg_write_value(pg: *Page, value: any) in region {
   case value {
     str(text) => { pg_write_escaped(&pg.b, text) }
     []const u8(text) => { pg_write_escaped(&pg.b, #cast(str, text)) }
@@ -149,7 +148,7 @@ fn pg_write_value(pg: *Page, value: any) {
   }
 }
 
-fn pg_print(pg: *Page, template: str, values: ...any) {
+fn pg_print(pg: *Page, template: str, values: ...any) in region {
   next: usize = 0
   start: usize = 0
   at: usize = 0
@@ -180,7 +179,7 @@ fn pg_print(pg: *Page, template: str, values: ...any) {
   if start < template.len { strings.push(&pg.b, template[start..]) }
 }
 
-fn html_open(pg: *Page, theme: str) {
+fn html_open(pg: *Page, theme: str) in region {
   if theme.len > 0 {
     pg_print(pg, "<!doctype html><html lang=\"en\" data-app=\"deck\" data-theme=\"{}\"><head>", theme)
   } else {
@@ -188,10 +187,9 @@ fn html_open(pg: *Page, theme: str) {
   }
 }
 
-fn new_page(arena: *mem.Arena) *Page {
-  pg := mem.push<Page>(arena)
-  pg.arena = arena
-  pg.b = strings.make_builder(arena, PageInitialBytes)
+fn new_page() *Page in region {
+  pg := #alloc(Page)
+  strings.reserve(&pg.b, PageInitialBytes)
   return pg
 }
 
@@ -209,7 +207,7 @@ fn pending_gates_locked(store: *const Store) i64 {
 
 /// Starts the kit/ui sidebar shell and leaves `.topbar-title` open so the caller can append
 /// badges before calling `topbar_actions` and `topbar_end`.
-fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i64, p: *const Principal, refresh_secs: i64, full_mode: bool, current_path: str, theme: str) {
+fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i64, p: *const Principal, refresh_secs: i64, full_mode: bool, current_path: str, theme: str) in region {
   next_path := safe_ui_next(current_path)
   pg.current_path = next_path
   html_open(pg, theme)
@@ -234,8 +232,8 @@ fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i
     simple_cls := if full_mode { "" } else { "active" }
     full_cls := if full_mode { "active" } else { "" }
     pg_print(pg, "<div class=\"sidebar-foot\">")
-    suite := kit.suite_links_from_env(pg.arena)
-    suite_html := kit.suite_links_html(pg.arena, "deck", &suite)
+    suite := kit.suite_links_from_env()
+    suite_html := kit.suite_links_html("deck", &suite)
     if suite_html.len > 0 { pg_print(pg, "{}", html.trusted(suite_html)) }
     pg_print(pg, "<form class=\"theme-row\" method=\"post\" action=\"/ui/mode\" role=\"group\" aria-label=\"View mode\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"next\" value=\"{}\"><button type=\"submit\" name=\"mode\" value=\"simple\" class=\"{}\">Simple</button><button type=\"submit\" name=\"mode\" value=\"full\" class=\"{}\">Full</button></form>", p.csrf, next_path, simple_cls, full_cls)
     pg_print(pg, "<div class=\"theme-row\" role=\"group\" aria-label=\"Theme\"><a href=\"/ui/theme?t=dark&amp;next={}\" class=\"{}\">Dark</a><a href=\"/ui/theme?t=light&amp;next={}\" class=\"{}\">Light</a><a href=\"/ui/theme?t=warm&amp;next={}\" class=\"{}\">Warm</a></div>", next_path, theme_link_cls(theme, "dark"), next_path, theme_link_cls(theme, "light"), next_path, theme_link_cls(theme, "warm"))
@@ -245,24 +243,24 @@ fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i
   pg_print(pg, "</aside><div class=\"content\"><header class=\"topbar\"><div class=\"topbar-title\"><h1>{}</h1>", heading)
 }
 
-fn topbar_actions(pg: *Page) {
+fn topbar_actions(pg: *Page) in region {
   pg_print(pg, "</div><div class=\"topbar-actions\">")
 }
 
-fn topbar_end(pg: *Page) {
+fn topbar_end(pg: *Page) in region {
   if pg.current_path.len > 0 {
     pg_print(pg, "<a class=\"btn sm\" href=\"{}\">Refresh</a>", pg.current_path)
   }
   pg_print(pg, "</div></header><main class=\"body\">")
 }
 
-fn page_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i64, p: *const Principal, refresh_secs: i64, full_mode: bool, current_path: str, theme: str) {
+fn page_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i64, p: *const Principal, refresh_secs: i64, full_mode: bool, current_path: str, theme: str) in region {
   shell_head(pg, title, heading, active, pending_gates, p, refresh_secs, full_mode, current_path, theme)
   topbar_actions(pg)
   topbar_end(pg)
 }
 
-fn page_end(pg: *Page) {
+fn page_end(pg: *Page) in region {
   pg_print(pg, "</main></div></div></body></html>")
 }
 
@@ -317,9 +315,9 @@ fn audit_outcome_badge_class(outcome: str) str {
   }
 }
 
-fn when(arena: *mem.Arena, ts: i64) str {
+fn when(ts: i64) str in region {
   if ts == 0 { return "-" }
-  buf := mem.push_bytes(arena, 40)
+  buf := #alloc([]u8, 40)
   return http.format_date(buf, ts)
 }
 
@@ -329,7 +327,7 @@ fn short_sha(sha: str) str {
   return sha
 }
 
-fn checkbox_field(pg: *Page, name: str, label: str, checked: bool) {
+fn checkbox_field(pg: *Page, name: str, label: str, checked: bool) in region {
   if checked {
     pg_print(pg, "<label class=\"check-lbl\"><input type=\"checkbox\" name=\"{}\" value=\"1\" checked> {}</label>", name, label)
   } else {
@@ -337,7 +335,7 @@ fn checkbox_field(pg: *Page, name: str, label: str, checked: bool) {
   }
 }
 
-fn select_option(pg: *Page, val: str, label: str, current: str) {
+fn select_option(pg: *Page, val: str, label: str, current: str) in region {
   if val == current {
     pg_print(pg, "<option value=\"{}\" selected>{}</option>", val, label)
   } else {
@@ -374,28 +372,28 @@ fn check_ui_post_principal(res: *http.Response, p: *const Principal, csrf: str) 
 }
 
 /// The principal behind the request's session cookie (with its CSRF token), not ok without one.
-fn session_principal(arena: *mem.Arena, req: *const http.Request, st: *ServerState) Principal {
+fn session_principal(req: *const http.Request, st: *ServerState) Principal in region {
   raw := http.cookie(req, cookie_name(st, SessionCookie)) catch ""
   if raw.len == 0 { return .{} }
   lock_deck(st.deck)
-  p := session_principal_locked(arena, st, raw)
+  p := session_principal_locked(st, raw)
   if !unlock_deck(st.deck) { return .{ unavailable: true } }
   return p
 }
 
-fn session_principal_locked(arena: *mem.Arena, st: *ServerState, raw: str) Principal {
-  s := get_session(arena, st.deck.store, raw) catch .{}
+fn session_principal_locked(st: *ServerState, raw: str) Principal in region {
+  s := get_session(st.deck.store, raw) catch .{}
   if s.token_id.len == 0 && strings.starts_with(s.subject, "oidc:") {
     // A person's session: their mapping and grant decide, at every request (unmapping them
     // or revoking the grant ends it).
-    acc := person_access_key(arena, st.deck, s.subject)
+    acc := person_access_key(st.deck, s.subject)
     if acc.why.len > 0 { return .{} }
     pp := acc.principal
     pp.csrf = s.csrf
     return pp
   }
   if s.token_id.len == 0 { return .{} }
-  t := get_usable_token(arena, st.deck.store, s.token_id) catch .{}
+  t := get_usable_token(st.deck.store, s.token_id) catch .{}
   if t.id.len == 0 { return .{} }
   p := principal_from_token(&t)
   if !can_read(&p) { return .{} }
@@ -404,38 +402,39 @@ fn session_principal_locked(arena: *mem.Arena, st: *ServerState, raw: str) Princ
 }
 
 /// The session's principal for a page; redirects to the login page without one.
-fn ui_principal(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr {
-  p := session_principal(arena, req, st)
+fn ui_principal(res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr in region {
+  p := session_principal(req, st)
   if p.unavailable {
-    try ui_unavailable(arena, res, ui_theme(arena, req, st))
+    try ui_unavailable(res, ui_theme(req, st))
     return p
   }
   if !p.ok { try http.redirect(res, "/ui/login", []) }
   return p
 }
 
-fn form_value(arena: *mem.Arena, req: *const http.Request, name: str, max: usize) str {
-  buf := mem.push_bytes(arena, max)
+fn form_value(req: *const http.Request, name: str, max: usize) str in region {
+  buf := #alloc([]u8, max)
   return http.form_or(req, name, buf, "") catch ""
 }
 
-fn form_bool(arena: *mem.Arena, req: *const http.Request, name: str) bool {
-  v := form_value(arena, req, name, 16)
+fn form_bool(req: *const http.Request, name: str) bool {
+  buf: [16]u8
+  v := http.form_or(req, name, buf[..], "") catch ""
   return v == "1" || v == "true" || v == "on"
 }
 
 /// The session's principal for a form POST whose CSRF field matches; answers 403 otherwise.
-fn ui_post_principal(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr {
-  p := session_principal(arena, req, st)
+fn ui_post_principal(res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr in region {
+  p := session_principal(req, st)
   if p.unavailable {
-    try ui_unavailable(arena, res, ui_theme(arena, req, st))
+    try ui_unavailable(res, ui_theme(req, st))
     return .{}
   }
   if !p.ok {
     try http.redirect(res, "/ui/login", [])
     return .{}
   }
-  csrf := form_value(arena, req, "csrf", 128)
+  csrf := form_value(req, "csrf", 128)
   if csrf.len == 0 || !ct_equal(csrf, p.csrf) {
     try http.respond_str(res, "bad or missing CSRF token; reload the page and try again", .{ status: 403, content_type: "text/plain; charset=utf-8", headers: PageHeaders[..] })
     return .{}
@@ -454,10 +453,10 @@ fn ui_style(res: *http.Response, _req: *const http.Request, _st: *ServerState) !
   })
 }
 
-fn login_form(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState, code: u16, message: str) !io.IoErr {
-  csrf := random_hex(arena, 16)
-  pg := new_page(arena)
-  html_open(pg, ui_theme(arena, req, st))
+fn login_form(res: *http.Response, req: *const http.Request, st: *ServerState, code: u16, message: str) !io.IoErr in region {
+  csrf := random_hex(16)
+  pg := new_page()
+  html_open(pg, ui_theme(req, st))
   pg_print(pg, "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Sign in - deck</title><link rel=\"stylesheet\" href=\"/ui/style.css\"></head><body>")
   pg_print(pg, "<div class=\"auth-wrap\"><div class=\"auth-box\"><div class=\"brand-row\"><div class=\"brand-left\"><span class=\"brand-mark\">dc</span><span>deck</span></div><span class=\"ver\">v{}</span></div><h1>Sign in</h1>", deck_version())
   if message.len > 0 {
@@ -473,49 +472,48 @@ fn login_form(arena: *mem.Arena, res: *http.Response, req: *const http.Request, 
 }
 
 fn ui_login_page(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  try login_form(ra.arena, res, req, st, 200, "")
+  region {
+    try login_form(res, req, st, 200, "")
+  }
 }
 
 fn ui_login(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  want := http.cookie(req, cookie_name(st, LoginCsrfCookie)) catch ""
-  got := form_value(arena, req, "csrf", 128)
-  if want.len == 0 || !ct_equal(want, got) {
-    try login_form(arena, res, req, st, 403, "The login form expired; try again.")
-    return
+  region {
+    want := http.cookie(req, cookie_name(st, LoginCsrfCookie)) catch ""
+    got := form_value(req, "csrf", 128)
+    if want.len == 0 || !ct_equal(want, got) {
+      try login_form(res, req, st, 403, "The login form expired; try again.")
+      return
+    }
+    raw := trim_ascii(form_value(req, "token", 512))
+    lock_deck(st.deck)
+    p := authenticate_token(st.deck, raw)
+    ok := can_read(&p)
+    sid: str = ""
+    if ok {
+      sid = random_hex(32)
+      csrf := random_hex(24)
+      create_session(st.deck.store, sid, p.token_id, "", csrf, now_unix_secs() + SessionTtlSecs) catch { ok = false }
+      record_audit(st.deck.store, actor_name(&p), "ui_login", p.token_id, bool_text_outcome(ok), "") catch {}
+    } else {
+      record_audit(st.deck.store, "anonymous", "ui_login", "", "denied", "unknown, revoked, expired or worker token") catch {}
+    }
+    if !(try ui_end_section(res, req, st)) { return }
+    if !ok {
+      try login_form(res, req, st, 401, "That token is unknown, revoked, expired, or a worker token.")
+      return
+    }
+    try http.redirect(res, "/ui", [
+      ui_cookie(st, SessionCookie, sid, "/ui", SessionTtlSecs, .Strict),
+      ui_cookie(st, LoginCsrfCookie, "", "/ui", -1, .Strict),
+    ])
   }
-  raw := trim_ascii(form_value(arena, req, "token", 512))
-  lock_deck(st.deck)
-  p := authenticate_token(arena, st.deck, raw)
-  ok := can_read(&p)
-  sid: str = ""
-  if ok {
-    sid = random_hex(arena, 32)
-    csrf := random_hex(arena, 24)
-    create_session(arena, st.deck.store, sid, p.token_id, "", csrf, now_unix_secs() + SessionTtlSecs) catch { ok = false }
-    record_audit(arena, st.deck.store, actor_name(arena, &p), "ui_login", p.token_id, bool_text_outcome(ok), "") catch {}
-  } else {
-    record_audit(arena, st.deck.store, "anonymous", "ui_login", "", "denied", "unknown, revoked, expired or worker token") catch {}
-  }
-  if !(try ui_end_section(arena, res, req, st)) { return }
-  if !ok {
-    try login_form(arena, res, req, st, 401, "That token is unknown, revoked, expired, or a worker token.")
-    return
-  }
-  try http.redirect(res, "/ui", [
-    ui_cookie(st, SessionCookie, sid, "/ui", SessionTtlSecs, .Strict),
-    ui_cookie(st, LoginCsrfCookie, "", "/ui", -1, .Strict),
-  ])
 }
 
 // --- OpenID Connect ---
 
-fn oidc_redirect_uri(arena: *mem.Arena, st: *const ServerState) str {
-  return strings.format(arena, "{}/ui/oidc/callback", st.deck.public_url)
+fn oidc_redirect_uri(st: *const ServerState) str in region {
+  return strings.format("{}/ui/oidc/callback", st.deck.public_url)
 }
 
 fn clear_oidc_cookie(st: *const ServerState) http.Cookie {
@@ -534,29 +532,28 @@ fn clean_login_hint(h: str) str {
 /// Starts a sign-in: a fresh state, nonce and PKCE verifier, sealed into a cookie for ten
 /// minutes (nothing is stored on the server); the browser goes to the provider.
 fn ui_oidc_start(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  o := st.deck.oidc
-  if o == nil {
-    try login_form(arena, res, req, st, 404, "Single sign-on is not set up on this server.")
-    return
+  region {
+    o := st.deck.oidc
+    if o == nil {
+      try login_form(res, req, st, 404, "Single sign-on is not set up on this server.")
+      return
+    }
+    ep := oidc_endpoints(o, &st.deck.outbound)
+    if !ep.ok {
+      console.eprintln("deck: sign-in: {}", ep.error)
+      try login_form(res, req, st, 502, "The identity provider cannot be reached; try again later, or log in with a token.")
+      return
+    }
+    l := OidcLogin{ state: random_hex(32), nonce: random_hex(24), verifier: random_hex(32), expires_at: now_unix_secs() + OidcLoginTtlSecs }
+    sealed := seal_oidc_login(&st.deck.store.master_key, &o.cfg, &l) catch ""
+    if sealed.len == 0 {
+      try login_form(res, req, st, 500, "The sign-in could not be started.")
+      return
+    }
+    hint := clean_login_hint(http.query_or(req, "login_hint", #alloc([]u8, 256), "") catch "")
+    url := authorize_url(ep.authorization, &o.cfg, oidc_redirect_uri(st), l.state, l.nonce, pkce_challenge(l.verifier), hint)
+    try http.redirect(res, url, [ui_cookie(st, OidcCookie, sealed, OidcCookiePath, OidcLoginTtlSecs, .Lax)])
   }
-  ep := oidc_endpoints(arena, o, &st.deck.outbound)
-  if !ep.ok {
-    console.eprintln("deck: sign-in: {}", ep.error)
-    try login_form(arena, res, req, st, 502, "The identity provider cannot be reached; try again later, or log in with a token.")
-    return
-  }
-  l := OidcLogin{ state: random_hex(arena, 32), nonce: random_hex(arena, 24), verifier: random_hex(arena, 32), expires_at: now_unix_secs() + OidcLoginTtlSecs }
-  sealed := seal_oidc_login(arena, &st.deck.store.master_key, &o.cfg, &l) catch ""
-  if sealed.len == 0 {
-    try login_form(arena, res, req, st, 500, "The sign-in could not be started.")
-    return
-  }
-  hint := clean_login_hint(http.query_or(req, "login_hint", mem.push_bytes(arena, 256), "") catch "")
-  url := authorize_url(arena, ep.authorization, &o.cfg, oidc_redirect_uri(arena, st), l.state, l.nonce, pkce_challenge(arena, l.verifier), hint)
-  try http.redirect(res, url, [ui_cookie(st, OidcCookie, sealed, OidcCookiePath, OidcLoginTtlSecs, .Lax)])
 }
 
 /// Refused sign-in callbacks audited one by one per minute; the rest are counted.
@@ -569,119 +566,122 @@ pub struct RefusalWindow {
 }
 
 /// Under the lock: closes a minute's window, auditing how many refusals were only counted.
-pub fn flush_refusals(arena: *mem.Arena, store: *const Store, w: *RefusalWindow, now: i64) {
+pub fn flush_refusals(store: *const Store, w: *RefusalWindow, now: i64) {
   if now - w.started < 60 { return }
   if w.dropped > 0 {
-    record_audit(arena, store, "anonymous", "ui_login", "oidc", "denied", strings.format(arena, "{} more refused sign-in callbacks in the minute from {} (counted, not audited one by one)", w.dropped, w.started)) catch {}
+    region {
+      record_audit(store, "anonymous", "ui_login", "oidc", "denied", strings.format("{} more refused sign-in callbacks in the minute from {} (counted, not audited one by one)", w.dropped, w.started)) catch {}
+    }
   }
   w.* = .{ started: now }
 }
 
 /// Under the lock: audits a refused callback, or counts it past the minute's allowance, so
 /// anonymous junk cannot grow the audit log faster than about 21 rows a minute.
-pub fn audit_refusal(arena: *mem.Arena, store: *const Store, w: *RefusalWindow, now: i64, detail: str) {
-  flush_refusals(arena, store, w, now)
+pub fn audit_refusal(store: *const Store, w: *RefusalWindow, now: i64, detail: str) {
+  flush_refusals(store, w, now)
   if w.audited >= RefusalsAuditedPerMinute {
     w.dropped += 1
     return
   }
   w.audited += 1
-  record_audit(arena, store, "anonymous", "ui_login", "oidc", "denied", clip(detail, 400)) catch {}
+  region {
+    record_audit(store, "anonymous", "ui_login", "oidc", "denied", clip(detail, 400)) catch {}
+  }
 }
 
-fn oidc_refused(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState, code: u16, audit: str, message: str) !io.IoErr {
+fn oidc_refused(res: *http.Response, req: *const http.Request, st: *ServerState, code: u16, audit: str, message: str) !io.IoErr in region {
   lock_deck(st.deck)
-  audit_refusal(arena, st.deck.store, &st.refusals, now_unix_secs(), audit)
-  if !(try ui_end_section(arena, res, req, st)) { return }
-  try login_form(arena, res, req, st, code, message)
+  audit_refusal(st.deck.store, &st.refusals, now_unix_secs(), audit)
+  if !(try ui_end_section(res, req, st)) { return }
+  try login_form(res, req, st, code, message)
 }
 
 /// The provider sends the browser back here: the state must match the cookie and a sign-in
 /// under way (used once), the code is traded for an ID token, the token verified, and the
 /// person's subject must be mapped and granted a role.
 fn ui_oidc_callback(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  o := st.deck.oidc
-  if o == nil {
-    try login_form(arena, res, req, st, 404, "Single sign-on is not set up on this server.")
-    return
-  }
-  perr := http.query_or(req, "error", mem.push_bytes(arena, 256), "") catch ""
-  if perr.len > 0 {
-    try oidc_refused(arena, res, req, st, 401, strings.format(arena, "the provider answered error={}", perr), "The identity provider did not sign you in.")
-    return
-  }
-  state := http.query_or(req, "state", mem.push_bytes(arena, 256), "") catch ""
-  code := http.query_or(req, "code", mem.push_bytes(arena, 4096), "") catch ""
-  sealed := http.cookie(req, cookie_name(st, OidcCookie)) catch ""
-  l := open_oidc_login(arena, &st.deck.store.master_key, &o.cfg, sealed, now_unix_secs())
-  if state.len == 0 || code.len == 0 || l.verifier.len == 0 || !ct_equal(state, l.state) {
-    try oidc_refused(arena, res, req, st, 400, "the state does not match this browser's sign-in (no cookie, a forged or expired one, or another sign-in's)", "This sign-in was not started in this browser, or it expired. Try again.")
-    return
-  }
-  // Once only, before the code goes to the provider: a replayed callback (the same cookie
-  // and code) is refused here.
-  lock_deck(st.deck)
-  fresh := use_oidc_state(arena, st.deck.store, l.state, l.expires_at) catch false
-  if !(try ui_end_section(arena, res, req, st)) { return }
-  if !fresh {
-    try oidc_refused(arena, res, req, st, 400, "this sign-in's state was already used", "This sign-in was already used. Try again.")
-    return
-  }
-  ep := oidc_endpoints(arena, o, &st.deck.outbound)
-  if !ep.ok {
-    try oidc_refused(arena, res, req, st, 502, ep.error, "The identity provider cannot be reached; try again later.")
-    return
-  }
-  ans := exchange_code(arena, o, &st.deck.outbound, ep.token, code, oidc_redirect_uri(arena, st), l.verifier)
-  if !ans.ok {
-    try oidc_refused(arena, res, req, st, 502, ans.error, "The identity provider would not complete the sign-in.")
-    return
-  }
-  idt := oidc_verify(arena, o, &st.deck.outbound, ans.id_token, l.nonce)
-  if !idt.ok {
-    try oidc_refused(arena, res, req, st, 401, idt.error, "The identity provider's answer did not check out; you are not signed in.")
-    return
-  }
-  ident := oidc_identity(arena, o.cfg.issuer, idt.sub)
-  lock_deck(st.deck)
-  acc := person_access_key(arena, st.deck, ident)
-  sid: str = ""
-  ok := acc.why.len == 0
-  if ok {
-    sid = random_hex(arena, 32)
-    csrf := random_hex(arena, 24)
-    create_session(arena, st.deck.store, sid, "", ident, csrf, now_unix_secs() + SessionTtlSecs) catch { ok = false }
-    record_audit(arena, st.deck.store, acc.principal.subject, "ui_login", ident, bool_text_outcome(ok), strings.format(arena, "openid connect, email={} role={}", idt.email, acc.principal.role)) catch {}
-  } else {
-    record_audit(arena, st.deck.store, "anonymous", "ui_login", ident, "denied", strings.format(arena, "{} (email={})", acc.why, idt.email)) catch {}
-  }
-  if !(try ui_end_section(arena, res, req, st)) { return }
-  if !ok {
-    msg := if acc.subject.len > 0 {
-      strings.format(arena, "You signed in as {}, who has no role in deck. An admin can grant one with: deck user grant {} --role reader", acc.subject, acc.subject)
-    } else {
-      strings.format(arena, "You signed in as oidc:{} ({}), but {}. An admin can map and grant you with: deck identity map oidc:{} SUBJECT; deck user grant SUBJECT --role reader", idt.sub, idt.email, acc.why, idt.sub)
+  region {
+    o := st.deck.oidc
+    if o == nil {
+      try login_form(res, req, st, 404, "Single sign-on is not set up on this server.")
+      return
     }
-    try login_form(arena, res, req, st, 403, msg)
-    return
+    perr := http.query_or(req, "error", #alloc([]u8, 256), "") catch ""
+    if perr.len > 0 {
+      try oidc_refused(res, req, st, 401, strings.format("the provider answered error={}", perr), "The identity provider did not sign you in.")
+      return
+    }
+    state := http.query_or(req, "state", #alloc([]u8, 256), "") catch ""
+    code := http.query_or(req, "code", #alloc([]u8, 4096), "") catch ""
+    sealed := http.cookie(req, cookie_name(st, OidcCookie)) catch ""
+    l := open_oidc_login(&st.deck.store.master_key, &o.cfg, sealed, now_unix_secs())
+    if state.len == 0 || code.len == 0 || l.verifier.len == 0 || !ct_equal(state, l.state) {
+      try oidc_refused(res, req, st, 400, "the state does not match this browser's sign-in (no cookie, a forged or expired one, or another sign-in's)", "This sign-in was not started in this browser, or it expired. Try again.")
+      return
+    }
+    // Once only, before the code goes to the provider: a replayed callback (the same cookie
+    // and code) is refused here.
+    lock_deck(st.deck)
+    fresh := use_oidc_state(st.deck.store, l.state, l.expires_at) catch false
+    if !(try ui_end_section(res, req, st)) { return }
+    if !fresh {
+      try oidc_refused(res, req, st, 400, "this sign-in's state was already used", "This sign-in was already used. Try again.")
+      return
+    }
+    ep := oidc_endpoints(o, &st.deck.outbound)
+    if !ep.ok {
+      try oidc_refused(res, req, st, 502, ep.error, "The identity provider cannot be reached; try again later.")
+      return
+    }
+    ans := exchange_code(o, &st.deck.outbound, ep.token, code, oidc_redirect_uri(st), l.verifier)
+    if !ans.ok {
+      try oidc_refused(res, req, st, 502, ans.error, "The identity provider would not complete the sign-in.")
+      return
+    }
+    idt := oidc_verify(o, &st.deck.outbound, ans.id_token, l.nonce)
+    if !idt.ok {
+      try oidc_refused(res, req, st, 401, idt.error, "The identity provider's answer did not check out; you are not signed in.")
+      return
+    }
+    ident := oidc_identity(o.cfg.issuer, idt.sub)
+    lock_deck(st.deck)
+    acc := person_access_key(st.deck, ident)
+    sid: str = ""
+    ok := acc.why.len == 0
+    if ok {
+      sid = random_hex(32)
+      csrf := random_hex(24)
+      create_session(st.deck.store, sid, "", ident, csrf, now_unix_secs() + SessionTtlSecs) catch { ok = false }
+      record_audit(st.deck.store, acc.principal.subject, "ui_login", ident, bool_text_outcome(ok), strings.format("openid connect, email={} role={}", idt.email, acc.principal.role)) catch {}
+    } else {
+      record_audit(st.deck.store, "anonymous", "ui_login", ident, "denied", strings.format("{} (email={})", acc.why, idt.email)) catch {}
+    }
+    if !(try ui_end_section(res, req, st)) { return }
+    if !ok {
+      msg := if acc.subject.len > 0 {
+        strings.format("You signed in as {}, who has no role in deck. An admin can grant one with: deck user grant {} --role reader", acc.subject, acc.subject)
+      } else {
+        strings.format("You signed in as oidc:{} ({}), but {}. An admin can map and grant you with: deck identity map oidc:{} SUBJECT; deck user grant SUBJECT --role reader", idt.sub, idt.email, acc.why, idt.sub)
+      }
+      try login_form(res, req, st, 403, msg)
+      return
+    }
+    // A page that moves on to /ui itself: the session cookie is SameSite=Strict, and a browser
+    // does not send it on a redirect that started at the provider's site.
+    pg := new_page()
+    html_open(pg, ui_theme(req, st))
+    pg_print(pg, "<meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/ui\"><title>Signed in - deck</title><link rel=\"stylesheet\" href=\"/ui/style.css\"></head><body><div class=\"auth-wrap\"><div class=\"auth-box\"><h1>Signed in</h1><p><a class=\"btn primary\" href=\"/ui\">Continue to deck</a></p></div></div></body></html>")
+    try http.respond(res, strings.bytes(&pg.b), .{
+      status: 200,
+      content_type: "text/html; charset=utf-8",
+      headers: PageHeaders[..],
+      cookies: [
+        ui_cookie(st, SessionCookie, sid, "/ui", SessionTtlSecs, .Strict),
+        clear_oidc_cookie(st),
+      ],
+    })
   }
-  // A page that moves on to /ui itself: the session cookie is SameSite=Strict, and a browser
-  // does not send it on a redirect that started at the provider's site.
-  pg := new_page(arena)
-  html_open(pg, ui_theme(arena, req, st))
-  pg_print(pg, "<meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/ui\"><title>Signed in - deck</title><link rel=\"stylesheet\" href=\"/ui/style.css\"></head><body><div class=\"auth-wrap\"><div class=\"auth-box\"><h1>Signed in</h1><p><a class=\"btn primary\" href=\"/ui\">Continue to deck</a></p></div></div></body></html>")
-  try http.respond(res, strings.bytes(&pg.b), .{
-    status: 200,
-    content_type: "text/html; charset=utf-8",
-    headers: PageHeaders[..],
-    cookies: [
-      ui_cookie(st, SessionCookie, sid, "/ui", SessionTtlSecs, .Strict),
-      clear_oidc_cookie(st),
-    ],
-  })
 }
 
 fn bool_text_outcome(ok: bool) str {
@@ -689,48 +689,45 @@ fn bool_text_outcome(ok: bool) str {
 }
 
 fn ui_logout(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  raw := session_cookie_raw(req, st)
-  if raw.len == 0 {
-    try http.redirect(res, "/ui/login", [])
-    return
+  region {
+    raw := session_cookie_raw(req, st)
+    if raw.len == 0 {
+      try http.redirect(res, "/ui/login", [])
+      return
+    }
+    csrf := form_value(req, "csrf", 128)
+    lock_deck(st.deck)
+    p := session_principal_locked(st, raw)
+    if csrf_matches(&p, csrf) {
+      delete_session(st.deck.store, raw) catch {}
+    }
+    if !(try ui_end_section(res, req, st)) { return }
+    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    try http.redirect(res, "/ui/login", [ui_cookie(st, SessionCookie, "", "/ui", -1, .Strict)])
   }
-  csrf := form_value(arena, req, "csrf", 128)
-  lock_deck(st.deck)
-  p := session_principal_locked(arena, st, raw)
-  if csrf_matches(&p, csrf) {
-    delete_session(arena, st.deck.store, raw) catch {}
-  }
-  if !(try ui_end_section(arena, res, req, st)) { return }
-  if !(try check_ui_post_principal(res, &p, csrf)) { return }
-  try http.redirect(res, "/ui/login", [ui_cookie(st, SessionCookie, "", "/ui", -1, .Strict)])
 }
 
 fn ui_mode_set(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  p := try ui_post_principal(arena, res, req, st)
-  if !p.ok { return }
-  mode := trim_ascii(form_value(arena, req, "mode", 16))
-  if mode != "full" { mode = "simple" }
-  next := safe_ui_next(trim_ascii(form_value(arena, req, "next", 512)))
-  try http.redirect(res, next, [ui_cookie(st, UiModeCookie, mode, "/ui", UiModeTtlSecs, .Strict)])
+  region {
+    p := try ui_post_principal(res, req, st)
+    if !p.ok { return }
+    mode := trim_ascii(form_value(req, "mode", 16))
+    if mode != "full" { mode = "simple" }
+    next := safe_ui_next(trim_ascii(form_value(req, "next", 512)))
+    try http.redirect(res, next, [ui_cookie(st, UiModeCookie, mode, "/ui", UiModeTtlSecs, .Strict)])
+  }
 }
 
 fn ui_theme_set(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  raw_t := trim_ascii(http.query_or(req, "t", mem.push_bytes(arena, 32), "") catch "")
+  buf_t: [32]u8
+  raw_t := trim_ascii(http.query_or(req, "t", buf_t[..], "") catch "")
   theme := valid_ui_theme(raw_t)
   if theme.len == 0 {
     try http.respond_str(res, "invalid theme; expected dark, light, or warm", .{ status: http.StatusBadRequest, content_type: "text/plain; charset=utf-8", headers: PageHeaders[..] })
     return
   }
-  raw_next := trim_ascii(http.query_or(req, "next", mem.push_bytes(arena, 512), "/ui") catch "/ui")
+  buf_next: [512]u8
+  raw_next := trim_ascii(http.query_or(req, "next", buf_next[..], "/ui") catch "/ui")
   next := safe_ui_next(raw_next)
   try http.respond_str(res, "", .{
     status: http.StatusFound,
@@ -744,8 +741,8 @@ fn ui_theme_set(res: *http.Response, req: *const http.Request, st: *ServerState)
 
 // --- Shared Form Helpers ---
 
-fn csv_json_array(arena: *mem.Arena, raw: str) str {
-  b := strings.make_builder(arena, 64)
+fn csv_json_array(raw: str) str in region {
+  b := strings.make_builder(64)
   strings.push_byte(&b, '[')
   first := true
   parts := strings.splitter(raw, ",")
@@ -754,7 +751,7 @@ fn csv_json_array(arena: *mem.Arena, raw: str) str {
     if item.len == 0 { continue }
     if !first { strings.push_byte(&b, ',') }
     first = false
-    strings.push(&b, json_str(arena, item))
+    strings.push(&b, json_str(item))
   }
   strings.push_byte(&b, ']')
   return strings.text(&b)
@@ -767,8 +764,8 @@ struct KvParseResult {
   count: usize,
 }
 
-fn kv_lines_entries(arena: *mem.Arena, raw: str, plan_safe_obj: bool) KvParseResult {
-  b := strings.make_builder(arena, 128)
+fn kv_lines_entries(raw: str, plan_safe_obj: bool) KvParseResult in region {
+  b := strings.make_builder(128)
   count: usize = 0
   lines := strings.splitter(raw, "\n")
   for strings.next(&lines) {
@@ -777,7 +774,7 @@ fn kv_lines_entries(arena: *mem.Arena, raw: str, plan_safe_obj: bool) KvParseRes
     if trim_ascii(line).len == 0 { continue }
     eq := find_byte(line, '=')
     if eq >= line.len {
-      return .{ error: strings.format(arena, "line '{}' must be NAME=VALUE", clip(line, 60)) }
+      return .{ error: strings.format("line '{}' must be NAME=VALUE", clip(line, 60)) }
     }
     key := trim_ascii(line[..eq])
     val := line[eq + 1..]
@@ -785,9 +782,9 @@ fn kv_lines_entries(arena: *mem.Arena, raw: str, plan_safe_obj: bool) KvParseRes
     if count > 0 { strings.push_byte(&b, ',') }
     count += 1
     if plan_safe_obj {
-      strings.push_format(&b, "{}:{{\"value\":{},\"plan_safe\":true}}", json_str(arena, key), json_str(arena, val))
+      strings.push_format(&b, "{}:{{\"value\":{},\"plan_safe\":true}}", json_str(key), json_str(val))
     } else {
-      strings.push_format(&b, "{}:{}", json_str(arena, key), json_str(arena, val))
+      strings.push_format(&b, "{}:{}", json_str(key), json_str(val))
     }
   }
   return .{ ok: true, entries: strings.text(&b), count: count }
@@ -796,31 +793,31 @@ fn kv_lines_entries(arena: *mem.Arena, raw: str, plan_safe_obj: bool) KvParseRes
 
 // --- Error Pages ---
 
-fn not_found_page(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *const ServerState, p: *const Principal, what: str) !io.IoErr {
-  pg := new_page(arena)
-  page_head(pg, "Not found", "Not found", "", 0, p, 0, ui_is_full(req, st), "/ui", ui_theme(arena, req, st))
+fn not_found_page(res: *http.Response, req: *const http.Request, st: *const ServerState, p: *const Principal, what: str) !io.IoErr in region {
+  pg := new_page()
+  page_head(pg, "Not found", "Not found", "", 0, p, 0, ui_is_full(req, st), "/ui", ui_theme(req, st))
   pg_print(pg, "<div class=\"banner bad\"><div><div class=\"banner-title\">Not found</div><div class=\"banner-sub\">{}</div></div><a class=\"btn sm\" href=\"/ui\">Back to stacks</a></div>", what)
   page_end(pg)
   try send_page(res, 404, pg)
 }
 
 /// Ends a page's critical section; false, with a 503 page sent, when it did not commit.
-fn ui_end_section(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *ServerState) bool!io.IoErr {
+fn ui_end_section(res: *http.Response, req: *const http.Request, st: *ServerState) bool!io.IoErr in region {
   if unlock_deck(st.deck) { return true }
-  try ui_unavailable(arena, res, ui_theme(arena, req, st))
+  try ui_unavailable(res, ui_theme(req, st))
   return false
 }
 
-fn ui_unavailable(arena: *mem.Arena, res: *http.Response, theme: str) !io.IoErr {
-  pg := new_page(arena)
+fn ui_unavailable(res: *http.Response, theme: str) !io.IoErr in region {
+  pg := new_page()
   html_open(pg, theme)
   pg_print(pg, "<meta charset=\"utf-8\"><title>Busy - deck</title><link rel=\"stylesheet\" href=\"/ui/style.css\"></head><body><div class=\"auth-wrap\"><div class=\"auth-box\"><h1>Try again</h1><div class=\"banner bad\"><p class=\"error\">The database did not take this request (busy or unreachable); nothing was changed.</p></div></div></div></body></html>")
   try send_page(res, 503, pg)
 }
 
-fn error_page(arena: *mem.Arena, res: *http.Response, req: *const http.Request, st: *const ServerState, p: *const Principal, status: u16, msg: str, back: str) !io.IoErr {
-  pg := new_page(arena)
-  page_head(pg, "Error", "Request failed", "", 0, p, 0, ui_is_full(req, st), safe_ui_next(back), ui_theme(arena, req, st))
+fn error_page(res: *http.Response, req: *const http.Request, st: *const ServerState, p: *const Principal, status: u16, msg: str, back: str) !io.IoErr in region {
+  pg := new_page()
+  page_head(pg, "Error", "Request failed", "", 0, p, 0, ui_is_full(req, st), safe_ui_next(back), ui_theme(req, st))
   pg_print(pg, "<div class=\"banner bad\"><div><div class=\"banner-title\">That did not work</div><div class=\"banner-sub\">{}</div></div><a class=\"btn sm\" href=\"{}\">Back</a></div>", msg, back)
   page_end(pg)
   try send_page(res, status, pg)
@@ -830,86 +827,85 @@ fn error_page(arena: *mem.Arena, res: *http.Response, req: *const http.Request, 
 // --- Overview ---
 
 fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  ra := request_arena(res)
-  defer request_arena_release(ra)
-  arena := ra.arena
-  raw_sid := session_cookie_raw(req, st)
-  if raw_sid.len == 0 {
-    try http.redirect(res, "/ui/login", [])
-    return
-  }
-  lock_deck(st.deck)
-  p := session_principal_locked(arena, st, raw_sid)
-  stacks: []StackRecord
-  runs: []RunRecord
-  pending: i64 = 0
-  if p.ok {
-    stacks = list_stacks(arena, st.deck.store) catch []
-    runs = list_runs(arena, st.deck.store, "", "", 30) catch []
-    pending = pending_gates_locked(st.deck.store)
-  }
-  if !(try ui_end_section(arena, res, req, st)) { return }
-  if !(try check_ui_principal(res, &p)) { return }
-  drifted: i64 = 0
-  for *s in stacks {
-    if s.drifted { drifted += 1 }
-  }
-  full_mode := ui_is_full(req, st)
-  theme := ui_theme(arena, req, st)
-  pg := new_page(arena)
-  shell_head(pg, "Stacks", "Stacks & Runs", "stacks", pending, &p, 0, full_mode, "/ui", theme)
-  pg_print(pg, "<span class=\"badge\">{} stacks</span>", stacks.len)
-  if pending > 0 { pg_print(pg, "<span class=\"badge warn\">{} awaiting approval</span>", pending) }
-  topbar_actions(pg)
-  topbar_end(pg)
-
-  if stacks.len == 0 {
-    pg_print(pg, "<div class=\"banner info\"><div><div class=\"banner-title\">Welcome to deck</div><div class=\"banner-sub\">A stack (or pipeline) connects a Git repository and a <code>dam</code> stack or <code>deck.dcf</code> recipe to gated, audited runs with human approvals. Create your first stack below to start queuing runs.</div></div></div>")
-  }
-
-  pg_print(pg, "<div class=\"stats\">")
-  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Stacks</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">configured pipelines</div></div>", stacks.len)
-  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Pending Gates</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">awaiting approval</div></div>", pending)
-  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Drifted</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">out of sync</div></div>", drifted)
-  pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Recent Runs</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">latest shown</div></div>", runs.len)
-  pg_print(pg, "</div>")
-
-  if is_admin(&p) {
-    def := default_stack("")
-    if stacks.len == 0 {
-      pg_print(pg, "<details class=\"panel\" id=\"create-stack\" open><summary><span>+ Create stack / pipeline</span><span class=\"faint\">Admin</span></summary><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/stacks/create\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
-    } else {
-      pg_print(pg, "<details class=\"panel\" id=\"create-stack\"><summary><span>+ Create stack / pipeline</span><span class=\"faint\">Admin</span></summary><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/stacks/create\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
+  region {
+    raw_sid := session_cookie_raw(req, st)
+    if raw_sid.len == 0 {
+      try http.redirect(res, "/ui/login", [])
+      return
     }
-    stack_form_fields(arena, pg, &def, true, full_mode)
-    pg_print(pg, "<div><button class=\"btn primary\">Create stack</button></div></form></div></details>")
-  }
-
-  pg_print(pg, "<section class=\"card\" id=\"stacks\"><div class=\"card-hd\"><h2>Stacks</h2><span class=\"faint\">{} total</span></div>", stacks.len)
-  if stacks.len == 0 {
-    pg_print(pg, "<div class=\"empty-cta\"><div>No stacks or pipelines yet. Connect a Git repository (a <code>dam</code> stack, project, or <code>deck.dcf</code> recipe) using the form above, or run <code>deck stack create</code> from the CLI.</div>")
-    if is_admin(&p) { pg_print(pg, "<a class=\"btn sm soft\" href=\"#create-stack\">Create first stack</a>") }
-    pg_print(pg, "</div>")
-  } else {
-    pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>Name</th><th>Repository</th><th>Branch</th><th>Target</th><th>Autodeploy</th><th>Drift</th><th>Last applied</th><th class=\"actions-th\">Actions</th></tr>")
+    lock_deck(st.deck)
+    p := session_principal_locked(st, raw_sid)
+    stacks: []StackRecord
+    runs: []RunRecord
+    pending: i64 = 0
+    if p.ok {
+      stacks = list_stacks(st.deck.store) catch []
+      runs = list_runs(st.deck.store, "", "", 30) catch []
+      pending = pending_gates_locked(st.deck.store)
+    }
+    if !(try ui_end_section(res, req, st)) { return }
+    if !(try check_ui_principal(res, &p)) { return }
+    drifted: i64 = 0
     for *s in stacks {
-      auto_cls := if s.autodeploy { "badge ok" } else { "badge" }
-      auto_lbl := if s.autodeploy { "on" } else { "off" }
-      drift_cls := if s.drifted { "badge drifted" } else { "badge ok" }
-      drift_lbl := if s.drifted { "drifted" } else { "in sync" }
-      tgt := if s.path.len > 0 { strings.format(arena, "{}/{}", s.path, s.target) } else { s.target }
-      pg_print(pg, "<tr><td><a href=\"/ui/stacks/{}\">{}</a></td><td class=\"wrap\">{}</td><td><code>{}</code></td><td><span class=\"badge\">{}</span> <code>{}</code></td><td><span class=\"{}\">{}</span></td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td class=\"actions-td\"><div class=\"actions-cell\"><a class=\"btn xs ghost\" href=\"/ui/stacks/{}\">Open</a></div></td></tr>",
-        s.name, s.name, display_url(arena, s.repo_url), s.branch, s.target_kind, tgt, auto_cls, auto_lbl, drift_cls, drift_lbl, short_sha(s.last_applied_sha), s.name)
+      if s.drifted { drifted += 1 }
     }
-    pg_print(pg, "</table></div>")
+    full_mode := ui_is_full(req, st)
+    theme := ui_theme(req, st)
+    pg := new_page()
+    shell_head(pg, "Stacks", "Stacks & Runs", "stacks", pending, &p, 0, full_mode, "/ui", theme)
+    pg_print(pg, "<span class=\"badge\">{} stacks</span>", stacks.len)
+    if pending > 0 { pg_print(pg, "<span class=\"badge warn\">{} awaiting approval</span>", pending) }
+    topbar_actions(pg)
+    topbar_end(pg)
+
+    if stacks.len == 0 {
+      pg_print(pg, "<div class=\"banner info\"><div><div class=\"banner-title\">Welcome to deck</div><div class=\"banner-sub\">A stack (or pipeline) connects a Git repository and a <code>dam</code> stack or <code>deck.dcf</code> recipe to gated, audited runs with human approvals. Create your first stack below to start queuing runs.</div></div></div>")
+    }
+
+    pg_print(pg, "<div class=\"stats\">")
+    pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Stacks</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">configured pipelines</div></div>", stacks.len)
+    pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Pending Gates</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">awaiting approval</div></div>", pending)
+    pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Drifted</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">out of sync</div></div>", drifted)
+    pg_print(pg, "<div class=\"stat-card\"><div class=\"stat-k\">Recent Runs</div><div class=\"stat-v\">{}</div><div class=\"stat-sub\">latest shown</div></div>", runs.len)
+    pg_print(pg, "</div>")
+
+    if is_admin(&p) {
+      def := default_stack("")
+      if stacks.len == 0 {
+        pg_print(pg, "<details class=\"panel\" id=\"create-stack\" open><summary><span>+ Create stack / pipeline</span><span class=\"faint\">Admin</span></summary><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/stacks/create\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
+      } else {
+        pg_print(pg, "<details class=\"panel\" id=\"create-stack\"><summary><span>+ Create stack / pipeline</span><span class=\"faint\">Admin</span></summary><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/stacks/create\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
+      }
+      stack_form_fields(pg, &def, true, full_mode)
+      pg_print(pg, "<div><button class=\"btn primary\">Create stack</button></div></form></div></details>")
+    }
+
+    pg_print(pg, "<section class=\"card\" id=\"stacks\"><div class=\"card-hd\"><h2>Stacks</h2><span class=\"faint\">{} total</span></div>", stacks.len)
+    if stacks.len == 0 {
+      pg_print(pg, "<div class=\"empty-cta\"><div>No stacks or pipelines yet. Connect a Git repository (a <code>dam</code> stack, project, or <code>deck.dcf</code> recipe) using the form above, or run <code>deck stack create</code> from the CLI.</div>")
+      if is_admin(&p) { pg_print(pg, "<a class=\"btn sm soft\" href=\"#create-stack\">Create first stack</a>") }
+      pg_print(pg, "</div>")
+    } else {
+      pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>Name</th><th>Repository</th><th>Branch</th><th>Target</th><th>Autodeploy</th><th>Drift</th><th>Last applied</th><th class=\"actions-th\">Actions</th></tr>")
+      for *s in stacks {
+        auto_cls := if s.autodeploy { "badge ok" } else { "badge" }
+        auto_lbl := if s.autodeploy { "on" } else { "off" }
+        drift_cls := if s.drifted { "badge drifted" } else { "badge ok" }
+        drift_lbl := if s.drifted { "drifted" } else { "in sync" }
+        tgt := if s.path.len > 0 { strings.format("{}/{}", s.path, s.target) } else { s.target }
+        pg_print(pg, "<tr><td><a href=\"/ui/stacks/{}\">{}</a></td><td class=\"wrap\">{}</td><td><code>{}</code></td><td><span class=\"badge\">{}</span> <code>{}</code></td><td><span class=\"{}\">{}</span></td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td class=\"actions-td\"><div class=\"actions-cell\"><a class=\"btn xs ghost\" href=\"/ui/stacks/{}\">Open</a></div></td></tr>",
+          s.name, s.name, display_url(s.repo_url), s.branch, s.target_kind, tgt, auto_cls, auto_lbl, drift_cls, drift_lbl, short_sha(s.last_applied_sha), s.name)
+      }
+      pg_print(pg, "</table></div>")
+    }
+    pg_print(pg, "</section>")
+
+    pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Recent runs</h2><span class=\"faint\">latest {}</span></div>", runs.len)
+    run_rows(pg, runs, true, stacks.len > 0)
+    pg_print(pg, "</section>")
+
+    page_end(pg)
+    try send_page(res, 200, pg)
   }
-  pg_print(pg, "</section>")
-
-  pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Recent runs</h2><span class=\"faint\">latest {}</span></div>", runs.len)
-  run_rows(arena, pg, runs, true, stacks.len > 0)
-  pg_print(pg, "</section>")
-
-  page_end(pg)
-  try send_page(res, 200, pg)
 }
 

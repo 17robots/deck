@@ -6,9 +6,7 @@
 // own commit and fails the run when they do not fit: the server's check only catches
 // mistakes before a run is queued.
 
-use "heap/container/array"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 
 /// The most parameters, and the longest doc and default, the server keeps for a recipe.
@@ -17,9 +15,9 @@ const MaxParamDocBytes: usize = 500
 
 /// The parameters a worker reported, checked and re-encoded; "" when they are not a sane
 /// parameter list (the server then keeps what it had).
-pub fn clean_recipe_params(arena: *mem.Arena, raw: str) str {
+pub fn clean_recipe_params(raw: str) str in region {
   if raw.len == 0 || raw.len > 256 * 1024 { return "" }
-  ps := json.unmarshal<[]RecipeParam>(arena, raw) catch { return "" }
+  ps := json.unmarshal<[]RecipeParam>(raw) catch { return "" }
   if ps.len > MaxParams { return "" }
   for i in 0..ps.len {
     p := &ps[i]
@@ -34,13 +32,13 @@ pub fn clean_recipe_params(arena: *mem.Arena, raw: str) str {
     if (p.kind == "choice") != (p.choices.len > 0) { return "" }
     p.doc = clip(p.doc, MaxParamDocBytes)
   }
-  return json.marshal<[]RecipeParam>(arena, ps) catch ""
+  return json.marshal<[]RecipeParam>(ps) catch ""
 }
 
 /// The stored parameters of a stack (none when unknown or unreadable).
-pub fn stack_params(arena: *mem.Arena, s: *const StackRecord) []RecipeParam {
+pub fn stack_params(s: *const StackRecord) []RecipeParam in region {
   if s.recipe_params.len == 0 { return [] }
-  return json.unmarshal<[]RecipeParam>(arena, s.recipe_params) catch []
+  return json.unmarshal<[]RecipeParam>(s.recipe_params) catch []
 }
 
 fn param_def(p: *const RecipeParam) ArgDef {
@@ -51,16 +49,16 @@ fn param_def(p: *const RecipeParam) ArgDef {
 
 /// Checks `args` against the recipe's known parameters: their number and each value's type.
 /// "" when they fit (or the parameters are not known yet), else why not.
-pub fn check_run_args(arena: *mem.Arena, recipe: str, params: []const RecipeParam, args: []const str) str {
+pub fn check_run_args(recipe: str, params: []const RecipeParam, args: []const str) str in region {
   if params.len == 0 && args.len == 0 { return "" }
   if params.len == 0 { return "" }
   i: usize = 0
   for *p in params {
     def := param_def(p)
     if def.variadic != 0 {
-      if def.variadic == '+' && i >= args.len { return strings.format(arena, "recipe '{}' needs at least one value for '{}'", recipe, p.name) }
+      if def.variadic == '+' && i >= args.len { return strings.format("recipe '{}' needs at least one value for '{}'", recipe, p.name) }
       for i < args.len {
-        why := check_arg_value(arena, &def, args[i])
+        why := check_arg_value(&def, args[i])
         if why.len > 0 { return why }
         i += 1
       }
@@ -68,13 +66,13 @@ pub fn check_run_args(arena: *mem.Arena, recipe: str, params: []const RecipePara
     }
     if i >= args.len {
       if p.has_default { continue }
-      return strings.format(arena, "recipe '{}' needs a value for '{}'", recipe, p.name)
+      return strings.format("recipe '{}' needs a value for '{}'", recipe, p.name)
     }
-    why := check_arg_value(arena, &def, args[i])
+    why := check_arg_value(&def, args[i])
     if why.len > 0 { return why }
     i += 1
   }
-  if i < args.len { return strings.format(arena, "recipe '{}' takes {} argument(s); got {}", recipe, params.len, args.len) }
+  if i < args.len { return strings.format("recipe '{}' takes {} argument(s); got {}", recipe, params.len, args.len) }
   return ""
 }
 
@@ -89,13 +87,14 @@ pub struct FormArgs {
   args: []str,
 }
 
-pub fn form_args(arena: *mem.Arena, params: []const RecipeParam, values: []const str) FormArgs {
-  out := array.make_borrowing<str>(arena)
+pub fn form_args(params: []const RecipeParam, values: []const str) FormArgs in region {
+  out: [..]str
   // The last parameter with a value: everything before it must be given.
   last: usize = 0
   for i in 0..params.len {
     if i < values.len && values[i].len > 0 { last = i + 1 }
   }
+  #reserve(&out, params.len)
   for i in 0..params.len {
     p := &params[i]
     v := if i < values.len { values[i] } else { "" }
@@ -103,17 +102,17 @@ pub fn form_args(arena: *mem.Arena, params: []const RecipeParam, values: []const
       lines := strings.splitter(v, "\n")
       for strings.next(&lines) {
         line := trim_ascii(lines.item)
-        if line.len > 0 { array.push(&out, strings.clone(arena, line)) }
+        if line.len > 0 { #push(&out, #clone(line)) }
       }
       continue
     }
     if i >= last { break }
     if v.len == 0 {
-      if !p.has_default { return .{ error: strings.format(arena, "give a value for '{}'", p.name) } }
-      if template_names(arena, p.default).len > 0 { return .{ error: strings.format(arena, "give a value for '{}' too: its default is computed by the recipe, and a later argument is set", p.name) } }
+      if !p.has_default { return .{ error: strings.format("give a value for '{}'", p.name) } }
+      if template_names(p.default).len > 0 { return .{ error: strings.format("give a value for '{}' too: its default is computed by the recipe, and a later argument is set", p.name) } }
       v = p.default
     }
-    array.push(&out, v)
+    #push(&out, v)
   }
-  return .{ ok: true, args: out.items }
+  return .{ ok: true, args: out[..] }
 }

@@ -1,13 +1,14 @@
 // Small helpers shared by the server, the worker and the CLI: text, hex, hashing, validation.
 
 use "core/io"
-use "heap/container/array"
 use json "heap/encoding/json"
-use "heap/mem"
 use "heap/strings"
 use "std/time"
 use atomic "core/sync/atomic"
 use kit "../deps/kit"
+
+const KiB: usize = 1024
+const MiB: usize = 1024 * 1024
 
 /// PostgreSQL: the servers share one clock, the database's, carried forward by this machine's
 /// monotonic clock: Unix time in nanoseconds = clock_base + monotonic_ns(). The base comes
@@ -62,26 +63,26 @@ pub fn find_byte(s: str, needle: u8) usize {
   return strings.find_byte(s, needle) catch s.len
 }
 
-pub fn hex_encode(arena: *mem.Arena, data: []const u8) str {
-  return kit.hex_encode(arena, data)
+pub fn hex_encode(data: []const u8) str in region {
+  return kit.hex_encode(data)
 }
 
-pub fn hex_decode(arena: *mem.Arena, text: str) []u8!io.IoErr {
-  return try kit.hex_decode(arena, text)
+pub fn hex_decode(text: str) []u8!io.IoErr in region {
+  return try kit.hex_decode(text)
 }
 
-pub fn sha256_hex(arena: *mem.Arena, data: []const u8) str {
-  return kit.sha256_hex(arena, data)
+pub fn sha256_hex(data: []const u8) str in region {
+  return kit.sha256_hex(data)
 }
 
-pub fn sha256_str(arena: *mem.Arena, s: str) str {
-  return kit.sha256_hex(arena, s)
+pub fn sha256_str(s: str) str in region {
+  return kit.sha256_hex(s)
 }
 
 /// `nbytes` random bytes as lowercase hex. Panics when the system has no randomness: deck
 /// never falls back to predictable ids, tokens or nonces.
-pub fn random_hex(arena: *mem.Arena, nbytes: usize) str {
-  return kit.random_hex(arena, nbytes) catch { #panic("deck: the system random source failed") }
+pub fn random_hex(nbytes: usize) str in region {
+  return kit.random_hex(nbytes) catch { #panic("deck: the system random source failed") }
 }
 
 /// Compares two strings in time that depends only on their lengths.
@@ -89,12 +90,12 @@ pub fn ct_equal(a: str, b: str) bool {
   return kit.constant_time_equal(a, b)
 }
 
-pub fn json_str(arena: *mem.Arena, s: str) str {
-  return json.write_string(arena, s)
+pub fn json_str(s: str) str in region {
+  return json.write_string(s)
 }
 
-pub fn json_err(arena: *mem.Arena, msg: str) str {
-  return strings.format(arena, "{{\"error\":{}}}", json.write_string(arena, msg))
+pub fn json_err(msg: str) str in region {
+  return strings.format("{{\"error\":{}}}", json.write_string(msg))
 }
 
 pub fn bool_text(b: bool) str {
@@ -208,19 +209,19 @@ pub fn url_userinfo(s: str) str {
 }
 
 /// A URL for display: any password in it replaced, and any user name of an http(s) URL too.
-pub fn display_url(arena: *mem.Arena, s: str) str {
+pub fn display_url(s: str) str in region {
   ui := url_userinfo(s)
   if ui.len == 0 { return s }
   scheme := strings.find(s, "://") catch { return s }
   keep_user := strings.starts_with(s, "ssh://") && !strings.contains(ui, ":")
   if keep_user { return s }
-  return strings.format(arena, "{}://[redacted]@{}", s[..scheme], s[scheme + 3 + ui.len + 1..])
+  return strings.format("{}://[redacted]@{}", s[..scheme], s[scheme + 3 + ui.len + 1..])
 }
 
 /// A repository URL reduced to compare the forms GitHub sends (clone_url, ssh_url, html_url)
 /// with the one a stack was given: scheme, user, trailing `/` and `.git` dropped, host
 /// lowercased, `git@host:org/repo` read as `host/org/repo`.
-pub fn normalize_repo_url(arena: *mem.Arena, url: str) str {
+pub fn normalize_repo_url(url: str) str in region {
   u := strings.strip_prefix(trim_ascii(url), "file://")
   is_local := u.len > 0 && u[0] == '/'
   if !is_local {
@@ -233,8 +234,8 @@ pub fn normalize_repo_url(arena: *mem.Arena, url: str) str {
   for u.len > 0 && u[u.len - 1] == '/' { u = u[..u.len - 1] }
   u = strings.strip_suffix(u, ".git")
   for u.len > 0 && u[u.len - 1] == '/' { u = u[..u.len - 1] }
-  if is_local { return strings.clone(arena, u) }
-  out := mem.push_bytes(arena, u.len)
+  if is_local { return #clone(u) }
+  out := #alloc([]u8, u.len)
   in_host := true
   for c, i in u {
     out[i] = c
@@ -266,19 +267,4 @@ pub fn csv_glob_match(list: str, name: str) bool {
 pub fn clip(s: str, max: usize) str {
   if s.len <= max { return s }
   return s[..max]
-}
-
-/// Copies `a.items` tightly into `arena` and releases `a` so its sub-arena block is recycled
-/// back to `arena`.
-fn finish_array<T>(arena: *mem.Arena, a: *array.Array<T>) []T {
-  n := a.items.len
-  if n == 0 {
-    array.release(a)
-    empty: []T
-    return empty
-  }
-  out := mem.push_array<T>(arena, n)
-  for i in 0..n { out[i] = a.items[i] }
-  array.release(a)
-  return out
 }

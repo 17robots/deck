@@ -12,8 +12,6 @@
 // remaining descendants, which does not reach such orphans. Run production workers on Linux.
 
 use "core/bytes"
-use "heap/container/array"
-use "heap/mem"
 use "std/process"
 use "std/time"
 use unix "std/os/unix"
@@ -51,37 +49,37 @@ fn fields2(line: []const u8) Two {
 pub fn kill_process_tree(root: isize, ps: str) {
   if ps.len == 0 { return }
   for round in 0..2 {
-    a := mem.arena_alloc(0)
-    cap := process.capture(a, ps, [ps, "-A", "-o", "pid=,ppid="], .{}, .{ timeout: 5 * time.Second }) catch .{}
-    pids := array.make_borrowing<isize>(a)
-    parents := array.make_borrowing<isize>(a)
-    line_start: usize = 0
-    out := cap.output
-    for i in 0..out.len + 1 {
-      if i < out.len && out[i] != '\n' { continue }
-      f := fields2(out[line_start..i])
-      line_start = i + 1
-      if f.ok {
-        array.push(&pids, f.a)
-        array.push(&parents, f.b)
+    region scratch {
+      cap := process.capture(ps, [ps, "-A", "-o", "pid=,ppid="], .{}, .{ timeout: 5 * time.Second }) catch .{}
+      pids: [..]isize
+      parents: [..]isize
+      line_start: usize = 0
+      out := cap.output
+      for i in 0..out.len + 1 {
+        if i < out.len && out[i] != '\n' { continue }
+        f := fields2(out[line_start..i])
+        line_start = i + 1
+        if f.ok {
+          #push(&pids, f.a)
+          #push(&parents, f.b)
+        }
+      }
+      tree: [..]isize
+      #push(&tree, root)
+      k: usize = 0
+      for k < tree.len {
+        parent := tree[k]
+        for j in 0..pids.len {
+          if parents[j] == parent { #push(&tree, pids[j]) }
+        }
+        k += 1
+      }
+      for t in 1..tree.len {
+        d := tree[t]
+        unix.send_signal(0 - d, 9) catch {}
+        unix.send_signal(d, 9) catch {}
       }
     }
-    tree := array.make_borrowing<isize>(a)
-    array.push(&tree, root)
-    k: usize = 0
-    for k < tree.items.len {
-      parent := tree.items[k]
-      for j in 0..pids.items.len {
-        if parents.items[j] == parent { array.push(&tree, pids.items[j]) }
-      }
-      k += 1
-    }
-    for t in 1..tree.items.len {
-      d := tree.items[t]
-      unix.send_signal(0 - d, 9) catch {}
-      unix.send_signal(d, 9) catch {}
-    }
-    mem.arena_release(a)
   }
 }
 
@@ -100,37 +98,43 @@ pub fn become_subreaper() bool {
 pub fn sweep_descendants(ps: str) usize {
   if ps.len == 0 { return 0 }
   me := process.process_id()
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
-  cap := process.capture(a, ps, [ps, "-A", "-o", "pid=,ppid=,comm="], .{}, .{ timeout: 5 * time.Second }) catch .{}
-  pids := array.make_borrowing<isize>(a)
-  parents := array.make_borrowing<isize>(a)
-  out := cap.output
-  line_start: usize = 0
-  for i in 0..out.len + 1 {
-    if i < out.len && out[i] != '\n' { continue }
-    line := out[line_start..i]
-    line_start = i + 1
-    f := fields2(line)
-    // The ps that took this snapshot is a child of the worker too, and already gone.
-    if !f.ok || (f.b == me && (bytes.ends_with(line, "/ps") || bytes.ends_with(line, " ps"))) { continue }
-    array.push(&pids, f.a)
-    array.push(&parents, f.b)
-  }
-  tree := array.make_borrowing<isize>(a)
-  array.push(&tree, me)
-  k: usize = 0
-  for k < tree.items.len {
-    for j in 0..pids.items.len {
-      if parents.items[j] == tree.items[k] { array.push(&tree, pids.items[j]) }
+  region scratch {
+    cap := process.capture(ps, [ps, "-A", "-o", "pid=,ppid=,comm="], .{}, .{ timeout: 5 * time.Second }) catch .{}
+    pids: [..]isize
+    parents: [..]isize
+    out := cap.output
+    lines: usize = 1
+    for b in out {
+      if b == '\n' { lines += 1 }
     }
-    k += 1
+    #reserve(&pids, lines)
+    #reserve(&parents, lines)
+    line_start: usize = 0
+    for i in 0..out.len + 1 {
+      if i < out.len && out[i] != '\n' { continue }
+      line := out[line_start..i]
+      line_start = i + 1
+      f := fields2(line)
+      // The ps that took this snapshot is a child of the worker too, and already gone.
+      if !f.ok || (f.b == me && (bytes.ends_with(line, "/ps") || bytes.ends_with(line, " ps"))) { continue }
+      #push(&pids, f.a)
+      #push(&parents, f.b)
+    }
+    tree: [..]isize
+    #push(&tree, me)
+    k: usize = 0
+    for k < tree.len {
+      for j in 0..pids.len {
+        if parents[j] == tree[k] { #push(&tree, pids[j]) }
+      }
+      k += 1
+    }
+    for t in 1..tree.len {
+      unix.send_signal(0 - tree[t], 9) catch {}
+      unix.send_signal(tree[t], 9) catch {}
+    }
+    return tree.len - 1
   }
-  for t in 1..tree.items.len {
-    unix.send_signal(0 - tree.items[t], 9) catch {}
-    unix.send_signal(tree.items[t], 9) catch {}
-  }
-  return tree.items.len - 1
 }
 
 pub struct JobCgroup {
@@ -138,20 +142,20 @@ pub struct JobCgroup {
   path: str,
 }
 
-pub fn cgroup_base(arena: *mem.Arena) str {
-  return ""
+pub fn cgroup_base() str in region {
+  return #clone("")
 }
 
-pub fn job_cgroup_open(arena: *mem.Arena, base: str, name: str) JobCgroup {
-  return .{}
+pub fn job_cgroup_open(base: str, name: str) JobCgroup in region {
+  return .{ path: #clone("") }
 }
 
-pub fn job_cgroup_add(arena: *mem.Arena, cg: *const JobCgroup, pid: isize) bool {
+pub fn job_cgroup_add(cg: *const JobCgroup, pid: isize) bool {
   return false
 }
 
-pub fn job_cgroup_kill(arena: *mem.Arena, cg: *const JobCgroup) usize { return 0 }
+pub fn job_cgroup_kill(cg: *const JobCgroup) usize { return 0 }
 
-pub fn sweep_stale_cgroups(arena: *mem.Arena, base: str) usize { return 0 }
+pub fn sweep_stale_cgroups(base: str) usize { return 0 }
 
-pub fn job_cgroup_close(arena: *mem.Arena, cg: *JobCgroup) {}
+pub fn job_cgroup_close(cg: *JobCgroup) {}

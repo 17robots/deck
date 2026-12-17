@@ -1,148 +1,147 @@
 // Webhook triggers: signatures, replays, push and pull request routing, forks, generic hooks.
 
-use "heap/mem"
 use "heap/strings"
 use "std/testing"
 
 const HookSecret: str = "gh-secret"
 const PushSha: str = "3333333333333333333333333333333333333333"
 
-fn gh_sig(arena: *mem.Arena, payload: str) str {
-  return strings.format(arena, "sha256={}", hmac_sha256_hex(arena, HookSecret, payload))
+fn gh_sig(payload: str) str in region {
+  return strings.format("sha256={}", hmac_sha256_hex(HookSecret, payload))
 }
 
-fn push_payload(arena: *mem.Arena, ref: str, url: str) str {
-  return strings.format(arena, "{{\"ref\":\"{}\",\"after\":\"{}\",\"deleted\":false,\"repository\":{{\"clone_url\":\"{}\",\"full_name\":\"acme/infra\"}},\"pusher\":{{\"name\":\"dev\"}},\"head_commit\":{{\"message\":\"change it\\nmore\"}}}}", ref, PushSha, url)
+fn push_payload(ref: str, url: str) str in region {
+  return strings.format("{{\"ref\":\"{}\",\"after\":\"{}\",\"deleted\":false,\"repository\":{{\"clone_url\":\"{}\",\"full_name\":\"acme/infra\"}},\"pusher\":{{\"name\":\"dev\"}},\"head_commit\":{{\"message\":\"change it\\nmore\"}}}}", ref, PushSha, url)
 }
 
-fn pr_payload(arena: *mem.Arena, action: str, head_repo: str) str {
-  return strings.format(arena, "{{\"action\":\"{}\",\"number\":7,\"pull_request\":{{\"number\":7,\"title\":\"try\",\"user\":{{\"login\":\"dev\"}},\"head\":{{\"sha\":\"{}\",\"ref\":\"feature\",\"repo\":{{\"full_name\":\"{}\"}}}},\"base\":{{\"ref\":\"main\",\"repo\":{{\"full_name\":\"acme/infra\"}}}}}},\"repository\":{{\"ssh_url\":\"git@github.com:acme/infra.git\"}}}}", action, PushSha, head_repo)
+fn pr_payload(action: str, head_repo: str) str in region {
+  return strings.format("{{\"action\":\"{}\",\"number\":7,\"pull_request\":{{\"number\":7,\"title\":\"try\",\"user\":{{\"login\":\"dev\"}},\"head\":{{\"sha\":\"{}\",\"ref\":\"feature\",\"repo\":{{\"full_name\":\"{}\"}}}},\"base\":{{\"ref\":\"main\",\"repo\":{{\"full_name\":\"acme/infra\"}}}}}},\"repository\":{{\"ssh_url\":\"git@github.com:acme/infra.git\"}}}}", action, PushSha, head_repo)
 }
 
 fn test_github_push_queues_tracked_runs() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  d := new_deck(arena)
-  defer close_store(d.store)
-  make_stack(arena, d, "app", "")
-  make_stack(arena, d, "app-release", ",\"branch\":\"release\"")
-  p := admin_p()
-  _ = save_stack(arena, d, &p, "elsewhere", body(arena, "{\"repo\":\"https://github.com/acme/other\"}"), true)
-  payload := push_payload(arena, "refs/heads/main", "https://github.com/acme/infra.git")
-  off := github_webhook(arena, d, "", "push", "d0", gh_sig(arena, payload), payload)
-  testing.expect(off.status == 404, "off without a secret")
-  bad := github_webhook(arena, d, HookSecret, "push", "d1", "sha256=00", payload)
-  testing.expect(bad.status == 401, "a bad signature is refused")
-  forged := github_webhook(arena, d, HookSecret, "push", "d1", gh_sig(arena, payload), push_payload(arena, "refs/heads/main", "https://github.com/acme/other"))
-  testing.expect(forged.status == 401, "a signature for another body is refused")
-  ok := github_webhook(arena, d, HookSecret, "push", "d2", gh_sig(arena, payload), payload)
-  testing.expect(ok.status == 202 && strings.contains(ok.body, "run-"), ok.body)
-  runs := list_runs(arena, d.store, "", "", 10) catch []
-  testing.expect(runs.len == 1 && runs[0].stack == "app" && runs[0].run_type == TypeTracked, "only the stack on main of that repo")
-  testing.expect(runs[0].commit_sha == PushSha && runs[0].message == "change it" && runs[0].trigger == "github_push", "pinned to the pushed commit")
-  pushers := pushers_of(arena, d.store, normalize_repo_url(arena, "https://github.com/acme/infra.git"), PushSha) catch []
-  testing.expect(pushers.len == 1 && pushers[0] == "github:dev" && runs[0].author == "github:dev", "the pusher is recorded against the commit")
-  dup := github_webhook(arena, d, HookSecret, "push", "d2", gh_sig(arena, payload), payload)
-  testing.expect(dup.status == 409 && strings.contains(dup.body, "replay"), "a replayed delivery is refused")
-  // The delivery id is not signed: a replay with a fresh one is still refused.
-  dup2 := github_webhook(arena, d, HookSecret, "push", "d-new", gh_sig(arena, payload), payload)
-  testing.expect(dup2.status == 409, "a replay under another X-GitHub-Delivery is refused")
-  dup3 := github_webhook(arena, d, HookSecret, "push", "d2", strings.format(arena, "sha256={}", strings.ascii_upper(arena, hmac_sha256_hex(arena, HookSecret, payload))), payload)
-  testing.expect(dup3.status == 409 || dup3.status == 401, "a replay with the signature's hex in upper case is refused")
-  after_dup := list_runs(arena, d.store, "", "", 10) catch []
-  testing.expect(after_dup.len == 1, "replays queue nothing")
-  tag := push_payload(arena, "refs/tags/v1", "https://github.com/acme/infra.git")
-  t := github_webhook(arena, d, HookSecret, "push", "d3", gh_sig(arena, tag), tag)
-  testing.expect(t.status == 200 && strings.contains(t.body, "ignored"), "tags are ignored")
-  ping := github_webhook(arena, d, HookSecret, "ping", "d4", gh_sig(arena, "{}"), "{}")
-  testing.expect(ping.status == 200, "ping")
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    make_stack(d, "app", "")
+    make_stack(d, "app-release", ",\"branch\":\"release\"")
+    p := admin_p()
+    _ = save_stack(d, &p, "elsewhere", body("{\"repo\":\"https://github.com/acme/other\"}"), true)
+    payload := push_payload("refs/heads/main", "https://github.com/acme/infra.git")
+    off := github_webhook(d, "", "push", "d0", gh_sig(payload), payload)
+    testing.expect(off.status == 404, "off without a secret")
+    bad := github_webhook(d, HookSecret, "push", "d1", "sha256=00", payload)
+    testing.expect(bad.status == 401, "a bad signature is refused")
+    forged := github_webhook(d, HookSecret, "push", "d1", gh_sig(payload), push_payload("refs/heads/main", "https://github.com/acme/other"))
+    testing.expect(forged.status == 401, "a signature for another body is refused")
+    ok := github_webhook(d, HookSecret, "push", "d2", gh_sig(payload), payload)
+    testing.expect(ok.status == 202 && strings.contains(ok.body, "run-"), ok.body)
+    runs := list_runs(d.store, "", "", 10) catch []
+    testing.expect(runs.len == 1 && runs[0].stack == "app" && runs[0].run_type == TypeTracked, "only the stack on main of that repo")
+    testing.expect(runs[0].commit_sha == PushSha && runs[0].message == "change it" && runs[0].trigger == "github_push", "pinned to the pushed commit")
+    pushers := pushers_of(d.store, normalize_repo_url("https://github.com/acme/infra.git"), PushSha) catch []
+    testing.expect(pushers.len == 1 && pushers[0] == "github:dev" && runs[0].author == "github:dev", "the pusher is recorded against the commit")
+    dup := github_webhook(d, HookSecret, "push", "d2", gh_sig(payload), payload)
+    testing.expect(dup.status == 409 && strings.contains(dup.body, "replay"), "a replayed delivery is refused")
+    // The delivery id is not signed: a replay with a fresh one is still refused.
+    dup2 := github_webhook(d, HookSecret, "push", "d-new", gh_sig(payload), payload)
+    testing.expect(dup2.status == 409, "a replay under another X-GitHub-Delivery is refused")
+    dup3 := github_webhook(d, HookSecret, "push", "d2", strings.format("sha256={}", strings.ascii_upper(hmac_sha256_hex(HookSecret, payload))), payload)
+    testing.expect(dup3.status == 409 || dup3.status == 401, "a replay with the signature's hex in upper case is refused")
+    after_dup := list_runs(d.store, "", "", 10) catch []
+    testing.expect(after_dup.len == 1, "replays queue nothing")
+    tag := push_payload("refs/tags/v1", "https://github.com/acme/infra.git")
+    t := github_webhook(d, HookSecret, "push", "d3", gh_sig(tag), tag)
+    testing.expect(t.status == 200 && strings.contains(t.body, "ignored"), "tags are ignored")
+    ping := github_webhook(d, HookSecret, "ping", "d4", gh_sig("{}"), "{}")
+    testing.expect(ping.status == 200, "ping")
+  }
 }
 
 fn test_github_push_of_a_planned_or_applied_commit_is_refused() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  d := new_deck(arena)
-  defer close_store(d.store)
-  make_stack(arena, d, "app", "")
-  payload := push_payload(arena, "refs/heads/main", "https://github.com/acme/infra.git")
-  ok := github_webhook(arena, d, HookSecret, "push", "a", gh_sig(arena, payload), payload)
-  testing.expect(ok.status == 202 && strings.contains(ok.body, "run-"), ok.body)
-  // A newly signed push of the same commit (another body: a redelivery edited, or a push of
-  // a branch back to it) plans nothing.
-  again := strings.format(arena, "{{\"ref\":\"refs/heads/main\",\"after\":\"{}\",\"repository\":{{\"clone_url\":\"https://github.com/acme/infra.git\"}},\"pusher\":{{\"name\":\"mallory\"}}}}", PushSha)
-  o := github_webhook(arena, d, HookSecret, "push", "b", gh_sig(arena, again), again)
-  testing.expect(strings.contains(o.body, "already planned or applied") && !strings.contains(o.body, "run-"), o.body)
-  exec_sql(d.store, "UPDATE runs SET state = 'finished'") catch {}
-  exec_sql(d.store, "DELETE FROM runs") catch {}
-  exec_sql(d.store, strings.format(arena, "UPDATE stacks SET last_applied_sha = '{}'", PushSha)) catch {}
-  third := strings.format(arena, "{{\"ref\":\"refs/heads/main\",\"after\":\"{}\",\"repository\":{{\"clone_url\":\"https://github.com/acme/infra.git\"}},\"pusher\":{{\"name\":\"x\"}},\"n\":3}}", PushSha)
-  o3 := github_webhook(arena, d, HookSecret, "push", "c", gh_sig(arena, third), third)
-  testing.expect(strings.contains(o3.body, "already planned or applied"), o3.body)
-  runs := list_runs(arena, d.store, "app", "", 10) catch []
-  testing.expect(runs.len == 0, "the applied commit is not planned again")
-  // The pusher is the run's author, who cannot approve it.
-  testing.expect(strings.contains(ok.body, "run-"), "author recorded")
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    make_stack(d, "app", "")
+    payload := push_payload("refs/heads/main", "https://github.com/acme/infra.git")
+    ok := github_webhook(d, HookSecret, "push", "a", gh_sig(payload), payload)
+    testing.expect(ok.status == 202 && strings.contains(ok.body, "run-"), ok.body)
+    // A newly signed push of the same commit (another body: a redelivery edited, or a push of
+    // a branch back to it) plans nothing.
+    again := strings.format("{{\"ref\":\"refs/heads/main\",\"after\":\"{}\",\"repository\":{{\"clone_url\":\"https://github.com/acme/infra.git\"}},\"pusher\":{{\"name\":\"mallory\"}}}}", PushSha)
+    o := github_webhook(d, HookSecret, "push", "b", gh_sig(again), again)
+    testing.expect(strings.contains(o.body, "already planned or applied") && !strings.contains(o.body, "run-"), o.body)
+    exec_sql(d.store, "UPDATE runs SET state = 'finished'") catch {}
+    exec_sql(d.store, "DELETE FROM runs") catch {}
+    exec_sql(d.store, strings.format("UPDATE stacks SET last_applied_sha = '{}'", PushSha)) catch {}
+    third := strings.format("{{\"ref\":\"refs/heads/main\",\"after\":\"{}\",\"repository\":{{\"clone_url\":\"https://github.com/acme/infra.git\"}},\"pusher\":{{\"name\":\"x\"}},\"n\":3}}", PushSha)
+    o3 := github_webhook(d, HookSecret, "push", "c", gh_sig(third), third)
+    testing.expect(strings.contains(o3.body, "already planned or applied"), o3.body)
+    runs := list_runs(d.store, "app", "", 10) catch []
+    testing.expect(runs.len == 0, "the applied commit is not planned again")
+    // The pusher is the run's author, who cannot approve it.
+    testing.expect(strings.contains(ok.body, "run-"), "author recorded")
+  }
 }
 
 fn test_github_pull_request_queues_proposed_runs() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  d := new_deck(arena)
-  defer close_store(d.store)
-  make_stack(arena, d, "app", "")
-  pr := pr_payload(arena, "opened", "acme/infra")
-  o := github_webhook(arena, d, HookSecret, "pull_request", "p1", gh_sig(arena, pr), pr)
-  testing.expect(o.status == 202, o.body)
-  runs := list_runs(arena, d.store, "app", "", 10) catch []
-  testing.expect(runs.len == 1 && runs[0].run_type == TypeProposed && runs[0].pr_number == 7 && runs[0].branch == "feature", "a proposed run for the pull request")
-  fork := pr_payload(arena, "synchronize", "mallory/infra")
-  f := github_webhook(arena, d, HookSecret, "pull_request", "p2", gh_sig(arena, fork), fork)
-  testing.expect(f.status == 200 && strings.contains(f.body, "forks"), "fork pull requests are not planned")
-  closed := pr_payload(arena, "closed", "acme/infra")
-  c := github_webhook(arena, d, HookSecret, "pull_request", "p3", gh_sig(arena, closed), closed)
-  testing.expect(c.status == 200 && strings.contains(c.body, "not handled"), "closed is ignored")
-  after := list_runs(arena, d.store, "app", "", 10) catch []
-  testing.expect(after.len == 1, "no other runs")
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    make_stack(d, "app", "")
+    pr := pr_payload("opened", "acme/infra")
+    o := github_webhook(d, HookSecret, "pull_request", "p1", gh_sig(pr), pr)
+    testing.expect(o.status == 202, o.body)
+    runs := list_runs(d.store, "app", "", 10) catch []
+    testing.expect(runs.len == 1 && runs[0].run_type == TypeProposed && runs[0].pr_number == 7 && runs[0].branch == "feature", "a proposed run for the pull request")
+    fork := pr_payload("synchronize", "mallory/infra")
+    f := github_webhook(d, HookSecret, "pull_request", "p2", gh_sig(fork), fork)
+    testing.expect(f.status == 200 && strings.contains(f.body, "forks"), "fork pull requests are not planned")
+    closed := pr_payload("closed", "acme/infra")
+    c := github_webhook(d, HookSecret, "pull_request", "p3", gh_sig(closed), closed)
+    testing.expect(c.status == 200 && strings.contains(c.body, "not handled"), "closed is ignored")
+    after := list_runs(d.store, "app", "", 10) catch []
+    testing.expect(after.len == 1, "no other runs")
+  }
 }
 
-fn generic_sig(arena: *mem.Arena, ts: i64, stack: str, payload: []const u8) str {
-  return strings.format(arena, "sha256={}", hmac_sha256_hex(arena, "generic", generic_signed_text(arena, ts, stack, payload)))
+fn generic_sig(ts: i64, stack: str, payload: []const u8) str in region {
+  return strings.format("sha256={}", hmac_sha256_hex("generic", generic_signed_text(ts, stack, payload)))
 }
 
 fn test_generic_webhook() {
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  d := new_deck(arena)
-  defer close_store(d.store)
-  make_stack(arena, d, "app", "")
-  make_stack(arena, d, "prod", "")
-  now: i64 = 1800000000
-  payload := "{\"type\":\"proposed\",\"branch\":\"feature\"}"
-  testing.expect(generic_signed_text(arena, now, "app", payload) == strings.format(arena, "{}.app.{}", now, payload), "the signed text")
-  sig := generic_sig(arena, now, "app", payload)
-  ts := strings.format(arena, "{}", now)
-  old := generic_webhook(arena, d, "generic", "app", strings.format(arena, "{}", now - 1000), sig, payload, now)
-  testing.expect(old.status == 401, "an old timestamp is refused")
-  wrong := generic_webhook(arena, d, "generic", "app", ts, sig, "{\"type\":\"tracked\"}", now)
-  testing.expect(wrong.status == 401, "the signature covers the body")
-  legacy := strings.format(arena, "sha256={}", hmac_sha256_hex(arena, "generic", strings.format(arena, "{}.{}", now, payload)))
-  testing.expect(generic_webhook(arena, d, "generic", "app", ts, legacy, payload, now).status == 401, "a signature without the stack is refused")
-  ok := generic_webhook(arena, d, "generic", "app", ts, sig, payload, now + 10)
-  testing.expect(ok.status == 202, ok.body)
-  replay := generic_webhook(arena, d, "generic", "app", ts, sig, payload, now + 20)
-  testing.expect(replay.status == 409, "a replay is refused")
-  // The same delivery sent to another stack: the stack is signed.
-  other := generic_webhook(arena, d, "generic", "prod", ts, sig, payload, now + 20)
-  testing.expect(other.status == 401, "a delivery for one stack is refused by another")
-  // The same delivery with its hex in upper case is still a replay.
-  upper := strings.format(arena, "sha256={}", strings.ascii_upper(arena, sig[7..]))
-  up := generic_webhook(arena, d, "generic", "app", ts, upper, payload, now + 20)
-  testing.expect(up.status == 409, "a replay with the hex case changed is refused")
-  runs := list_runs(arena, d.store, "", "", 10) catch []
-  testing.expect(runs.len == 1, "one run only")
-  dp: []const u8 = "{\"type\":\"destroy\"}"
-  destroy := generic_webhook(arena, d, "generic", "app", ts, generic_sig(arena, now, "app", dp), dp, now)
-  testing.expect(destroy.status == 400, "no destroy by webhook")
-  missing := generic_webhook(arena, d, "generic", "nope", ts, generic_sig(arena, now, "nope", payload), payload, now)
-  testing.expect(missing.status == 409 || missing.status == 404, "unknown stack")
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    make_stack(d, "app", "")
+    make_stack(d, "prod", "")
+    now: i64 = 1800000000
+    payload := "{\"type\":\"proposed\",\"branch\":\"feature\"}"
+    testing.expect(generic_signed_text(now, "app", payload) == strings.format("{}.app.{}", now, payload), "the signed text")
+    sig := generic_sig(now, "app", payload)
+    ts := strings.format("{}", now)
+    old := generic_webhook(d, "generic", "app", strings.format("{}", now - 1000), sig, payload, now)
+    testing.expect(old.status == 401, "an old timestamp is refused")
+    wrong := generic_webhook(d, "generic", "app", ts, sig, "{\"type\":\"tracked\"}", now)
+    testing.expect(wrong.status == 401, "the signature covers the body")
+    legacy := strings.format("sha256={}", hmac_sha256_hex("generic", strings.format("{}.{}", now, payload)))
+    testing.expect(generic_webhook(d, "generic", "app", ts, legacy, payload, now).status == 401, "a signature without the stack is refused")
+    ok := generic_webhook(d, "generic", "app", ts, sig, payload, now + 10)
+    testing.expect(ok.status == 202, ok.body)
+    replay := generic_webhook(d, "generic", "app", ts, sig, payload, now + 20)
+    testing.expect(replay.status == 409, "a replay is refused")
+    // The same delivery sent to another stack: the stack is signed.
+    other := generic_webhook(d, "generic", "prod", ts, sig, payload, now + 20)
+    testing.expect(other.status == 401, "a delivery for one stack is refused by another")
+    // The same delivery with its hex in upper case is still a replay.
+    upper := strings.format("sha256={}", strings.ascii_upper(sig[7..]))
+    up := generic_webhook(d, "generic", "app", ts, upper, payload, now + 20)
+    testing.expect(up.status == 409, "a replay with the hex case changed is refused")
+    runs := list_runs(d.store, "", "", 10) catch []
+    testing.expect(runs.len == 1, "one run only")
+    dp: []const u8 = "{\"type\":\"destroy\"}"
+    destroy := generic_webhook(d, "generic", "app", ts, generic_sig(now, "app", dp), dp, now)
+    testing.expect(destroy.status == 400, "no destroy by webhook")
+    missing := generic_webhook(d, "generic", "nope", ts, generic_sig(now, "nope", payload), payload, now)
+    testing.expect(missing.status == 409 || missing.status == 404, "unknown stack")
+  }
 }

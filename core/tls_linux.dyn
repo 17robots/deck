@@ -3,7 +3,6 @@
 // Adapted from door's core/tls_linux.dyn.
 
 use "core/io"
-use "heap/mem"
 use "std/net/http/evented"
 use evented_tls "std/net/http/evented/tls"
 use "std/net/tls"
@@ -24,8 +23,8 @@ pub struct ApiTls {
 
 /// Serves the evented API over TLS from a PEM certificate chain and key. `holder` must
 /// outlive the server.
-pub fn api_tls_attach(arena: *mem.Arena, cfg: *evented.Config, holder: *ApiTls, cert: str, key: str) !io.IoErr {
-  ctx := try tls.server_config_alloc(arena, cert, key)
+pub fn api_tls_attach(cfg: *evented.Config, holder: *ApiTls, cert: str, key: str) !io.IoErr {
+  ctx := try tls.server_config_alloc(cert, key)
   _ = c_ssl_ctx_ctrl(ctx, SslCtrlSetMinProtoVersion, Tls12Version, nil)
   holder.ctx = ctx
   holder.transport = evented_tls.transport(holder.ctx)

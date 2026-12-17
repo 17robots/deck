@@ -13,7 +13,6 @@
 // there (its session died and another server took over, even if it has not noticed yet)
 // does nothing, steps down and lets go of the leader lock.
 
-use "heap/mem"
 use "heap/strings"
 use "std/console"
 use "std/sync"
@@ -35,8 +34,8 @@ pub struct Ha {
   warned_at: i64,
 }
 
-pub fn new_ha(arena: *mem.Arena, url: db.PgUrl, ca_file: str, name: str) *Ha {
-  h := mem.push<Ha>(arena)
+pub fn new_ha(url: db.PgUrl, ca_file: str, name: str) *Ha in region {
+  h := #alloc(Ha)
   h.* = .{ name: name, url: url, ca_file: ca_file, lock: sync.mutex() }
   return h
 }
@@ -57,7 +56,11 @@ fn ha_warn(d: *Deck, what: str) {
   quiet := now - h.warned_at < 60
   if !quiet { h.warned_at = now }
   sync.unlock(&h.lock)
-  if !quiet { console.eprintln("deck: {}: {}", what, db.last_error(d.store.db)) }
+  if !quiet {
+    region scratch {
+      console.eprintln("deck: {}: {}", what, db.last_error(d.store.db))
+    }
+  }
 }
 
 /// Takes the deck lock and, on PostgreSQL, opens the critical section's transaction holding
@@ -89,22 +92,19 @@ pub fn unlock_deck(d: *Deck) bool {
 pub const AuditUnavailable: str = "the database did not answer; try again"
 
 /// Runs `w` to completion, taking the deck lock only to read each chunk (the MACs are checked
-/// outside it), reusing one chunk arena across steps.
-fn run_audit_walk(arena: *mem.Arena, d: *Deck, w: *AuditWalk) AuditVerifyResult {
-  if !w.done {
-    a := mem.arena_alloc(0)
-    defer mem.arena_release(a)
-    for !w.done {
-      mem.arena_reset(a)
+/// outside it), using one chunk region per step.
+fn run_audit_walk(d: *Deck, w: *AuditWalk) AuditVerifyResult in region {
+  for !w.done {
+    region chunk {
       lock_deck(d)
-      rows := audit_walk_rows(a, d.store, w)
+      rows := audit_walk_rows(d.store, w)
       if !unlock_deck(d) {
         return .{ ok: false, checked: w.checked, last_id: w.last_id, error: AuditUnavailable }
       }
-      audit_walk_check(a, d.store, w, rows)
+      audit_walk_check(d.store, w, rows)
     }
   }
-  res := audit_walk_result(arena, w)
+  res := audit_walk_result(w)
   lock_deck(d)
   audit_cache_update(&d.audit_cache, &res)
   _ = unlock_deck(d)
@@ -114,26 +114,26 @@ fn run_audit_walk(arena: *mem.Arena, d: *Deck, w: *AuditWalk) AuditVerifyResult 
 /// Verifies the audit chain taking the deck lock only to read each chunk (the MACs are
 /// checked outside it), so verifying a long log never stalls this server or, on PostgreSQL,
 /// the others.
-pub fn verify_audit_in_steps(arena: *mem.Arena, d: *Deck) AuditVerifyResult {
+pub fn verify_audit_in_steps(d: *Deck) AuditVerifyResult in region {
   w := AuditWalk{}
   lock_deck(d)
-  _ = audit_walk_start(arena, d.store, &w)
+  _ = audit_walk_start(d.store, &w)
   if !unlock_deck(d) { return .{ ok: false, error: AuditUnavailable } }
-  return run_audit_walk(arena, d, &w)
+  return run_audit_walk(d, &w)
 }
 
 /// Verifies the audit chain incrementally from the last verified tip cached on `d`:
 /// - O(1) (zero rows read) when the tip and checkpoint still match the verified cache;
 /// - O(delta) when new rows were appended since the last verification;
 /// - falls back to a full verification from row 1 if uninitialized, truncated, or mismatched.
-pub fn verify_audit_cached(arena: *mem.Arena, d: *Deck) AuditVerifyResult {
+pub fn verify_audit_cached(d: *Deck) AuditVerifyResult in region {
   lock_deck(d)
   cache := d.audit_cache
-  ck := read_checkpoint(arena, d.store) catch {
+  ck := read_checkpoint(d.store) catch {
     _ = unlock_deck(d)
     return .{ ok: false, error: "cannot read the audit checkpoint" }
   }
-  tip := read_tip(arena, d.store) catch {
+  tip := read_tip(d.store) catch {
     _ = unlock_deck(d)
     return .{ ok: false, error: "cannot read the audit log" }
   }
@@ -147,16 +147,16 @@ pub fn verify_audit_cached(arena: *mem.Arena, d: *Deck) AuditVerifyResult {
     }
     if tip.present && tip.last_id > cache.last_id && ck.present && !ck.forged && ck.last_id > cache.last_id {
       w := AuditWalk{}
-      audit_walk_from_cache(arena, &w, &cache, ck, tip.last_id)
-      return run_audit_walk(arena, d, &w)
+      audit_walk_from_cache(&w, &cache, ck, tip.last_id)
+      return run_audit_walk(d, &w)
     }
   }
-  return verify_audit_in_steps(arena, d)
+  return verify_audit_in_steps(d)
 }
 
 /// Under the deck lock: whether this server may do leader-only work now. Always true on
 /// SQLite. On PostgreSQL it reads the fencing epoch in the section's own transaction.
-pub fn leader_holds(arena: *mem.Arena, d: *Deck) bool {
+pub fn leader_holds(d: *Deck) bool {
   h := d.ha
   if h == nil { return true }
   sync.lock(&h.lock)
@@ -170,12 +170,14 @@ pub fn leader_holds(arena: *mem.Arena, d: *Deck) bool {
   if !found { return false }
   now_epoch := db.integer(&q.statement, 0)
   if now_epoch == epoch { return true }
-  holder := db.text(arena, &q.statement, 1)
-  sync.lock(&h.lock)
-  h.leader = false
-  h.fenced = true
-  sync.unlock(&h.lock)
-  console.eprintln("deck: fenced: {} leads now (epoch {}); this server (epoch {}) stops its leader work", holder, now_epoch, epoch)
+  region scratch {
+    holder := db.text(&q.statement, 1)
+    sync.lock(&h.lock)
+    h.leader = false
+    h.fenced = true
+    sync.unlock(&h.lock)
+    console.eprintln("deck: fenced: {} leads now (epoch {}); this server (epoch {}) stops its leader work", holder, now_epoch, epoch)
+  }
   return false
 }
 
@@ -201,7 +203,7 @@ fn set_leader(h: *Ha, leading: bool, epoch: i64) {
 
 /// Takes leadership on `conn`, whose session now holds LeaderLockId: bumps the epoch. The
 /// new epoch, or 0 when it could not be recorded.
-fn take_lead(arena: *mem.Arena, conn: db.Database, name: str) i64 {
+fn take_lead(conn: db.Database, name: str) i64 {
   if !db.lock_begin(conn, StateLockId) { return 0 }
   up := db.prepare(conn, "UPDATE deck_leader SET epoch = epoch + 1, holder = ?, since = ? WHERE id = 1") catch { return 0 }
   defer db.finalize(&up.statement)
@@ -212,7 +214,6 @@ fn take_lead(arena: *mem.Arena, conn: db.Database, name: str) i64 {
   if !found { return 0 }
   epoch := db.integer(&q.statement, 0)
   if !db.lock_end(conn) { return 0 }
-  _ = arena
   return epoch
 }
 
@@ -221,66 +222,65 @@ fn take_lead(arena: *mem.Arena, conn: db.Database, name: str) i64 {
 /// ends leadership; ending the session lets the lock go.
 pub fn ha_loop(d: *Deck) {
   h := d.ha
-  arena := mem.arena_alloc(0)
-  defer mem.arena_release(arena)
-  a := mem.arena_alloc(0)
-  defer mem.arena_release(a)
-  conn: db.Database = nil
-  app := strings.format(arena, "deck leader {}", h.name)
-  for !ha_stopping(h) {
-    mem.arena_reset(a)
-    sync.lock(&h.lock)
-    leading := h.leader
-    fenced := h.fenced
-    sync.unlock(&h.lock)
-    if fenced {
-      // Let go: ending the session releases the leader lock. Wait, so another server can
-      // take it.
+  region outer {
+    conn: db.Database = nil
+    app := strings.format("deck leader {}", h.name)
+    for !ha_stopping(h) {
+      sync.lock(&h.lock)
+      leading := h.leader
+      fenced := h.fenced
+      sync.unlock(&h.lock)
+      if fenced {
+        // Let go: ending the session releases the leader lock. Wait, so another server can
+        // take it.
+        if conn != nil {
+          db.close(conn)
+          conn = nil
+        }
+        set_leader(h, false, 0)
+        time.sleep(5 * time.Second)
+        continue
+      }
+      if conn == nil {
+        conn = db.open_postgres(h.url, h.ca_file, app, "") catch nil
+      }
       if conn != nil {
-        db.close(conn)
-        conn = nil
-      }
-      set_leader(h, false, 0)
-      time.sleep(5 * time.Second)
-      continue
-    }
-    if conn == nil {
-      conn = db.open_postgres(arena, h.url, h.ca_file, app, "") catch nil
-    }
-    if conn != nil {
-      if leading {
-        alive := true
-        db.execute(conn, "SELECT 1") catch { alive = false }
-        if !alive {
-          console.eprintln("deck: lost the leader's database session ({}); no longer leading", db.last_error(conn))
-          set_leader(h, false, 0)
-          db.close(conn)
-          conn = nil
-        }
-      } else {
-        got := false
-        q := db.prepare(conn, strings.format(a, "SELECT pg_try_advisory_lock({})", LeaderLockId)) catch .{}
-        if q.statement.conn != nil {
-          if db.first(&q.statement) catch false { got = db.text(a, &q.statement, 0) == "t" }
-          db.finalize(&q.statement)
-        }
-        if got {
-          epoch := take_lead(a, conn, h.name)
-          if epoch > 0 {
-            set_leader(h, true, epoch)
-            console.println("deck: this server ({}) now leads (epoch {})", h.name, epoch)
+        region step {
+          if leading {
+            alive := true
+            db.execute(conn, "SELECT 1") catch { alive = false }
+            if !alive {
+              console.eprintln("deck: lost the leader's database session ({}); no longer leading", db.last_error(conn))
+              set_leader(h, false, 0)
+              db.close(conn)
+              conn = nil
+            }
           } else {
-            db.close(conn)
-            conn = nil
+            got := false
+            q := db.prepare(conn, strings.format("SELECT pg_try_advisory_lock({})", LeaderLockId)) catch .{}
+            if q.statement.conn != nil {
+              if db.first(&q.statement) catch false { got = db.text(&q.statement, 0) == "t" }
+              db.finalize(&q.statement)
+            }
+            if got {
+              epoch := take_lead(conn, h.name)
+              if epoch > 0 {
+                set_leader(h, true, epoch)
+                console.println("deck: this server ({}) now leads (epoch {})", h.name, epoch)
+              } else {
+                db.close(conn)
+                conn = nil
+              }
+            } else if db.last_error(conn).len > 0 && conn.broken {
+              db.close(conn)
+              conn = nil
+            }
           }
-        } else if db.last_error(conn).len > 0 && conn.broken {
-          db.close(conn)
-          conn = nil
         }
       }
+      time.sleep(2 * time.Second)
     }
-    time.sleep(2 * time.Second)
+    if conn != nil { db.close(conn) }
+    set_leader(h, false, 0)
   }
-  if conn != nil { db.close(conn) }
-  set_leader(h, false, 0)
 }

@@ -3,8 +3,6 @@
 // `deck run` starts.
 
 use "core/bytes"
-use "heap/container/array"
-use "heap/mem"
 use "heap/strings"
 use unix "std/os/unix"
 use "std/fs"
@@ -17,10 +15,16 @@ pub fn host_os() str {
 }
 
 /// This process's environment (as it started; deck never changes its own).
-pub fn process_env(arena: *mem.Arena) []KV {
-  out := array.make_borrowing<KV>(arena)
+pub fn process_env() []KV in region {
+  out: [..]KV
   empty: []u8
-  data := fs.read_all(arena, "/proc/self/environ", 16 * mem.MiB) catch empty
+  data := fs.read_all("/proc/self/environ", 16 * MiB) catch empty
+  if data.len == 0 { return out[..] }
+  count: usize = 1
+  for b in data {
+    if b == 0 { count += 1 }
+  }
+  #reserve(&out, count)
   start: usize = 0
   for i in 0..data.len + 1 {
     if i < data.len && data[i] != 0 { continue }
@@ -28,9 +32,9 @@ pub fn process_env(arena: *mem.Arena) []KV {
     start = i + 1
     eq := bytes.find_byte(entry, '=') catch { continue }
     if eq == 0 { continue }
-    array.push(&out, .{ name: strings.clone(arena, #cast(str, entry[..eq])), value: strings.clone(arena, #cast(str, entry[eq + 1..])) })
+    #push(&out, KV{ name: #clone(#cast(str, entry[..eq])), value: #clone(#cast(str, entry[eq + 1..])) })
   }
-  return out.items
+  return out[..]
 }
 
 /// Sends `sig` to process `pid`, ignoring failure (it may have ended).
