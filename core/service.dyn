@@ -584,11 +584,22 @@ fn contains_name(names: []const str, n: str) bool {
 /// while another such run of its stack is past queued, and behind older ones of its stack;
 /// proposed and drift runs never wait. A confirmed run whose stack changed since it was
 /// planned fails here instead of applying.
-pub fn claim_next(d: *Deck, pool: str, worker: str, now: i64) Claim in region {
+pub fn claim_next(d: *Deck, pool: str, worker: str, now: i64) Claim in region out {
   candidates := list_claimable_runs(d.store, pool) catch []
   if candidates.len == 0 { return .{} }
   held: [..]str
-  held_loaded := false
+  needs_held := false
+  for *c in candidates {
+    if c.state != StateConfirmed && type_applies(c.run_type) {
+      needs_held = true
+      break
+    }
+  }
+  if needs_held {
+    hs := list_held_stacks(d.store) catch []
+    #reserve(&held, hs.len + candidates.len)
+    for sname in hs { #push(&held, sname) }
+  }
   for *c in candidates {
     r := RunRecord{ id: c.id, stack: c.stack, run_type: c.run_type, state: c.state, commit_sha: c.commit_sha }
     to := StatePreparing
@@ -599,22 +610,21 @@ pub fn claim_next(d: *Deck, pool: str, worker: str, now: i64) Claim in region {
       }
       to = StateApplying
     } else if type_applies(c.run_type) {
-      if !held_loaded {
-        hs := list_held_stacks(d.store) catch []
-        for sname in hs { #push(&held, sname) }
-        held_loaded = true
-      }
       if contains_name(held[..], c.stack) { continue }
       #push(&held, c.stack)
     }
-    lease := random_hex(24)
-    won := claim_run(d.store, &r, to, clip(worker, 100), pool, sha256_str(lease), now + d.lease_secs) catch false
-    if !won { continue }
-    applying := to == StateApplying
-    if applying {
-      record_audit(d.store, strings.format("worker:{}", clip(worker, 100)), "run_apply_start", c.stack, "ok", strings.format("run={} sha={}", c.id, c.commit_sha)) catch {}
+    region scratch {
+      lease := random_hex(24)
+      won := claim_run(d.store, &r, to, clip(worker, 100), pool, sha256_str(lease), now + d.lease_secs) catch false
+      if !won { continue }
+      applying := to == StateApplying
+      if applying {
+        record_audit(d.store, strings.format("worker:{}", clip(worker, 100)), "run_apply_start", c.stack, "ok", strings.format("run={} sha={}", c.id, c.commit_sha)) catch {}
+      }
+      in out {
+        return .{ ok: true, run_id: c.id, lease: #clone(lease), applying: applying }
+      }
     }
-    return .{ ok: true, run_id: c.id, lease: lease, applying: applying }
   }
   return .{}
 }
@@ -1200,7 +1210,7 @@ fn clean_email(e: str) str in region {
 /// whatever triggered the run. External identities count through the admin-managed identity
 /// map; one with no mapping fails the approval closed unless the stack allows unmapped
 /// authors.
-pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, approver: str) str in region {
+pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, approver: str) str in region out {
   externals: [..]str
   if !system_author(r.author) {
     if strings.starts_with(r.author, "github:") {
@@ -1216,8 +1226,12 @@ pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, a
     for *c in rng.commits {
       if c.author.len > 0 { add_unique(&externals, strings.format("email:{}", c.author)) }
       if c.committer.len > 0 { add_unique(&externals, strings.format("email:{}", c.committer)) }
-      pushers := pushers_of(d.store, repo, c.sha) catch []
-      for x in pushers { add_unique(&externals, x) }
+      region scratch {
+        pushers := pushers_of(d.store, repo, c.sha) catch []
+        for x in pushers {
+          in out { add_unique(&externals, #clone(x)) }
+        }
+      }
     }
     if rng.truncated && !s.allow_unmapped_authors {
       return strings.format("the run spans more than {} commits, so not all of their authors are known; apply it in smaller steps, or an admin sets allow_unmapped_authors on the stack", MaxRangeCommits)
@@ -1225,13 +1239,17 @@ pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, a
   }
   unmapped: [..]str
   for x in externals[..] {
-    who := identity_subject(d.store, x) catch { return "cannot read the identity map" }
-    if who.len == 0 {
-      #push(&unmapped, x)
-      continue
-    }
-    if who == approver {
-      return strings.format("you are {} in this run (its author, or a pusher or author of its commits); another person must approve it", x)
+    region scratch {
+      who := identity_subject(d.store, x) catch { return "cannot read the identity map" }
+      if who.len == 0 {
+        in out { #push(&unmapped, x) }
+        continue
+      }
+      if who == approver {
+        in out {
+          return strings.format("you are {} in this run (its author, or a pusher or author of its commits); another person must approve it", x)
+        }
+      }
     }
   }
   if unmapped.len > 0 && !s.allow_unmapped_authors {
@@ -1387,7 +1405,9 @@ pub fn reap_expired_leases(d: *Deck, now: i64) i64 {
       if move_run(d, r, StateFailed, msg) catch false {
         n += 1
         if r.state == StateApplying {
-          record_audit(d.store, "deck", "run_apply", r.stack, "failed", strings.format("run={} worker lost", r.id)) catch {}
+          region scratch {
+            record_audit(d.store, "deck", "run_apply", r.stack, "failed", strings.format("run={} worker lost", r.id)) catch {}
+          }
         }
       }
     }

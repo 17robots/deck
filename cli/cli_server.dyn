@@ -841,6 +841,7 @@ fn cmd_identity(args: []const str) i32 in region {
     return 0
   }
   plain: [..]str
+  #reserve(&plain, rest.len)
   i: usize = 0
   for i < rest.len {
     if strings.starts_with(rest[i], "--") {
@@ -1024,7 +1025,11 @@ fn cmd_notify(args: []const str) i32 in region {
       return 0
     }
     console.println("{:<20} {:<8} {:<40} {:<40} {}", "NAME", "KIND", "TARGET", "EVENTS", "PIPELINES")
-    for *x in l.channels { console.println("{:<20} {:<8} {:<40} {:<40} {}", x.name, x.kind, x.target, strings.join(x.events, ","), x.stacks) }
+    for *x in l.channels {
+      region scratch {
+        console.println("{:<20} {:<8} {:<40} {:<40} {}", x.name, x.kind, x.target, strings.join(x.events, ","), x.stacks)
+      }
+    }
     return 0
   }
   if sub == "deliveries" {

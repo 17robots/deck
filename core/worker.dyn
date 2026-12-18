@@ -493,8 +493,10 @@ fn unbundle(data: []const u8, dir: str) bool {
     fs.make_directory_mode(dir, 448) catch { return false }
     for *f in b.files {
       if !safe_bundle_name(f.name) { return false }
-      content := base64.decode_str(f.data_b64) catch { return false }
-      fs.write_all(strings.format("{}/{}", dir, f.name), content) catch { return false }
+      region file_scratch {
+        content := base64.decode_str(f.data_b64) catch { return false }
+        fs.write_all(strings.format("{}/{}", dir, f.name), content) catch { return false }
+      }
     }
     return true
   }
@@ -597,11 +599,13 @@ fn run_job(w: *Worker, spec: *const JobSpec) str in region {
   }
   body := json.marshal<CompleteIn>(inp) catch ""
   for attempt in 0..10 {
-    rep := call(w.client, "POST", strings.format("/v1/worker/runs/{}/complete", spec.run_id), body) catch .{}
-    if rep.status == 200 { return out.outcome }
-    if rep.status != 0 && rep.status < 500 {
-      console.eprintln("deck worker: the server refused the result of {} ({}): {}", spec.run_id, rep.status, clip(#cast(str, rep.body), 300))
-      return "refused"
+    region scratch {
+      rep := call(w.client, "POST", strings.format("/v1/worker/runs/{}/complete", spec.run_id), body) catch .{}
+      if rep.status == 200 { return out.outcome }
+      if rep.status != 0 && rep.status < 500 {
+        console.eprintln("deck worker: the server refused the result of {} ({}): {}", spec.run_id, rep.status, clip(#cast(str, rep.body), 300))
+        return "refused"
+      }
     }
     time.sleep(2 * time.Second)
   }

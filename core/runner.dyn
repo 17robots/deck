@@ -103,13 +103,15 @@ pub fn list_recipes(opts: *const LocalOptions) i32 {
       if g.len > 0 { console.println("  [{}]", g) }
       for *r in f.recipes {
         if r.private || r.group != g { continue }
-        head := r.name
-        if r.args.len > 0 { head = strings.format("{} {}", r.name, usage_of(r)) }
-        if r.aliases.len > 0 { head = strings.format("{} (alias: {})", head, strings.join(r.aliases, ", ")) }
-        if r.doc.len > 0 {
-          console.println("    {} {}# {}", head, pad_to(head.len, 30), r.doc)
-        } else {
-          console.println("    {}", head)
+        region scratch {
+          head := r.name
+          if r.args.len > 0 { head = strings.format("{} {}", r.name, usage_of(r)) }
+          if r.aliases.len > 0 { head = strings.format("{} (alias: {})", head, strings.join(r.aliases, ", ")) }
+          if r.doc.len > 0 {
+            console.println("    {} {}# {}", head, pad_to(head.len, 30), r.doc)
+          } else {
+            console.println("    {}", head)
+          }
         }
       }
     }
@@ -151,7 +153,9 @@ pub fn show_recipe(opts: *const LocalOptions) i32 {
     for s in r.secrets { #push(&secrets, s) }
     if secrets.len > 0 { console.println("  secrets (values never shown): {}", strings.join(secrets[..], ", ")) }
     for *s in r.steps {
-      console.println("  step {}: {}", s.name, describe_step(s))
+      region scratch {
+        console.println("  step {}: {}", s.name, describe_step(s))
+      }
     }
     return 0
   }

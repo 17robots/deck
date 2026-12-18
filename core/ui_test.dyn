@@ -181,7 +181,9 @@ fn test_ui_audit_cache_and_run_log_tail() {
     // Seed audit rows, verify /ui/audit primes the cache, hits O(1) cache on reload,
     // incrementally verifies new rows, and detects tampering.
     for i in 0..4 {
-      record_audit(d.store, "admin", "test_ev", "app", "ok", strings.format("n={}", i)) catch {}
+      region scratch {
+        record_audit(d.store, "admin", "test_ev", "app", "ok", strings.format("n={}", i)) catch {}
+      }
     }
     req_audit := strings.format("GET /ui/audit HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}\r\n\r\n", sid)
     r1 := ui_dispatch(&st, req_audit)

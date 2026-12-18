@@ -239,7 +239,9 @@ fn test_audit_chain_detects_tampering() {
     empty := verify_audit_chain(st)
     testing.expect(empty.ok && empty.checked == 0, "an empty chain verifies")
     for i in 0..5 {
-      record_audit(st, "alice", "run_approve", "app", "ok", strings.format("run=r{}", i)) catch {}
+      region scratch {
+        record_audit(st, "alice", "run_approve", "app", "ok", strings.format("run=r{}", i)) catch {}
+      }
     }
     good := verify_audit_chain(st)
     testing.expect(good.ok && good.checked == 5, good.error)
@@ -254,7 +256,9 @@ fn test_audit_chain_detects_truncation_and_deletion() {
     st := open_test_store()
     defer close_store(st)
     for i in 0..4 {
-      record_audit(st, "bob", "stack_update", "app", "ok", strings.format("n={}", i)) catch {}
+      region scratch {
+        record_audit(st, "bob", "stack_update", "app", "ok", strings.format("n={}", i)) catch {}
+      }
     }
     exec_sql(st, "DELETE FROM audit_log WHERE id = 4") catch {}
     tr := verify_audit_chain(st)
@@ -267,7 +271,9 @@ fn test_audit_chain_detects_truncation_and_deletion() {
     st2 := open_test_store()
     defer close_store(st2)
     for i in 0..4 {
-      record_audit(st2, "bob", "x", "y", "ok", strings.format("n={}", i)) catch {}
+      region scratch {
+        record_audit(st2, "bob", "x", "y", "ok", strings.format("n={}", i)) catch {}
+      }
     }
     exec_sql(st2, "DELETE FROM audit_log WHERE id = 2") catch {}
     mid := verify_audit_chain(st2)
@@ -332,7 +338,9 @@ fn test_audit_chain_is_keyed() {
     st := open_test_store()
     defer close_store(st)
     for i in 0..4 {
-      record_audit(st, "alice", "run_approve", "app", "ok", strings.format("run=r{}", i)) catch {}
+      region scratch {
+        record_audit(st, "alice", "run_approve", "app", "ok", strings.format("run=r{}", i)) catch {}
+      }
     }
     rows := list_audit(st, 10) catch []
     testing.expect(rows.len == 4, "four rows")
@@ -354,7 +362,9 @@ fn test_audit_checkpoint_forgery_is_detected() {
     st := open_test_store()
     defer close_store(st)
     for i in 0..3 {
-      record_audit(st, "bob", "x", "y", "ok", strings.format("n={}", i)) catch {}
+      region scratch {
+        record_audit(st, "bob", "x", "y", "ok", strings.format("n={}", i)) catch {}
+      }
     }
     rows := list_audit(st, 10) catch []
     // Dropping the newest row and pointing the checkpoint at the new head needs the checkpoint's
@@ -381,12 +391,16 @@ fn test_audit_anchor_detects_a_restored_database() {
     defer close_store(st)
     st.audit_anchor = strings.format("{}/audit.anchor", tmp.path)
     for i in 0..3 {
-      record_audit(st, "carol", "x", "y", "ok", strings.format("n={}", i)) catch {}
+      region scratch {
+        record_audit(st, "carol", "x", "y", "ok", strings.format("n={}", i)) catch {}
+      }
     }
     q_old := read_checkpoint(st) catch .{}
     old_line := format_checkpoint(st, &q_old)
     for i in 0..2 {
-      record_audit(st, "carol", "x", "y", "ok", strings.format("m={}", i)) catch {}
+      region scratch {
+        record_audit(st, "carol", "x", "y", "ok", strings.format("m={}", i)) catch {}
+      }
     }
     testing.expect(check_audit_anchor(st, st.audit_anchor).len == 0, "the anchor matches the live log")
     // Restore an older copy of the database: rows 4 and 5 gone, the older (valid) checkpoint

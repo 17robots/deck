@@ -15,12 +15,20 @@ fn under(root: str, name: str) str in region {
 
 /// Checks each directory between `root` and the last part of `name`: it must exist, be a
 /// directory and not be a symbolic link. Returns an error text, or "".
-fn check_parents(root: str, name: str, what: str) str in region {
+fn check_parents(root: str, name: str, what: str) str in region out {
   for i in 0..name.len {
     if name[i] != '/' { continue }
-    info := fs.link_metadata(under(root, name[..i])) catch { return strings.format("{}: '{}' is missing", what, name[..i]) }
-    if fs.is_symbolic_link(info) { return strings.format("{} passes through the symbolic link '{}'; deck never follows links in artifacts", what, name[..i]) }
-    if !fs.is_directory(info) { return strings.format("{}: '{}' is not a directory", what, name[..i]) }
+    region scratch {
+      info := fs.link_metadata(under(root, name[..i])) catch {
+        in out { return strings.format("{}: '{}' is missing", what, name[..i]) }
+      }
+      if fs.is_symbolic_link(info) {
+        in out { return strings.format("{} passes through the symbolic link '{}'; deck never follows links in artifacts", what, name[..i]) }
+      }
+      if !fs.is_directory(info) {
+        in out { return strings.format("{}: '{}' is not a directory", what, name[..i]) }
+      }
+    }
   }
   return ""
 }

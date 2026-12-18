@@ -624,7 +624,16 @@ pub fn default_recipe(f: *const RecipeFile) *const RecipeDef {
 
 /// Splits on spaces and tabs.
 pub fn split_words(s: str) []str in region {
+  count: usize = 0
+  j: usize = 0
+  for j < s.len {
+    for j < s.len && (s[j] == ' ' || s[j] == '\t') { j += 1 }
+    if j >= s.len { break }
+    count += 1
+    for j < s.len && s[j] != ' ' && s[j] != '\t' { j += 1 }
+  }
   out: [..]str
+  #reserve(&out, count)
   i: usize = 0
   for i < s.len {
     for i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1 }

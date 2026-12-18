@@ -417,9 +417,11 @@ fn recipe_apply(job: *Job, ws: str, src: str, dir: str, env: []KV, shell: *const
       }
     }
     if replaced { continue }
-    raw_old := base64.decode_str(old.data_b64) catch { return job_failed(job, "the reviewed artifact is damaged") }
-    if total_size + raw_old.len > MaxArtifactBytes { return job_failed(job, "the run's artifacts are larger than 8 MiB") }
-    total_size += raw_old.len
+    region scratch {
+      raw_old := base64.decode_str(old.data_b64) catch { return job_failed(job, "the reviewed artifact is damaged") }
+      if total_size + raw_old.len > MaxArtifactBytes { return job_failed(job, "the run's artifacts are larger than 8 MiB") }
+      total_size += raw_old.len
+    }
     #push(&merged, old.*)
   }
   for *nf in files { #push(&merged, nf.*) }
