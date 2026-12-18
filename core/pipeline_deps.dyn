@@ -155,52 +155,87 @@ fn parse_dam_json_doc(raw: []const u8) *const json.Value in region {
 /// json`, or `dam output --json`. Sensitive, empty, non-scalar, invalidly named, or oversized
 /// values are skipped safely while respecting MaxOutputs and MaxOutputValueBytes. Names are
 /// uppercased so downstream `after` pipelines receive `DECK_IN_<UPPERCASE_NAME>`.
-pub fn parse_dam_outputs(raw: []const u8) ParsedOutputs in region {
+pub fn parse_dam_outputs(raw: []const u8) ParsedOutputs in region out {
   vars: [..]JobVar
   warns: [..]str
-  doc := parse_dam_json_doc(raw)
-  if json.kind(doc) != .Object { return .{} }
-  items := json.object_get(doc, "items")
-  if json.kind(items) == .Array && json.count(items) > 0 {
-    for i in 0..json.count(items) {
-      it := json.at(items, i)
-      if json.kind(it) != .Object { continue }
-      sens := json.object_get(it, "sensitive")
-      if json.kind(sens) == .Bool && sens.boolean { continue }
-      nm := json.object_get(it, "name")
-      if json.kind(nm) != .String { continue }
-      add_dam_output(nm.text, json.object_get(it, "value"), &vars, &warns)
-    }
-    return .{ vars: vars[..], warnings: warns[..] }
-  }
-  outs := json.object_get(doc, "outputs")
-  if json.kind(outs) == .Object {
-    e := outs.first
-    for e != nil {
-      add_dam_output(e.key, e, &vars, &warns)
-      e = e.next
-    }
-    return .{ vars: vars[..], warnings: warns[..] }
-  }
-  stacks := json.object_get(doc, "stacks")
-  if json.kind(stacks) == .Array {
-    n := json.count(stacks)
-    for i in 0..n {
-      st := json.at(stacks, i)
-      if json.kind(st) != .Object { continue }
-      so := json.object_get(st, "outputs")
-      if json.kind(so) != .Object { continue }
-      prefix := ""
-      if n > 1 {
-        kn := json.object_get(st, "key")
-        if json.kind(kn) != .String || kn.text.len == 0 { kn = json.object_get(st, "stack") }
-        if json.kind(kn) == .String && kn.text.len > 0 { prefix = kn.text }
+  region scratch {
+    doc := parse_dam_json_doc(raw)
+    if json.kind(doc) != .Object { return .{} }
+    items := json.object_get(doc, "items")
+    if json.kind(items) == .Array && items.first != nil {
+      cnt := json.count(items)
+      cap := if cnt > MaxOutputs { MaxOutputs } else { cnt }
+      in out {
+        #reserve(&vars, cap)
+        #reserve(&warns, 5)
       }
-      e := so.first
+      it := items.first
+      for it != nil {
+        if json.kind(it) == .Object {
+          sens := json.object_get(it, "sensitive")
+          if !(json.kind(sens) == .Bool && sens.boolean) {
+            nm := json.object_get(it, "name")
+            if json.kind(nm) == .String {
+              in out { add_dam_output(nm.text, json.object_get(it, "value"), &vars, &warns) }
+            }
+          }
+        }
+        it = it.next
+      }
+      return .{ vars: vars[..], warnings: warns[..] }
+    }
+    outs := json.object_get(doc, "outputs")
+    if json.kind(outs) == .Object {
+      cnt := json.count(outs)
+      cap := if cnt > MaxOutputs { MaxOutputs } else { cnt }
+      in out {
+        #reserve(&vars, cap)
+        #reserve(&warns, 5)
+      }
+      e := outs.first
       for e != nil {
-        key := if prefix.len > 0 { strings.format("{}_{}", prefix, e.key) } else { e.key }
-        add_dam_output(key, e, &vars, &warns)
+        in out { add_dam_output(e.key, e, &vars, &warns) }
         e = e.next
+      }
+      return .{ vars: vars[..], warnings: warns[..] }
+    }
+    stacks := json.object_get(doc, "stacks")
+    if json.kind(stacks) == .Array {
+      n := json.count(stacks)
+      total_cap: usize = 0
+      st := stacks.first
+      for st != nil {
+        if json.kind(st) == .Object {
+          so := json.object_get(st, "outputs")
+          if json.kind(so) == .Object { total_cap += json.count(so) }
+        }
+        st = st.next
+      }
+      if total_cap > MaxOutputs { total_cap = MaxOutputs }
+      in out {
+        if total_cap > 0 { #reserve(&vars, total_cap) }
+        #reserve(&warns, 5)
+      }
+      st = stacks.first
+      for st != nil {
+        if json.kind(st) == .Object {
+          so := json.object_get(st, "outputs")
+          if json.kind(so) == .Object {
+            prefix := ""
+            if n > 1 {
+              kn := json.object_get(st, "key")
+              if json.kind(kn) != .String || kn.text.len == 0 { kn = json.object_get(st, "stack") }
+              if json.kind(kn) == .String && kn.text.len > 0 { prefix = kn.text }
+            }
+            e := so.first
+            for e != nil {
+              key := if prefix.len > 0 { strings.format("{}_{}", prefix, e.key) } else { e.key }
+              in out { add_dam_output(key, e, &vars, &warns) }
+              e = e.next
+            }
+          }
+        }
+        st = st.next
       }
     }
   }
@@ -210,6 +245,8 @@ pub fn parse_dam_outputs(raw: []const u8) ParsedOutputs in region {
 /// The outputs a worker reported, checked again on the server.
 pub fn clean_outputs(given: []const JobVar) []JobVar in region {
   out: [..]JobVar
+  cap := if given.len > MaxOutputs { MaxOutputs } else { given.len }
+  if cap > 0 { #reserve(&out, cap) }
   for *v in given {
     if !valid_output_name(v.name) || !valid_output_value(v.value) { continue }
     _ = put_output(&out, v.name, v.value)
@@ -349,12 +386,21 @@ pub fn check_upstreams(d: *Deck, name: str, ups: []const str) str in region {
   return ""
 }
 
+fn csv_has_name(csv: str, name: str) bool {
+  if csv.len == 0 { return false }
+  parts := strings.splitter(csv, ",")
+  for strings.next(&parts) {
+    if trim_ascii(parts.item) == name { return true }
+  }
+  return false
+}
+
 /// The pipelines that run after `name`.
 pub fn downstream_of(d: *Deck, name: str) []str in region {
   out: [..]str
   all := list_stacks(d.store) catch []
   for *s in all {
-    if has_name(upstream_list(s.upstreams), name) { #push(&out, s.name) }
+    if csv_has_name(s.upstreams, name) { #push(&out, s.name) }
   }
   return out[..]
 }

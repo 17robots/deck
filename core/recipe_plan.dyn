@@ -327,7 +327,11 @@ fn visit(ctx: *RecipeCtx, w: *Walk, r: *const RecipeDef, args: []const str) Text
       return text_err(strings.format("dependency cycle: {} -> {}", chain, r.name))
     }
   }
-  key := strings.format("{}\u{1f}{}", r.name, strings.join(args, "\u{1f}"))
+  key := if args.len == 0 {
+    r.name
+  } else {
+    strings.format("{}\u{1f}{}", r.name, strings.join(args, "\u{1f}"))
+  }
   for d in w.done {
     if d == key { return text_ok("") }
   }
@@ -349,6 +353,9 @@ fn visit(ctx: *RecipeCtx, w: *Walk, r: *const RecipeDef, args: []const str) Text
   #push(&w.done, key)
   for s in r.secrets { add_unique_name(&w.secrets, s) }
   values: [..]str
+  val_count: usize = 0
+  for *b in bound { val_count += b.values.len }
+  if val_count > 0 { #reserve(&values, val_count) }
   for *b in bound {
     for v in b.values { #push(&values, strings.format("{}={}", b.name, v)) }
   }
@@ -367,6 +374,9 @@ pub fn flatten(ctx: *RecipeCtx, name: str, args: []const str) FlatPlan in region
   r := find_recipe(ctx.file, name)
   if r == nil { return .{ error: strings.format("no recipe '{}' in {}", name, RecipeFileName) } }
   w: Walk
+  #reserve(&w.steps, 16)
+  #reserve(&w.done, 8)
+  #reserve(&w.path, 8)
   for s in ctx.file.secrets { add_unique_name(&w.secrets, s) }
   t := visit(ctx, &w, r, args)
   if !t.ok { return .{ error: t.error } }
@@ -409,8 +419,24 @@ fn resolved_err(e: str) ResolvedStep {
   return .{ error: e }
 }
 
+/// If `part` is a single `{{name}}` (trimmed) or `{{ name }}`, returns `name`; otherwise "".
+fn sole_template_name(part: str) str {
+  t := trim_ascii(part)
+  if t.len < 4 || t[0] != '{' || t[1] != '{' || t[t.len - 2] != '}' || t[t.len - 1] != '}' { return "" }
+  inner := t[2..t.len - 2]
+  if strings.contains(inner, "}}") { return "" }
+  name := trim_ascii(inner)
+  if name.len == 0 { return "" }
+  // Exact `{{name}}` (with optional outer whitespace), or exact `{{ name }}` on `part`.
+  if inner.len == name.len { return name }
+  if part.len == name.len + 6 && part[0] == '{' && part[1] == '{' && part[2] == ' ' && part[part.len - 3] == ' ' && part[part.len - 2] == '}' && part[part.len - 1] == '}' {
+    return name
+  }
+  return ""
+}
+
 /// Fills in step `st` right before it runs.
-pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep in region res {
+pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep in region {
   r := st.recipe
   s := st.step
   out := ResolvedStep{ ok: true, kind: s.kind, approve: s.approve, approvals: s.approvals, artifacts: s.artifacts, changes_exit_code: s.changes_exit_code }
@@ -461,22 +487,21 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep in region
   argv: [..]str
   case s.kind {
     .Cmd => {
+      cap := s.cmd.len
+      for *b in st.bound {
+        if b.variadic && b.values.len > 1 { cap += b.values.len - 1 }
+      }
+      #reserve(&argv, cap)
       for part in s.cmd {
         // "{{rest}}" of a variadic argument: one element per value.
-        expanded := false
-        region scratch {
-          names := template_names(part)
-          if names.len == 1 && trim_ascii(part) == strings.format("{{{{{}}}}}", names[0]) || names.len == 1 && part == strings.format("{{{{ {} }}}}", names[0]) {
-            b := find_bound(st.bound, names[0])
-            if b != nil && b.variadic {
-              in res {
-                for v in b.values { #push(&argv, v) }
-              }
-              expanded = true
-            }
+        sole := sole_template_name(part)
+        if sole.len > 0 {
+          b := find_bound(st.bound, sole)
+          if b != nil && b.variadic {
+            for v in b.values { #push(&argv, v) }
+            continue
           }
         }
-        if expanded { continue }
         t := interpolate_in(ctx, part, st.bound, r, true, 0)
         if !t.ok { return resolved_err(t.error) }
         #push(&argv, t.value)
@@ -488,6 +513,9 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep in region
       shell := ctx.file.shell
       if r.shell.len > 0 { shell = r.shell }
       if s.shell.len > 0 { shell = s.shell }
+      arg_count := shell.len + 2
+      for *b in st.bound { arg_count += b.values.len }
+      #reserve(&argv, arg_count)
       for x in shell { #push(&argv, x) }
       #push(&argv, t.value)
       // $0 is the recipe, "$1".. its arguments, never pasted into the script.

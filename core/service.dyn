@@ -1523,11 +1523,9 @@ pub fn move_run(d: *Deck, r: *const RunRecord, to: str, err_text: str) bool!io.I
   moved := try transition_run(d.store, r, to, err_text)
   if !moved { return false }
   if to == StateConfirmed || terminal_state(to) { notify_work(d) }
-  region {
-    github_run_status(d, r.id)
-    if to == StateUnconfirmed { notify_run(d, EventWaiting, r.id) }
-    if to == StateFailed { notify_run(d, EventFailed, r.id) }
-  }
+  github_run_status(d, r.id)
+  if to == StateUnconfirmed { notify_run(d, EventWaiting, r.id) }
+  if to == StateFailed { notify_run(d, EventFailed, r.id) }
   return true
 }
 

@@ -82,6 +82,7 @@ fn add_plan(data: []const u8, f: *PlanFacts, actions: *[..]PlanAction) AddPlanRe
   c.drifts += p.summary.drifts
   c.destroys += p.summary.destroys
   c.unchanged += p.summary.unchanged
+  #reserve(actions, actions.len + p.actions.len)
   for *a in p.actions {
     #push(actions, .{ stack: p.stack_name, address: a.address, action: a.action, kind: a.kind, summary: a.summary })
     if a.action != "noop" && a.action != "unchanged" { f.has_changes = true }
@@ -93,9 +94,14 @@ fn add_plan(data: []const u8, f: *PlanFacts, actions: *[..]PlanAction) AddPlanRe
 pub fn plan_facts(data: []const u8) PlanFacts in region {
   f := PlanFacts{}
   actions: [..]PlanAction
-  probe := json.parse_borrowed_bytes(data) catch { return .{ error: "the plan artifact is not JSON" } }
-  format := json.get<str>(probe, "format") catch ""
-  if format == BundleFormat {
+  is_bundle := false
+  region scratch {
+    probe := json.parse_borrowed_bytes(data) catch &json.Nil
+    if json.kind(probe) == .Missing { return .{ error: "the plan artifact is not JSON" } }
+    format := json.get<str>(probe, "format") catch ""
+    is_bundle = format == BundleFormat
+  }
+  if is_bundle {
     b := json.unmarshal_bytes<Bundle>(data) catch { return .{ error: "the plan bundle is malformed" } }
     for *file in b.files {
       raw := base64.decode_str(file.data_b64) catch { return .{ error: "a bundled plan is not base64" } }
@@ -134,9 +140,11 @@ pub fn policy_counts(raw: str) PolicyCounts {
     if json.kind(list) == .Array {
       d: i64 = 0
       w: i64 = 0
-      for i in 0..json.count(list) {
-        sev := json.get<str>(json.at(list, i), "severity") catch ""
+      it := list.first
+      for it != nil {
+        sev := json.get<str>(it, "severity") catch ""
         if sev == "deny" { d += 1 } else if sev == "warn" { w += 1 }
+        it = it.next
       }
       if d > r.denies { r.denies = d }
       if w > r.warns { r.warns = w }

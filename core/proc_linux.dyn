@@ -95,25 +95,73 @@ fn leading_number(s: []const u8, from: usize) Num {
   return r
 }
 
-fn read_stat(pid: isize) ProcStat {
-  region scratch {
-    path := strings.format("/proc/{}/stat", pid)
-    data := fs.read_all(path, 4096) catch { return .{} }
-    return parse_proc_stat(data)
+fn format_proc_stat_path(buf: []u8, pid: isize) str {
+  if pid <= 0 { return "" }
+  prefix := "/proc/"
+  suffix := "/stat"
+  pos: usize = 0
+  for i in 0..prefix.len {
+    buf[pos] = prefix[i]
+    pos += 1
   }
+  digits: [24]u8
+  dlen: usize = 0
+  v := #cast(u64, pid)
+  for v > 0 {
+    digits[dlen] = #cast(u8, '0' + (v % 10))
+    dlen += 1
+    v /= 10
+  }
+  for dlen > 0 {
+    dlen -= 1
+    buf[pos] = digits[dlen]
+    pos += 1
+  }
+  for i in 0..suffix.len {
+    buf[pos] = suffix[i]
+    pos += 1
+  }
+  return #cast(str, buf[..pos])
+}
+
+fn read_small_file(path: str, buf: []u8) usize {
+  f := fs.open(path) catch { return 0 }
+  defer fs.close(&f)
+  total: usize = 0
+  for total < buf.len {
+    n := fs.read(&f, buf[total..]) catch { break }
+    if n == 0 { break }
+    total += n
+  }
+  return total
+}
+
+fn read_stat(pid: isize) ProcStat {
+  pbuf: [64]u8
+  path := format_proc_stat_path(pbuf[..], pid)
+  if path.len == 0 { return .{} }
+  buf: [4096]u8
+  total := read_small_file(path, buf[..])
+  if total == 0 { return .{} }
+  return parse_proc_stat(buf[..total])
 }
 
 fn snapshot() []ProcStat in region {
-  out: [..]ProcStat
-  entries := fs.list("/proc") catch { return out[..] }
-  for *e in entries {
+  out_list: [..]ProcStat
+  storage: [4096]u8
+  directory := fs.open_directory("/proc", storage[..]) catch { return out_list[..] }
+  defer fs.close_directory(&directory)
+  #reserve(&out_list, 1024)
+  for {
+    e := fs.next_entry(&directory) catch { break }
+    if directory.ended { break }
     if e.name.len == 0 || e.name[0] < '0' || e.name[0] > '9' { continue }
     n := leading_number(e.name, 0)
     if !n.ok { continue }
     st := read_stat(#cast(isize, n.value))
-    if st.ok { #push(&out, st) }
+    if st.ok { #push(&out_list, st) }
   }
-  return out[..]
+  return out_list[..]
 }
 
 /// The descendants of `root` in `procs` (not `root` itself), parents before children.
@@ -360,34 +408,37 @@ fn no_bytes() []u8 {
 /// memory /proc/self/environ shows (env_start..env_end in /proc/self/stat), and checks it
 /// took. Returns false when it could not, or when a value is still there.
 pub fn scrub_own_environment(names: []const str) bool {
+  stat_buf: [8192]u8
+  stat_len := read_small_file("/proc/self/stat", stat_buf[..])
+  if stat_len == 0 { return false }
+  stat := stat_buf[..stat_len]
+  close := stat.len
+  for i in 0..stat.len {
+    if stat[i] == ')' { close = i }
+  }
+  if close + 2 >= stat.len { return false }
+  rest := stat[close + 2..]
+  // Fields after the command name start at field 3; env_start and env_end are fields 50
+  // and 51.
+  field: usize = 0
+  start: u64 = 0
+  end: u64 = 0
+  at: usize = 0
+  for at < rest.len {
+    n := leading_number(rest, at)
+    if field == 47 { start = n.value }
+    if field == 48 { end = n.value }
+    for at < rest.len && rest[at] != ' ' { at += 1 }
+    at += 1
+    field += 1
+  }
+  if start == 0 || end <= start || end - start > 64 * 1024 * 1024 { return false }
+  block := #slice(#cast(*u8, #cast(usize, start)), #cast(usize, end - start))
+  _ = scrub_env_block(block, names)
+  if env_block_holds(block, names) { return false }
+  // What the kernel shows: read before the process is made non-dumpable, which makes
+  // /proc/self/environ root's.
   region scratch {
-    stat := fs.read_all("/proc/self/stat", 8192) catch { return false }
-    close := stat.len
-    for i in 0..stat.len {
-      if stat[i] == ')' { close = i }
-    }
-    if close + 2 >= stat.len { return false }
-    rest := stat[close + 2..]
-    // Fields after the command name start at field 3; env_start and env_end are fields 50
-    // and 51.
-    field: usize = 0
-    start: u64 = 0
-    end: u64 = 0
-    at: usize = 0
-    for at < rest.len {
-      n := leading_number(rest, at)
-      if field == 47 { start = n.value }
-      if field == 48 { end = n.value }
-      for at < rest.len && rest[at] != ' ' { at += 1 }
-      at += 1
-      field += 1
-    }
-    if start == 0 || end <= start || end - start > 64 * 1024 * 1024 { return false }
-    block := #slice(#cast(*u8, #cast(usize, start)), #cast(usize, end - start))
-    _ = scrub_env_block(block, names)
-    if env_block_holds(block, names) { return false }
-    // What the kernel shows: read before the process is made non-dumpable, which makes
-    // /proc/self/environ root's.
     after := fs.read_all("/proc/self/environ", 64 * MiB) catch { return false }
     return !env_block_holds(after, names)
   }

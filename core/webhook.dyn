@@ -27,16 +27,16 @@ fn hook(status: u16, msg: str) HookResult in region {
 }
 
 fn hook_runs(ids: []const str, skipped: []const str) HookResult in region {
-  b: strings.Builder
+  b := strings.make_builder(32 + ids.len * 32 + skipped.len * 64)
   strings.push(&b, "{\"runs\":[")
   for id, i in ids {
-    if i > 0 { strings.push(&b, ",") }
-    strings.push(&b, json_str(id))
+    if i > 0 { strings.push_byte(&b, ',') }
+    push_json_str(&b, id)
   }
   strings.push(&b, "],\"errors\":[")
   for e, i in skipped {
-    if i > 0 { strings.push(&b, ",") }
-    strings.push(&b, json_str(e))
+    if i > 0 { strings.push_byte(&b, ',') }
+    push_json_str(&b, e)
   }
   strings.push(&b, "]}")
   return .{ status: 202, body: strings.text(&b) }
@@ -48,14 +48,41 @@ fn obj_str(v: *const json.Value, key: str) str {
   return x.text
 }
 
-/// Whether the repository object of a GitHub payload names the stack's repository.
-fn repo_matches(repo: *const json.Value, stack_url: str) bool {
+struct RepoUrls {
+  urls: [4]str,
+  len: usize,
+}
+
+fn collect_repo_urls(repo: *const json.Value) RepoUrls in region {
+  r := RepoUrls{}
+  keys: [4]str = ["clone_url", "ssh_url", "html_url", "git_url"]
+  for k in keys {
+    u := obj_str(repo, k)
+    if u.len > 0 {
+      norm := normalize_repo_url(u)
+      dup := false
+      for i in 0..r.len {
+        if r.urls[i] == norm {
+          dup = true
+          break
+        }
+      }
+      if !dup {
+        r.urls[r.len] = norm
+        r.len += 1
+      }
+    }
+  }
+  return r
+}
+
+/// Whether a stack's repository URL matches one of the normalized URLs of a GitHub payload.
+fn repo_urls_match(urls: *const RepoUrls, stack_url: str) bool {
+  if urls.len == 0 { return false }
   region scratch {
     want := normalize_repo_url(stack_url)
-    keys: [4]str = ["clone_url", "ssh_url", "html_url", "git_url"]
-    for k in keys {
-      u := obj_str(repo, k)
-      if u.len > 0 && normalize_repo_url(u) == want { return true }
+    for i in 0..urls.len {
+      if urls.urls[i] == want { return true }
     }
     return false
   }
@@ -101,11 +128,12 @@ fn github_push(d: *Deck, v: *const json.Value, repo: *const json.Value) HookResu
   pusher := normalize_identity(strings.format("github:{}", login))
   if pusher.len > 0 { record_push(d, repo, v, sha, pusher) }
   message := first_line(obj_str(json.object_get(v, "head_commit"), "message"))
+  repo_urls := collect_repo_urls(repo)
   stacks := list_stacks(d.store) catch []
   ids: [..]str
   errs: [..]str
   for *s in stacks {
-    if s.branch != branch || !repo_matches(repo, s.repo_url) { continue }
+    if s.branch != branch || !repo_urls_match(&repo_urls, s.repo_url) { continue }
     // A push of a commit this stack already applied or planned as a tracked run is a replay
     // (or a revert to it): never roll back on a webhook. Older commits are refused by the
     // worker, which requires the commit to descend from the last applied one.
@@ -139,11 +167,13 @@ fn record_push(d: *Deck, repo: *const json.Value, v: *const json.Value, after: s
     record_pusher(d.store, norm, after, pusher) catch {}
     list := json.object_get(v, "commits")
     if json.kind(list) == .Array {
-      for i in 0..json.count(list) {
-        id := obj_str(json.at(list, i), "id")
+      c := list.first
+      for c != nil {
+        id := obj_str(c, "id")
         if valid_commit_sha(id) {
           record_pusher(d.store, norm, id, pusher) catch {}
         }
+        c = c.next
       }
     }
     hc := obj_str(json.object_get(v, "head_commit"), "id")
@@ -176,11 +206,12 @@ fn github_pull_request(d: *Deck, v: *const json.Value, repo: *const json.Value) 
   user := obj_str(json.object_get(pr, "user"), "login")
   norm_author := normalize_identity(strings.format("github:{}", user))
   author := if norm_author.len > 0 { norm_author } else { "github:unknown" }
+  repo_urls := collect_repo_urls(repo)
   stacks := list_stacks(d.store) catch []
   ids: [..]str
   errs: [..]str
   for *s in stacks {
-    if s.branch != base_ref || !repo_matches(repo, s.repo_url) { continue }
+    if s.branch != base_ref || !repo_urls_match(&repo_urls, s.repo_url) { continue }
     req := RunRequest{ stack: s.name, run_type: TypeProposed, trigger: "github_pull_request", actor: author, author: author, branch: head_ref, commit_sha: sha, pr_number: number, message: title }
     o := create_run(d, &req)
     if o.ok { #push(&ids, o.id) } else { #push(&errs, strings.format("{}: {}", s.name, o.error)) }

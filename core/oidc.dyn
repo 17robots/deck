@@ -165,8 +165,27 @@ pub fn oidc_url_ok(url: str) bool {
 /// leftover of one character are refused.
 pub fn b64url_decode(s: str) []u8!io.IoErr in region out {
   if s.len % 4 == 1 { fail .InvalidInput }
+  pad := (4 - s.len % 4) % 4
+  total := s.len + pad
+  if total <= 1024 {
+    buf: [1024]u8
+    for i in 0..s.len {
+      c := s[i]
+      if bytes.ascii_is_alpha(c) || bytes.ascii_is_digit(c) {
+        buf[i] = c
+      } else if c == '-' {
+        buf[i] = '+'
+      } else if c == '_' {
+        buf[i] = '/'
+      } else {
+        fail .InvalidInput
+      }
+    }
+    for i in 0..pad { buf[s.len + i] = '=' }
+    return base64.decode(buf[..total]) catch { fail .InvalidInput }
+  }
   region scratch {
-    b := strings.make_builder(s.len + 3)
+    b := strings.make_builder(total)
     for c in s {
       if bytes.ascii_is_alpha(c) || bytes.ascii_is_digit(c) {
         strings.push_byte(&b, c)
@@ -178,30 +197,25 @@ pub fn b64url_decode(s: str) []u8!io.IoErr in region out {
         fail .InvalidInput
       }
     }
-    for _ in 0..(4 - s.len % 4) % 4 { strings.push_byte(&b, '=') }
+    for _ in 0..pad { strings.push_byte(&b, '=') }
     in out {
       return base64.decode(strings.bytes(&b)) catch { fail .InvalidInput }
     }
   }
 }
 
-pub fn b64url_encode(data: []const u8) str in region out {
-  region scratch {
-    std := base64.encode(data)
-    in out {
-      res := strings.make_builder(std.len)
-      for c in std {
-        if c == '+' {
-          strings.push_byte(&res, '-')
-        } else if c == '/' {
-          strings.push_byte(&res, '_')
-        } else if c != '=' {
-          strings.push_byte(&res, c)
-        }
-      }
-      return strings.text(&res)
+pub fn b64url_encode(data: []const u8) str in region {
+  std := base64.encode(data)
+  end := std.len
+  for end > 0 && std[end - 1] == '=' { end -= 1 }
+  for i in 0..end {
+    if std[i] == '+' {
+      std[i] = '-'
+    } else if std[i] == '/' {
+      std[i] = '_'
     }
   }
+  return #cast(str, std[..end])
 }
 
 /// The PKCE S256 challenge of `verifier`.
@@ -612,10 +626,11 @@ pub fn verify_id_token(cfg: *const OidcConfig, keys: []const Jwk, token: str, no
       aud_count = 1
       aud_ok = aud.text == cfg.client_id
     } else if json.kind(aud) == .Array {
-      aud_count = json.count(aud)
-      for i in 0..aud_count {
-        e := json.at(aud, i)
+      e := aud.first
+      for e != nil {
+        aud_count += 1
         if json.kind(e) == .String && e.text == cfg.client_id { aud_ok = true }
+        e = e.next
       }
     }
     if !aud_ok {

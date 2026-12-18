@@ -240,6 +240,14 @@ fn event_text(ev: str, r: *const RunRecord, needed: i64) str in region {
 /// reports (an error a pull request's author controls) becomes a mention (`<!channel>`), a
 /// disguised link (`<https://evil|label>`) or other markup. Plain URLs are still linked.
 pub fn slack_text(s: str) str in region {
+  needs := false
+  for c in s {
+    if c == '&' || c == '<' || c == '>' {
+      needs = true
+      break
+    }
+  }
+  if !needs { return s }
   b := strings.make_builder(s.len + 16)
   for c in s {
     if c == '&' {
@@ -282,6 +290,7 @@ fn wants(c: *const ChannelRecord, ev: str, stack: str) bool {
 /// Queues event `ev` about run `run_id` for every channel that wants it. Runs under the
 /// caller's critical section; a failure to queue is logged in the audit chain, not raised.
 pub fn notify_run(d: *Deck, ev: str, run_id: str) {
+  if !has_channels(d.store) { return }
   region scratch {
     chans := list_channels(d.store) catch []
     if chans.len == 0 { return }

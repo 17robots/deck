@@ -782,9 +782,14 @@ fn kv_lines_entries(raw: str, plan_safe_obj: bool) KvParseResult in region {
     if count > 0 { strings.push_byte(&b, ',') }
     count += 1
     if plan_safe_obj {
-      strings.push_format(&b, "{}:{{\"value\":{},\"plan_safe\":true}}", json_str(key), json_str(val))
+      push_json_str(&b, key)
+      strings.push(&b, ":{\"value\":")
+      push_json_str(&b, val)
+      strings.push(&b, ",\"plan_safe\":true}")
     } else {
-      strings.push_format(&b, "{}:{}", json_str(key), json_str(val))
+      push_json_str(&b, key)
+      strings.push_byte(&b, ':')
+      push_json_str(&b, val)
     }
   }
   return .{ ok: true, entries: strings.text(&b), count: count }

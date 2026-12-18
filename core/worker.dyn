@@ -194,6 +194,10 @@ const MaxHeldLog: usize = 256 * 1024
 /// came for MaxHeldLog bytes), copying the taken chunk into the active region and keeping any
 /// trailing partial line in `job.pending` so streaming logs stay bounded.
 fn take_log(job: *Job, all: bool) str in region out {
+  return take_log_in(job, all, &out)
+}
+
+fn take_log_in(job: *Job, all: bool, job_mem: *region) str in region {
   data := strings.text(&job.pending)
   if data.len == 0 { return "" }
   cut := data.len
@@ -205,11 +209,20 @@ fn take_log(job: *Job, all: bool) str in region out {
   taken := #clone(data[..cut])
   rem := data.len - cut
   if rem > 0 {
-    region scratch {
-      tail := #clone(data[cut..])
+    if rem <= 4096 {
+      tmp: [4096]u8
+      for i in 0..rem { tmp[i] = data[cut + i] }
       strings.clear(&job.pending)
-      in out {
-        strings.push(&job.pending, tail)
+      in job_mem {
+        strings.push_bytes(&job.pending, tmp[..rem])
+      }
+    } else {
+      region scratch {
+        tail := #clone(data[cut..])
+        strings.clear(&job.pending)
+        in job_mem {
+          strings.push(&job.pending, tail)
+        }
       }
     }
   } else {
@@ -225,7 +238,7 @@ fn heartbeat(job: *Job, state: str, force: bool) in region out {
   if !force && now - job.last_beat < job.spec.heartbeat_secs * time.Second && strings.len(&job.pending) < 64 * 1024 { return }
   job.last_beat = now
   region beat {
-    body := json.marshal<ProgressIn>(.{ lease: job.spec.lease, state: state, commit_sha: job.commit_sha, log: take_log(job, false) }) catch ""
+    body := json.marshal<ProgressIn>(.{ lease: job.spec.lease, state: state, commit_sha: job.commit_sha, log: take_log_in(job, false, &out) }) catch ""
     rep := call(job.w.client, "POST", strings.format("/v1/worker/runs/{}/progress", job.spec.run_id), body) catch {
       // The server is unreachable: keep going; the lease runs out if it stays that way.
       return
@@ -461,8 +474,12 @@ fn join_path(a: str, b: str) str in region {
 fn bundle_dir(dir: str) str!io.IoErr in region out {
   files: [..]BundleFile
   if fs.exists(dir) {
-    entries := try fs.list(dir)
-    for *e in entries {
+    storage: [4096]u8
+    directory := try fs.open_directory(dir, storage[..])
+    defer fs.close_directory(&directory)
+    for {
+      e := try fs.next_entry(&directory)
+      if directory.ended { break }
       if !strings.ends_with(e.name, ".json") { continue }
       region scratch {
         // Never through a link: one a job made could point at the worker's own environment.
@@ -965,6 +982,7 @@ pub fn merge_policy_reports(stdout: str) str in region {
     if !rep.ok { total.ok = false }
     total.denies += rep.denies
     total.warns += rep.warns
+    #reserve(&all, all.len + rep.violations.len)
     for *v in rep.violations {
       e := v.*
       if e.stack.len == 0 { e.stack = rep.stack }
