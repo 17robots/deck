@@ -1,5 +1,5 @@
 #target(kernel: darwin)
-// HTTPS for `deck server` needs OpenSSL (std/net/tls), which is Linux only: on macOS the
+// HTTPS for `deck server` needs OpenSSL (kit/tls), which is Linux only: on macOS the
 // server refuses --tls-cert. Clients use the pure-Dyn TLS 1.3 client on both platforms.
 
 use "core/io"
