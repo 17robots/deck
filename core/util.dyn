@@ -1,5 +1,6 @@
 // Small helpers shared by the server, the worker and the CLI: text, hex, hashing, validation.
 
+use "core/crypto/sha256"
 use "core/io"
 use json "heap/encoding/json"
 use "heap/strings"
@@ -63,6 +64,46 @@ pub fn find_byte(s: str, needle: u8) usize {
   return strings.find_byte(s, needle) catch s.len
 }
 
+const HexDigits: str = "0123456789abcdef"
+
+/// Lowercase hex encoding into a caller-supplied buffer (`dst.len >= data.len * 2`).
+pub fn hex_encode_into(dst: []u8, data: []const u8) str {
+  for i in 0..data.len {
+    b := data[i]
+    dst[i * 2] = HexDigits[b >> 4]
+    dst[i * 2 + 1] = HexDigits[b & 15]
+  }
+  return #cast(str, dst[..data.len * 2])
+}
+
+fn hex_nibble(c: u8) i32 {
+  if c >= '0' && c <= '9' { return c - '0' }
+  if c >= 'a' && c <= 'f' { return (c - 'a') + 10 }
+  if c >= 'A' && c <= 'F' { return (c - 'A') + 10 }
+  return -1
+}
+
+/// Decodes hex `text` into a caller-supplied buffer (`dst.len >= text.len / 2`), returning byte count.
+pub fn hex_decode_into(dst: []u8, text: str) usize!io.IoErr {
+  if (text.len & 1) != 0 { fail .InvalidInput }
+  n := text.len / 2
+  if n > dst.len { fail .InvalidInput }
+  for i in 0..n {
+    hi := hex_nibble(text[i * 2])
+    lo := hex_nibble(text[i * 2 + 1])
+    if hi < 0 || lo < 0 { fail .InvalidInput }
+    dst[i] = #cast(u8, (hi << 4) | lo)
+  }
+  return n
+}
+
+/// Computes SHA-256 of `data` as 64 lowercase hex chars in `buf` (zero heap allocation).
+pub fn sha256_hex_buf(buf: []u8, data: []const u8) str {
+  digest: [32]u8
+  _ = sha256.sum(digest[..], data)
+  return hex_encode_into(buf, digest[..])
+}
+
 pub fn hex_encode(data: []const u8) str in region {
   return kit.hex_encode(data)
 }
@@ -77,6 +118,40 @@ pub fn sha256_hex(data: []const u8) str in region {
 
 pub fn sha256_str(s: str) str in region {
   return kit.sha256_hex(s)
+}
+
+/// Appends `s` as a JSON-quoted string directly into `b`, avoiding a temporary string allocation.
+pub fn push_json_str(b: *strings.Builder, s: str) in region {
+  strings.push_byte(b, '"')
+  start: usize = 0
+  for i in 0..s.len {
+    c := s[i]
+    if c == '"' || c == '\\' || c < 0x20 {
+      if i > start { strings.push(b, s[start..i]) }
+      if c == '"' {
+        strings.push(b, "\\\"")
+      } else if c == '\\' {
+        strings.push(b, "\\\\")
+      } else if c == 0x08 {
+        strings.push(b, "\\b")
+      } else if c == 0x0c {
+        strings.push(b, "\\f")
+      } else if c == '\n' {
+        strings.push(b, "\\n")
+      } else if c == '\r' {
+        strings.push(b, "\\r")
+      } else if c == '\t' {
+        strings.push(b, "\\t")
+      } else {
+        strings.push(b, "\\u00")
+        strings.push_byte(b, HexDigits[c >> 4])
+        strings.push_byte(b, HexDigits[c & 15])
+      }
+      start = i + 1
+    }
+  }
+  if start < s.len { strings.push(b, s[start..]) }
+  strings.push_byte(b, '"')
 }
 
 /// `nbytes` random bytes as lowercase hex. Panics when the system has no randomness: deck

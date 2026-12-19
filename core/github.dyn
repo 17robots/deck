@@ -113,11 +113,20 @@ fn status_of(r: *const RunRecord, needed: i64, details: bool) StatusRequest in r
 
 /// Text on one line, at most `max` bytes (a status description; a comment's title).
 fn flat_line(s: str, max: usize) str in region {
-  out := strings.make_builder(s.len)
-  for c in s {
+  clipped := clip(s, max)
+  needs := false
+  for c in clipped {
+    if c < ' ' || c == 0x7f {
+      needs = true
+      break
+    }
+  }
+  if !needs { return clipped }
+  out := strings.make_builder(clipped.len)
+  for c in clipped {
     strings.push_byte(&out, if c < ' ' || c == 0x7f { ' ' } else { c })
   }
-  return clip(strings.text(&out), max)
+  return strings.text(&out)
 }
 
 /// Queues the commit status of run `run_id` (proposed and tracked runs of pipelines that

@@ -83,8 +83,12 @@ pub struct BundleRead {
 pub fn read_artifact_bundle(data: []const u8) BundleRead in region {
   b := json.unmarshal_bytes<ArtifactBundle>(data) catch { return .{ error: "not a deck artifact bundle" } }
   if b.format != ArtifactFormat { return .{ error: strings.format("artifact format '{}' is not {}", clip(b.format, 40), ArtifactFormat) } }
-  doc := json.parse_borrowed_bytes(data) catch { return .{ error: "not a deck artifact bundle" } }
-  if json.kind(json.object_get(json.object_get(doc, "manifest"), "wait")) != .Bool { return .{ error: "the manifest does not say whether the run waits for approval (wait)" } }
+  has_wait := false
+  region scratch {
+    doc := json.parse_borrowed_bytes(data) catch &json.Nil
+    has_wait = json.kind(json.object_get(json.object_get(doc, "manifest"), "wait")) == .Bool
+  }
+  if !has_wait { return .{ error: "the manifest does not say whether the run waits for approval (wait)" } }
   m := &b.manifest
   if m.total < 0 || m.gate < 0 || m.gate > m.total || m.total > 10000 { return .{ error: "the manifest's gate is out of range" } }
   if m.gate_index < 0 || m.gate_index > 1000 { return .{ error: "the manifest's gate_index is out of range" } }
@@ -102,31 +106,39 @@ pub fn manifest_waits(m: *const RunManifest) bool {
   return m.gate < m.total || m.wait
 }
 
+fn push_waiting_keys(out: *strings.Builder, m: *const RunManifest) in region {
+  first := true
+  for i in 0..m.steps.len {
+    if #cast(i64, i) >= m.gate && m.steps[i].kind != "approve" {
+      if !first { strings.push(out, ", ") }
+      strings.push(out, m.steps[i].key)
+      first = false
+    }
+  }
+}
+
 /// What reviewers see: which steps ran, which wait, and dam plans' change counts.
-pub fn manifest_summary(b: *const ArtifactBundle) str in region {
+pub fn manifest_summary(b: *const ArtifactBundle) str in region out_mem {
   m := &b.manifest
   ran: i64 = 0
   for *s in m.steps {
     if s.ran { ran += 1 }
-  }
-  waiting: [..]str
-  for i in 0..m.steps.len {
-    if #cast(i64, i) >= m.gate && m.steps[i].kind != "approve" { #push(&waiting, m.steps[i].key) }
   }
   out := strings.make_builder(256)
   strings.push_format(&out, "recipe {}: {} of {} step(s) ran", m.recipe, ran, m.total)
   if m.gate < m.total {
     if m.gate_index > 0 {
       if m.gate_question.len > 0 {
-        strings.push_format(&out, "; gate {}: \"{}\"; after approval: {}", m.gate_index + 1, clip(m.gate_question, 160), strings.join(waiting[..], ", "))
+        strings.push_format(&out, "; gate {}: \"{}\"; after approval: ", m.gate_index + 1, clip(m.gate_question, 160))
       } else {
-        strings.push_format(&out, "; gate {}; after approval: {}", m.gate_index + 1, strings.join(waiting[..], ", "))
+        strings.push_format(&out, "; gate {}; after approval: ", m.gate_index + 1)
       }
     } else if m.gate_question.len > 0 {
-      strings.push_format(&out, "; \"{}\"; after approval: {}", clip(m.gate_question, 160), strings.join(waiting[..], ", "))
+      strings.push_format(&out, "; \"{}\"; after approval: ", clip(m.gate_question, 160))
     } else {
-      strings.push_format(&out, "; after approval: {}", strings.join(waiting[..], ", "))
+      strings.push(&out, "; after approval: ")
     }
+    push_waiting_keys(&out, m)
   } else if m.wait {
     if m.gate_index > 0 {
       strings.push_format(&out, "; gate {}: waits for approval: the recipe stops before a gate the trusted recipe has", m.gate_index + 1)
@@ -137,9 +149,15 @@ pub fn manifest_summary(b: *const ArtifactBundle) str in region {
   if m.changes { strings.push(&out, "; changes found") }
   for *f in b.files {
     if !strings.starts_with(f.path, ".deck/plans/") || !strings.ends_with(f.path, ".plan") { continue }
-    data := base64.decode_str(f.data_b64) catch { continue }
-    facts := plan_facts(data)
-    if facts.ok { strings.push_format(&out, "; {}: {}", f.path[12..], facts.summary) }
+    region scratch {
+      data := base64.decode_str(f.data_b64) catch { continue }
+      facts := plan_facts(data)
+      if facts.ok {
+        in out_mem {
+          strings.push_format(&out, "; {}: {}", f.path[12..], facts.summary)
+        }
+      }
+    }
   }
   return strings.text(&out)
 }

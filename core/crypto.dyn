@@ -17,13 +17,12 @@ pub const KeyLen: usize = 32
 
 /// The master key: hex text of 32 bytes. Fails on anything else (a passphrase is not a key).
 pub fn parse_master_key(text: str) [32]u8!io.IoErr {
-  region scratch {
-    raw := try hex_decode(trim_ascii(text))
-    if raw.len != KeyLen { fail .InvalidInput }
-    key: [32]u8
-    for i in 0..KeyLen { key[i] = raw[i] }
-    return key
-  }
+  trimmed := trim_ascii(text)
+  if trimmed.len != KeyLen * 2 { fail .InvalidInput }
+  key: [32]u8
+  n := try hex_decode_into(key[..], trimmed)
+  if n != KeyLen { fail .InvalidInput }
+  return key
 }
 
 /// Loads `<data_dir>/master.key`, creating it (mode 0600) with a fresh random key when it does
@@ -73,14 +72,36 @@ pub fn seal_with(key: *const [32]u8, aad: str, plaintext: str) str!io.IoErr in r
   nonce: [12]u8
   random.fill(nonce[..]) catch { fail .InvalidInput }
   tag: [16]u8
+  total_len := 3 + 24 + 1 + 32 + 1 + plaintext.len * 2
+  if plaintext.len <= 1024 {
+    cipher_buf: [1024]u8
+    cipher := cipher_buf[..plaintext.len]
+    aead.seal(cipher, tag[..], plaintext, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
+    res := #alloc([]u8, total_len)
+    res[0] = 'v'
+    res[1] = '1'
+    res[2] = ':'
+    _ = hex_encode_into(res[3..27], nonce[..])
+    res[27] = ':'
+    _ = hex_encode_into(res[28..60], tag[..])
+    res[60] = ':'
+    _ = hex_encode_into(res[61..], cipher)
+    return #cast(str, res)
+  }
   region scratch {
     cipher := #alloc([]u8, plaintext.len)
     aead.seal(cipher, tag[..], plaintext, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
-    nh := hex_encode(nonce[..])
-    th := hex_encode(tag[..])
-    ch := hex_encode(cipher)
     in out {
-      return strings.format("v1:{}:{}:{}", nh, th, ch)
+      res := #alloc([]u8, total_len)
+      res[0] = 'v'
+      res[1] = '1'
+      res[2] = ':'
+      _ = hex_encode_into(res[3..27], nonce[..])
+      res[27] = ':'
+      _ = hex_encode_into(res[28..60], tag[..])
+      res[60] = ':'
+      _ = hex_encode_into(res[61..], cipher)
+      return #cast(str, res)
     }
   }
 }
@@ -97,20 +118,36 @@ pub fn open_secret(master: *const [32]u8, stack: str, name: str, sealed: str) st
 pub fn open_with(key: *const [32]u8, aad: str, sealed: str) str!io.IoErr in region out {
   if !strings.starts_with(sealed, "v1:") { fail .InvalidInput }
   p1 := strings.cut(sealed[3..], ":")
-  if !p1.found { fail .InvalidInput }
+  if !p1.found || p1.before.len != 24 { fail .InvalidInput }
   p2 := strings.cut(p1.after, ":")
-  if !p2.found { fail .InvalidInput }
+  if !p2.found || p2.before.len != 32 || (p2.after.len & 1) != 0 { fail .InvalidInput }
+  nonce: [12]u8
+  tag: [16]u8
+  _ = try hex_decode_into(nonce[..], p1.before)
+  _ = try hex_decode_into(tag[..], p2.before)
+  clen := p2.after.len / 2
+  if clen <= 1024 {
+    cipher_buf: [1024]u8
+    _ = try hex_decode_into(cipher_buf[..clen], p2.after)
+    plain := #alloc([]u8, clen)
+    aead.open(plain, cipher_buf[..clen], tag[..], aad, key.*[..], nonce[..]) catch { fail .PermissionDenied }
+    return #cast(str, plain)
+  }
   region scratch {
-    nonce := try hex_decode(p1.before)
-    tag := try hex_decode(p2.before)
     cipher := try hex_decode(p2.after)
-    if nonce.len != 12 || tag.len != 16 { fail .InvalidInput }
     in out {
       plain := #alloc([]u8, cipher.len)
-      aead.open(plain, cipher, tag, aad, key.*[..], nonce) catch { fail .PermissionDenied }
+      aead.open(plain, cipher, tag[..], aad, key.*[..], nonce[..]) catch { fail .PermissionDenied }
       return #cast(str, plain)
     }
   }
+}
+
+/// Computes HMAC-SHA256 as 64 lowercase hex chars in `buf` (zero heap allocation).
+pub fn hmac_sha256_hex_buf(buf: []u8, key: []const u8, message: []const u8) str {
+  mac: [32]u8
+  _ = hmac.sha256(mac[..], key, message)
+  return hex_encode_into(buf, mac[..])
 }
 
 pub fn hmac_sha256_hex(key: []const u8, message: []const u8) str in region {
@@ -127,11 +164,14 @@ pub fn verify_hmac_signature(secret: str, message: []const u8, header: str) bool
   if !strings.starts_with(h, "sha256=") { return false }
   given := h[7..]
   if given.len != 64 { return false }
-  region scratch {
-    lower := strings.ascii_lower(given)
-    want := hmac_sha256_hex(secret, message)
-    return ct_equal(want, lower)
+  lower_buf: [64]u8
+  for i in 0..64 {
+    c := given[i]
+    lower_buf[i] = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
   }
+  want_buf: [64]u8
+  want := hmac_sha256_hex_buf(want_buf[..], secret, message)
+  return ct_equal(want, #cast(str, lower_buf[..]))
 }
 
 /// A new API token: "deck_" and 40 hex digits (160 random bits).

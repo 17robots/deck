@@ -465,15 +465,18 @@ pub fn bump_stack_config(store: *const Store, name: str) !io.IoErr {
   try db.run(&p.statement, now_unix_secs(), name)
 }
 
+const SqlGetStack: str = "SELECT name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, drifted, drift_checked_at, last_applied_sha, config_version, created_at, updated_at, proposed_pool, allow_self_approval, policy, allow_unmapped_authors, protected_steps, recipe_params, upstreams, github_repo, github_comments FROM stacks WHERE name = ?"
+const SqlListStacks: str = "SELECT name, repo_url, branch, path, target_kind, target, policy_file, autodeploy, required_approvals, drift_schedule, drift_remediate, worker_pool, timeout_secs, drifted, drift_checked_at, last_applied_sha, config_version, created_at, updated_at, proposed_pool, allow_self_approval, policy, allow_unmapped_authors, protected_steps, recipe_params, upstreams, github_repo, github_comments FROM stacks ORDER BY name"
+
 pub fn get_stack(store: *const Store, name: str) StackRecord!io.IoErr in region {
-  q := try db.prepare(store.db, strings.format("SELECT {} FROM stacks WHERE name = ?", StackCols))
+  q := try db.prepare(store.db, SqlGetStack)
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, name)) { fail .NotFound }
   return read_stack_row(&q.statement)
 }
 
 pub fn list_stacks(store: *const Store) []StackRecord!io.IoErr in region {
-  q := try db.prepare(store.db, strings.format("SELECT {} FROM stacks ORDER BY name", StackCols))
+  q := try db.prepare(store.db, SqlListStacks)
   defer db.finalize(&q.statement)
   rows: [..]StackRecord
   for try db.next(&q.statement) {
@@ -609,8 +612,14 @@ pub fn set_run_outputs(store: *const Store, id: str, outputs: str) !io.IoErr {
   try db.run(&p.statement, outputs, id)
 }
 
+const SqlGetRun: str = "SELECT id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes FROM runs WHERE id = ?"
+const SqlListRunsStackState: str = "SELECT id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes FROM runs WHERE stack = ? AND state = ? ORDER BY created_at DESC, rowid DESC LIMIT ?"
+const SqlListRunsStack: str = "SELECT id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes FROM runs WHERE stack = ? ORDER BY created_at DESC, rowid DESC LIMIT ?"
+const SqlListRunsState: str = "SELECT id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes FROM runs WHERE state = ? ORDER BY created_at DESC, rowid DESC LIMIT ?"
+const SqlListRunsAll: str = "SELECT id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?"
+
 pub fn get_run(store: *const Store, id: str) RunRecord!io.IoErr in region {
-  q := try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE id = ?", RunCols))
+  q := try db.prepare(store.db, SqlGetRun)
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, id)) { fail .NotFound }
   return read_run_row(&q.statement)
@@ -621,19 +630,19 @@ pub fn get_run(store: *const Store, id: str) RunRecord!io.IoErr in region {
 pub fn list_runs(store: *const Store, stack: str, state: str, limit: i64) []RunRecord!io.IoErr in region {
   q: db.Prepared
   if stack.len > 0 && state.len > 0 {
-    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE stack = ? AND state = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    q = try db.prepare(store.db, SqlListRunsStackState)
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, stack, state, limit)
   } else if stack.len > 0 {
-    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE stack = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    q = try db.prepare(store.db, SqlListRunsStack)
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, stack, limit)
   } else if state.len > 0 {
-    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE state = ? ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    q = try db.prepare(store.db, SqlListRunsState)
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, state, limit)
   } else {
-    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    q = try db.prepare(store.db, SqlListRunsAll)
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, limit)
   }
@@ -950,14 +959,17 @@ fn read_token_row(st: *const db.Statement) TokenRecord in region {
   }
 }
 
+const SqlLookupToken: str = "SELECT id, subject, role, stacks, pool, token_hash, expires_at, revoked, created_at FROM tokens WHERE token_hash = ?"
+const SqlGetUsableToken: str = "SELECT id, subject, role, stacks, pool, token_hash, expires_at, revoked, created_at FROM tokens WHERE id = ?"
+const SqlListTokens: str = "SELECT id, subject, role, stacks, pool, token_hash, expires_at, revoked, created_at FROM tokens ORDER BY created_at DESC, id"
+
 /// Stores a token by the SHA-256 of `raw`. Re-storing the same value under an id keeps a
 /// revocation; a different value (a rotation) replaces the row and is usable.
 pub fn upsert_token(store: *const Store, t: *const TokenRecord, raw: str) !io.IoErr {
   p := try db.prepare(store.db, "INSERT INTO tokens (id, subject, role, stacks, pool, token_hash, expires_at, revoked, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET subject = excluded.subject, role = excluded.role, stacks = excluded.stacks, pool = excluded.pool, token_hash = excluded.token_hash, expires_at = excluded.expires_at, revoked = CASE WHEN tokens.token_hash = excluded.token_hash THEN tokens.revoked ELSE 0 END")
   defer db.finalize(&p.statement)
-  region scratch {
-    try db.run(&p.statement, t.id, t.subject, t.role, t.stacks, t.pool, sha256_str(raw), t.expires_at, now_unix_secs())
-  }
+  hbuf: [64]u8
+  try db.run(&p.statement, t.id, t.subject, t.role, t.stacks, t.pool, sha256_hex_buf(hbuf[..], raw), t.expires_at, now_unix_secs())
 }
 
 fn token_usable(t: *const TokenRecord, now: i64) bool {
@@ -969,16 +981,17 @@ fn token_usable(t: *const TokenRecord, now: i64) bool {
 /// one.
 pub fn lookup_token(store: *const Store, raw: str) TokenRecord!io.IoErr in region {
   if raw.len == 0 { fail .PermissionDenied }
-  q := try db.prepare(store.db, strings.format("SELECT {} FROM tokens WHERE token_hash = ?", TokenCols))
+  q := try db.prepare(store.db, SqlLookupToken)
   defer db.finalize(&q.statement)
-  if !(try db.first(&q.statement, sha256_str(raw))) { fail .PermissionDenied }
+  hbuf: [64]u8
+  if !(try db.first(&q.statement, sha256_hex_buf(hbuf[..], raw))) { fail .PermissionDenied }
   t := read_token_row(&q.statement)
   if !token_usable(&t, now_unix_secs()) { fail .PermissionDenied }
   return t
 }
 
 pub fn get_usable_token(store: *const Store, id: str) TokenRecord!io.IoErr in region {
-  q := try db.prepare(store.db, strings.format("SELECT {} FROM tokens WHERE id = ?", TokenCols))
+  q := try db.prepare(store.db, SqlGetUsableToken)
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, id)) { fail .NotFound }
   t := read_token_row(&q.statement)
@@ -990,13 +1003,16 @@ pub fn token_value_revoked(store: *const Store, id: str, raw: str) bool!io.IoErr
   q := try db.prepare(store.db, "SELECT token_hash, revoked FROM tokens WHERE id = ?")
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, id)) { return false }
-  region scratch {
-    return db.integer(&q.statement, 1) != 0 && db.text(&q.statement, 0) == sha256_str(raw)
+  if db.integer(&q.statement, 1) == 0 { return false }
+  hbuf: [64]u8
+  tbuf: [256]u8
+  region scratch(tbuf[..]) {
+    return db.text(&q.statement, 0) == sha256_hex_buf(hbuf[..], raw)
   }
 }
 
 pub fn list_tokens(store: *const Store) []TokenRecord!io.IoErr in region {
-  q := try db.prepare(store.db, strings.format("SELECT {} FROM tokens ORDER BY created_at DESC, id", TokenCols))
+  q := try db.prepare(store.db, SqlListTokens)
   defer db.finalize(&q.statement)
   rows: [..]TokenRecord
   for try db.next(&q.statement) {
@@ -1023,9 +1039,8 @@ pub fn revoke_token(store: *const Store, id: str) bool!io.IoErr {
 pub fn create_session(store: *const Store, raw_id: str, token_id: str, subject: str, csrf: str, expires_at: i64) !io.IoErr {
   p := try db.prepare(store.db, "INSERT INTO sessions (id_hash, token_id, subject, csrf, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)")
   defer db.finalize(&p.statement)
-  region scratch {
-    try db.run(&p.statement, sha256_str(raw_id), token_id, subject, csrf, expires_at, now_unix_secs())
-  }
+  hbuf: [64]u8
+  try db.run(&p.statement, sha256_hex_buf(hbuf[..], raw_id), token_id, subject, csrf, expires_at, now_unix_secs())
 }
 
 pub struct SessionRecord {
@@ -1040,7 +1055,8 @@ pub struct SessionRecord {
 pub fn get_session(store: *const Store, raw_id: str) SessionRecord!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT token_id, csrf, expires_at, subject FROM sessions WHERE id_hash = ?")
   defer db.finalize(&q.statement)
-  if !(try db.first(&q.statement, sha256_str(raw_id))) { fail .NotFound }
+  hbuf: [64]u8
+  if !(try db.first(&q.statement, sha256_hex_buf(hbuf[..], raw_id))) { fail .NotFound }
   s := SessionRecord{ token_id: db.text(&q.statement, 0), csrf: db.text(&q.statement, 1), expires_at: db.integer(&q.statement, 2), subject: db.text(&q.statement, 3) }
   if now_unix_secs() >= s.expires_at { fail .NotFound }
   return s
@@ -1049,9 +1065,8 @@ pub fn get_session(store: *const Store, raw_id: str) SessionRecord!io.IoErr in r
 pub fn delete_session(store: *const Store, raw_id: str) !io.IoErr {
   p := try db.prepare(store.db, "DELETE FROM sessions WHERE id_hash = ? OR expires_at < ?")
   defer db.finalize(&p.statement)
-  region scratch {
-    try db.run(&p.statement, sha256_str(raw_id), now_unix_secs())
-  }
+  hbuf: [64]u8
+  try db.run(&p.statement, sha256_hex_buf(hbuf[..], raw_id), now_unix_secs())
 }
 
 // --- Webhook deliveries ---
@@ -1244,15 +1259,24 @@ pub fn put_channel(store: *const Store, c: *const ChannelRecord) !io.IoErr {
   try db.run(&p.statement, c.name, c.kind, c.target, c.secret, c.display, c.events, c.stacks, c.email_from, c.email_to, c.created_by, now, now)
 }
 
+const SqlGetChannel: str = "SELECT name, kind, target, secret, display, events, stacks, email_from, email_to, created_by, created_at, updated_at FROM channels WHERE name = ?"
+const SqlListChannels: str = "SELECT name, kind, target, secret, display, events, stacks, email_from, email_to, created_by, created_at, updated_at FROM channels ORDER BY name"
+
+pub fn has_channels(store: *const Store) bool {
+  q := db.prepare(store.db, "SELECT 1 FROM channels LIMIT 1") catch { return false }
+  defer db.finalize(&q.statement)
+  return db.first(&q.statement) catch false
+}
+
 pub fn get_channel(store: *const Store, name: str) ChannelRecord!io.IoErr in region {
-  q := try db.prepare(store.db, strings.format("SELECT {} FROM channels WHERE name = ?", ChannelCols))
+  q := try db.prepare(store.db, SqlGetChannel)
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, name)) { fail .NotFound }
   return read_channel_row(&q.statement)
 }
 
 pub fn list_channels(store: *const Store) []ChannelRecord!io.IoErr in region {
-  q := try db.prepare(store.db, strings.format("SELECT {} FROM channels ORDER BY name", ChannelCols))
+  q := try db.prepare(store.db, SqlListChannels)
   defer db.finalize(&q.statement)
   rows: [..]ChannelRecord
   for try db.next(&q.statement) { #push(&rows, read_channel_row(&q.statement)) }
@@ -1308,11 +1332,15 @@ pub fn enqueue_outbox(store: *const Store, o: *const OutboxRecord) !io.IoErr {
   try db.run(&p.statement, o.kind, o.channel, o.event, o.stack, o.run_id, o.payload, now, now, now)
 }
 
+const SqlClaimOutbox: str = "SELECT id, kind, channel, event, stack, run_id, payload, attempts, next_at, state, last_error, created_at, updated_at, claim FROM outbox WHERE state = 'pending' AND next_at <= ? ORDER BY next_at, id LIMIT ?"
+const SqlListOutboxRun: str = "SELECT id, kind, channel, event, stack, run_id, payload, attempts, next_at, state, last_error, created_at, updated_at, claim FROM outbox WHERE run_id = ? ORDER BY id DESC LIMIT ?"
+const SqlListOutboxAll: str = "SELECT id, kind, channel, event, stack, run_id, payload, attempts, next_at, state, last_error, created_at, updated_at, claim FROM outbox ORDER BY id DESC LIMIT ?"
+
 /// Pending deliveries that are due, oldest first, each claimed for `hold_secs` under a new
 /// claim token (a dispatcher that dies mid-delivery leaves them to be retried then; one that
 /// comes back late finds its claim gone).
 pub fn claim_outbox(store: *const Store, now: i64, limit: i64, hold_secs: i64) []OutboxRecord!io.IoErr in region {
-  q := try db.prepare(store.db, strings.format("SELECT {} FROM outbox WHERE state = 'pending' AND next_at <= ? ORDER BY next_at, id LIMIT ?", OutboxCols))
+  q := try db.prepare(store.db, SqlClaimOutbox)
   defer db.finalize(&q.statement)
   try db.query(&q.statement, now, limit)
   rows: [..]OutboxRecord
@@ -1320,9 +1348,9 @@ pub fn claim_outbox(store: *const Store, now: i64, limit: i64, hold_secs: i64) [
   out := rows[..]
   if out.len == 0 { return out }
   claim := random_hex(16)
+  u := try db.prepare(store.db, "UPDATE outbox SET next_at = ?, updated_at = ?, claim = ? WHERE id = ? AND state = 'pending'")
+  defer db.finalize(&u.statement)
   for *r in out {
-    u := try db.prepare(store.db, "UPDATE outbox SET next_at = ?, updated_at = ?, claim = ? WHERE id = ? AND state = 'pending'")
-    defer db.finalize(&u.statement)
     try db.run(&u.statement, now + hold_secs, now, claim, r.id)
     r.claim = claim
   }
@@ -1357,11 +1385,11 @@ pub fn finish_outbox(store: *const Store, id: i64, claim: str, state: str, attem
 pub fn list_outbox(store: *const Store, run_id: str, limit: i64) []OutboxRecord!io.IoErr in region {
   q: db.Prepared
   if run_id.len > 0 {
-    q = try db.prepare(store.db, strings.format("SELECT {} FROM outbox WHERE run_id = ? ORDER BY id DESC LIMIT ?", OutboxCols))
+    q = try db.prepare(store.db, SqlListOutboxRun)
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, run_id, limit)
   } else {
-    q = try db.prepare(store.db, strings.format("SELECT {} FROM outbox ORDER BY id DESC LIMIT ?", OutboxCols))
+    q = try db.prepare(store.db, SqlListOutboxAll)
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, limit)
   }
@@ -1459,8 +1487,7 @@ pub fn use_oidc_state(store: *const Store, state: str, expires_at: i64) bool!io.
   try db.run(&old.statement, now_unix_secs())
   p := try db.prepare(store.db, "INSERT INTO oidc_used (state_hash, expires_at) VALUES (?, ?) ON CONFLICT (state_hash) DO NOTHING")
   defer db.finalize(&p.statement)
-  region scratch {
-    try db.run(&p.statement, sha256_str(state), expires_at)
-  }
+  hbuf: [64]u8
+  try db.run(&p.statement, sha256_hex_buf(hbuf[..], state), expires_at)
   return db.changes(store.db) > 0
 }

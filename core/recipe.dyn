@@ -429,6 +429,64 @@ fn names_an_arg(r: *const RecipeDef, n: str) bool {
   return false
 }
 
+fn dcf_child_count(v: *const dcf.Value) usize {
+  n: usize = 0
+  c := v.first
+  for c != nil {
+    n += 1
+    c = c.next
+  }
+  return n
+}
+
+fn has_template(s: str) bool {
+  i: usize = 0
+  for i + 1 < s.len {
+    if s[i] == '{' && s[i + 1] == '{' {
+      j := i + 2
+      for j + 1 < s.len {
+        if s[j] == '}' && s[j + 1] == '}' { return true }
+        j += 1
+      }
+      return false
+    }
+    i += 1
+  }
+  return false
+}
+
+fn first_template_arg(r: *const RecipeDef, s: str) str {
+  i: usize = 0
+  for i + 1 < s.len {
+    if s[i] == '{' && s[i + 1] == '{' {
+      j := i + 2
+      found := false
+      for j + 1 < s.len {
+        if s[j] == '}' && s[j + 1] == '}' {
+          found = true
+          break
+        }
+        j += 1
+      }
+      if !found { break }
+      n := trim_ascii(s[i + 2..j])
+      if names_an_arg(r, n) { return n }
+      i = j + 2
+      continue
+    }
+    i += 1
+  }
+  return ""
+}
+
+fn first_word(s: str) str {
+  i: usize = 0
+  for i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+  start := i
+  for i < s.len && s[i] != ' ' && s[i] != '\t' { i += 1 }
+  return s[start..i]
+}
+
 /// Parses and checks a recipe file. `dir` is the directory it was read from.
 pub fn parse_recipe_file(src: str, dir: str) RecipeLoad in region {
   err_msg: str = ""
@@ -445,6 +503,7 @@ pub fn parse_recipe_file(src: str, dir: str) RecipeLoad in region {
   vars: [..]VarDef
   vt := dcf.get(root, "vars")
   if dcf.kind(vt) == .Table {
+    #reserve(&vars, dcf_child_count(vt))
     c := vt.first
     for c != nil {
       if !valid_arg_name(c.key) { return load_err(strings.format("var '{}': names are a-z, 0-9 and '_', starting with a letter or '_'", c.key)) }
@@ -470,6 +529,7 @@ pub fn parse_recipe_file(src: str, dir: str) RecipeLoad in region {
   f.vars = vars[..]
   recipes: [..]RecipeDef
   rt := dcf.get(root, "recipes")
+  #reserve(&recipes, dcf_child_count(rt))
   c := rt.first
   for c != nil {
     r := RecipeDef{ name: c.key }
@@ -490,33 +550,35 @@ pub fn parse_recipe_file(src: str, dir: str) RecipeLoad in region {
     specs: [..]ArgDef
     {
       av := dcf.get(c, "args")
-      e := av.first
-      if dcf.kind(av) != .List { e = nil }
-      for e != nil {
-        if dcf.kind(e) == .Table {
-          a := parse_arg_spec(text_of(e, "name"))
-          if find_byte(text_of(e, "name"), '=') < text_of(e, "name").len { return load_err(strings.format("recipe '{}': argument '{}': give a typed argument's default as `default`", r.name, text_of(e, "name"))) }
-          a.doc = text_of(e, "doc")
-          a.kind = text_of(e, "type")
-          if a.kind == "string" { a.kind = "" }
-          a.choices = str_list(dcf.get(e, "choices"))
-          if has_key(e, "default") {
-            a.has_default = true
-            a.default = text_of(e, "default")
+      if dcf.kind(av) == .List {
+        #reserve(&specs, dcf_child_count(av))
+        e := av.first
+        for e != nil {
+          if dcf.kind(e) == .Table {
+            a := parse_arg_spec(text_of(e, "name"))
+            if find_byte(text_of(e, "name"), '=') < text_of(e, "name").len { return load_err(strings.format("recipe '{}': argument '{}': give a typed argument's default as `default`", r.name, text_of(e, "name"))) }
+            a.doc = text_of(e, "doc")
+            a.kind = text_of(e, "type")
+            if a.kind == "string" { a.kind = "" }
+            a.choices = str_list(dcf.get(e, "choices"))
+            if has_key(e, "default") {
+              a.has_default = true
+              a.default = text_of(e, "default")
+            }
+            if a.kind == "choice" && a.choices.len == 0 { return load_err(strings.format("recipe '{}': argument '{}' is a choice and needs choices", r.name, a.name)) }
+            if a.kind != "choice" && a.choices.len > 0 { return load_err(strings.format("recipe '{}': argument '{}' has choices; set type = choice", r.name, a.name)) }
+            if a.choices.len > MaxArgChoices { return load_err(strings.format("recipe '{}': argument '{}' has more than {} choices", r.name, a.name, MaxArgChoices)) }
+            if a.has_default && a.variadic != 0 { return load_err(strings.format("recipe '{}': the variadic argument '{}' cannot have a default", r.name, a.name)) }
+            if a.has_default && !has_template(a.default) {
+              why := check_arg_value(&a, a.default)
+              if why.len > 0 { return load_err(strings.format("recipe '{}': the default: {}", r.name, why)) }
+            }
+            #push(&specs, a)
+          } else {
+            #push(&specs, parse_arg_spec(dcf.text(e)))
           }
-          if a.kind == "choice" && a.choices.len == 0 { return load_err(strings.format("recipe '{}': argument '{}' is a choice and needs choices", r.name, a.name)) }
-          if a.kind != "choice" && a.choices.len > 0 { return load_err(strings.format("recipe '{}': argument '{}' has choices; set type = choice", r.name, a.name)) }
-          if a.choices.len > MaxArgChoices { return load_err(strings.format("recipe '{}': argument '{}' has more than {} choices", r.name, a.name, MaxArgChoices)) }
-          if a.has_default && a.variadic != 0 { return load_err(strings.format("recipe '{}': the variadic argument '{}' cannot have a default", r.name, a.name)) }
-          if a.has_default && template_names(a.default).len == 0 {
-            why := check_arg_value(&a, a.default)
-            if why.len > 0 { return load_err(strings.format("recipe '{}': the default: {}", r.name, why)) }
-          }
-          #push(&specs, a)
-        } else {
-          #push(&specs, parse_arg_spec(dcf.text(e)))
+          e = e.next
         }
-        e = e.next
       }
     }
     #reserve(&args, specs.len)
@@ -539,11 +601,13 @@ pub fn parse_recipe_file(src: str, dir: str) RecipeLoad in region {
     st := dcf.get(c, "steps")
     if shorthand && !dcf.is_missing(st) { return load_err(strings.format("recipe '{}': use steps, or one of cmd, sh and dam, not both", r.name)) }
     if shorthand {
+      #reserve(&steps, 1)
       sd := StepDef{}
       why := parse_step(c, "main", &sd)
       if why.len > 0 { return load_err(strings.format("recipe '{}': {}", r.name, why)) }
       #push(&steps, sd)
     } else if dcf.kind(st) == .Table {
+      #reserve(&steps, dcf_child_count(st))
       s := st.first
       for s != nil {
         if !valid_recipe_name(s.key) { return load_err(strings.format("recipe '{}': step '{}': names are letters, digits, '_', '-' and '.'", r.name, s.key)) }
@@ -559,10 +623,9 @@ pub fn parse_recipe_file(src: str, dir: str) RecipeLoad in region {
     if !r.interpolate_args {
       for *sd in r.steps {
         if sd.kind != .Sh { continue }
-        for n in template_names(sd.sh) {
-          if names_an_arg(&r, n) {
-            return load_err(strings.format("recipe '{}', step '{}': {{{{{}}}}} pastes an argument into shell code; use \"${}\" (or \"$1\"...), or set interpolate_args = true if you accept the injection risk", r.name, sd.name, n, n))
-          }
+        n := first_template_arg(&r, sd.sh)
+        if n.len > 0 {
+          return load_err(strings.format("recipe '{}', step '{}': {{{{{}}}}} pastes an argument into shell code; use \"${}\" (or \"$1\"...), or set interpolate_args = true if you accept the injection risk", r.name, sd.name, n, n))
         }
       }
     }
@@ -579,9 +642,9 @@ pub fn parse_recipe_file(src: str, dir: str) RecipeLoad in region {
   }
   for *r in f.recipes {
     for dep in r.deps {
-      words := split_words(dep)
-      if words.len == 0 { return load_err(strings.format("recipe '{}': an empty dep", r.name)) }
-      if find_recipe(&f, words[0]) == nil { return load_err(strings.format("recipe '{}': dep '{}' is not a recipe", r.name, words[0])) }
+      w := first_word(dep)
+      if w.len == 0 { return load_err(strings.format("recipe '{}': an empty dep", r.name)) }
+      if find_recipe(&f, w) == nil { return load_err(strings.format("recipe '{}': dep '{}' is not a recipe", r.name, w)) }
     }
   }
   if f.default_recipe.len > 0 && find_recipe(&f, f.default_recipe) == nil { return load_err(strings.format("default '{}' is not a recipe", f.default_recipe)) }
@@ -647,17 +710,17 @@ pub fn split_words(s: str) []str in region {
 
 fn canon_push(b: *strings.Builder, key: str, value: str) in region {
   strings.push(b, key)
-  strings.push(b, "=")
-  strings.push(b, json_str(value))
-  strings.push(b, ";")
+  strings.push_byte(b, '=')
+  push_json_str(b, value)
+  strings.push_byte(b, ';')
 }
 
 fn canon_list(b: *strings.Builder, key: str, values: []const str) in region {
   strings.push(b, key)
   strings.push(b, "=[")
   for v in values {
-    strings.push(b, json_str(v))
-    strings.push(b, ",")
+    push_json_str(b, v)
+    strings.push_byte(b, ',')
   }
   strings.push(b, "];")
 }
@@ -666,32 +729,36 @@ fn canon_kv(b: *strings.Builder, key: str, values: []const KV) in region {
   strings.push(b, key)
   strings.push(b, "={")
   for *v in values {
-    strings.push(b, json_str(v.name))
-    strings.push(b, ":")
-    strings.push(b, json_str(v.value))
-    strings.push(b, ",")
+    push_json_str(b, v.name)
+    strings.push_byte(b, ':')
+    push_json_str(b, v.value)
+    strings.push_byte(b, ',')
   }
   strings.push(b, "};")
 }
 
-fn settings_digest(f: *const RecipeFile) str in region {
-  b := strings.make_builder(512)
-  canon_list(&b, "shell", f.shell)
-  canon_push(&b, "dotenv", f.dotenv)
-  canon_push(&b, "dotenv_required", bool_text(f.dotenv_required))
-  canon_kv(&b, "env", f.env)
-  canon_list(&b, "secrets", f.secrets)
-  for *v in f.vars {
-    canon_push(&b, "var", v.name)
-    canon_push(&b, "value", v.value)
-    canon_push(&b, "plain", bool_text(v.plain))
-    canon_push(&b, "env", v.env)
-    canon_push(&b, "has_default", bool_text(v.has_default))
-    canon_push(&b, "default", v.default)
-    canon_push(&b, "sh", v.sh)
-    canon_push(&b, "path", bool_text(v.path))
+fn settings_digest(f: *const RecipeFile) str in region out {
+  region scratch {
+    b := strings.make_builder(512)
+    canon_list(&b, "shell", f.shell)
+    canon_push(&b, "dotenv", f.dotenv)
+    canon_push(&b, "dotenv_required", bool_text(f.dotenv_required))
+    canon_kv(&b, "env", f.env)
+    canon_list(&b, "secrets", f.secrets)
+    for *v in f.vars {
+      canon_push(&b, "var", v.name)
+      canon_push(&b, "value", v.value)
+      canon_push(&b, "plain", bool_text(v.plain))
+      canon_push(&b, "env", v.env)
+      canon_push(&b, "has_default", bool_text(v.has_default))
+      canon_push(&b, "default", v.default)
+      canon_push(&b, "sh", v.sh)
+      canon_push(&b, "path", bool_text(v.path))
+    }
+    in out {
+      return sha256_hex(strings.bytes(&b))
+    }
   }
-  return sha256_hex(strings.bytes(&b))
 }
 
 /// The identity of a step as written: what it runs and with what settings, before any
@@ -707,22 +774,28 @@ pub fn step_canon(f: *const RecipeFile, r: *const RecipeDef, s: *const StepDef, 
   canon_list(&b, "recipe_shell", r.shell)
   canon_list(&b, "recipe_secrets", r.secrets)
   canon_push(&b, "interpolate_args", bool_text(r.interpolate_args))
-  arg_specs := #alloc([]str, r.args.len)
-  for i in 0..r.args.len {
+  strings.push(&b, "arg_specs=[")
+  if r.args.len > 0 {
     region scratch {
-      a := &r.args[i]
-      // A plain string argument keeps the text it had before arguments had types.
-      t := arg_type_text(a)
-      in out {
-        arg_specs[i] = if t.len > 0 {
-          strings.format("{}{}={}:{} type={}", variadic_mark(a.variadic), a.name, bool_text(a.has_default), a.default, t)
+      tmp := strings.make_builder(128)
+      for i in 0..r.args.len {
+        a := &r.args[i]
+        // A plain string argument keeps the text it had before arguments had types.
+        t := arg_type_text(a)
+        strings.clear(&tmp)
+        if t.len > 0 {
+          strings.push_format(&tmp, "{}{}={}:{} type={}", variadic_mark(a.variadic), a.name, bool_text(a.has_default), a.default, t)
         } else {
-          strings.format("{}{}={}:{}", variadic_mark(a.variadic), a.name, bool_text(a.has_default), a.default)
+          strings.push_format(&tmp, "{}{}={}:{}", variadic_mark(a.variadic), a.name, bool_text(a.has_default), a.default)
+        }
+        in out {
+          push_json_str(&b, strings.text(&tmp))
+          strings.push_byte(&b, ',')
         }
       }
     }
   }
-  canon_list(&b, "arg_specs", arg_specs)
+  strings.push(&b, "];")
   canon_push(&b, "step", s.name)
   canon_push(&b, "kind", step_kind_name(s.kind))
   canon_list(&b, "cmd", s.cmd)
@@ -732,9 +805,9 @@ pub fn step_canon(f: *const RecipeFile, r: *const RecipeDef, s: *const StepDef, 
   canon_push(&b, "dam_project", s.dam.project)
   canon_list(&b, "dam_policy", s.dam.policy)
   canon_push(&b, "approve", s.approve)
-  canon_push(&b, "approvals", strings.format("{}", s.approvals))
+  strings.push_format(&b, "approvals=\"{}\";", s.approvals)
   canon_list(&b, "artifacts", s.artifacts)
-  canon_push(&b, "changes_exit_code", strings.format("{}", s.changes_exit_code))
+  strings.push_format(&b, "changes_exit_code=\"{}\";", s.changes_exit_code)
   canon_kv(&b, "env", s.env)
   canon_push(&b, "dir", s.dir)
   canon_list(&b, "shell", s.shell)

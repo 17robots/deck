@@ -25,6 +25,7 @@ const MinEncodedLen: usize = 6
 /// Every pattern to remove for `secrets`, longest first, without duplicates.
 pub fn redaction_patterns(secrets: []const str) []str in region {
   list: [..]str
+  #reserve(&list, secrets.len * 12)
   for s in secrets {
     if s.len < MinSecretLen { continue }
     add_pattern(&list, s, MinSecretLen)
@@ -66,7 +67,18 @@ const HexLower: str = "0123456789abcdef"
 
 /// `s` as it appears inside a JSON string (with or without `/` escaped as `\/`).
 pub fn json_escaped(s: str, slash: bool) str in region {
-  b := strings.make_builder(s.len + 8)
+  out_len: usize = 0
+  for c in s {
+    if c == '"' || c == '\\' || (c == '/' && slash) || c == '\n' || c == '\r' || c == '\t' {
+      out_len += 2
+    } else if c < 0x20 || c == 0x7f {
+      out_len += 6
+    } else {
+      out_len += 1
+    }
+  }
+  if out_len == s.len { return s }
+  b := strings.make_builder(out_len)
   for c in s {
     if c == '"' {
       strings.push(&b, "\\\"")
@@ -94,8 +106,22 @@ pub fn json_escaped(s: str, slash: bool) str in region {
 /// `s` percent-encoded (every byte but the unreserved ones), with upper or lower case hex;
 /// `form` encodes a space as `+`.
 pub fn url_encoded(s: str, upper: bool, form: bool) str in region {
+  out_len: usize = 0
+  changed := false
+  for c in s {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' {
+      out_len += 1
+    } else if c == ' ' && form {
+      out_len += 1
+      changed = true
+    } else {
+      out_len += 3
+      changed = true
+    }
+  }
+  if !changed { return s }
   hex := if upper { HexUpper } else { HexLower }
-  b := strings.make_builder(s.len * 3)
+  b := strings.make_builder(out_len)
   for c in s {
     if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' {
       strings.push_byte(&b, c)
@@ -113,10 +139,20 @@ pub fn url_encoded(s: str, upper: bool, form: bool) str in region {
 /// The base64 characters that depend only on `s` when it is encoded after `k` other bytes:
 /// whatever comes before or after it in the encoded text, these appear.
 pub fn base64_core(s: str, k: usize) str in region {
-  buf := strings.make_builder(s.len + 2)
-  for i in 0..k { strings.push_byte(&buf, 0) }
-  strings.push(&buf, s)
-  enc := base64.encode_str(strings.bytes(&buf))
+  enc: str = ""
+  if k == 0 {
+    enc = base64.encode_str(s)
+  } else if k + s.len <= 256 {
+    stack_buf: [256]u8
+    for i in 0..k { stack_buf[i] = 0 }
+    for i in 0..s.len { stack_buf[k + i] = s[i] }
+    enc = base64.encode_str(stack_buf[..k + s.len])
+  } else {
+    buf := strings.make_builder(s.len + k)
+    for i in 0..k { strings.push_byte(&buf, 0) }
+    strings.push(&buf, s)
+    enc = base64.encode_str(strings.bytes(&buf))
+  }
   first := (8 * k + 5) / 6
   last := (8 * (k + s.len)) / 6
   if last > enc.len { last = enc.len }
@@ -125,6 +161,14 @@ pub fn base64_core(s: str, k: usize) str in region {
 }
 
 fn url_alphabet(b: str) str in region {
+  needs := false
+  for c in b {
+    if c == '+' || c == '/' {
+      needs = true
+      break
+    }
+  }
+  if !needs { return b }
   out := strings.make_builder(b.len)
   for c in b {
     strings.push_byte(&out, case c {
@@ -190,9 +234,25 @@ pub fn redact_into(patterns: []const str, text: str, out: *strings.Builder) in r
 /// `text` with every pattern replaced.
 pub fn redact_all(patterns: []const str, text: str) str in region {
   if patterns.len == 0 || text.len == 0 { return text }
-  b := strings.make_builder(text.len)
   starts := build_starts(patterns)
-  _ = scan(patterns, starts[..], text, 0, &b)
+  data := #cast([]const u8, text)
+  first: usize = 0
+  first_m: usize = 0
+  for first < data.len {
+    if starts[data[first]] {
+      m := match_at(patterns, data, first)
+      if m > 0 {
+        first_m = m
+        break
+      }
+    }
+    first += 1
+  }
+  if first_m == 0 { return text }
+  b := strings.make_builder(text.len + Redacted.len * 4)
+  if first > 0 { strings.push_bytes(&b, data[..first]) }
+  strings.push(&b, Redacted)
+  _ = scan(patterns, starts[..], data[first + first_m..], 0, &b)
   return strings.text(&b)
 }
 
@@ -214,7 +274,7 @@ pub fn make_redactor(patterns: []const str) Redactor in region {
     starts: build_starts(patterns),
     longest: longest,
     carry: strings.make_builder(longest),
-    scratch: strings.make_builder(4096),
+    scratch: strings.make_builder(0),
   }
 }
 
@@ -224,13 +284,21 @@ pub fn redact_feed(r: *Redactor, chunk: []const u8, out: *strings.Builder) in re
     strings.push_bytes(out, chunk)
     return
   }
+  if chunk.len == 0 { return }
+  carry_len := strings.len(&r.carry)
+  if carry_len == 0 {
+    at := scan(r.patterns, r.starts[..], chunk, r.longest - 1, out)
+    if at < chunk.len { strings.push_bytes(&r.carry, chunk[at..]) }
+    return
+  }
   strings.clear(&r.scratch)
+  strings.reserve(&r.scratch, carry_len + chunk.len)
   strings.push_bytes(&r.scratch, strings.bytes(&r.carry))
   strings.push_bytes(&r.scratch, chunk)
   data := strings.bytes(&r.scratch)
   at := scan(r.patterns, r.starts[..], data, r.longest - 1, out)
   strings.clear(&r.carry)
-  strings.push_bytes(&r.carry, data[at..])
+  if at < data.len { strings.push_bytes(&r.carry, data[at..]) }
 }
 
 /// Ends the stream: what was held back, redacted, into `out`.
