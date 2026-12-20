@@ -30,6 +30,14 @@ pub struct Deck {
   work_lock: sync.Mutex,
   work_cond: sync.Condition,
   work_gen: u64,
+  /// Wakeup signal for the outbox dispatcher when deliveries are enqueued, leadership changes, or shutdown starts.
+  outbox_lock: sync.Mutex,
+  outbox_cond: sync.Condition,
+  outbox_gen: u64,
+  /// Wakeup signal for the background ticker when leases are claimed, schedules change, leadership changes, or shutdown starts.
+  ticker_lock: sync.Mutex,
+  ticker_cond: sync.Condition,
+  ticker_gen: u64,
   /// Cached verified tip of the audit chain (guarded by `lock`).
   audit_cache: AuditCache,
 }
@@ -40,6 +48,22 @@ pub fn notify_work(d: *Deck) {
   d.work_gen += 1
   sync.condition_broadcast(&d.work_cond)
   sync.unlock(&d.work_lock)
+}
+
+/// Wakes the outbox dispatcher thread so newly queued deliveries send without polling delay.
+pub fn notify_outbox(d: *Deck) {
+  sync.lock(&d.outbox_lock)
+  d.outbox_gen += 1
+  sync.condition_broadcast(&d.outbox_cond)
+  sync.unlock(&d.outbox_lock)
+}
+
+/// Wakes the background ticker thread when a lease is claimed or a schedule changes.
+pub fn notify_ticker(d: *Deck) {
+  sync.lock(&d.ticker_lock)
+  d.ticker_gen += 1
+  sync.condition_broadcast(&d.ticker_cond)
+  sync.unlock(&d.ticker_lock)
 }
 
 /// The result of an operation: `status` is the HTTP status to answer with.
@@ -401,6 +425,7 @@ pub fn save_stack(d: *Deck, p: *const Principal, name: str, obj: *const json.Val
     if s.drift_schedule.len > 0 && s.drift_schedule != old_drift_schedule {
       // Avoid retroactively firing a drift run for minutes before the schedule was added.
       set_stack_drift_checked(d.store, name, now_unix_secs()) catch {}
+      notify_ticker(d)
     }
   }
   names: [..]str
@@ -638,6 +663,7 @@ pub fn claim_next(d: *Deck, pool: str, worker: str, now: i64) Claim in region ou
       lease := random_hex(24)
       won := claim_run(d.store, &r, to, clip(worker, 100), pool, sha256_str(lease), now + d.lease_secs) catch false
       if !won { continue }
+      notify_ticker(d)
       applying := to == StateApplying
       if applying {
         record_audit(d.store, strings.format("worker:{}", clip(worker, 100)), "run_apply_start", c.stack, "ok", strings.format("run={} sha={}", c.id, c.commit_sha)) catch {}
@@ -981,6 +1007,7 @@ fn plan_complete(d: *Deck, run: *const RunRecord, inp: *const CompleteIn) Outcom
     facts := plan_facts(data)
     if !facts.ok { return outcome_err(400, strings.format("the plan artifact is not a plan deck can read: {}", facts.error)) }
     put_artifact(d.store, r.id, sha, data) catch { return outcome_err(500, "cannot store the plan artifact") }
+    plan_cache_put(d.store.plan_cache, sha, facts.actions)
     has_changes = facts.has_changes
     summary = facts.summary
   }
@@ -1615,6 +1642,7 @@ pub fn move_run(d: *Deck, r: *const RunRecord, to: str, err_text: str) bool!io.I
 /// applied one and, when the run changed something, tells the channels that want it.
 fn mark_applied(d: *Deck, r: *const RunRecord, changed: bool) {
   set_stack_applied(d.store, r.stack, r.commit_sha) catch {}
+  notify_ticker(d)
   if changed {
     notify_run(d, EventApplied, r.id)
     trigger_downstream(d, r.id)

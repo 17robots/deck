@@ -334,6 +334,8 @@ pub fn ha_loop(d: *Deck) {
               if epoch > 0 {
                 set_leader(h, true, epoch)
                 set_ha_unhealthy(h, false)
+                notify_outbox(d)
+                notify_ticker(d)
                 console.println("deck: this server ({}) now leads (epoch {})", h.name, epoch)
               } else {
                 set_ha_unhealthy(h, true)

@@ -207,6 +207,7 @@ pub fn queue_test_notification(d: *Deck, p: *const Principal, name: str) Outcome
     payload := json.marshal<EventDoc>(doc) catch { return outcome_err(500, "cannot encode the event") }
     o := OutboxRecord{ kind: c.kind, channel: c.name, event: EventTest, payload: payload }
     enqueue_outbox(d.store, &o) catch { return outcome_err(500, "cannot queue the notification") }
+    notify_outbox(d)
   }
   return outcome_ok(name)
 }
@@ -328,13 +329,18 @@ pub fn notify_run(d: *Deck, ev: str, run_id: str) {
       },
     }
     payload := json.marshal<EventDoc>(doc) catch { return }
+    queued_any := false
     for *c in chans {
       if !wants(c, ev, r.stack) { continue }
       o := OutboxRecord{ kind: c.kind, channel: c.name, event: ev, stack: r.stack, run_id: r.id, payload: payload }
+      ok := true
       enqueue_outbox(d.store, &o) catch {
+        ok = false
         record_audit(d.store, "deck", "notify_queue", c.name, "failed", strings.format("event={} run={}", ev, r.id)) catch {}
       }
+      if ok { queued_any = true }
     }
+    if queued_any { notify_outbox(d) }
   }
 }
 

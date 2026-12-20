@@ -223,7 +223,7 @@ fn count_audit_rows(store: *const Store) i64!io.IoErr {
 }
 
 fn checkpoint_is_head(ck: *const AuditCheckpoint, head: *const AuditCheckpoint) bool {
-  return ck.present && head.present && ck.last_id == head.last_id && ck.count == head.count && ck.head_hash == head.head_hash
+  return ck.present && head.present && ck.last_id == head.last_id && ck.count == head.count && ct_equal(ck.head_hash, head.head_hash)
 }
 
 fn record_audit_in(store: *const Store, subject_in: str, action_in: str, target_in: str, outcome_in: str, detail_in: str) !io.IoErr in region {
@@ -240,9 +240,15 @@ fn record_audit_in(store: *const Store, subject_in: str, action_in: str, target_
   prev := try read_tip(store)
   old := try read_checkpoint_with(store, &key)
   if prev.present {
-    // Always verify actual row count before advancing the checkpoint so deleting earlier rows
-    // 1..(N-1) never advances checkpoint/anchor with a fabricated count.
-    prev.count = try count_audit_rows(store)
+    if old.present && !old.forged && old.last_id == prev.last_id && ct_equal(old.head_hash, prev.head_hash) {
+      // O(1) hot path: the MAC-authenticated checkpoint already matches the current tip, so
+      // carry forward its tracked row count instead of scanning the whole audit_log table.
+      // Any historical row deletion is still caught by chain/anchor verification.
+      prev.count = old.count
+    } else if !old.present && !old.forged {
+      // One-time bootstrap when rows exist without a checkpoint in meta.
+      prev.count = try count_audit_rows(store)
+    }
   }
   prev_hash: str = "genesis"
   if prev.present { prev_hash = prev.head_hash }

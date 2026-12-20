@@ -2,9 +2,11 @@
 // on (whether a plan changes anything, its counts, its actions) come from the stored artifact
 // itself, never from what a worker says about it.
 
+use "core/slice"
 use base64 "heap/encoding/base64"
 use json "heap/encoding/json"
 use "heap/strings"
+use "std/sync"
 
 /// The plan format dam applies (`dam plan --out`). dam's unrefreshed and snapshot plans are
 /// refused: apply would refuse them too.
@@ -156,4 +158,238 @@ pub fn policy_counts(raw: str) PolicyCounts {
     if r.denies < 0 || r.warns < 0 { return .{} }
     return r
   }
+}
+
+// --- Cached parsed plan summaries ---
+
+const PlanCacheSlots: usize = 64
+const MaxCachedPlanActions: usize = 8192
+
+nocopy struct PlanCacheEntry {
+  used: bool,
+  last_used: u64,
+  sha_len: usize,
+  sha: [64]u8,
+  mem: region,
+  encoded: []const u8,
+}
+
+/// Bounded LRU cache of parsed `[]PlanAction` summaries keyed by artifact SHA-256.
+/// Guarded by its own mutex with allocation-free critical sections so repeated run detail
+/// and 3s UI refreshes avoid fetching and re-parsing multi-MiB plan BLOBs.
+pub nocopy struct PlanCache {
+  lock: sync.Mutex,
+  clock: u64,
+  hits: u64,
+  misses: u64,
+  entries: [PlanCacheSlots]PlanCacheEntry,
+}
+
+pub struct PlanCacheHit {
+  found: bool,
+  actions: []PlanAction,
+}
+
+pub fn new_plan_cache() *PlanCache in region {
+  c := #alloc(PlanCache)
+  c.lock = sync.mutex()
+  return c
+}
+
+pub fn plan_cache_close(c: *PlanCache) {
+  if c == nil { return }
+  sync.lock(&c.lock)
+  for i in 0..PlanCacheSlots {
+    c.entries[i].encoded = []
+    c.entries[i].used = false
+    c.entries[i].sha_len = 0
+    #clear(&c.entries[i].mem)
+  }
+  sync.unlock(&c.lock)
+}
+
+fn clone_plan_actions(src: []const PlanAction) []PlanAction in region {
+  if src.len == 0 {
+    empty: []PlanAction
+    return empty
+  }
+  out := #alloc([]PlanAction, src.len)
+  for i in 0..src.len {
+    a := &src[i]
+    out[i] = .{
+      stack: #clone(a.stack),
+      address: #clone(a.address),
+      action: #clone(a.action),
+      kind: #clone(a.kind),
+      summary: #clone(a.summary),
+    }
+  }
+  return out
+}
+
+fn put_u32_le(dst: []u8, pos: *usize, v: u32) {
+  p := pos.*
+  dst[p] = v & 0xff
+  dst[p + 1] = (v >> 8) & 0xff
+  dst[p + 2] = (v >> 16) & 0xff
+  dst[p + 3] = (v >> 24) & 0xff
+  pos.* = p + 4
+}
+
+fn get_u32_le(src: []const u8, pos: *usize) u32 {
+  p := pos.*
+  v := #cast(u32, src[p]) | (#cast(u32, src[p + 1]) << 8) | (#cast(u32, src[p + 2]) << 16) | (#cast(u32, src[p + 3]) << 24)
+  pos.* = p + 4
+  return v
+}
+
+fn put_lp_str(dst: []u8, pos: *usize, s: str) {
+  put_u32_le(dst, pos, #cast(u32, s.len))
+  if s.len > 0 {
+    _ = slice.copy(dst[pos.*..pos.* + s.len], #cast([]const u8, s))
+    pos.* += s.len
+  }
+}
+
+fn get_lp_str(src: []const u8, pos: *usize) str {
+  n := #cast(usize, get_u32_le(src, pos))
+  s := #cast(str, src[pos.*..pos.* + n])
+  pos.* += n
+  return s
+}
+
+fn pack_plan_actions(src: []const PlanAction) []u8 in region {
+  if src.len == 0 {
+    empty: []u8
+    return empty
+  }
+  total: usize = 4
+  for *a in src {
+    total += 20 + a.stack.len + a.address.len + a.action.len + a.kind.len + a.summary.len
+  }
+  buf := #alloc([]u8, total)
+  pos: usize = 0
+  put_u32_le(buf, &pos, #cast(u32, src.len))
+  for *a in src {
+    put_lp_str(buf, &pos, a.stack)
+    put_lp_str(buf, &pos, a.address)
+    put_lp_str(buf, &pos, a.action)
+    put_lp_str(buf, &pos, a.kind)
+    put_lp_str(buf, &pos, a.summary)
+  }
+  return buf
+}
+
+fn unpack_plan_actions(encoded: []const u8) []PlanAction in region {
+  if encoded.len < 4 {
+    empty: []PlanAction
+    return empty
+  }
+  pos: usize = 0
+  count := #cast(usize, get_u32_le(encoded, &pos))
+  out := #alloc([]PlanAction, count)
+  for i in 0..count {
+    out[i] = .{
+      stack: get_lp_str(encoded, &pos),
+      address: get_lp_str(encoded, &pos),
+      action: get_lp_str(encoded, &pos),
+      kind: get_lp_str(encoded, &pos),
+      summary: get_lp_str(encoded, &pos),
+    }
+  }
+  return out
+}
+
+fn entry_matches_sha(e: *const PlanCacheEntry, digest: str) bool {
+  return e.used && e.sha_len == digest.len && #cast(str, e.sha[..e.sha_len]) == digest
+}
+
+pub fn plan_cache_get(c: *PlanCache, digest: str) PlanCacheHit in region {
+  if c == nil || digest.len == 0 || digest.len > 64 { return .{} }
+  need: usize = 0
+  found := false
+  slot: usize = 0
+  sync.lock(&c.lock)
+  for i in 0..PlanCacheSlots {
+    e := &c.entries[i]
+    if entry_matches_sha(e, digest) {
+      found = true
+      slot = i
+      need = e.encoded.len
+      if need == 0 {
+        c.hits += 1
+        c.clock += 1
+        e.last_used = c.clock
+      }
+      break
+    }
+  }
+  if !found { c.misses += 1 }
+  sync.unlock(&c.lock)
+  if !found { return .{} }
+  if need == 0 {
+    empty: []PlanAction
+    return .{ found: true, actions: empty }
+  }
+  copy := #alloc([]u8, need)
+  copied := false
+  sync.lock(&c.lock)
+  e := &c.entries[slot]
+  if entry_matches_sha(e, digest) && e.encoded.len == need {
+    _ = slice.copy(copy, e.encoded)
+    c.hits += 1
+    c.clock += 1
+    e.last_used = c.clock
+    copied = true
+  } else {
+    c.misses += 1
+  }
+  sync.unlock(&c.lock)
+  if !copied { return .{} }
+  return .{ found: true, actions: unpack_plan_actions(copy) }
+}
+
+pub fn plan_cache_put(c: *PlanCache, digest: str, actions: []const PlanAction) {
+  if c == nil || digest.len == 0 || digest.len > 64 || actions.len > MaxCachedPlanActions { return }
+  new_mem: region
+  encoded: []const u8
+  if actions.len > 0 {
+    in new_mem {
+      encoded = pack_plan_actions(actions)
+    }
+  }
+  old_mem: region
+  sync.lock(&c.lock)
+  slot: usize = 0
+  found_free := false
+  oldest_clock: u64 = #max(u64)
+  for i in 0..PlanCacheSlots {
+    e := &c.entries[i]
+    if entry_matches_sha(e, digest) {
+      c.clock += 1
+      e.last_used = c.clock
+      sync.unlock(&c.lock)
+      #clear(&new_mem)
+      return
+    }
+    if !e.used && !found_free {
+      slot = i
+      found_free = true
+    } else if !found_free && e.last_used < oldest_clock {
+      oldest_clock = e.last_used
+      slot = i
+    }
+  }
+  e := &c.entries[slot]
+  e.encoded = []
+  old_mem = #take(&e.mem)
+  e.mem = #take(&new_mem)
+  e.encoded = encoded
+  e.sha_len = digest.len
+  for i in 0..digest.len { e.sha[i] = digest[i] }
+  c.clock += 1
+  e.last_used = c.clock
+  e.used = true
+  sync.unlock(&c.lock)
+  #clear(&old_mem)
 }

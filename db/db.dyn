@@ -11,6 +11,7 @@
 // in a savepoint so the transaction stays usable).
 
 use "core/bytes"
+use "core/hash"
 use "core/io"
 use "core/parse"
 use "heap/strings"
@@ -46,9 +47,28 @@ nocopy struct PgSession {
   client: pgdb.Client,
 }
 
-nocopy struct LiteSqlKeys {
+const StmtCacheMax: usize = 512
+const StmtHashSize: usize = 1024
+
+nocopy struct LiteStmtCache {
   mem: region,
-  keys: [LiteCacheMax]str,
+  keys: [StmtCacheMax]str,
+  stmts: [StmtCacheMax]sq.Statement,
+  in_use: [StmtCacheMax]bool,
+  buckets: [StmtHashSize]u16,
+  count: usize,
+  hits: u64,
+  misses: u64,
+}
+
+pub nocopy struct PgSqlCache {
+  mem: region,
+  keys: [StmtCacheMax]str,
+  vals: [StmtCacheMax]str,
+  buckets: [StmtHashSize]u16,
+  count: usize,
+  hits: u64,
+  misses: u64,
 }
 
 nocopy struct ErrBuf {
@@ -56,17 +76,11 @@ nocopy struct ErrBuf {
   msg: str,
 }
 
-const LiteCacheMax: usize = sq.CacheSize * 2
-
 pub nocopy struct Conn {
   kind: Kind,
   lite: sq.Database,
-  lite_stmts: *sq.Cache,
-  lite_stmts_ext: *sq.Cache,
-  lite_keys: LiteSqlKeys,
-  lite_ptrs: [LiteCacheMax]*sq.Statement,
-  lite_in_use: [LiteCacheMax]bool,
-  lite_count: usize,
+  lite_cache: *LiteStmtCache,
+  pg_cache: *PgSqlCache,
   url: PgUrl,
   /// A PEM bundle of CAs that replaces the system's for the database's certificate.
   ca_file: str,
@@ -133,14 +147,10 @@ pub const PgErrorCode: isize = 1001
 pub fn open_sqlite(path: str) Database!io.IoErr in region {
   lite := try sq.open_str(path)
   c := #alloc(Conn)
-  stmts := #alloc(sq.Cache)
-  stmts.* = sq.cache(lite)
-  stmts_ext := #alloc(sq.Cache)
-  stmts_ext.* = sq.cache(lite)
+  cache := #alloc(LiteStmtCache)
   c.kind = .Sqlite
   c.lite = lite
-  c.lite_stmts = stmts
-  c.lite_stmts_ext = stmts_ext
+  c.lite_cache = cache
   _ = sq.busy_timeout(lite, 5000) catch {}
   return c
 }
@@ -149,6 +159,7 @@ pub fn open_sqlite(path: str) Database!io.IoErr in region {
 pub fn open_postgres(url: PgUrl, ca_file: str, app_name: str, schema: str) Database!io.IoErr in region {
   c := #alloc(Conn)
   c.kind = .Postgres
+  c.pg_cache = #alloc(PgSqlCache)
   c.url = url
   c.ca_file = ca_file
   c.app_name = app_name
@@ -174,16 +185,48 @@ pub fn dial_error(url: PgUrl, ca_file: str) str in region out {
 pub fn close(d: Database) {
   if d == nil { return }
   if d.kind == .Sqlite {
-    if d.lite_stmts != nil { sq.cache_close(d.lite_stmts) }
-    if d.lite_stmts_ext != nil { sq.cache_close(d.lite_stmts_ext) }
-    d.lite_count = 0
+    if d.lite_cache != nil {
+      for i in 0..d.lite_cache.count {
+        sq.finalize(&d.lite_cache.stmts[i])
+      }
+      d.lite_cache.count = 0
+      #clear(&d.lite_cache.mem)
+      d.lite_cache = nil
+    }
     sq.close(d.lite)
   } else {
     pg_drop(d)
+    if d.pg_cache != nil {
+      close_pg_sql_cache(d.pg_cache)
+      d.pg_cache = nil
+    }
   }
   #clear(&d.err.mem)
-  #clear(&d.lite_keys.mem)
   #clear(&d.pg.tls_mem)
+}
+
+pub fn sqlite_cache_capacity() usize {
+  return StmtCacheMax
+}
+
+pub fn sqlite_cache_count(d: Database) usize {
+  if d == nil || d.lite_cache == nil { return 0 }
+  return d.lite_cache.count
+}
+
+pub fn sqlite_cache_hits(d: Database) u64 {
+  if d == nil || d.lite_cache == nil { return 0 }
+  return d.lite_cache.hits
+}
+
+pub fn new_pg_sql_cache() *PgSqlCache in region {
+  return #alloc(PgSqlCache)
+}
+
+pub fn close_pg_sql_cache(c: *PgSqlCache) {
+  if c == nil { return }
+  c.count = 0
+  #clear(&c.mem)
 }
 
 pub fn is_postgres(d: Database) bool {
@@ -719,43 +762,84 @@ fn lite_stmt_const(s: *const Statement) *const sq.Statement {
 }
 
 fn lite_prepare_cached(d: *Conn, sql: str) Prepared!io.IoErr {
-  for i in 0..d.lite_count {
-    if d.lite_keys.keys[i] == sql {
-      if !d.lite_in_use[i] {
-        d.lite_in_use[i] = true
-        st := d.lite_ptrs[i]
-        sq.done(st)
-        return .{ statement: .{ conn: d, lite_cached: st, cached: true, cache_slot: #cast(isize, i) } }
-      }
-      // Identical SQL is already active on this connection; fall back to an uncached statement.
-      p := try sq.prepare_str(d.lite, sql)
-      return .{ statement: .{ conn: d, lite: p.statement, cache_slot: -1 } }
-    }
-  }
-  if d.lite_stmts != nil && d.lite_count < LiteCacheMax && sql.len > 0 {
-    cache := if d.lite_count >= sq.CacheSize { d.lite_stmts_ext } else { d.lite_stmts }
-    if cache != nil {
-      slot := d.lite_count
-      in d.lite_keys.mem {
-        d.lite_keys.keys[slot] = #clone(sql)
-      }
-      st := sq.cached_str(cache, d.lite_keys.keys[slot]) catch err {
-        d.lite_keys.keys[slot] = ""
-        if err == .Capacity {
-          p := try sq.prepare_str(d.lite, sql)
-          return .{ statement: .{ conn: d, lite: p.statement, cache_slot: -1 } }
+  c := d.lite_cache
+  if c != nil && sql.len > 0 {
+    mask: usize = StmtHashSize - 1
+    idx := #cast(usize, hash.wyhash(0, #cast([]const u8, sql))) & mask
+    for _ in 0..StmtHashSize {
+      b := c.buckets[idx]
+      if b == 0 { break }
+      slot := #cast(usize, b - 1)
+      if c.keys[slot] == sql {
+        c.hits += 1
+        if !c.in_use[slot] {
+          c.in_use[slot] = true
+          st := &c.stmts[slot]
+          sq.done(st)
+          return .{ statement: .{ conn: d, lite_cached: st, cached: true, cache_slot: #cast(isize, slot) } }
         }
-        fail err
+        // Identical SQL is already active on this connection; fall back to an uncached statement.
+        p := try sq.prepare_str(d.lite, sql)
+        return .{ statement: .{ conn: d, lite: p.statement, cache_slot: -1 } }
       }
-      d.lite_ptrs[slot] = st
-      d.lite_in_use[slot] = true
-      d.lite_count += 1
-      sq.done(st)
-      return .{ statement: .{ conn: d, lite_cached: st, cached: true, cache_slot: #cast(isize, slot) } }
+      idx = (idx + 1) & mask
+    }
+    if c.count < StmtCacheMax {
+      p := try sq.prepare_str(d.lite, sql)
+      if !p.empty {
+        slot := c.count
+        in c.mem {
+          c.keys[slot] = #clone(sql)
+        }
+        c.stmts[slot] = p.statement
+        c.in_use[slot] = true
+        c.buckets[idx] = #cast(u16, slot + 1)
+        c.count += 1
+        c.misses += 1
+        st := &c.stmts[slot]
+        sq.done(st)
+        return .{ statement: .{ conn: d, lite_cached: st, cached: true, cache_slot: #cast(isize, slot) } }
+      }
+      return .{ statement: .{ conn: d, lite: p.statement, cache_slot: -1 } }
     }
   }
   p := try sq.prepare_str(d.lite, sql)
   return .{ statement: .{ conn: d, lite: p.statement, cache_slot: -1 } }
+}
+
+/// Translates `?` placeholders to `$1, $2, ...` with an O(1) hash cache keyed by SQL text.
+/// Returns the cache slot index, or -1 if the cache is nil, `sql` is empty, or the cache is full.
+fn pg_params_cache_slot(c: *PgSqlCache, sql: str) isize {
+  if c == nil || sql.len == 0 { return -1 }
+  mask: usize = StmtHashSize - 1
+  idx := #cast(usize, hash.wyhash(0, #cast([]const u8, sql))) & mask
+  for _ in 0..StmtHashSize {
+    b := c.buckets[idx]
+    if b == 0 { break }
+    slot := #cast(usize, b - 1)
+    if c.keys[slot] == sql {
+      c.hits += 1
+      return #cast(isize, slot)
+    }
+    idx = (idx + 1) & mask
+  }
+  if c.count >= StmtCacheMax { return -1 }
+  slot := c.count
+  in c.mem {
+    c.keys[slot] = #clone(sql)
+    c.vals[slot] = pg_params(sql)
+  }
+  c.buckets[idx] = #cast(u16, slot + 1)
+  c.count += 1
+  c.misses += 1
+  return #cast(isize, slot)
+}
+
+/// Translates `sql` via `c`, cloning the cached result into the caller's region (for tests).
+pub fn pg_params_cached(c: *PgSqlCache, sql: str) str in region {
+  slot := pg_params_cache_slot(c, sql)
+  if slot >= 0 { return #clone(c.vals[#cast(usize, slot)]) }
+  return pg_params(sql)
 }
 
 /// Prepares a one-off dynamic SQL statement without caching it in SQLite's fixed-size
@@ -777,8 +861,13 @@ pub fn prepare(d: Database, sql: str) Prepared!io.IoErr {
   if d == nil { fail .InvalidInput }
   if d.kind == .Sqlite { return try lite_prepare_cached(d, sql) }
   st: Statement = .{ conn: d, at: -1, cache_slot: -1 }
-  in st.pg.mem {
-    st.pg.sql = pg_params(sql)
+  slot := pg_params_cache_slot(d.pg_cache, sql)
+  if slot >= 0 {
+    st.cache_slot = slot
+  } else {
+    in st.pg.mem {
+      st.pg.sql = pg_params(sql)
+    }
   }
   return .{ statement: #take(&st) }
 }
@@ -791,8 +880,8 @@ pub fn finalize(s: *Statement) {
         _ = sq.reset(s.lite_cached) catch {}
         _ = sq.clear_bindings(s.lite_cached) catch {}
       }
-      if s.cache_slot >= 0 && #cast(usize, s.cache_slot) < LiteCacheMax {
-        s.conn.lite_in_use[#cast(usize, s.cache_slot)] = false
+      if s.conn.lite_cache != nil && s.cache_slot >= 0 && #cast(usize, s.cache_slot) < StmtCacheMax {
+        s.conn.lite_cache.in_use[#cast(usize, s.cache_slot)] = false
       }
       s.lite_cached = nil
       s.cached = false
@@ -806,6 +895,7 @@ pub fn finalize(s: *Statement) {
   }
   s.pg.sql = ""
   s.pg.rows = []
+  s.cache_slot = -1
   #clear(&s.pg.rows_mem)
   #clear(&s.pg.mem)
   s.conn = nil
@@ -832,9 +922,10 @@ fn pg_exec(s: *Statement, values: []const any, guarded: bool, keep_rows: bool) !
     has_error := false
     err_msg: str = ""
     cmd_tag: str = ""
+    sql_text := if s.cache_slot >= 0 && c.pg_cache != nil { c.pg_cache.vals[#cast(usize, s.cache_slot)] } else { s.pg.sql }
     if keep_rows {
       in s.pg.rows_mem {
-        r := pgdb.query_params(&c.pg.client, s.pg.sql, params) catch {
+        r := pgdb.query_params(&c.pg.client, sql_text, params) catch {
           set_error(c, "the database connection failed")
           c.broken = true
           c.section_failed = c.in_tx
@@ -849,7 +940,7 @@ fn pg_exec(s: *Statement, values: []const any, guarded: bool, keep_rows: bool) !
         }
       }
     } else {
-      r := pgdb.query_params(&c.pg.client, s.pg.sql, params) catch {
+      r := pgdb.query_params(&c.pg.client, sql_text, params) catch {
         set_error(c, "the database connection failed")
         c.broken = true
         c.section_failed = c.in_tx

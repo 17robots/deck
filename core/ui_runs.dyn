@@ -347,7 +347,7 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
       try not_found_page(res, req, st, &p, "There is no such run.")
       return
     }
-    dt := finish_run_detail(&raw)
+    dt := finish_run_detail(st.deck, &raw)
     r := &dt.run
     active_run := !terminal_state(r.state) && r.state != StateUnconfirmed
     refresh: i64 = if active_run && !norefresh { 3 } else { 0 }

@@ -1,0 +1,430 @@
+// Unit tests for performance and memory optimizations:
+// - O(1) audit checkpoint tracking (without per-write SELECT COUNT(*))
+// - Cached parsed plan summaries keyed by artifact SHA-256
+// - Background ticker & outbox dispatcher wakeup signaling and idle backoff
+// - Pooled outbound HTTP keep-alive client reuse
+// - Expanded SQLite prepared-statement cache (>128) and PostgreSQL SQL translation cache
+// - Compact evented server sizing defaults and config overrides
+
+use "core/io"
+use "heap/strings"
+use "std/fs"
+use "std/net"
+use "std/net/http"
+use "std/net/http/evented"
+use "std/net/socket"
+use "std/sync"
+use "std/testing"
+use "std/thread/posix"
+use "std/time"
+use db "../db"
+
+fn test_audit_write_o1_checkpoint_and_tamper_detection() {
+  region {
+    tmp := testing.temporary_directory("deck-perf-audit") catch {
+      testing.expect(false, "temp dir")
+      return
+    }
+    defer testing.remove_temporary_in(&tmp) catch {}
+    d := new_deck()
+    defer close_store(d.store)
+    d.store.audit_anchor = strings.format("{}/audit.anchor", tmp.path)
+
+    for i in 0..20 {
+      region scratch {
+        record_audit(d.store, "admin", "ev", "app", "ok", strings.format("n={}", i)) catch {
+          testing.expect(false, "record_audit")
+        }
+      }
+    }
+    ck := read_checkpoint(d.store) catch .{}
+    testing.expect(ck.present && !ck.forged && ck.last_id == 20 && ck.count == 20, "checkpoint tracks count without COUNT(*)")
+    testing.expect(verify_audit_chain(d.store).ok, "full chain verifies")
+    testing.expect(verify_audit_cached(d).ok, "cached verify passes")
+    testing.expect(check_audit_anchor(d.store, d.store.audit_anchor).len == 0, "anchor verifies")
+
+    // Deleting a middle row is still caught by chain, cached verify, and anchor even if another row is appended.
+    exec_sql(d.store, "DELETE FROM audit_log WHERE id = 5") catch {}
+    record_audit(d.store, "admin", "ev", "app", "ok", "after-middle-del") catch {}
+    v_full := verify_audit_chain(d.store)
+    testing.expect(!v_full.ok && v_full.broken_id == 6, "middle deletion caught by full chain walk")
+    v_cached := verify_audit_cached(d)
+    testing.expect(!v_cached.ok, "middle deletion caught by cached verify")
+    anchor_err := check_audit_anchor(d.store, d.store.audit_anchor)
+    testing.expect(anchor_err.len > 0, "middle deletion caught by anchor check")
+
+    // Deleting the checkpoint in meta while rows exist falls back to COUNT(*) once to bootstrap.
+    st2 := open_test_store()
+    defer close_store(st2)
+    for i in 0..5 {
+      region scratch {
+        record_audit(st2, "admin", "ev", "app", "ok", strings.format("k={}", i)) catch {}
+      }
+    }
+    exec_sql(st2, "DELETE FROM meta WHERE key = 'audit_checkpoint'") catch {}
+    record_audit(st2, "admin", "ev", "app", "ok", "k=5") catch {}
+    ck2 := read_checkpoint(st2) catch .{}
+    testing.expect(ck2.present && ck2.last_id == 6 && ck2.count == 6, "bootstrap computes exact count")
+    testing.expect(verify_audit_chain(st2).ok, "bootstrapped chain verifies")
+  }
+}
+
+fn test_plan_cache_hits_on_run_detail_and_evicts_lru() {
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    make_stack(d, "cacheapp", "")
+    run_id := trigger(d, "cacheapp", TypeTracked, ShaA)
+    c := claim_next(d, "default", "w1", now_unix_secs())
+    testing.expect(c.ok, "claim run")
+    inp := plan_ok(c.lease, true, "")
+    inp.commit_sha = ShaA
+    testing.expect(worker_complete(d, run_id, "default", &inp).ok, "complete plan")
+
+    // worker_complete pre-populated plan_cache, so the very first run_detail is already a hit.
+    testing.expect(d.store.plan_cache.hits == 0 && d.store.plan_cache.misses == 0, "fresh counters")
+    dt1 := run_detail(d, run_id)
+    testing.expect(dt1.actions.len == 1 && dt1.actions[0].action == "create" && dt1.actions[0].address == "local.file.a", "actions decoded")
+    testing.expect(d.store.plan_cache.hits == 1 && d.store.plan_cache.misses == 0, "pre-populated hit on first view")
+
+    // Reset cache to simulate cold start (e.g. server restart): first view misses and parses,
+    // subsequent views (3s UI refreshes) hit cache without fetching/parsing the BLOB.
+    plan_cache_close(d.store.plan_cache)
+    d.store.plan_cache.hits = 0
+    d.store.plan_cache.misses = 0
+    dt_miss := run_detail(d, run_id)
+    testing.expect(dt_miss.actions.len == 1 && dt_miss.actions[0].address == "local.file.a", "cold miss decodes plan")
+    testing.expect(d.store.plan_cache.misses == 1 && d.store.plan_cache.hits == 0, "recorded 1 miss")
+
+    dt_hit1 := run_detail(d, run_id)
+    dt_hit2 := run_detail(d, run_id)
+    testing.expect(dt_hit1.actions.len == 1 && dt_hit1.actions[0].address == "local.file.a", "first refresh hit")
+    testing.expect(dt_hit2.actions.len == 1 && dt_hit2.actions[0].address == "local.file.a", "second refresh hit")
+    testing.expect(d.store.plan_cache.hits == 2 && d.store.plan_cache.misses == 1, "subsequent refreshes hit cache")
+
+    // Replacing the artifact with a new SHA-256 automatically serves the new actions.
+    plan2 := "{\"format\":\"dam-plan/v2\",\"stack_name\":\"cacheapp\",\"summary\":{\"updates\":1},\"actions\":[{\"action\":\"update\",\"address\":\"file.v2\",\"kind\":\"file\",\"summary\":\"u\"}]}"
+    sha2 := sha256_str(plan2)
+    put_artifact(d.store, run_id, sha2, plan2) catch { testing.expect(false, "put_artifact v2") }
+    dt_v2 := run_detail(d, run_id)
+    testing.expect(dt_v2.plan_sha256 == sha2 && dt_v2.actions.len == 1 && dt_v2.actions[0].address == "file.v2", "new sha invalidates old summary")
+    dt_v2_hit := run_detail(d, run_id)
+    testing.expect(dt_v2_hit.actions.len == 1 && dt_v2_hit.actions[0].address == "file.v2", "v2 cached")
+    testing.expect(d.store.plan_cache.hits == 3 && d.store.plan_cache.misses == 2, "hit/miss counts match")
+
+    // Negative caching for non-plan artifacts (e.g. recipe bundles).
+    bundle_bytes := "not-a-dam-plan-bundle"
+    bundle_sha := sha256_str(bundle_bytes)
+    put_artifact(d.store, run_id, bundle_sha, bundle_bytes) catch {}
+    dt_neg1 := run_detail(d, run_id)
+    testing.expect(dt_neg1.actions.len == 0, "non-plan returns empty actions")
+    dt_neg2 := run_detail(d, run_id)
+    testing.expect(dt_neg2.actions.len == 0 && d.store.plan_cache.hits == 4 && d.store.plan_cache.misses == 3, "non-plan cached negatively")
+
+    // LRU eviction past PlanCacheSlots (64) keeps newest entries and clears evicted regions cleanly.
+    pc := new_plan_cache()
+    defer plan_cache_close(pc)
+    for i in 0..70 {
+      region scratch {
+        k := sha256_str(strings.format("plan-{}", i))
+        acts: [1]PlanAction = [.{ stack: "s", address: strings.format("res.{}", i), action: "create", kind: "k", summary: "ok" }]
+        plan_cache_put(pc, k, acts[..])
+      }
+    }
+    oldest_k := sha256_str("plan-0")
+    newest_k := sha256_str("plan-69")
+    testing.expect(!plan_cache_get(pc, oldest_k).found, "oldest entry evicted")
+    newest_hit := plan_cache_get(pc, newest_k)
+    testing.expect(newest_hit.found && newest_hit.actions.len == 1 && newest_hit.actions[0].address == "res.69", "newest entry retained")
+  }
+}
+
+struct WakeTestCtx {
+  disp: *Dispatcher,
+  ticker: *Ticker,
+  disp_woke: bool,
+  ticker_woke: bool,
+  disp_elapsed_ms: i64,
+  ticker_elapsed_ms: i64,
+}
+
+fn disp_waiter_thread(ctx: *WakeTestCtx) {
+  d := ctx.disp.st.deck
+  sync.lock(&d.outbox_lock)
+  gen := d.outbox_gen
+  sync.unlock(&d.outbox_lock)
+  t0 := time.monotonic_ns()
+  _ = dispatcher_wait(ctx.disp, gen, 30)
+  ctx.disp_elapsed_ms = (time.monotonic_ns() - t0) / time.Millisecond
+  ctx.disp_woke = true
+}
+
+fn ticker_waiter_thread(ctx: *WakeTestCtx) {
+  d := ctx.ticker.st.deck
+  sync.lock(&d.ticker_lock)
+  gen := d.ticker_gen
+  sync.unlock(&d.ticker_lock)
+  t0 := time.monotonic_ns()
+  _ = ticker_wait(ctx.ticker, gen, 30)
+  ctx.ticker_elapsed_ms = (time.monotonic_ns() - t0) / time.Millisecond
+  ctx.ticker_woke = true
+}
+
+fn test_ticker_and_dispatcher_backoff_and_wakeup() {
+  region {
+    // Pure backoff and scheduling calculations.
+    testing.expect(next_idle_backoff(1, 30) == 2, "1 -> 2")
+    testing.expect(next_idle_backoff(16, 30) == 30, "16 -> 30 capped")
+    testing.expect(next_idle_backoff(2, 4) == 4, "HA capped at 4")
+
+    testing.expect(dispatcher_wait_secs(false, 0, 1000, 30) == 30, "SQLite idle 30s")
+    testing.expect(dispatcher_wait_secs(true, 0, 1000, 30) == 4, "HA idle 4s")
+    testing.expect(dispatcher_wait_secs(false, 1012, 1000, 30) == 12, "pending retry due in 12s")
+    testing.expect(dispatcher_wait_secs(false, 995, 1000, 30) == 1, "overdue clamped to 1s")
+
+    testing.expect(ticker_wait_secs(false, 0, false, false, 1000, 1000, 30) == 30, "idle ticker backs off to 30s")
+    testing.expect(ticker_wait_secs(false, 1007, false, false, 1000, 1000, 30) == 7, "active lease bounds wait")
+    testing.expect(ticker_wait_secs(false, 0, true, false, 1000, 1004, 30) == 6, "drift schedule bounds wait to 10s cadence")
+    testing.expect(ticker_wait_secs(false, 0, false, true, 1000, 1000, 30) == 10, "refusal drops cap wait to 10s")
+    testing.expect(ticker_wait_secs(true, 0, false, false, 1000, 1000, 30) == 4, "HA leader ticker capped at 4s")
+
+    // Store next-due helper queries.
+    d := new_deck()
+    defer close_store(d.store)
+    testing.expect((next_lease_expiry(d.store) catch -1) == 0, "no leases initially")
+    testing.expect(!(has_drift_schedules(d.store) catch true), "no drift schedules initially")
+    testing.expect((next_pending_outbox_at(d.store) catch -1) == 0, "no pending outbox initially")
+
+    make_stack(d, "sched", ",\"drift_schedule\":\"*/5 * * * *\"")
+    set_stack_applied(d.store, "sched", ShaA) catch {}
+    testing.expect(has_drift_schedules(d.store) catch false, "drift schedule detected")
+    r1 := trigger(d, "sched", TypeTracked, ShaA)
+    c1 := claim_next(d, "default", "w1", 5000)
+    testing.expect(c1.ok && r1.len > 0, "claimed")
+    testing.expect((next_lease_expiry(d.store) catch 0) == 5030, "next lease expiry tracked")
+
+    o := OutboxRecord{ kind: "webhook", channel: "ch", event: EventWaiting, stack: "sched", run_id: r1, payload: "{}" }
+    enqueue_outbox(d.store, &o) catch {}
+    testing.expect((next_pending_outbox_at(d.store) catch 0) > 0, "pending outbox next_at tracked")
+
+    // Condition-variable wakeup wakes 30s idle waits immediately.
+    st := ServerState{ deck: d }
+    disp := Dispatcher{ st: &st }
+    tick := Ticker{ st: &st }
+    ctx := WakeTestCtx{ disp: &disp, ticker: &tick }
+    td := posix.spawn<WakeTestCtx>(disp_waiter_thread, &ctx, .{ stack_size: 256 * KiB }) catch {
+      testing.expect(false, "spawn disp waiter")
+      return
+    }
+    tt := posix.spawn<WakeTestCtx>(ticker_waiter_thread, &ctx, .{ stack_size: 256 * KiB }) catch {
+      dispatcher_stop(&disp)
+      posix.join(td) catch {}
+      testing.expect(false, "spawn ticker waiter")
+      return
+    }
+    time.sleep(30 * time.Millisecond)
+    notify_outbox(d)
+    notify_ticker(d)
+    posix.join(td) catch {}
+    posix.join(tt) catch {}
+    testing.expect(ctx.disp_woke && ctx.disp_elapsed_ms < 2000, "dispatcher woke immediately on notify_outbox")
+    testing.expect(ctx.ticker_woke && ctx.ticker_elapsed_ms < 2000, "ticker woke immediately on notify_ticker")
+  }
+}
+
+struct KeepAliveServer {
+  listener: *net.Listener,
+  accepts: i64,
+  requests: i64,
+}
+
+fn keep_alive_server_loop(s: *KeepAliveServer) {
+  conn := net.listener_accept(s.listener) catch { return }
+  defer net.connection_close(&conn)
+  s.accepts += 1
+  buf: [4096]u8
+  // Serve 2 HTTP/1.1 keep-alive requests on the exact same TCP connection.
+  for _ in 0..2 {
+    n := net.connection_read(&conn, buf[..]) catch { return }
+    if n == 0 { return }
+    s.requests += 1
+    reply := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+    net.connection_write(&conn, reply) catch { return }
+  }
+}
+
+fn test_outbound_pool_reuses_connections_and_closes_cleanly() {
+  region {
+    ob := new_outbound("", 5) catch {
+      testing.expect(false, "new_outbound")
+      return
+    }
+    defer close_outbound(&ob)
+    testing.expect(ob.pool != nil, "pool initialized")
+
+    // Slot checkout/release exhaustion and reuse.
+    held: [OutboundPoolSlots]isize
+    for i in 0..OutboundPoolSlots {
+      held[i] = acquire_outbound_slot(ob.pool)
+      testing.expect(held[i] == #cast(isize, i), "slot acquired")
+    }
+    testing.expect(acquire_outbound_slot(ob.pool) == -1, "exhausted pool signals fallback")
+    release_outbound_slot(ob.pool, 0)
+    testing.expect(acquire_outbound_slot(ob.pool) == 0, "released slot reused")
+    for i in 0..OutboundPoolSlots { release_outbound_slot(ob.pool, i) }
+
+    // End-to-end TCP keep-alive reuse across two out_request calls.
+    bind := parse_listen_addr("127.0.0.1:0") catch {
+      testing.expect(false, "parse loopback")
+      return
+    }
+    listener := bind_listen(&bind, 16) catch {
+      testing.expect(false, "listen")
+      return
+    }
+    defer net.listener_close(&listener)
+    bound := socket.Address{}
+    socket.local_address(listener.descriptor, &bound) catch {
+      testing.expect(false, "local_address")
+      return
+    }
+    port: u16 = #cast(u16, bound.bytes[2]) * 256 + #cast(u16, bound.bytes[3])
+    srv := KeepAliveServer{ listener: &listener }
+    th := posix.spawn<KeepAliveServer>(keep_alive_server_loop, &srv, .{ stack_size: 256 * KiB }) catch {
+      testing.expect(false, "spawn server")
+      return
+    }
+    url := strings.format("http://127.0.0.1:{}/hook", port)
+    r1 := out_request(&ob, "POST", url, [], "a")
+    r2 := out_request(&ob, "POST", url, [], "b")
+    // Close pooled connection so server thread exits cleanly if still waiting.
+    close_outbound(&ob)
+    posix.join(th) catch {}
+    testing.expect(r1.ok && r1.status == 200 && #cast(str, r1.body) == "ok", r1.error)
+    testing.expect(r2.ok && r2.status == 200 && #cast(str, r2.body) == "ok", r2.error)
+    testing.expect(srv.accepts == 1 && srv.requests == 2, "two webhook requests reused one TCP connection")
+  }
+}
+
+fn test_db_sqlite_stmt_cache_above_128_and_pg_sql_cache() {
+  region {
+    testing.expect(db.sqlite_cache_capacity() >= 256, "SQLite cache capacity > 128")
+    conn := db.open_sqlite(":memory:") catch {
+      testing.expect(false, "open sqlite")
+      return
+    }
+    defer db.close(conn)
+
+    // Prepare and run 160 distinct queries (more than the old 128 cap).
+    for i in 0..160 {
+      region scratch {
+        sql := strings.format("SELECT {} + ?", i)
+        p := db.prepare(conn, sql) catch {
+          testing.expect(false, "prepare distinct")
+          return
+        }
+        defer db.finalize(&p.statement)
+        ok := db.first(&p.statement, 10) catch false
+        testing.expect(ok && db.integer(&p.statement, 0) == #cast(i64, i) + 10, "first pass result")
+      }
+    }
+    testing.expect(db.sqlite_cache_count(conn) == 160, "all 160 statements cached")
+    testing.expect(db.sqlite_cache_hits(conn) == 0, "no hits yet on first pass")
+
+    // Second pass hits the O(1) cache for all 160 statements.
+    for i in 0..160 {
+      region scratch {
+        sql := strings.format("SELECT {} + ?", i)
+        p := db.prepare(conn, sql) catch {
+          testing.expect(false, "re-prepare distinct")
+          return
+        }
+        defer db.finalize(&p.statement)
+        ok := db.first(&p.statement, 20) catch false
+        testing.expect(ok && db.integer(&p.statement, 0) == #cast(i64, i) + 20, "second pass result")
+      }
+    }
+    testing.expect(db.sqlite_cache_count(conn) == 160, "count unchanged on hits")
+    testing.expect(db.sqlite_cache_hits(conn) == 160, "all 160 re-prepares hit cache")
+
+    // Nested identical SQL safely falls back to uncached without clobbering the active slot.
+    p1 := db.prepare(conn, "SELECT 1 + ?") catch {
+      testing.expect(false, "p1")
+      return
+    }
+    defer db.finalize(&p1.statement)
+    p2 := db.prepare(conn, "SELECT 1 + ?") catch {
+      testing.expect(false, "p2")
+      return
+    }
+    defer db.finalize(&p2.statement)
+    testing.expect(p1.statement.cached && !p2.statement.cached, "nested identical prepare uses uncached fallback")
+    testing.expect((db.first(&p1.statement, 5) catch false) && db.integer(&p1.statement, 0) == 6, "p1 works")
+    testing.expect((db.first(&p2.statement, 7) catch false) && db.integer(&p2.statement, 0) == 8, "p2 works")
+
+    // prepare_uncached does not consume cache slots.
+    pu := db.prepare_uncached(conn, "SELECT 999") catch {
+      testing.expect(false, "pu")
+      return
+    }
+    defer db.finalize(&pu.statement)
+    testing.expect(db.sqlite_cache_count(conn) == 160, "prepare_uncached leaves cache count unchanged")
+
+    // PostgreSQL SQL translation cache caches `?` -> `$1, $2` translations.
+    pgc := db.new_pg_sql_cache()
+    defer db.close_pg_sql_cache(pgc)
+    for i in 0..160 {
+      region scratch {
+        sql := strings.format("SELECT '?' -- ?\nFROM t{} WHERE a = ? AND b = ?", i)
+        t1 := db.pg_params_cached(pgc, sql)
+        want := db.pg_params(sql)
+        testing.expect(t1 == want, t1)
+      }
+    }
+    testing.expect(pgc.count == 160 && pgc.misses == 160 && pgc.hits == 0, "pg cache populated")
+    for i in 0..160 {
+      region scratch {
+        sql := strings.format("SELECT '?' -- ?\nFROM t{} WHERE a = ? AND b = ?", i)
+        t2 := db.pg_params_cached(pgc, sql)
+        testing.expect(strings.contains(t2, "$1") && strings.contains(t2, "$2") && strings.contains(t2, "'?'"), t2)
+      }
+    }
+    testing.expect(pgc.count == 160 && pgc.misses == 160 && pgc.hits == 160, "pg cache hits on repeat")
+  }
+}
+
+fn test_server_sizing_defaults_and_overrides() {
+  def_cfg := ServerConfig{}
+  sz := server_sizing(&def_cfg)
+  testing.expect(sz.poll_threads == 16, "default poll_threads trimmed from 64 to 16")
+  testing.expect(sz.http_workers == 2, "default http_workers trimmed from 4 to 2")
+  testing.expect(sz.connections_per_worker == 32, "default connections_per_worker")
+  testing.expect(sz.receive_size == 32 * KiB && sz.send_size == 16 * KiB, "compact per-conn buffers")
+  testing.expect(sz.overflow_send_size == 2 * MiB && sz.overflow_send_count == 1, "compact overflow pool")
+  testing.expect(sz.upload_size == 12 * MiB && sz.upload_count == 2, "preserves 12 MiB plan upload support")
+  testing.expect(sz.request_arena_size == 256 * KiB && sz.job_size == 8192, "request arena and job size")
+
+  ecfg := evented.default_config()
+  ecfg.job_size = sz.job_size
+  ecfg.connections_per_worker = sz.connections_per_worker
+  ecfg.receive_size = sz.receive_size
+  ecfg.send_size = sz.send_size
+  ecfg.overflow_send_size = sz.overflow_send_size
+  ecfg.overflow_send_count = sz.overflow_send_count
+  ecfg.upload_size = sz.upload_size
+  ecfg.upload_count = sz.upload_count
+  ecfg.request_arena_size = sz.request_arena_size
+  ecfg.inbox_messages = 16
+  ecfg.inbox_bytes = 4 * KiB
+  total_bytes := evented.storage_size(ecfg, sz.http_workers)
+  testing.expect(total_bytes < 64 * MiB, "evented storage well below 64 MiB (was 336+ MiB)")
+
+  // Explicit overrides are honored and clamped.
+  ov_cfg := ServerConfig{ poll_threads: 32, http_workers: 4, connections_per_worker: 64, overflow_send_count: 2, upload_count: 3 }
+  ov := server_sizing(&ov_cfg)
+  testing.expect(ov.poll_threads == 32 && ov.poll_queue == 256 && ov.http_workers == 4 && ov.connections_per_worker == 64 && ov.overflow_send_count == 2 && ov.upload_count == 3, "overrides honored")
+
+  huge_cfg := ServerConfig{ poll_threads: 999, http_workers: 99, connections_per_worker: 1 }
+  clamped := server_sizing(&huge_cfg)
+  testing.expect(clamped.poll_threads == 256 && clamped.http_workers == MaxHttpWorkers && clamped.connections_per_worker == 4, "overrides clamped")
+}

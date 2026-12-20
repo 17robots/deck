@@ -8,6 +8,7 @@
 // the store).
 
 use "core/io"
+use "core/slice"
 use "heap/strings"
 use "std/fs"
 use db "../db"
@@ -150,6 +151,8 @@ pub struct Store {
   pending_anchor_ready: bool,
   pending_anchor_len: usize,
   pending_anchor_buf: [256]u8,
+  /// Bounded LRU cache of parsed plan action summaries keyed by artifact SHA-256.
+  plan_cache: *PlanCache,
 }
 
 pub struct StackRecord {
@@ -310,7 +313,7 @@ pub fn open_store(db_path: str, master_key: [32]u8) Store!io.IoErr in region {
     if dir != "." { try fs.make_directory_all(dir) }
   }
   conn := try db.open_sqlite(db_path)
-  store := Store{ db: conn, open: true, master_key: master_key }
+  store := Store{ db: conn, open: true, master_key: master_key, plan_cache: new_plan_cache() }
   errdefer close_store(&store)
   try exec_sql(&store, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")
   try migrate(&store)
@@ -321,7 +324,7 @@ pub fn open_store(db_path: str, master_key: [32]u8) Store!io.IoErr in region {
 /// user's default) is for tests.
 pub fn open_pg_store(url: db.PgUrl, ca_file: str, master_key: [32]u8, app_name: str, schema: str) Store!io.IoErr in region {
   conn := try db.open_postgres(url, ca_file, app_name, schema)
-  store := Store{ db: conn, open: true, master_key: master_key }
+  store := Store{ db: conn, open: true, master_key: master_key, plan_cache: new_plan_cache() }
   errdefer close_store(&store)
   try migrate(&store)
   return store
@@ -341,6 +344,8 @@ pub fn pg_open_error(url: db.PgUrl, ca_file: str, err: io.IoErr) str in region {
 
 pub fn close_store(store: *Store) {
   if !store.open { return }
+  plan_cache_close(store.plan_cache)
+  store.plan_cache = nil
   db.close(store.db)
   store.open = false
 }
@@ -780,6 +785,21 @@ pub fn list_expired_leased_runs(store: *const Store, now: i64) []RunRecord!io.Io
   return rows[..]
 }
 
+/// Earliest active worker lease expiry timestamp (0 when no runs hold a lease).
+pub fn next_lease_expiry(store: *const Store) i64!io.IoErr {
+  q := try db.prepare(store.db, "SELECT COALESCE(MIN(lease_expires), 0) FROM runs WHERE state IN ('preparing','planning','applying') AND lease_expires > 0")
+  defer db.finalize(&q.statement)
+  if !(try db.first(&q.statement)) { return 0 }
+  return db.integer(&q.statement, 0)
+}
+
+/// Whether at least one stack has a drift schedule eligible to run.
+pub fn has_drift_schedules(store: *const Store) bool!io.IoErr {
+  q := try db.prepare(store.db, "SELECT 1 FROM stacks WHERE drift_schedule != '' AND last_applied_sha != '' LIMIT 1")
+  defer db.finalize(&q.statement)
+  return try db.first(&q.statement)
+}
+
 pub fn list_claimable_runs(store: *const Store, pool: str) []ClaimCandidate!io.IoErr in region {
   // Prioritize `confirmed` (approved applies) ahead of `queued` runs so approved applies are
   // never blocked by an older queued run after a clock step.
@@ -926,6 +946,13 @@ pub fn artifact_size(store: *const Store, run_id: str) i64!io.IoErr {
   return db.integer(&q.statement, 0)
 }
 
+pub fn get_artifact_sha256(store: *const Store, run_id: str) str!io.IoErr in region {
+  q := try db.prepare(store.db, "SELECT sha256 FROM run_artifacts WHERE run_id = ?")
+  defer db.finalize(&q.statement)
+  if !(try db.first(&q.statement, run_id)) { fail .NotFound }
+  return db.text(&q.statement, 0)
+}
+
 pub fn get_artifact(store: *const Store, run_id: str) ArtifactRecord!io.IoErr in region {
   q := try db.prepare(store.db, "SELECT sha256, data FROM run_artifacts WHERE run_id = ?")
   defer db.finalize(&q.statement)
@@ -936,7 +963,7 @@ pub fn get_artifact(store: *const Store, run_id: str) ArtifactRecord!io.IoErr in
     return .{ sha256: db.text(&q.statement, 0), data: raw }
   }
   copy := #alloc([]u8, raw.len)
-  for b, i in raw { copy[i] = b }
+  _ = slice.copy(copy, raw)
   return .{ sha256: db.text(&q.statement, 0), data: copy }
 }
 
@@ -1517,6 +1544,14 @@ pub fn claim_outbox(store: *const Store, now: i64, limit: i64, hold_secs: i64) [
   defer db.finalize(&u.statement)
   try db.run(&u.statement, now + hold_secs, now, claim)
   return out
+}
+
+/// Earliest `next_at` among pending outbox rows (0 when none are pending).
+pub fn next_pending_outbox_at(store: *const Store) i64!io.IoErr {
+  q := try db.prepare(store.db, "SELECT COALESCE(MIN(next_at), 0) FROM outbox WHERE state = 'pending'")
+  defer db.finalize(&q.statement)
+  if !(try db.first(&q.statement)) { return 0 }
+  return db.integer(&q.statement, 0)
 }
 
 /// Whether the row is still pending under `claim` (nobody re-claimed or finished it).

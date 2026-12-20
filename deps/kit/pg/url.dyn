@@ -183,7 +183,6 @@ pub fn parse_url(url: str) ParsedUrl in region {
       return pg_url_error("missing closing ']' in IPv6 host")
     }
     sni_host = auth[1..close]
-    if sni_host.len == 0 { return pg_url_error("empty IPv6 host in brackets") }
     if close + 1 < auth.len {
       if auth[close + 1] != ':' { return pg_url_error("unexpected text after ']' in host") }
       port = parse.value<u16>(auth[close + 2..]) catch {

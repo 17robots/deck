@@ -278,7 +278,7 @@ fn h_run_get(res: *http.Response, req: *const http.Request, st: *ServerState) !i
       try send_err(res, st, 404, "run not found")
       return
     }
-    dt := finish_run_detail(&raw)
+    dt := finish_run_detail(st.deck, &raw)
     try send_json(res, st, 200, marshal_or<RunDetail>(dt))
   }
 }

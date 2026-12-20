@@ -152,9 +152,12 @@ pub fn github_run_status(d: *Deck, run_id: str) {
     payload := json.marshal<StatusRequest>(st) catch { return }
     supersede_github_statuses(d.store, r.id) catch {}
     o := OutboxRecord{ kind: KindGitHubStatus, channel: "github", event: strings.format("status.{}", st.state), stack: r.stack, run_id: r.id, payload: payload }
+    ok := true
     enqueue_outbox(d.store, &o) catch {
+      ok = false
       record_audit(d.store, "deck", "github_queue", r.stack, "failed", strings.format("run={} status", r.id)) catch {}
     }
+    if ok { notify_outbox(d) }
     if r.run_type == TypeProposed && r.pr_number > 0 && s.github_comments && terminal_state(r.state) {
       github_pr_comment(d, &r, &s, repo)
     }
@@ -227,9 +230,12 @@ fn github_pr_comment(d: *Deck, r: *const RunRecord, s: *const StackRecord, repo:
   c := CommentRequest{ repo: repo, pr: r.pr_number, stack: s.name, body: comment_body(d, r, s) }
   payload := json.marshal<CommentRequest>(c) catch { return }
   o := OutboxRecord{ kind: KindGitHubComment, channel: "github", event: "comment", stack: r.stack, run_id: r.id, payload: payload }
+  ok := true
   enqueue_outbox(d.store, &o) catch {
+    ok = false
     record_audit(d.store, "deck", "github_queue", r.stack, "failed", strings.format("run={} comment", r.id)) catch {}
   }
+  if ok { notify_outbox(d) }
 }
 
 // --- Sending ---

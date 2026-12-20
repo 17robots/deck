@@ -94,10 +94,11 @@ fn cmd_server(args: []const str) i32 in region {
     }
     pg_ca := flag_value(args, "--pg-ca", ServerValFlags[..], env_or("DECK_PG_CA", ""))
     if pg_ca.len > 0 {
-      _ = core.new_outbound(pg_ca, 15) catch {
+      ca_check := core.new_outbound(pg_ca, 15) catch {
         console.eprintln("deck: --pg-ca must be a readable PEM bundle of CA certificates")
         return 2
       }
+      core.close_outbound(&ca_check)
     }
     name := flag_value(args, "--server-name", ServerValFlags[..], env_or("DECK_SERVER_NAME", strings.format("deck-{}", core.random_hex(3))))
     if !core.valid_name(name) {
@@ -147,6 +148,7 @@ fn cmd_server(args: []const str) i32 in region {
     console.eprintln("deck: --outbound-ca must be a readable PEM bundle of CA certificates")
     return 2
   }
+  defer core.close_outbound(&outbound)
   gh := core.GitHub{
     api: flag_value(args, "--github-api", ServerValFlags[..], env_or("DECK_GITHUB_API", core.GitHubApi)),
     token_file: flag_value(args, "--github-token-file", ServerValFlags[..], env_or("DECK_GITHUB_TOKEN_FILE", "")),
