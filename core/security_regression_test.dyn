@@ -1,0 +1,292 @@
+// Regression tests for security, correctness, performance, and usability fixes.
+
+use "heap/strings"
+use "std/testing"
+
+fn test_path_and_repo_url_hardening() {
+  testing.expect(!valid_rel_path("deploy/"), "trailing slash rejected")
+  testing.expect(!valid_rel_path("a//b"), "double slash rejected")
+  testing.expect(!valid_rel_path("a/./b"), "dot segment rejected")
+  testing.expect(!valid_rel_path("./a"), "leading dot segment rejected")
+  testing.expect(valid_rel_path("."), "exact dot allowed")
+  testing.expect(valid_rel_path("infra/prod"), "clean nested path allowed")
+
+  testing.expect(!valid_repo_url("https://"), "empty host rejected")
+  testing.expect(!valid_repo_url("https://@github.com/org/repo.git"), "empty userinfo rejected")
+  testing.expect(!valid_repo_url("ssh://git@-oProxyCommand=id/org/repo.git"), "leading dash ssh host rejected")
+  testing.expect(!valid_repo_url("git@-oProxyCommand=id:org/repo.git"), "leading dash scp host rejected")
+  testing.expect(valid_repo_url("git@github.com:org/repo.git"), "valid scp repo url")
+  testing.expect(valid_repo_url("https://github.com/org/repo.git"), "valid https repo url")
+}
+
+fn test_recipe_deps_injection_escape_and_dam_validation() {
+  region {
+    // 1. Space in arg must not word-split into a second dep argument; \{{ escapes literal {{.
+    src := "recipes {\n  helper {\n    args = [a, \"b=def\"]\n    cmd = [echo, \"{{a}}\", \"{{b}}\", \"\\\\{{lit}}\"]\n  }\n  main {\n    args = [x]\n    deps = [\"helper {{x}}\"]\n    cmd = [echo, done]\n  }\n}\n"
+    p := parse_recipe_file(src, "deck.dcf")
+    testing.expect(p.ok, p.error)
+    ctx := RecipeCtx{ file: &p.file }
+    args1: [1]str = ["one two"]
+    fl := flatten(&ctx, "main", args1[..])
+    testing.expect(fl.ok, fl.error)
+    testing.expect(fl.steps.len == 2, "two steps")
+    r0 := resolve_step(&ctx, &fl.steps[0])
+    testing.expect(r0.ok, r0.error)
+    testing.expect(r0.argv.len == 4, "argv has 4 items")
+    testing.expect(r0.argv[1] == "one two", "space preserved in first arg")
+    testing.expect(r0.argv[2] == "def", "second arg kept default")
+    testing.expect(r0.argv[3] == "{{lit}}", "escaped literal template")
+
+    // 2. Leading dash or traversal in dam stack path rejected statically and after interpolation.
+    bad_static := "recipes {\n  d {\n    dam { action = plan, stack = \"-evil\" }\n  }\n}\n"
+    ps := parse_recipe_file(bad_static, "deck.dcf")
+    testing.expect(!ps.ok, "static leading-dash dam stack rejected")
+
+    bad_dyn := "recipes {\n  d {\n    args = [s]\n    dam { action = plan, stack = \"{{s}}\" }\n  }\n}\n"
+    pd := parse_recipe_file(bad_dyn, "deck.dcf")
+    testing.expect(pd.ok, pd.error)
+    ctx_d := RecipeCtx{ file: &pd.file }
+    args_d: [1]str = ["-evil"]
+    fl_d := flatten(&ctx_d, "d", args_d[..])
+    testing.expect(fl_d.ok, fl_d.error)
+    rd := resolve_step(&ctx_d, &fl_d.steps[0])
+    testing.expect(!rd.ok, "interpolated leading-dash dam stack rejected")
+  }
+}
+
+fn test_protected_steps_alias_cannot_bypass_gate() {
+  region {
+    src := "recipes {\n  deploy {\n    aliases = [ship]\n    steps {\n      build { cmd = [echo, build] }\n      apply { cmd = [echo, apply] }\n    }\n  }\n}\n"
+    p := parse_recipe_file(src, "deck.dcf")
+    testing.expect(p.ok, p.error)
+    ctx := RecipeCtx{ file: &p.file }
+    no_args: []const str
+    fl := flatten(&ctx, "deploy", no_args)
+    testing.expect(fl.ok, fl.error)
+    src_gate := gate_source("commit", &fl)
+    no_trusted: []const GateSource
+    // Protecting via the alias name must still match and place the gate before apply.
+    prot: [1]str = ["ship/apply"]
+    g := merge_gate(&src_gate, no_trusted, prot[..], 1)
+    testing.expect(g.wait && g.gate == 1, "alias protected step gates apply")
+  }
+}
+
+fn test_self_approval_bypasses_are_blocked() {
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    admin := Principal{ ok: true, subject: "admin", role: RoleAdmin, stacks: "*" }
+
+    // 1. Reserved subject names rejected for tokens and user grants.
+    for bad in ["webhook", "deck", "deck-bot", "worker:foo", "github:alice", "email:a@b.c", "oidc:123", "upstream:net"] {
+      region scratch {
+        nt := create_token(d, &admin, bad, RoleReader, "", "", 0)
+        testing.expect(!nt.ok, bad)
+        ug := grant_user(d, &admin, bad, RoleReader, "")
+        testing.expect(!ug.ok, bad)
+      }
+    }
+
+    // 2. Empty git author/committer email fails closed when allow_unmapped_authors=false.
+    make_stack(d, "strict", "")
+    run_id := trigger(d, "strict", TypeTracked, ShaA)
+    claim := claim_next(d, "default", "w", now_unix_secs())
+    testing.expect(claim.ok, "claimed")
+    commits: [1]RunCommit = [.{ sha: ShaA, author: "", committer: "ci@example.com" }]
+    inp := plan_ok(claim.lease, true, "")
+    inp.commit_sha = ShaA
+    inp.commits = commits[..]
+    testing.expect(worker_complete(d, run_id, "default", &inp).ok, "plan strict")
+    bob := Principal{ ok: true, subject: "bob", role: RoleWriter, stacks: "strict" }
+    dec := decide_run(d, &bob, run_id, "approve", "")
+    testing.expect(!dec.ok && dec.status == 403, "empty commit author blocks approval when unmapped authors disallowed")
+
+    // 3. Downstream pipeline inherits upstream commit authors so upstream author cannot approve.
+    _ = map_identity(d, &admin, "email:alice@example.com", "alice")
+    make_stack(d, "up", "")
+    make_stack(d, "down", ",\"after\":[\"up\"]")
+    up_run := trigger(d, "up", TypeTracked, ShaA)
+    c_up := claim_next(d, "default", "w", now_unix_secs())
+    testing.expect(c_up.ok, "claimed up")
+    up_commits: [1]RunCommit = [.{ sha: ShaA, author: "alice@example.com", committer: "alice@example.com" }]
+    inp_up := plan_ok(c_up.lease, true, "")
+    inp_up.commit_sha = ShaA
+    inp_up.commits = up_commits[..]
+    testing.expect(worker_complete(d, up_run, "default", &inp_up).ok, "plan up")
+    // Bob approves up; worker finishes up -> queues down.
+    bob_up := Principal{ ok: true, subject: "bob", role: RoleWriter, stacks: "*" }
+    testing.expect(decide_run(d, &bob_up, up_run, "approve", "").ok, "bob approves up")
+    c_ap := claim_next(d, "default", "w", now_unix_secs())
+    testing.expect(c_ap.ok && c_ap.applying, "claim apply up")
+    ap_in := CompleteIn{ lease: c_ap.lease, outcome: "ok", commit_sha: ShaA }
+    testing.expect(worker_complete(d, up_run, "default", &ap_in).ok, "finish up")
+
+    downs := list_runs(d.store, "down", "", 5) catch []
+    testing.expect(downs.len == 1, "downstream queued")
+    c_dn := claim_next(d, "default", "w", now_unix_secs())
+    testing.expect(c_dn.ok, "claim down")
+    inp_dn := plan_ok(c_dn.lease, true, "")
+    inp_dn.commit_sha = ShaA
+    dn_commits: [1]RunCommit = [.{ sha: ShaA, author: "other@example.com", committer: "other@example.com" }]
+    inp_dn.commits = dn_commits[..]
+    _ = map_identity(d, &admin, "email:other@example.com", "other")
+    testing.expect(worker_complete(d, downs[0].id, "default", &inp_dn).ok, "plan down")
+    alice := Principal{ ok: true, subject: "alice", role: RoleWriter, stacks: "*" }
+    dec_dn := decide_run(d, &alice, downs[0].id, "approve", "")
+    testing.expect(!dec_dn.ok && dec_dn.status == 403, "upstream commit author cannot approve downstream run")
+  }
+}
+
+fn test_outbound_url_and_redaction_hardening() {
+  region {
+    // Loopback bypass with [::1]evil.com must be rejected.
+    testing.expect(url_host("http://[::1]evil.com/").len == 0, "bracket suffix rejected")
+    testing.expect(url_host("http://[::1]:8080/hook") == "[::1]", "valid ipv6 loopback")
+    testing.expect(is_loopback_host(url_host("http://[::1]:8080/hook")), "ipv6 loopback recognized")
+    testing.expect(!valid_out_url("https://"), "empty host rejected")
+    testing.expect(!valid_out_url("https://user@example.com/hook"), "at in authority rejected")
+    testing.expect(!valid_out_url("http://[::1]evil.com/"), "malformed ipv6 authority rejected")
+
+    // Lowercase + form URL encoding and JSON \b/\f redaction.
+    bs_ff_bytes: [5]u8 = ['x', 8, 'y', 12, 'z']
+    bs_ff := #cast(str, bs_ff_bytes[..])
+    secrets: [2]str = ["a+b/c d", bs_ff]
+    pats := redaction_patterns(secrets[..])
+    red_form := redact_all(pats, "q=a%2bb%2fc+d&ok=1")
+    testing.expect(!strings.contains(red_form, "a%2bb%2fc+d"), "lowercase+form url redacted")
+    testing.expect(strings.contains(red_form, "[redacted]"), "replaced with marker")
+    red_json := redact_all(pats, "{\"k\":\"x\\by\\fz\"}")
+    testing.expect(!strings.contains(red_json, "x\\by\\fz"), "json \\b/\\f redacted")
+
+    // Streaming redact_feed sliding window across many chunks.
+    r := make_redactor(pats)
+    out := strings.make_builder(128)
+    redact_feed(&r, "prefix a%2b", &out)
+    redact_feed(&r, "b%2fc+d suffix", &out)
+    redact_flush(&r, &out)
+    text := strings.text(&out)
+    testing.expect(text == "prefix [redacted] suffix", text)
+  }
+}
+
+fn test_cron_calendar_and_vixie_semantics() {
+  testing.expect(!cron_valid("0 0 31 2 *"), "Feb 31 rejected")
+  testing.expect(!cron_valid("0 0 31 4 *"), "Apr 31 rejected")
+  testing.expect(cron_valid("0 0 29 2 *"), "Feb 29 allowed (leap years)")
+  testing.expect(cron_valid("0 9 15 * 1"), "DOM+DOW combination valid")
+  // 2026-03-02 is Monday (DOW=1), 09:00 UTC -> matches DOW=1 even though DOM=2 != 15 (Vixie OR).
+  // 2026-03-02 09:00:00 UTC = 1772442000
+  ts := latest_cron_minute("0 9 15 * 1", 1772442000 - 3600, 1772442000)
+  testing.expect(ts == 1772442000, "Vixie DOM/DOW OR matches Monday")
+  // Rounding lo up: lo = 1772442001 (09:00:01) must NOT match 09:00:00.
+  ts2 := latest_cron_minute("0 9 15 * 1", 1772442001, 1772442059)
+  testing.expect(ts2 == -1, "lo rounded up past 09:00:00")
+}
+
+fn test_store_held_confirmed_requeue_cancel_and_log_tail() {
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    make_stack(d, "s1", "")
+    r1 := trigger(d, "s1", TypeTracked, ShaA)
+    c1 := claim_next(d, "default", "w", now_unix_secs())
+    testing.expect(c1.ok, "claim r1")
+    inp1 := plan_ok(c1.lease, true, "")
+    inp1.commit_sha = ShaA
+    testing.expect(worker_complete(d, r1, "default", &inp1).ok, "plan r1")
+    admin := Principal{ ok: true, subject: "admin", role: RoleAdmin, stacks: "*" }
+    _ = map_identity(d, &admin, "email:dev@example.com", "dev")
+    bob := Principal{ ok: true, subject: "bob", role: RoleWriter, stacks: "s1" }
+    testing.expect(decide_run(d, &bob, r1, "approve", "").ok, "confirm r1")
+    held := list_held_stacks(d.store) catch []
+    testing.expect(held.len == 1 && held[0] == "s1", "confirmed run holds stack")
+
+    // requeue_claimed must transition cancel_requested runs to canceled.
+    r2 := trigger(d, "s1", TypeProposed, ShaB)
+    c2 := claim_next(d, "proposed", "pw", now_unix_secs())
+    testing.expect(c2.ok, "claim r2")
+    testing.expect(decide_run(d, &bob, r2, "cancel", "").ok, "request cancel r2")
+    got_before := get_run(d.store, r2) catch .{}
+    _ = requeue_claimed(d, &got_before, "lease expired")
+    got2 := get_run(d.store, r2) catch .{}
+    testing.expect(got2.state == StateCanceled, "cancel_requested becomes canceled on requeue")
+
+    // list_log_tail returns trailing slice when single newest chunk exceeds max_bytes.
+    append_log(d.store, r1, "plan", "0123456789abcdefghij") catch {}
+    tail := list_log_tail(d.store, r1, 5) catch .{}
+    testing.expect(tail.truncated && tail.entries.len == 1 && tail.entries[0].data == "fghij", "oversized chunk returns trailing slice")
+  }
+}
+
+fn test_audit_cache_catches_historical_deletion_and_tip_mutation() {
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    for i in 0..4 {
+      region scratch {
+        record_audit(d.store, "admin", "ev", "app", "ok", strings.format("i={}", i)) catch {}
+      }
+    }
+    v1 := verify_audit_cached(d)
+    testing.expect(v1.ok && v1.checked == 4, "initial audit verify")
+
+    // Mutate tip row payload in place without changing entry_hash or checkpoint.
+    exec_sql(d.store, "UPDATE audit_log SET detail = 'tampered' WHERE id = 4") catch {}
+    v2 := verify_audit_cached(d)
+    testing.expect(!v2.ok, "tip payload mutation caught despite warm cache")
+
+    // Restore and test historical deletion with warm cache.
+    exec_sql(d.store, "UPDATE audit_log SET detail = 'i=3' WHERE id = 4") catch {}
+    v3 := verify_audit_cached(d)
+    testing.expect(v3.ok && v3.checked == 4, "restored verify")
+    exec_sql(d.store, "DELETE FROM audit_log WHERE id = 2") catch {}
+    v4 := verify_audit_cached(d)
+    testing.expect(!v4.ok, "historical row deletion caught despite warm cache")
+  }
+}
+
+fn test_api_auth_status_and_ui_form_overflow_and_next() {
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    st := ServerState{ deck: d }
+    sid := make_admin_session(d)
+
+    // 1. Unauthenticated admin & worker endpoints return 401; authenticated non-admin/non-worker return 403.
+    r_anon_tok := ui_dispatch(&st, "GET /v1/tokens HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    testing.expect(strings.starts_with(r_anon_tok, "HTTP/1.1 401 "), r_anon_tok)
+
+    admin := Principal{ ok: true, subject: "admin", role: RoleAdmin, stacks: "*" }
+    reader_nt := create_token(d, &admin, "reader1", RoleReader, "", "", 0)
+    testing.expect(reader_nt.ok, "reader token")
+    r_reader_tok := ui_dispatch(&st, strings.format("GET /v1/tokens HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\n\r\n", reader_nt.raw))
+    testing.expect(strings.starts_with(r_reader_tok, "HTTP/1.1 403 "), r_reader_tok)
+    r_reader_poll := ui_dispatch(&st, strings.format("POST /v1/worker/poll HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: 2\r\n\r\n{{}}", reader_nt.raw))
+    testing.expect(strings.starts_with(r_reader_poll, "HTTP/1.1 403 "), r_reader_poll)
+
+    // 2. Unauthenticated GET /ui/stacks/app preserves ?next= in redirect to /ui/login.
+    r_redir := ui_dispatch(&st, "GET /ui/stacks/app HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    testing.expect(strings.starts_with(r_redir, "HTTP/1.1 303 "), r_redir)
+    testing.expect(strings.contains(r_redir, "Location: /ui/login?next=%2Fui%2Fstacks%2Fapp\r\n"), r_redir)
+    testing.expect(strings.contains(r_redir, "Cache-Control: no-store\r\n"), r_redir)
+
+    // 3. Form field overflow returns 413 instead of silently wiping stack policy.
+    make_stack(d, "polstack", ",\"policy\":\"rules {}\\n\"")
+    huge := strings.make_builder(3000)
+    for _ in 0..2500 { strings.push_byte(&huge, 'a') }
+    body := strings.format("csrf=ui-test-csrf&repo={}&branch=main", strings.text(&huge))
+    req_edit := strings.format("POST /ui/stacks/polstack/edit HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}", sid, body.len, body)
+    r_edit := ui_dispatch(&st, req_edit)
+    testing.expect(strings.starts_with(r_edit, "HTTP/1.1 413 "), r_edit)
+    got_s := get_stack(d.store, "polstack") catch .{}
+    testing.expect(got_s.policy == "rules {}\n", "policy preserved on overflow")
+
+    // 4. GET /v1/stacks/:name?include_policy=1 returns inline policy to admins only.
+    admin_nt := create_token(d, &admin, "adm2", RoleAdmin, "", "", 0)
+    r_adm_pol := ui_dispatch(&st, strings.format("GET /v1/stacks/polstack?include_policy=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\n\r\n", admin_nt.raw))
+    testing.expect(strings.contains(r_adm_pol, "\"policy\":\"rules {}\\n\""), r_adm_pol)
+    r_rdr_pol := ui_dispatch(&st, strings.format("GET /v1/stacks/polstack?include_policy=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\n\r\n", reader_nt.raw))
+    testing.expect(strings.contains(r_rdr_pol, "\"policy\":\"\""), r_rdr_pol)
+  }
+}

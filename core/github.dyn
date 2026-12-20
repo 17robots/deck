@@ -46,13 +46,16 @@ pub fn valid_github_repo(s: str) bool {
 
 /// The GitHub repository of a repo URL on github.com ("" for any other host).
 pub fn github_repo_of_url(url: str) str in region {
-  prefixes: [4]str = ["https://github.com/", "ssh://git@github.com/", "git@github.com:", "http://github.com/"]
-  for pre in prefixes {
-    if !strings.starts_with(url, pre) { continue }
-    rest := strings.strip_suffix(strings.strip_suffix(url[pre.len..], "/"), ".git")
-    if valid_github_repo(rest) { return #clone(rest) }
+  norm := normalize_repo_url(url)
+  rest := ""
+  if strings.starts_with(norm, "github.com/22/") {
+    rest = norm["github.com/22/".len..]
+  } else if strings.starts_with(norm, "github.com/") {
+    rest = norm["github.com/".len..]
+  } else {
     return ""
   }
+  if valid_github_repo(rest) { return #clone(rest) }
   return ""
 }
 
@@ -172,7 +175,7 @@ fn pre_block(text: str) str in region {
       strings.push(&b, "&gt;")
     } else if c == '@' {
       strings.push(&b, "&#64;")
-    } else if c < ' ' && c != '\n' {
+    } else if (c < ' ' && c != '\n') || c == 0x7f {
       strings.push(&b, " ")
     } else {
       strings.push_byte(&b, c)
@@ -233,7 +236,7 @@ fn github_pr_comment(d: *Deck, r: *const RunRecord, s: *const StackRecord, repo:
 
 /// The token for a request: the file's first line when a file is configured.
 fn github_token(gh: *const GitHub) str in region {
-  if gh.token_file.len == 0 { return gh.token }
+  if gh.token_file.len == 0 { return trim_ascii(gh.token) }
   txt := fs.read_text_bounded(gh.token_file, 64 * KiB) catch ""
   nl := strings.find(txt, "\n") catch txt.len
   return trim_ascii(txt[..nl])
@@ -253,7 +256,7 @@ fn github_headers(token: str) []http.Header in region {
 fn github_result(r: *const OutReply) Delivered in region {
   if !r.ok { return .{ error: r.error } }
   if r.status >= 200 && r.status < 300 { return .{ ok: true } }
-  permanent := r.status >= 400 && r.status < 500 && r.status != 403 && r.status != 408 && r.status != 429
+  permanent := (r.status >= 300 && r.status < 400) || (r.status >= 400 && r.status < 500 && r.status != 403 && r.status != 408 && r.status != 429)
   return .{ permanent: permanent, error: strings.format("GitHub answered {}: {}", r.status, reply_excerpt(r.body)) }
 }
 
@@ -283,12 +286,12 @@ pub fn deliver_github(ob: *const Outbound, gh: *const GitHub, p: *const Prepared
     body := strings.format("{{\"body\":{}}}", json_str(c.body))
     if p.comment_id > 0 {
       r := out_request(ob, "PATCH", strings.format("{}/repos/{}/issues/comments/{}", gh.api, c.repo, p.comment_id), hdrs, body)
-      if r.ok && r.status != 404 {
+      if !r.ok || r.status != 404 {
         res := github_result(&r)
         res.comment_id = p.comment_id
         return res
       }
-      // The comment was deleted: post a new one.
+      // The comment was deleted (confirmed 404): post a new one.
     }
     r := out_request(ob, "POST", strings.format("{}/repos/{}/issues/{}/comments", gh.api, c.repo, c.pr), hdrs, body)
     res := github_result(&r)

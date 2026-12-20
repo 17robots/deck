@@ -4,8 +4,7 @@
 
 use "std/dynlib"
 
-// SIGPIPE (13 on Linux and macOS) ignored: writing to a vanished peer then fails with EPIPE.
-pub fn ignore_sigpipe() {
+fn set_sigpipe(handler: usize) {
   nil_h: dynlib.Handle = nil
   h := dynlib.open("/usr/lib/libSystem.B.dylib", dynlib.Lazy) catch nil_h
   if h == nil { return }
@@ -13,5 +12,16 @@ pub fn ignore_sigpipe() {
   sym := dynlib.symbol(h, "signal") catch nil_p
   if sym == nil { return }
   f := #cast(fn(i32, usize) usize, sym)
-  _ = f(13, 1) // SIGPIPE = 13, SIG_IGN = 1
+  _ = f(13, handler) // SIGPIPE = 13
+}
+
+// SIGPIPE (13 on Linux and macOS) ignored: writing to a vanished peer then fails with EPIPE.
+pub fn ignore_sigpipe() {
+  set_sigpipe(1) // SIG_IGN = 1
+}
+
+/// Restores SIGPIPE to its default action (SIG_DFL), used around child spawns so steps
+/// inherit standard Unix pipeline termination on broken pipes.
+pub fn default_sigpipe() {
+  set_sigpipe(0) // SIG_DFL = 0
 }

@@ -103,6 +103,7 @@ pub struct Blob {
 
 nocopy struct PgStmtMem {
   mem: region,
+  rows_mem: region,
   sql: str,
   rows: []pgdb.Row,
 }
@@ -252,7 +253,10 @@ fn pg_url_has_host(url: str) bool {
   at := strings.find_last_byte(auth, '@') catch auth.len
   if at < auth.len { auth = auth[at + 1..] }
   if auth.len == 0 { return false }
-  if auth[0] == '[' { return true }
+  if auth[0] == '[' {
+    close := strings.find_byte(auth, ']') catch { return false }
+    return close > 1
+  }
   col := strings.find_byte(auth, ':') catch auth.len
   return col > 0
 }
@@ -264,9 +268,15 @@ pub fn parse_pg_url(url: str) PgUrl in region {
   if !pg_url_has_host(url) { return .{ error: "the database URL names no host" } }
   if parsed.port == 0 { return .{ error: "the database URL's port is not a number from 1 to 65535" } }
   host := parsed.sni_host
-  for ch in host {
-    if !(bytes.ascii_is_alpha(ch) || bytes.ascii_is_digit(ch) || ch == '.' || ch == '-' || ch == '_') {
-      return .{ error: "the database host must be a DNS name or an IPv4 address" }
+  if strings.contains(host, ":") {
+    _ = dns.parse_ipv6_literal(host) catch {
+      return .{ error: "the database host must be a DNS name, an IPv4 address or a valid IPv6 literal" }
+    }
+  } else {
+    for ch in host {
+      if !(bytes.ascii_is_alpha(ch) || bytes.ascii_is_digit(ch) || ch == '.' || ch == '-' || ch == '_') {
+        return .{ error: "the database host must be a DNS name or an IPv4 address" }
+      }
     }
   }
   if parsed.user.len == 0 || parsed.database.len == 0 { return .{ error: "the database URL needs a user and a database" } }
@@ -292,8 +302,17 @@ const PgReplyTimeout: i64 = 45 * time.Second
 
 fn pg_session_sql(c: *const Conn) str in region {
   sql := strings.format("SET application_name = '{}'; SET default_transaction_isolation = 'read committed'; SET lock_timeout = '10s'; SET statement_timeout = '30s'; SET idle_in_transaction_session_timeout = '60s'; SET tcp_keepalives_idle = 10; SET tcp_keepalives_interval = 5; SET tcp_keepalives_count = 3", sql_word(c.app_name))
-  if c.schema.len > 0 { sql = strings.format("{}; SET search_path TO {}", sql, sql_word(c.schema)) }
+  if c.schema.len > 0 { sql = strings.format("{}; SET search_path TO \"{}\"", sql, sql_ident(c.schema)) }
   return sql
+}
+
+/// Letters, digits and '_' only (PostgreSQL identifier).
+fn sql_ident(s: str) str {
+  if s.len == 0 { return "public" }
+  for ch in s {
+    if !(bytes.ascii_is_alpha(ch) || bytes.ascii_is_digit(ch) || ch == '_') { return "public" }
+  }
+  return s
 }
 
 /// Letters, digits, '-', '_', ':' and '.' only (what deck puts in its own SQL text).
@@ -322,20 +341,42 @@ fn pg_drop(c: *Conn) {
   c.depth = 0
 }
 
+fn pg_connect_timeout(family: usize, address: []const u8, timeout_ns: i64) net.Connection!io.IoErr {
+  fd := try socket.open(family, socket.SocketStream, 0)
+  errdefer socket.close(fd)
+  socket.send_timeout(fd, timeout_ns) catch {}
+  socket.receive_timeout(fd, timeout_ns) catch {}
+  try socket.connect(fd, address)
+  return net.connection_from_descriptor(fd)
+}
+
 fn pg_dial(c: *Conn) bool {
   pg_drop(c)
   c.last_dial = time.monotonic_ns()
   region scratch {
-    ips := dns.lookup_ipv4(c.url.host, 10 * time.Second) catch {
-      set_error(c, strings.format("cannot resolve the database host {}", c.url.host))
-      return false
-    }
     dialed := false
-    for ip in ips {
-      addr := socket.ipv4(ip.a, ip.b, ip.c, ip.d, c.url.port)
-      c.pg.conn = net.connect_tcp_ipv4(&addr) catch { continue }
+    if strings.contains(c.url.host, ":") {
+      v6 := dns.parse_ipv6_literal(c.url.host) catch {
+        set_error(c, strings.format("cannot parse IPv6 database host {}", c.url.host))
+        return false
+      }
+      addr6 := socket.ipv6(v6.bytes, c.url.port, 0)
+      c.pg.conn = pg_connect_timeout(socket.AddressFamilyIpv6, addr6.bytes[..], 15 * time.Second) catch {
+        set_error(c, strings.format("cannot connect to the database at [{}]:{}", c.url.host, c.url.port))
+        return false
+      }
       dialed = true
-      break
+    } else {
+      ips := dns.lookup_ipv4(c.url.host, 10 * time.Second) catch {
+        set_error(c, strings.format("cannot resolve the database host {}", c.url.host))
+        return false
+      }
+      for ip in ips {
+        addr := socket.ipv4(ip.a, ip.b, ip.c, ip.d, c.url.port)
+        c.pg.conn = pg_connect_timeout(socket.AddressFamilyIpv4, addr.bytes[..], 15 * time.Second) catch { continue }
+        dialed = true
+        break
+      }
     }
     if !dialed {
       set_error(c, strings.format("cannot connect to the database at {}:{}", c.url.host, c.url.port))
@@ -430,28 +471,55 @@ pub fn tag_count(tag: str) i64 {
 
 // --- Translation ---
 
-/// `?` parameters as `$1, $2, ...` (outside quoted text).
+/// `?` parameters as `$1, $2, ...` (outside quoted text and SQL comments).
 pub fn pg_params(sql: str) str in region {
   out := strings.make_builder(sql.len + 16)
   n := 0
   quote: u8 = 0
-  for ch in sql {
+  i: usize = 0
+  for i < sql.len {
+    ch := sql[i]
     if quote != 0 {
       if ch == quote { quote = 0 }
       strings.push_byte(&out, ch)
+      i += 1
+      continue
+    }
+    if ch == '-' && i + 1 < sql.len && sql[i + 1] == '-' {
+      for i < sql.len && sql[i] != '\n' {
+        strings.push_byte(&out, sql[i])
+        i += 1
+      }
+      continue
+    }
+    if ch == '/' && i + 1 < sql.len && sql[i + 1] == '*' {
+      strings.push(&out, "/*")
+      i += 2
+      for i < sql.len {
+        if sql[i] == '*' && i + 1 < sql.len && sql[i + 1] == '/' {
+          strings.push(&out, "*/")
+          i += 2
+          break
+        }
+        strings.push_byte(&out, sql[i])
+        i += 1
+      }
       continue
     }
     if ch == '\'' || ch == '"' {
       quote = ch
       strings.push_byte(&out, ch)
+      i += 1
       continue
     }
     if ch == '?' {
       n += 1
       strings.push_format(&out, "${}", n)
+      i += 1
       continue
     }
     strings.push_byte(&out, ch)
+    i += 1
   }
   return strings.text(&out)
 }
@@ -586,8 +654,14 @@ fn pg_values(values: []const any) []str!io.IoErr in region {
       u32(v) => { out[i] = strings.format("{}", v) }
       u16(v) => { out[i] = strings.format("{}", v) }
       u8(v) => { out[i] = strings.format("{}", v) }
-      u64(v) => { out[i] = strings.format("{}", v) }
-      usize(v) => { out[i] = strings.format("{}", v) }
+      u64(v) => {
+        if v > 9223372036854775807 { fail .Capacity }
+        out[i] = strings.format("{}", v)
+      }
+      usize(v) => {
+        if #cast(u64, v) > 9223372036854775807 { fail .Capacity }
+        out[i] = strings.format("{}", v)
+      }
       isize(v) => { out[i] = strings.format("{}", v) }
       bool(v) => {
         out[i] = if v { "1" } else { "0" }
@@ -661,27 +735,42 @@ fn lite_prepare_cached(d: *Conn, sql: str) Prepared!io.IoErr {
   if d.lite_stmts != nil && d.lite_count < LiteCacheMax && sql.len > 0 {
     cache := if d.lite_count >= sq.CacheSize { d.lite_stmts_ext } else { d.lite_stmts }
     if cache != nil {
+      slot := d.lite_count
       in d.lite_keys.mem {
-        owned_sql := #clone(sql)
-        st := sq.cached_str(cache, owned_sql) catch err {
-          if err == .Capacity {
-            p := try sq.prepare_str(d.lite, sql)
-            return .{ statement: .{ conn: d, lite: p.statement, cache_slot: -1 } }
-          }
-          fail err
-        }
-        slot := d.lite_count
-        d.lite_keys.keys[slot] = owned_sql
-        d.lite_ptrs[slot] = st
-        d.lite_in_use[slot] = true
-        d.lite_count += 1
-        sq.done(st)
-        return .{ statement: .{ conn: d, lite_cached: st, cached: true, cache_slot: #cast(isize, slot) } }
+        d.lite_keys.keys[slot] = #clone(sql)
       }
+      st := sq.cached_str(cache, d.lite_keys.keys[slot]) catch err {
+        d.lite_keys.keys[slot] = ""
+        if err == .Capacity {
+          p := try sq.prepare_str(d.lite, sql)
+          return .{ statement: .{ conn: d, lite: p.statement, cache_slot: -1 } }
+        }
+        fail err
+      }
+      d.lite_ptrs[slot] = st
+      d.lite_in_use[slot] = true
+      d.lite_count += 1
+      sq.done(st)
+      return .{ statement: .{ conn: d, lite_cached: st, cached: true, cache_slot: #cast(isize, slot) } }
     }
   }
   p := try sq.prepare_str(d.lite, sql)
   return .{ statement: .{ conn: d, lite: p.statement, cache_slot: -1 } }
+}
+
+/// Prepares a one-off dynamic SQL statement without caching it in SQLite's fixed-size
+/// prepared-statement cache (prevents dynamic `IN (...)` queries from exhausting cache slots).
+pub fn prepare_uncached(d: Database, sql: str) Prepared!io.IoErr {
+  if d == nil { fail .InvalidInput }
+  if d.kind == .Sqlite {
+    p := try sq.prepare_str(d.lite, sql)
+    return .{ statement: .{ conn: d, lite: p.statement, cache_slot: -1 } }
+  }
+  st: Statement = .{ conn: d, at: -1, cache_slot: -1 }
+  in st.pg.mem {
+    st.pg.sql = pg_params(sql)
+  }
+  return .{ statement: #take(&st) }
 }
 
 pub fn prepare(d: Database, sql: str) Prepared!io.IoErr {
@@ -717,6 +806,7 @@ pub fn finalize(s: *Statement) {
   }
   s.pg.sql = ""
   s.pg.rows = []
+  #clear(&s.pg.rows_mem)
   #clear(&s.pg.mem)
   s.conn = nil
 }
@@ -724,6 +814,7 @@ pub fn finalize(s: *Statement) {
 fn pg_exec(s: *Statement, values: []const any, guarded: bool, keep_rows: bool) !io.IoErr {
   c := s.conn
   s.pg.rows = []
+  #clear(&s.pg.rows_mem)
   s.at = -1
   s.executed = true
   if c.section_failed { fail .Library(PgErrorCode) }
@@ -742,7 +833,7 @@ fn pg_exec(s: *Statement, values: []const any, guarded: bool, keep_rows: bool) !
     err_msg: str = ""
     cmd_tag: str = ""
     if keep_rows {
-      in s.pg.mem {
+      in s.pg.rows_mem {
         r := pgdb.query_params(&c.pg.client, s.pg.sql, params) catch {
           set_error(c, "the database connection failed")
           c.broken = true
@@ -773,12 +864,11 @@ fn pg_exec(s: *Statement, values: []const any, guarded: bool, keep_rows: bool) !
       if guard {
         // The write's own savepoint keeps the section going, as SQLite does.
         if !pg_simple(c, "ROLLBACK TO SAVEPOINT deck_w; RELEASE SAVEPOINT deck_w") { c.section_failed = true }
-      } else if c.in_tx {
-        // A failed statement aborts the whole transaction on PostgreSQL: the section fails
-        // explicitly, rather than continuing and committing nothing.
+      } else if c.in_tx && c.depth == 0 {
+        // A failed statement outside an explicit savepoint aborts the outer transaction.
         c.section_failed = true
       }
-      if strings.starts_with(err_msg, "duplicate key value") { fail .Library(ConstraintCode) }
+      if strings.contains(err_msg, "duplicate key") || strings.contains(err_msg, "violates ") { fail .Library(ConstraintCode) }
       fail .Library(PgErrorCode)
     }
     if guard && !pg_simple(c, "RELEASE SAVEPOINT deck_w") {
@@ -913,12 +1003,29 @@ pub fn execute(d: Database, sql: str) !io.IoErr {
   }
 }
 
+/// Whether `d` is currently inside an open transaction (critical section or explicit begin).
+pub fn in_transaction(d: Database) bool {
+  return d.in_tx
+}
+
 // --- Transactions ---
 
 /// Starts a transaction, or a savepoint inside one.
 pub fn begin(d: Database) !io.IoErr {
   if d.kind == .Sqlite {
+    if d.in_tx {
+      region scratch {
+        d.depth += 1
+        sq.execute(d.lite, strings.format("SAVEPOINT deck_t{}", d.depth)) catch err {
+          d.depth -= 1
+          fail err
+        }
+        return
+      }
+    }
     try sq.begin(d.lite, sq.TransactionMode.Immediate)
+    d.in_tx = true
+    d.depth = 0
     return
   }
   if d.section_failed { fail .Library(PgErrorCode) }
@@ -927,6 +1034,7 @@ pub fn begin(d: Database) !io.IoErr {
       d.depth += 1
       if !pg_simple(d, strings.format("SAVEPOINT deck_t{}", d.depth)) {
         d.depth -= 1
+        d.section_failed = true
         fail .Library(PgErrorCode)
       }
       return
@@ -938,6 +1046,17 @@ pub fn begin(d: Database) !io.IoErr {
 
 pub fn commit(d: Database) !io.IoErr {
   if d.kind == .Sqlite {
+    if d.depth > 0 {
+      region scratch {
+        sq.execute(d.lite, strings.format("RELEASE SAVEPOINT deck_t{}", d.depth)) catch err {
+          d.depth -= 1
+          fail err
+        }
+        d.depth -= 1
+        return
+      }
+    }
+    d.in_tx = false
     try sq.commit(d.lite)
     return
   }
@@ -945,7 +1064,10 @@ pub fn commit(d: Database) !io.IoErr {
     region scratch {
       ok := pg_simple(d, strings.format("RELEASE SAVEPOINT deck_t{}", d.depth))
       d.depth -= 1
-      if !ok { fail .Library(PgErrorCode) }
+      if !ok {
+        d.section_failed = true
+        fail .Library(PgErrorCode)
+      }
       return
     }
   }
@@ -955,6 +1077,17 @@ pub fn commit(d: Database) !io.IoErr {
 
 pub fn rollback(d: Database) !io.IoErr {
   if d.kind == .Sqlite {
+    if d.depth > 0 {
+      region scratch {
+        sq.execute(d.lite, strings.format("ROLLBACK TO SAVEPOINT deck_t{}; RELEASE SAVEPOINT deck_t{}", d.depth, d.depth)) catch err {
+          d.depth -= 1
+          fail err
+        }
+        d.depth -= 1
+        return
+      }
+    }
+    d.in_tx = false
     try sq.rollback(d.lite)
     return
   }
@@ -962,7 +1095,10 @@ pub fn rollback(d: Database) !io.IoErr {
     region scratch {
       ok := pg_simple(d, strings.format("ROLLBACK TO SAVEPOINT deck_t{}; RELEASE SAVEPOINT deck_t{}", d.depth, d.depth))
       d.depth -= 1
-      if !ok { fail .Library(PgErrorCode) }
+      if !ok {
+        d.section_failed = true
+        fail .Library(PgErrorCode)
+      }
       return
     }
   }
@@ -994,11 +1130,20 @@ fn pg_commit(d: *Conn) bool {
 }
 
 /// Opens the transaction a critical section runs in, holding transaction advisory lock
-/// `lock_id` (PostgreSQL; on SQLite, nothing). False when the database cannot be reached or
-/// the lock was not had within lock_timeout: the section then fails as a whole (every
-/// statement in it fails, and lock_end says nothing committed). It never runs unlocked.
+/// `lock_id` (PostgreSQL) or a deferred transaction (SQLite) so multi-write sections are
+/// atomic on both engines.
 pub fn lock_begin(d: Database, lock_id: i64) bool {
-  if d.kind == .Sqlite { return true }
+  if d.kind == .Sqlite {
+    if d.in_tx {
+      sq.rollback(d.lite) catch {}
+      d.in_tx = false
+      d.depth = 0
+    }
+    sq.begin(d.lite, sq.TransactionMode.Deferred) catch { return false }
+    d.in_tx = true
+    d.depth = 0
+    return true
+  }
   d.section_failed = false
   if d.in_tx {
     // Left open by a section that could not finish: end it first.
@@ -1019,7 +1164,11 @@ pub fn lock_begin(d: Database, lock_id: i64) bool {
       if was_ready && d.broken && pg_ready(d) && pg_simple(d, lock_sql) {
         d.in_tx = true
         d.depth = 0
-        pg_measure_clock(d)
+        if !pg_measure_clock(d) {
+          _ = pg_simple(d, "ROLLBACK")
+          d.in_tx = false
+          return false
+        }
         return true
       }
       _ = pg_simple(d, "ROLLBACK")
@@ -1028,7 +1177,11 @@ pub fn lock_begin(d: Database, lock_id: i64) bool {
     }
     d.in_tx = true
     d.depth = 0
-    pg_measure_clock(d)
+    if !pg_measure_clock(d) {
+      _ = pg_simple(d, "ROLLBACK")
+      d.in_tx = false
+      return false
+    }
     return true
   }
 }
@@ -1036,28 +1189,29 @@ pub fn lock_begin(d: Database, lock_id: i64) bool {
 const ClockCheckNs: i64 = 30 * time.Second
 
 /// Reads the database's clock now and then (inside a section: one more round trip).
-fn pg_measure_clock(c: *Conn) {
+fn pg_measure_clock(c: *Conn) bool {
   mono := time.monotonic_ns()
-  if c.clock_at != 0 && mono - c.clock_at < ClockCheckNs { return }
+  if c.clock_at != 0 && mono - c.clock_at < ClockCheckNs { return true }
   region scratch {
     before := time.monotonic_ns()
     r := pgdb.query(&c.pg.client, "SELECT floor(extract(epoch from clock_timestamp()) * 1000000)::bigint") catch {
       set_error(c, "the database connection failed")
       c.broken = true
       c.section_failed = true
-      return
+      return false
     }
     if r.has_error || r.rows.len != 1 || r.rows[0].fields.len != 1 {
       // A failed statement aborts the section's transaction.
       c.section_failed = true
-      return
+      return false
     }
-    db_us := parse.value<i64>(r.rows[0].fields[0].value) catch { return }
+    db_us := parse.value<i64>(r.rows[0].fields[0].value) catch { return true }
     after := time.monotonic_ns()
     // The database read its clock somewhere in the round trip: take the middle. Only the
     // monotonic clock is used here, so a step of the wall clock changes nothing.
     c.clock_base = db_us * 1000 - (before + (after - before) / 2)
     c.clock_at = after
+    return true
   }
 }
 
@@ -1071,7 +1225,16 @@ pub fn clock_base(d: Database) i64 {
 /// Commits the critical section's transaction; false when it did not commit (the section
 /// had no lock, failed part-way, or COMMIT failed): then nothing it did happened.
 pub fn lock_end(d: Database) bool {
-  if d.kind == .Sqlite { return true }
+  if d.kind == .Sqlite {
+    if !d.in_tx { return true }
+    d.in_tx = false
+    d.depth = 0
+    sq.commit(d.lite) catch {
+      sq.rollback(d.lite) catch {}
+      return false
+    }
+    return true
+  }
   if d.section_failed {
     d.section_failed = false
     if d.in_tx {

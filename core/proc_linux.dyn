@@ -327,28 +327,24 @@ pub fn job_cgroup_add(cg: *const JobCgroup, pid: isize) bool {
   return true
 }
 
-/// Kills every process in the job's cgroup and waits (up to 2s) until it is empty.
+/// Kills every process in the job's cgroup (including nested sub-cgroups) and waits (up to 2s)
+/// until `cgroup.events` reports `populated 0`.
 pub fn job_cgroup_kill(cg: *const JobCgroup) usize {
   if !cg.ok { return 0 }
   region scratch {
+    ev0 := fs.read_all(strings.format("{}/cgroup.events", cg.path), 4096) catch no_bytes()
+    if ev0.len > 0 && bytes.contains(ev0, "populated 0") { return 0 }
     found := count_lines(fs.read_all(strings.format("{}/cgroup.procs", cg.path), 1024 * 1024) catch no_bytes())
-    if found == 0 { return 0 }
+    if found == 0 {
+      if ev0.len == 0 { return 0 }
+      found = 1
+    }
     killed := true
     fs.write_text(strings.format("{}/cgroup.kill", cg.path), "1\n") catch { killed = false }
     for i in 0..100 {
       region step {
         if !killed {
-          // Before Linux 5.14: kill what cgroup.procs lists.
-          procs := fs.read_all(strings.format("{}/cgroup.procs", cg.path), 1024 * 1024) catch no_bytes()
-          start: usize = 0
-          for j in 0..procs.len + 1 {
-            if j < procs.len && procs[j] != '\n' { continue }
-            n := leading_number(procs, start)
-            start = j + 1
-            if n.ok {
-              unix.send_signal(#cast(isize, n.value), SigKill) catch {}
-            }
-          }
+          kill_cgroup_procs_recursive(cg.path)
         }
         ev := fs.read_all(strings.format("{}/cgroup.events", cg.path), 4096) catch no_bytes()
         if bytes.contains(ev, "populated 0") { return found }
@@ -358,6 +354,50 @@ pub fn job_cgroup_kill(cg: *const JobCgroup) usize {
     }
     return found
   }
+}
+
+fn kill_cgroup_procs_recursive(dir: str) {
+  region scratch {
+    procs := fs.read_all(strings.format("{}/cgroup.procs", dir), 1024 * 1024) catch no_bytes()
+    start: usize = 0
+    for j in 0..procs.len + 1 {
+      if j < procs.len && procs[j] != '\n' { continue }
+      n := leading_number(procs, start)
+      start = j + 1
+      if n.ok {
+        unix.send_signal(#cast(isize, n.value), SigKill) catch {}
+      }
+    }
+    entries := fs.list(dir) catch { return }
+    for *e in entries {
+      if e.name == "." || e.name == ".." { continue }
+      region one {
+        sub := strings.format("{}/{}", dir, e.name)
+        info := fs.link_metadata(sub) catch { continue }
+        if fs.is_directory(info) && !fs.is_symbolic_link(info) {
+          kill_cgroup_procs_recursive(sub)
+        }
+      }
+    }
+  }
+}
+
+fn remove_cgroup_tree(dir: str) bool {
+  region scratch {
+    entries := fs.list(dir) catch { return false }
+    for *e in entries {
+      if e.name == "." || e.name == ".." { continue }
+      region one {
+        sub := strings.format("{}/{}", dir, e.name)
+        info := fs.link_metadata(sub) catch { continue }
+        if fs.is_directory(info) && !fs.is_symbolic_link(info) {
+          _ = remove_cgroup_tree(sub)
+        }
+      }
+    }
+  }
+  fs.remove_directory(dir) catch { return false }
+  return true
 }
 
 /// Kills and removes the job cgroups under `base` whose worker is gone (a worker that was killed
@@ -375,9 +415,9 @@ pub fn sweep_stale_cgroups(base: str) usize {
       region entry_mem {
         if fs.exists(strings.format("/proc/{}", n.value)) { continue }
         cg := JobCgroup{ ok: true, path: strings.format("{}/{}", base, e.name) }
-        job_cgroup_close(&cg)
+        _ = job_cgroup_kill(&cg)
+        if remove_cgroup_tree(cg.path) { removed += 1 }
       }
-      removed += 1
     }
     return removed
   }
@@ -391,11 +431,11 @@ fn count_lines(b: []const u8) usize {
   return n
 }
 
-/// Empties and removes the job's cgroup.
+/// Empties and removes the job's cgroup (and any nested sub-cgroups).
 pub fn job_cgroup_close(cg: *JobCgroup) {
   if !cg.ok { return }
   _ = job_cgroup_kill(cg)
-  fs.remove_directory(cg.path) catch {}
+  _ = remove_cgroup_tree(cg.path)
   cg.ok = false
 }
 
@@ -432,10 +472,12 @@ pub fn scrub_own_environment(names: []const str) bool {
     at += 1
     field += 1
   }
-  if start == 0 || end <= start || end - start > 64 * 1024 * 1024 { return false }
-  block := #slice(#cast(*u8, #cast(usize, start)), #cast(usize, end - start))
-  _ = scrub_env_block(block, names)
-  if env_block_holds(block, names) { return false }
+  if start == 0 || end < start || end - start > 64 * 1024 * 1024 { return false }
+  if end > start {
+    block := #slice(#cast(*u8, #cast(usize, start)), #cast(usize, end - start))
+    _ = scrub_env_block(block, names)
+    if env_block_holds(block, names) { return false }
+  }
   // What the kernel shows: read before the process is made non-dumpable, which makes
   // /proc/self/environ root's.
   region scratch {

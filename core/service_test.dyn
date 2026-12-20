@@ -96,7 +96,9 @@ fn pool_of(d: *Deck, id: str) str in region {
 
 fn complete_plan(d: *Deck, id: str, lease: str, changes: bool, policy: str) Outcome in region {
   inp := plan_ok(lease, changes, policy)
-  return worker_complete(d, id, pool_of(d, id), &inp)
+  r := run_of(d, id)
+  if r.commit_sha.len > 0 { inp.commit_sha = r.commit_sha }
+  return worker_complete(d, id, r.pool, &inp)
 }
 
 fn run_of(d: *Deck, id: str) RunRecord in region {
@@ -790,10 +792,12 @@ fn test_plan_results_are_read_from_the_artifact() {
     id2 := trigger(d, "app", TypeProposed, ShaB)
     l2 := claim_expect(d, id2)
     in2 := plan_in(l2, "{\"format\":\"dam-plan-unrefreshed/v1\"}", "")
+    in2.commit_sha = ShaB
 
     bad := worker_complete(d, id2, "proposed", &in2)
     testing.expect(!bad.ok && bad.status == 400, "an artifact deck cannot read is refused")
     wrong := plan_in(l2, three, "")
+    wrong.commit_sha = ShaB
     wrong.plan_sha256 = sha256_str("other")
     bad2 := worker_complete(d, id2, "proposed", &wrong)
     testing.expect(!bad2.ok && bad2.status == 400, "the digest must match")
@@ -802,6 +806,7 @@ fn test_plan_results_are_read_from_the_artifact() {
     p := admin_p()
     _ = save_stack(d, &p, "app", body("{\"policy\":\"rules {}\"}"), false)
     in3 := plan_in(l2, three, "")
+    in3.commit_sha = ShaB
 
     none := worker_complete(d, id2, "proposed", &in3)
     testing.expect(!none.ok && none.status == 400 && strings.contains(none.error, "policy"), none.error)
@@ -812,6 +817,7 @@ fn test_plan_results_are_read_from_the_artifact() {
     bundle := strings.format("{{\"format\":\"deck-plan-bundle/v1\",\"files\":[{{\"name\":\"app.plan.json\",\"data_b64\":\"{}\"}}]}}", base64.encode_str(three))
     merged := "{\"ok\":true,\"denies\":0,\"warns\":0,\"violations\":[{\"rule\":\"tags\",\"severity\":\"warn\",\"stack\":\"net\"}]}"
     in4 := plan_in(l3, bundle, merged)
+    in4.commit_sha = ShaB
 
     o3 := worker_complete(d, id3, "default", &in4)
     testing.expect(o3.ok, o3.error)

@@ -30,6 +30,10 @@ pub fn new_outbound(ca_file: str, timeout_secs: i64) Outbound!io.IoErr in region
     roots := try tls13.load_pem_roots(pem)
     if roots.len == 0 { fail .InvalidInput }
     ob.anchors = roots
+  } else {
+    // Load and cache system CA roots once rather than re-reading the bundle on every request.
+    roots := tls13.load_system_roots() catch []
+    ob.anchors = roots
   }
   return ob
 }
@@ -61,15 +65,16 @@ pub fn url_display(url: str) str in region {
   return strings.format("{}://{}{}", url[..i], host, suffix)
 }
 
-/// Whether `url` is an http(s) URL deck will send to: no user information, no spaces or
-/// control characters.
+/// Whether `url` is an http(s) URL deck will send to: non-empty host, no user information
+/// (including empty `@`), no spaces or control characters.
 pub fn valid_out_url(url: str) bool {
   if !strings.starts_with(url, "https://") && !strings.starts_with(url, "http://") { return false }
   if url.len > 2048 { return false }
   for c in url {
     if c <= ' ' || c == 0x7f { return false }
   }
-  return url_userinfo(url).len == 0
+  if url_has_at_in_authority(url) { return false }
+  return url_host(url).len > 0
 }
 
 /// One HTTP request with `headers`; the answer, or why there was none.
@@ -121,24 +126,51 @@ pub fn parse_smtp_url(url: str) SmtpUrl in region {
     out.user = #clone(rest[..at])
     rest = rest[at + 1..]
   }
-  colon := strings.find_last_byte(rest, ':') catch rest.len
   host := rest
-  if colon < rest.len {
-    host = rest[..colon]
-    out.port = parse.value<u16>(rest[colon + 1..]) catch 0
-    if out.port == 0 {
-      out.error = "the SMTP URL's port is not a number"
+  if rest.len > 0 && rest[0] == '[' {
+    close := strings.find_byte(rest, ']') catch {
+      out.error = "the SMTP URL has an unclosed '[' in its host"
       return out
     }
-  }
-  if host.len == 0 || host.len > 253 {
-    out.error = "the SMTP URL has no host"
-    return out
-  }
-  for c in host {
-    if !(bytes.ascii_is_alpha(c) || bytes.ascii_is_digit(c) || c == '.' || c == '-') {
-      out.error = "the SMTP URL's host is not a host name or IPv4 address"
+    host = rest[..close + 1]
+    if close + 1 < rest.len {
+      if rest[close + 1] != ':' {
+        out.error = "the SMTP URL has unexpected text after ']'"
+        return out
+      }
+      out.port = parse.value<u16>(rest[close + 2..]) catch 0
+      if out.port == 0 {
+        out.error = "the SMTP URL's port is not a number"
+        return out
+      }
+    }
+    if host.len <= 2 || host.len > 64 {
+      out.error = "the SMTP URL has an invalid IPv6 host"
       return out
+    }
+    _ = dns.parse_ipv6_literal(host[1..host.len - 1]) catch {
+      out.error = "the SMTP URL's bracketed host is not an IPv6 address"
+      return out
+    }
+  } else {
+    colon := strings.find_last_byte(rest, ':') catch rest.len
+    if colon < rest.len {
+      host = rest[..colon]
+      out.port = parse.value<u16>(rest[colon + 1..]) catch 0
+      if out.port == 0 {
+        out.error = "the SMTP URL's port is not a number"
+        return out
+      }
+    }
+    if host.len == 0 || host.len > 253 {
+      out.error = "the SMTP URL has no host"
+      return out
+    }
+    for c in host {
+      if !(bytes.ascii_is_alpha(c) || bytes.ascii_is_digit(c) || c == '.' || c == '-') {
+        out.error = "the SMTP URL's host is not a host name or IPv4 address"
+        return out
+      }
     }
   }
   for c in out.user {
@@ -163,7 +195,7 @@ pub fn is_loopback_host(h: str) bool {
   return db.loopback_host(h)
 }
 
-/// The host of an http(s) URL, without user information or port ("" if there is none).
+/// The host of an http(s) URL, without user information or port ("" if invalid or missing).
 pub fn url_host(url: str) str {
   i := strings.find(url, "://") catch { return "" }
   rest := url[i + 3..]
@@ -177,12 +209,26 @@ pub fn url_host(url: str) str {
   host := rest[..end]
   at := strings.find_last_byte(host, '@') catch host.len
   if at < host.len { host = host[at + 1..] }
-  if host.len > 0 && host[0] == '[' {
+  if host.len == 0 { return "" }
+  if host[0] == '[' {
     close := strings.find_byte(host, ']') catch { return "" }
+    if close <= 1 { return "" }
+    if close + 1 < host.len {
+      if host[close + 1] != ':' { return "" }
+      p := parse.value<u16>(host[close + 2..]) catch 0
+      if p == 0 { return "" }
+    }
     return host[..close + 1]
   }
+  if strings.contains(host, "[") || strings.contains(host, "]") { return "" }
   colon := strings.find_last_byte(host, ':') catch host.len
-  return host[..colon]
+  if colon < host.len {
+    p := parse.value<u16>(host[colon + 1..]) catch 0
+    if p == 0 { return "" }
+    host = host[..colon]
+  }
+  if host.len == 0 || strings.contains(host, ":") { return "" }
+  return host
 }
 
 /// An address deck will put in a mail header: no spaces, controls, angle brackets or commas.
@@ -201,18 +247,31 @@ struct Smtp {
   tls: *tls13.Session,
   buf: [8192]u8,
   have: usize,
+  deadline_ns: i64,
+}
+
+fn smtp_check_deadline(s: *Smtp) !io.IoErr {
+  rem := s.deadline_ns - time.monotonic_ns()
+  if rem <= 0 { fail .WouldBlock }
+  socket.receive_timeout(s.conn.descriptor, rem) catch {}
+  socket.send_timeout(s.conn.descriptor, rem) catch {}
 }
 
 fn smtp_write(s: *Smtp, data: []const u8) !io.IoErr {
+  try smtp_check_deadline(s)
   if s.tls != nil {
     off: usize = 0
-    for off < data.len { off += try tls13.write(s.tls, data[off..]) }
+    for off < data.len {
+      try smtp_check_deadline(s)
+      off += try tls13.write(s.tls, data[off..])
+    }
     return
   }
   try net.connection_write(&s.conn, data)
 }
 
 fn smtp_read_some(s: *Smtp) !io.IoErr {
+  try smtp_check_deadline(s)
   if s.have >= s.buf.len { fail .Capacity }
   n := if s.tls != nil {
     try tls13.read(s.tls, s.buf[s.have..])
@@ -223,15 +282,16 @@ fn smtp_read_some(s: *Smtp) !io.IoErr {
   s.have += n
 }
 
-/// Reads one reply (all its lines) and returns its code.
+/// Reads one reply (all its lines) and returns its code. Supports RFC 5321 bare 3-digit
+/// replies (`250\r\n`) and drops consumed continuation lines from `s.buf`.
 fn smtp_reply(s: *Smtp, text: *str) u16!io.IoErr in region {
   for {
-    // A complete reply ends with a line "NNN text\r\n" (a space after the code).
     start: usize = 0
     for i in 0..s.have {
       if s.buf[i] != '\n' { continue }
       line := s.buf[start..i]
-      if line.len >= 4 && line[3] == ' ' {
+      is_final := (line.len >= 4 && line[3] == ' ') || line.len == 3 || (line.len == 4 && line[3] == '\r')
+      if is_final {
         code := parse.value_bytes<u16>(line[..3]) catch { fail .InvalidInput }
         text.* = #clone(trim_ascii(#cast(str, line)))
         rest := s.have - (i + 1)
@@ -242,11 +302,21 @@ fn smtp_reply(s: *Smtp, text: *str) u16!io.IoErr in region {
       if line.len < 4 || line[3] != '-' { fail .InvalidInput }
       start = i + 1
     }
+    if start > 0 {
+      rest := s.have - start
+      for k in 0..rest { s.buf[k] = s.buf[start + k] }
+      s.have = rest
+    }
     try smtp_read_some(s)
   }
 }
 
-fn smtp_cmd(s: *Smtp, line: str, want: u16, what: str, err: *str) bool in region {
+pub struct SmtpResult {
+  error: str,
+  permanent: bool,
+}
+
+fn smtp_cmd(s: *Smtp, line: str, want: u16, alt: u16, what: str, err: *str, perm: *bool) bool in region {
   if line.len > 0 {
     smtp_write(s, line) catch {
       err.* = strings.format("the connection broke sending {}", what)
@@ -258,20 +328,40 @@ fn smtp_cmd(s: *Smtp, line: str, want: u16, what: str, err: *str) bool in region
     err.* = strings.format("no reply to {}", what)
     return false
   }
-  if code / 100 != want / 100 {
+  if code != want && (alt == 0 || code != alt) {
+    if perm != nil && code >= 500 && code < 600 { perm.* = true }
     err.* = strings.format("{}: {}", what, clip(text, 200))
     return false
   }
   return true
 }
 
+fn connect_with_timeout(family: usize, address: []const u8, timeout_ns: i64) net.Connection!io.IoErr {
+  fd := try socket.open(family, socket.SocketStream, 0)
+  errdefer socket.close(fd)
+  if timeout_ns > 0 {
+    socket.send_timeout(fd, timeout_ns) catch {}
+    socket.receive_timeout(fd, timeout_ns) catch {}
+  }
+  try socket.connect(fd, address)
+  return net.connection_from_descriptor(fd)
+}
+
 fn tcp_connect(host: str, port: u16, timeout_secs: i64) net.Connection!io.IoErr {
   region scratch {
+    if host.len >= 2 && host[0] == '[' && host[host.len - 1] == ']' {
+      v6 := dns.parse_ipv6_literal(host[1..host.len - 1]) catch { fail .InvalidInput }
+      addr6 := socket.ipv6(v6.bytes, port, 0)
+      return try connect_with_timeout(socket.AddressFamilyIpv6, addr6.bytes[..], timeout_secs * time.Second)
+    }
+    deadline := time.monotonic_ns() + timeout_secs * time.Second
     ips := try dns.lookup_ipv4(host, timeout_secs * time.Second)
     last: io.IoErr = .NotFound
     for ip in ips {
+      rem := deadline - time.monotonic_ns()
+      if rem <= 0 { fail .WouldBlock }
       addr := socket.ipv4(ip.a, ip.b, ip.c, ip.d, port)
-      c := net.connect_tcp_ipv4(&addr) catch err {
+      c := connect_with_timeout(socket.AddressFamilyIpv4, addr.bytes[..], rem) catch err {
         last = err
         continue
       }
@@ -319,78 +409,86 @@ fn header_text(s: str) str in region {
   return clip(strings.text(&out), 200)
 }
 
-/// Sends one mail; "" when the server took it, else why not (never the password).
-pub fn smtp_send(ob: *const Outbound, url: str, password: str, from: str, to: []const str, subject: str, body: str) str in region out {
+/// Sends one mail; returns empty `error` on success, or an error with `permanent` true for
+/// invalid configuration or SMTP 5xx rejections (never the password).
+pub fn smtp_send_result(ob: *const Outbound, url: str, password: str, from: str, to: []const str, subject: str, body: str) SmtpResult in region out {
   region scratch {
     u := parse_smtp_url(url)
     if !u.ok {
-      in out { return #clone(u.error) }
+      in out { return .{ error: #clone(u.error), permanent: true } }
     }
-    if !valid_mail_address(from) { return "the sender address is not valid" }
-    if to.len == 0 { return "no recipients" }
+    if !valid_mail_address(from) { return .{ error: "the sender address is not valid", permanent: true } }
+    if to.len == 0 { return .{ error: "no recipients", permanent: true } }
     for a in to {
-      if !valid_mail_address(a) { return "a recipient address is not valid" }
+      if !valid_mail_address(a) { return .{ error: "a recipient address is not valid", permanent: true } }
     }
     s := #alloc(Smtp)
+    s.deadline_ns = time.monotonic_ns() + ob.timeout_secs * time.Second
     s.conn = tcp_connect(u.host, u.port, ob.timeout_secs) catch err {
-      in out { return strings.format("cannot connect to {}:{}: {}", u.host, u.port, err) }
+      in out { return .{ error: strings.format("cannot connect to {}:{}: {}", u.host, u.port, err) } }
     }
     defer net.connection_close(&s.conn)
-    socket.receive_timeout(s.conn.descriptor, ob.timeout_secs * time.Second) catch {}
-    socket.send_timeout(s.conn.descriptor, ob.timeout_secs * time.Second) catch {}
+    smtp_check_deadline(s) catch { return .{ error: "SMTP connection timed out" } }
+    tls_host := if u.host.len >= 2 && u.host[0] == '[' { u.host[1..u.host.len - 1] } else { u.host }
     if u.implicit_tls {
-      start_tls(s, ob, u.host) catch err {
-        in out { return strings.format("TLS with {}: {}", u.host, err) }
+      start_tls(s, ob, tls_host) catch err {
+        in out { return .{ error: strings.format("TLS with {}: {}", u.host, err) } }
       }
     }
     err: str = ""
-    if !smtp_cmd(s, "", 220, "the greeting", &err) {
-      in out { return #clone(err) }
+    perm := false
+    if !smtp_cmd(s, "", 220, 0, "the greeting", &err, nil) {
+      in out { return .{ error: #clone(err) } }
     }
-    if !smtp_cmd(s, "EHLO deck\r\n", 250, "EHLO", &err) {
-      in out { return #clone(err) }
+    if !smtp_cmd(s, "EHLO deck\r\n", 250, 0, "EHLO", &err, nil) {
+      in out { return .{ error: #clone(err) } }
     }
     if !u.implicit_tls && !u.insecure {
       // STARTTLS is required: a server that does not offer it (or a man in the middle that
       // strips it) gets no mail and no password.
-      if !smtp_cmd(s, "STARTTLS\r\n", 220, "STARTTLS (the server must offer it; use smtps:// for TLS from the start)", &err) {
-        in out { return #clone(err) }
+      if !smtp_cmd(s, "STARTTLS\r\n", 220, 0, "STARTTLS (the server must offer it; use smtps:// for TLS from the start)", &err, nil) {
+        in out { return .{ error: #clone(err) } }
       }
       // Anything already read past the STARTTLS reply was sent in clear text, by whoever sits
       // in the middle: it must not be taken for answers from inside TLS.
-      if s.have > 0 { return "the server sent data after its STARTTLS reply, before TLS (refused)" }
-      start_tls(s, ob, u.host) catch e {
-        in out { return strings.format("TLS with {}: {}", u.host, e) }
+      if s.have > 0 { return .{ error: "the server sent data after its STARTTLS reply, before TLS (refused)" } }
+      start_tls(s, ob, tls_host) catch e {
+        in out { return .{ error: strings.format("TLS with {}: {}", u.host, e) } }
       }
-      if !smtp_cmd(s, "EHLO deck\r\n", 250, "EHLO after STARTTLS", &err) {
-        in out { return #clone(err) }
+      if !smtp_cmd(s, "EHLO deck\r\n", 250, 0, "EHLO after STARTTLS", &err, nil) {
+        in out { return .{ error: #clone(err) } }
       }
     }
     if u.user.len > 0 {
       plain := strings.format("\x00{}\x00{}", u.user, password)
-      if !smtp_cmd(s, strings.format("AUTH PLAIN {}\r\n", base64.encode_str(plain)), 235, "AUTH", &err) {
-        in out { return #clone(err) }
+      if !smtp_cmd(s, strings.format("AUTH PLAIN {}\r\n", base64.encode_str(plain)), 235, 0, "AUTH", &err, nil) {
+        in out { return .{ error: #clone(err) } }
       }
     }
-    if !smtp_cmd(s, strings.format("MAIL FROM:<{}>\r\n", from), 250, "MAIL FROM", &err) {
-      in out { return #clone(err) }
+    if !smtp_cmd(s, strings.format("MAIL FROM:<{}>\r\n", from), 250, 0, "MAIL FROM", &err, &perm) {
+      in out { return .{ error: #clone(err), permanent: perm } }
     }
     for a in to {
-      if !smtp_cmd(s, strings.format("RCPT TO:<{}>\r\n", a), 250, "RCPT TO", &err) {
-        in out { return #clone(err) }
+      if !smtp_cmd(s, strings.format("RCPT TO:<{}>\r\n", a), 250, 251, "RCPT TO", &err, &perm) {
+        in out { return .{ error: #clone(err), permanent: perm } }
       }
     }
-    if !smtp_cmd(s, "DATA\r\n", 354, "DATA", &err) {
-      in out { return #clone(err) }
+    if !smtp_cmd(s, "DATA\r\n", 354, 0, "DATA", &err, &perm) {
+      in out { return .{ error: #clone(err), permanent: perm } }
     }
     msg := mail_text(from, to, subject, body)
-    if !smtp_cmd(s, strings.format("{}.\r\n", msg), 250, "the message", &err) {
-      in out { return #clone(err) }
+    if !smtp_cmd(s, strings.format("{}.\r\n", msg), 250, 0, "the message", &err, &perm) {
+      in out { return .{ error: #clone(err), permanent: perm } }
     }
-    _ = smtp_cmd(s, "QUIT\r\n", 221, "QUIT", &err)
+    _ = smtp_cmd(s, "QUIT\r\n", 221, 0, "QUIT", &err, &perm)
     if s.tls != nil {
       tls13.close_notify(s.tls) catch {}
     }
-    return ""
+    return .{}
   }
+}
+
+/// Sends one mail; "" when the server took it, else why not (never the password).
+pub fn smtp_send(ob: *const Outbound, url: str, password: str, from: str, to: []const str, subject: str, body: str) str in region {
+  return smtp_send_result(ob, url, password, from, to, subject, body).error
 }

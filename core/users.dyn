@@ -59,24 +59,54 @@ pub fn scope_oidc_identity(d: *const Deck, ext: str, mapping: bool) Outcome in r
   return outcome_ok(oidc_identity(d.oidc.cfg.issuer, id.sub))
 }
 
-/// Who may hold a grant: the same rules as a token's subject.
+/// Who may hold a grant or token subject: non-empty, no control chars, and not a reserved
+/// system/external-identity prefix.
+pub fn reserved_subject_name(subject: str) bool {
+  return subject == "webhook" || strings.starts_with(subject, "deck") || strings.starts_with(subject, "worker:") || strings.starts_with(subject, "upstream:") || strings.starts_with(subject, "github:") || strings.starts_with(subject, "email:") || strings.starts_with(subject, "oidc:")
+}
+
+/// Validates a comma-separated stacks glob list for writer grants/tokens.
+fn valid_stacks_csv(stacks: str) bool {
+  if stacks.len == 0 || stacks.len > 1000 { return false }
+  count: usize = 0
+  start: usize = 0
+  for i in 0..stacks.len + 1 {
+    if i < stacks.len {
+      c := stacks[i]
+      if c < ' ' || c == 127 { return false }
+      if c != ',' { continue }
+    }
+    item := trim_ascii(stacks[start..i])
+    start = i + 1
+    if item.len == 0 { continue }
+    for c in item {
+      if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '*') {
+        return false
+      }
+    }
+    count += 1
+  }
+  return count > 0
+}
+
 fn grant_subject_error(subject: str) str {
   if subject.len == 0 || subject.len > 100 { return "subject must be 1-100 characters" }
   for c in subject {
     if c < ' ' || c == 127 { return "subject must not hold control characters" }
   }
-  if strings.starts_with(subject, "deck") || strings.starts_with(subject, "worker:") || strings.starts_with(subject, "upstream:") { return "subjects starting with 'deck', 'worker:' or 'upstream:' are reserved" }
+  if reserved_subject_name(subject) { return "subjects named 'webhook' or starting with 'deck', 'worker:', 'upstream:', 'github:', 'email:' or 'oidc:' are reserved" }
   return ""
 }
 
 /// Grants (or changes) a person's role (admin).
-pub fn grant_user(d: *Deck, p: *const Principal, subject: str, role: str, stacks: str) Outcome {
+pub fn grant_user(d: *Deck, p: *const Principal, subject_in: str, role: str, stacks: str) Outcome {
   if !is_admin(p) { return outcome_err(403, "admin role required") }
+  subject := trim_ascii(subject_in)
   why := grant_subject_error(subject)
   if why.len > 0 { return outcome_err(400, why) }
   if role != RoleAdmin && role != RoleWriter && role != RoleReader { return outcome_err(400, "role must be admin, writer or reader") }
   st := if role == RoleWriter { trim_ascii(stacks) } else { "" }
-  if role == RoleWriter && st.len == 0 { return outcome_err(400, "a writer needs stacks: the pipelines (names or globs) they may operate ('*' for all)") }
+  if role == RoleWriter && !valid_stacks_csv(st) { return outcome_err(400, "a writer needs valid stacks: comma-separated pipeline names or '*' globs") }
   region scratch {
     actor := actor_name(p)
     g := GrantRecord{ subject: subject, role: role, stacks: st, created_by: actor }
@@ -87,8 +117,9 @@ pub fn grant_user(d: *Deck, p: *const Principal, subject: str, role: str, stacks
 }
 
 /// Takes a person's role away and ends their sessions (admin).
-pub fn revoke_user(d: *Deck, p: *const Principal, subject: str) Outcome {
+pub fn revoke_user(d: *Deck, p: *const Principal, subject_in: str) Outcome {
   if !is_admin(p) { return outcome_err(403, "admin role required") }
+  subject := trim_ascii(subject_in)
   found := delete_grant(d.store, subject) catch { return outcome_err(500, "cannot remove the grant") }
   if !found { return outcome_err(404, "no grant for that subject") }
   region scratch {
@@ -145,8 +176,13 @@ pub fn rescope_oidc_identities(d: *Deck) i64!io.IoErr {
         id := split_oidc_identity(r.external)
         if !strings.starts_with(r.external, "oidc:") || id.scoped { continue }
         to := oidc_identity(d.oidc.cfg.issuer, id.sub)
-        if !(try rename_identity(d.store, r.external, to)) { continue }
-        #push(&moved, strings.format("{}\x00from={} subject={}", to, r.external, r.subject))
+        ren := try rename_identity(d.store, r.external, to)
+        if !ren.existed { continue }
+        if ren.moved {
+          #push(&moved, strings.format("{}\x00from={} subject={}", to, r.external, r.subject))
+        } else {
+          #push(&moved, strings.format("{}\x00from={} dropped_duplicate=true", to, r.external))
+        }
       }
       ended = try end_unscoped_oidc_sessions(d.store)
       try db.commit(d.store.db)

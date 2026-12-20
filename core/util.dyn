@@ -205,12 +205,13 @@ pub fn reserved_env_name(s: str) bool {
   return s == "PATH" || s == "HOME" || s == "TMPDIR" || strings.starts_with(s, "DECK_")
 }
 
-/// A path inside a checkout: relative, no `..` component, no NUL or backslash, at most 512
-/// bytes. "" and "." mean the repository root.
+/// A path inside a checkout: canonical relative path, no `..`, `.` (other than exact "."),
+/// empty segment (`//`), trailing `/`, NUL or backslash, at most 512 bytes. "" and "." mean
+/// the repository root.
 pub fn valid_rel_path(s: str) bool {
   if s.len > 512 { return false }
-  if s.len == 0 { return true }
-  if s[0] == '/' { return false }
+  if s.len == 0 || s == "." { return true }
+  if s[0] == '/' || s[s.len - 1] == '/' { return false }
   start: usize = 0
   for i in 0..s.len + 1 {
     if i < s.len {
@@ -218,7 +219,8 @@ pub fn valid_rel_path(s: str) bool {
       if c == 0 || c == '\\' || c == '\n' || c == '\r' { return false }
       if c != '/' { continue }
     }
-    if s[start..i] == ".." { return false }
+    seg := s[start..i]
+    if seg.len == 0 || seg == "." || seg == ".." { return false }
     start = i + 1
   }
   return true
@@ -244,6 +246,20 @@ pub fn valid_commit_sha(s: str) bool {
   return true
 }
 
+/// Whether `s` has any '@' in its authority section (even empty userinfo like `https://@host`).
+pub fn url_has_at_in_authority(s: str) bool {
+  scheme := strings.find(s, "://") catch { return false }
+  rest := s[scheme + 3..]
+  end := rest.len
+  for c, i in rest {
+    if c == '/' || c == '?' || c == '#' {
+      end = i
+      break
+    }
+  }
+  return find_byte(rest[..end], '@') < end
+}
+
 /// A repository URL the worker may hand to git: https://, http://, ssh://, git@host:path
 /// (scp form), file:// or an absolute local path. No whitespace or control bytes, never a
 /// leading `-` (it would read as an option), never git's `ext::` transport.
@@ -255,15 +271,35 @@ pub fn valid_repo_url(s: str) bool {
   if strings.starts_with(s, "https://") || strings.starts_with(s, "http://") {
     // Credentials never go in the URL (it is shown, logged and audited): use the stack's
     // git_token secret.
-    return url_userinfo(s).len == 0
+    if url_has_at_in_authority(s) { return false }
+    scheme := strings.find(s, "://") catch { return false }
+    rest := s[scheme + 3..]
+    return rest.len > 0 && rest[0] != '/' && rest[0] != '?' && rest[0] != '#'
   }
   if strings.starts_with(s, "ssh://") {
-    // A user name is fine (ssh://git@host/...), a password is not.
-    return !strings.contains(url_userinfo(s), ":")
+    // A user name is fine (ssh://git@host/...), a password is not; host must not start with '-'.
+    if strings.contains(url_userinfo(s), ":") { return false }
+    rest := s[6..]
+    end := rest.len
+    for c, i in rest {
+      if c == '/' || c == '?' || c == '#' {
+        end = i
+        break
+      }
+    }
+    auth := rest[..end]
+    at := strings.find_last_byte(auth, '@') catch auth.len
+    host := if at < auth.len { auth[at + 1..] } else { auth }
+    return host.len > 0 && host[0] != '-'
   }
-  if strings.starts_with(s, "file://") { return true }
+  if strings.starts_with(s, "file://") { return s.len > 7 }
   if s[0] == '/' { return true }
-  if strings.starts_with(s, "git@") && strings.contains(s, ":") { return true }
+  if strings.starts_with(s, "git@") {
+    colon := find_byte(s, ':')
+    if colon <= 4 || colon + 1 >= s.len { return false }
+    host := s[4..colon]
+    return host.len > 0 && host[0] != '-'
+  }
   return false
 }
 
@@ -338,8 +374,12 @@ pub fn csv_glob_match(list: str, name: str) bool {
   return false
 }
 
-/// Text cut to at most `max` bytes, for error messages that quote input.
+/// Text cut to at most `max` bytes on a UTF-8 codepoint boundary, for messages that quote input.
 pub fn clip(s: str, max: usize) str {
   if s.len <= max { return s }
-  return s[..max]
+  end := max
+  for end > 0 && (s[end] & 0xc0) == 0x80 {
+    end -= 1
+  }
+  return s[..end]
 }
