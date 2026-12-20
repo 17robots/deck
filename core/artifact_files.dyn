@@ -63,13 +63,22 @@ pub fn collect_artifact(root: str, rel_dir: str, rel: str, files: *[..]ArtifactF
     return ""
   }
   if !fs.is_file(info) { return strings.format("{} is not a regular file or a directory", what) }
+  if files.len >= MaxArtifactFiles {
+    return strings.format("the run's artifacts contain more than {} files", MaxArtifactFiles)
+  }
+  for *existing in files.*[..] {
+    if existing.path == rel {
+      return strings.format("artifact '{}' was collected more than once", rel)
+    }
+  }
   file := fs.open_no_follow(path) catch { return strings.format("cannot open {} (a symbolic link?)", what) }
   defer fs.close(&file)
   opened := fs.file_metadata(&file) catch { return strings.format("cannot read {}", what) }
   if !fs.is_file(opened) || !fs.same_file(opened, info) { return strings.format("{} changed while it was read", what) }
+  rem := if total.* < limit { limit - total.* } else { 0 }
   region scratch {
-    data := fs.read_contents(&file, limit) catch {
-      in out { return strings.format("cannot read {} (at most {} bytes)", what, limit) }
+    data := fs.read_contents(&file, rem) catch {
+      in out { return strings.format("the run's artifacts are larger than {} bytes (reading {})", limit, what) }
     }
     total.* = total.* + data.len
     if total.* > limit {

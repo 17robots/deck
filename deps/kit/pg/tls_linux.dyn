@@ -41,6 +41,10 @@ fn get_shared_ctx(verify: bool) kittls.Context!io.IoErr {
     if method == nil { fail .System(0) }
     ctx = kittls.ssl_ctx_new(method)
     if ctx == nil { fail .System(0) }
+    if kittls.ssl_ctx_ctrl(ctx, kittls.SslCtrlSetMinProtoVersion, kittls.Tls12Version, nil) != 1 {
+      kittls.config_release(&ctx)
+      fail .System(0)
+    }
     kittls.ssl_ctx_set_verify(ctx, kittls.SslVerifyNone, nil)
   }
   atomic.store_usize(slot, #cast(usize, ctx), atomic.Release)
@@ -95,6 +99,10 @@ pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: 
       ctx = kittls.ssl_ctx_new(method)
       if ctx == nil { fail .System(0) }
       owns_ctx = true
+      if kittls.ssl_ctx_ctrl(ctx, kittls.SslCtrlSetMinProtoVersion, kittls.Tls12Version, nil) != 1 {
+        kittls.config_release(&ctx)
+        fail .System(0)
+      }
       if kittls.ssl_ctx_load_verify_locations(ctx, kitpg_c_z(ca), nil) != 1 {
         kittls.config_release(&ctx)
         fail .PermissionDenied
@@ -126,7 +134,8 @@ pub fn tls_connect(conn: *net.Connection, sni_host: str, verify: TlsVerify, ca: 
         _ = kittls.x509_verify_param_set1_host(vpm, nil, 0)
         if kittls.x509_verify_param_set1_ip_asc(vpm, kitpg_c_z(host_arg)) != 1 { fail .System(0) }
       }
-      _ = kittls.handshake(tconn) catch { fail .PermissionDenied }
+      want := kittls.handshake(tconn) catch { fail .PermissionDenied }
+      if want != kittls.Want.Nothing { fail .WouldBlock }
     } else {
       if kittls.ssl_connect(tconn) != 1 { fail .System(0) }
     }

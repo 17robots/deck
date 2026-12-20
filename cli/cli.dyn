@@ -13,60 +13,196 @@ const SelfUpdateMinSigned: str = "0.3.0"
 const DefaultServer: str = "http://127.0.0.1:9300"
 const DevAdminToken: str = "deck-dev-admin-token-000000000000"
 
-fn find_flag(args: []const str, flag: str, fallback: str) str {
-  v := kit.find_flag(args, flag)
-  if v.len > 0 { return v }
+fn str_in(needle: str, list: []const str) bool {
+  for s in list {
+    if s == needle { return true }
+  }
+  return false
+}
+
+struct FlagScan {
+  ok: bool,
+  help: bool,
+  error: str,
+}
+
+/// Validates flags in `args` before `--`, supporting both `--flag VALUE` and `--flag=VALUE`.
+/// A value passed to a known value-taking flag (e.g. `--arg -h` or `--note --help`) is never
+/// misinterpreted as another flag or `--help`.
+fn scan_flags(args: []const str, bool_flags: []const str, val_flags: []const str) FlagScan in region {
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" { break }
+    if a == "-h" || a == "--help" {
+      return .{ ok: true, help: true }
+    }
+    if strings.starts_with(a, "-") && a.len > 1 {
+      eq := core.find_byte(a, '=')
+      name := if eq < a.len { a[..eq] } else { a }
+      has_eq := eq < a.len
+      if str_in(name, bool_flags) {
+        if has_eq {
+          return .{ error: strings.format("flag '{}' does not take a value", name) }
+        }
+        i += 1
+        continue
+      }
+      if str_in(name, val_flags) {
+        if has_eq {
+          i += 1
+        } else {
+          if i + 1 >= args.len {
+            return .{ error: strings.format("flag '{}' requires a value", name) }
+          }
+          i += 2
+        }
+        continue
+      }
+      return .{ error: strings.format("unknown flag '{}'", name) }
+    }
+    i += 1
+  }
+  return .{ ok: true }
+}
+
+/// True when `flag` is present as a flag in `args` (before `--`, skipping values of `val_flags`,
+/// and matching `--flag` or `--flag=...`).
+fn flag_present(args: []const str, flag: str, val_flags: []const str) bool {
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" { break }
+    if strings.starts_with(a, "-") && a.len > 1 {
+      eq := core.find_byte(a, '=')
+      name := if eq < a.len { a[..eq] } else { a }
+      if name == flag { return true }
+      if eq >= a.len && str_in(name, val_flags) { i += 1 }
+    }
+    i += 1
+  }
+  return false
+}
+
+/// Returns the last value given for `flag` (supports `--flag VALUE` and `--flag=VALUE`),
+/// or `fallback` when absent.
+fn flag_value(args: []const str, flag: str, val_flags: []const str, fallback: str) str {
+  found := false
+  val := fallback
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" { break }
+    if strings.starts_with(a, "-") && a.len > 1 {
+      eq := core.find_byte(a, '=')
+      name := if eq < a.len { a[..eq] } else { a }
+      if eq < a.len {
+        if name == flag {
+          val = a[eq + 1..]
+          found = true
+        }
+      } else if str_in(name, val_flags) {
+        if name == flag && i + 1 < args.len {
+          val = args[i + 1]
+          found = true
+        }
+        i += 1
+      }
+    }
+    i += 1
+  }
+  if found { return val }
   return fallback
 }
 
-/// Every value of a repeatable flag.
-fn all_flags(args: []const str, flag: str) []str in region {
+/// Every value of a repeatable flag (supports `--flag VALUE` and `--flag=VALUE`, stops at `--`).
+fn flag_values(args: []const str, flag: str, val_flags: []const str) []str in region {
   out: [..]str
   i: usize = 0
   for i < args.len {
-    if args[i] == flag && i + 1 < args.len {
-      #push(&out, args[i + 1])
-      i += 1
+    a := args[i]
+    if a == "--" { break }
+    if strings.starts_with(a, "-") && a.len > 1 {
+      eq := core.find_byte(a, '=')
+      name := if eq < a.len { a[..eq] } else { a }
+      if eq < a.len {
+        if name == flag { #push(&out, a[eq + 1..]) }
+      } else if str_in(name, val_flags) {
+        if name == flag && i + 1 < args.len { #push(&out, args[i + 1]) }
+        i += 1
+      }
     }
     i += 1
   }
   return out[..]
 }
 
+/// All positional arguments in `args`, skipping flags and their values (supports `--flag=VALUE`
+/// and `--`).
+fn positional_args(args: []const str, val_flags: []const str) []str in region {
+  out: [..]str
+  #reserve(&out, args.len)
+  i: usize = 0
+  after_sep := false
+  for i < args.len {
+    a := args[i]
+    if !after_sep && a == "--" {
+      after_sep = true
+      i += 1
+      continue
+    }
+    if !after_sep && strings.starts_with(a, "-") && a.len > 1 {
+      eq := core.find_byte(a, '=')
+      name := if eq < a.len { a[..eq] } else { a }
+      if eq >= a.len && str_in(name, val_flags) { i += 1 }
+      i += 1
+      continue
+    }
+    #push(&out, a)
+    i += 1
+  }
+  return out[..]
+}
+
+fn first_positional(args: []const str, val_flags: []const str) str in region {
+  ps := positional_args(args, val_flags)
+  if ps.len == 0 { return "" }
+  return ps[0]
+}
+
 fn env_or(key: str, fallback: str) str in region {
   return strings.trim(kit.env_or(key, fallback))
 }
 
-/// The first argument that is not a flag or a flag's value; `bool_flags` take no value.
-fn positional(args: []const str, bool_flags: []const str) str {
-  i: usize = 0
-  for i < args.len {
-    a := args[i]
-    if strings.starts_with(a, "--") {
-      takes := true
-      for b in bool_flags {
-        if a == b { takes = false }
-      }
-      if takes { i += 1 }
-      i += 1
-      continue
-    }
-    return a
-  }
-  return ""
+struct SecretInput {
+  ok: bool,
+  value: str,
+  error: str,
 }
 
-/// A secret value from a flag, a file (`--x-file`) or an environment variable (`--x-env`).
-fn secret_input(args: []const str, flag: str, env_name: str) str in region {
-  v := kit.find_flag(args, flag)
-  if v.len > 0 { return v }
-  file := find_flag(args, strings.format("{}-file", flag), "")
-  if file.len > 0 {
-    data := fs.read_text_bounded(file, 64 * 1024) catch ""
-    return strings.trim(data)
+/// Reads a secret from `flag`, `{flag}-file`, or `env_name`. Fails fast if `{flag}-file`
+/// is explicitly passed but unreadable or empty.
+fn read_secret_input(args: []const str, flag: str, env_name: str, val_flags: []const str) SecretInput in region {
+  if flag_present(args, flag, val_flags) {
+    return .{ ok: true, value: flag_value(args, flag, val_flags, "") }
   }
-  if env_name.len > 0 { return env_or(env_name, "") }
-  return ""
+  file_flag := strings.format("{}-file", flag)
+  if flag_present(args, file_flag, val_flags) {
+    file := flag_value(args, file_flag, val_flags, "")
+    if file.len == 0 {
+      return .{ error: strings.format("{} requires a file path", file_flag) }
+    }
+    data := fs.read_text_bounded(file, 64 * 1024) catch {
+      return .{ error: strings.format("cannot read {} '{}'", file_flag, file) }
+    }
+    trimmed := strings.trim(data)
+    if trimmed.len == 0 {
+      return .{ error: strings.format("{} '{}' is empty", file_flag, file) }
+    }
+    return .{ ok: true, value: trimmed }
+  }
+  if env_name.len > 0 { return .{ ok: true, value: env_or(env_name, "") } }
+  return .{ ok: true, value: "" }
 }
 
 pub fn run(args: []const str) i32 {
@@ -98,12 +234,9 @@ pub fn run(args: []const str) i32 {
     }
     if cmd == "completions" { return cmd_completions(rest) }
     if is_server_cmd(cmd) {
-      if kit.has_flag(rest, "--help") || kit.has_flag(rest, "-h") {
-        print_usage()
-        return 0
-      }
       if cmd == "server" { return cmd_server(rest) }
       if cmd == "worker" { return cmd_worker(rest) }
+      if cmd == "whoami" { return cmd_whoami(rest) }
       if cmd == "stack" { return cmd_stack(rest) }
       if cmd == "runs" { return cmd_run(rest) }
       if cmd == "pipeline" { return cmd_stack(rest) }
@@ -120,7 +253,11 @@ pub fn run(args: []const str) i32 {
       path := core.find_recipe_path(cwd, "")
       if path.len > 0 {
         l := core.load_recipe_path(path, cwd)
-        if l.ok && core.find_recipe(&l.file, cmd) != nil {
+        if !l.ok {
+          console.eprintln("deck: {}", l.error)
+          return 2
+        }
+        if core.find_recipe(&l.file, cmd) != nil {
           opts := core.LocalOptions{ recipe: cmd, args: rest }
           return core.run_local(&opts)
         }
@@ -137,7 +274,7 @@ pub fn run(args: []const str) i32 {
 }
 
 fn is_server_cmd(cmd: str) bool {
-  return cmd == "server" || cmd == "worker" || cmd == "stack" ||
+  return cmd == "server" || cmd == "worker" || cmd == "whoami" || cmd == "stack" ||
     cmd == "runs" || cmd == "pipeline" || cmd == "token" ||
     cmd == "identity" || cmd == "user" || cmd == "users" ||
     cmd == "notify" || cmd == "audit"
@@ -165,7 +302,8 @@ fn print_usage() {
   console.println("              [--pg-url-file F] [--pg-ca F] [--server-name NAME]")
   console.println("  deck worker --server URL [--token-file F] [--name N] [--work-dir DIR] [--dam PATH] [--git PATH]")
   console.println("              [--inherit-env A,B] [--ca FILE] [--once] [--keep-workspaces] [--no-cgroup]")
-  console.println("  deck stack (or pipeline) list | show NAME | delete NAME")
+  console.println("  deck whoami                        show the authenticated principal for the current token")
+  console.println("  deck stack (or pipeline) list | show NAME [--policy] | delete NAME")
   console.println("  deck stack create|update NAME [--repo URL] [--branch B] [--path P] [--stack-file F | --project-file F | --recipe R]")
   console.println("              [--protect STEP,...] (recipe pipelines: steps that always need approval; '*' for all)")
   console.println("              [--after PIPELINE,...] (queue a tracked run when one of these applies a change; '' for none)")
@@ -176,7 +314,7 @@ fn print_usage() {
   console.println("              [--policy-local FILE | --clear-policy-local]")
   console.println("              [--env K=V]... [--unset K]... [--secret K=V]... [--secret-file K=PATH]... [--secret-env K=ENVVAR]...")
   console.println("              [--plan-safe-secret K=V]... [--plan-safe-secret-file K=PATH]...")
-  console.println("  deck runs list [--stack S] [--state X] [--limit N] | show ID | logs ID [--follow] | plan ID [--out F]")
+  console.println("  deck runs list [--stack S] [--state X] [--limit N] [--before ID] | show ID | logs ID [--follow] | plan ID [--out F]")
   console.println("  deck runs trigger STACK [--type tracked|proposed|drift|destroy] [--branch B] [--commit SHA] [--message M]")
   console.println("              [--arg VALUE]... (recipe pipelines) [--rollback]  (admin; tracked run of an older --commit)")
   console.println("  deck runs approve|reject|cancel|discard ID [--note TEXT]")
@@ -185,10 +323,10 @@ fn print_usage() {
   console.println("  deck token list | revoke ID")
   console.println("  deck identity list | map github:LOGIN|email:ADDRESS|oidc:SUB SUBJECT | unmap IDENTITY")
   console.println("  deck user list | grant SUBJECT --role admin|writer|reader [--stacks GLOBS] | revoke SUBJECT")
-  console.println("  deck notify list | deliveries [--run ID] [--limit N] | delete NAME | test NAME")
+  console.println("  deck notify list | deliveries [--run ID] [--limit N] [--before ID] | delete NAME | test NAME")
   console.println("  deck notify set NAME --kind webhook|slack|email --url URL|--url-file F|--url-env VAR --events E,...")
   console.println("              [--stacks GLOBS] [--secret-file F | --secret-env VAR] [--from ADDR --to ADDR,...]")
-  console.println("  deck audit [--limit N] | --verify [--data-dir DIR [--anchor F]]")
+  console.println("  deck audit [--limit N] [--before ID] | --verify [--data-dir DIR [--anchor F]]")
   console.println("  deck self-update [VERSION] [--check] [--force]")
   console.println("  deck completions <bash|zsh|fish>")
   console.println("  deck --version | -V | version")
@@ -221,39 +359,74 @@ fn local_options(args: []const str, opts: *core.LocalOptions) LocalArgs in regio
       break
     }
     if !strings.starts_with(a, "-") { break }
-    case a {
-      "--dry-run", "-n" => { opts.dry_run = true }
-      "--yes", "-y" => { opts.yes = true }
-      "--quiet", "-q" => { opts.quiet = true }
-      "--file", "-f" => {
-        if i + 1 >= args.len {
-          console.eprintln("deck: unknown option '{}' for deck run (put the recipe's own arguments after its name)", a)
+    eq := core.find_byte(a, '=')
+    flag_name := if eq < a.len { a[..eq] } else { a }
+    has_eq := eq < a.len
+    inline_val := if has_eq { a[eq + 1..] } else { "" }
+    case flag_name {
+      "--dry-run", "-n" => {
+        if has_eq {
+          console.eprintln("deck: option '{}' does not take a value", flag_name)
           return .{ stop: true, code: 2 }
         }
-        opts.file = args[i + 1]
-        i += 1
+        opts.dry_run = true
+      }
+      "--yes", "-y" => {
+        if has_eq {
+          console.eprintln("deck: option '{}' does not take a value", flag_name)
+          return .{ stop: true, code: 2 }
+        }
+        opts.yes = true
+      }
+      "--quiet", "-q" => {
+        if has_eq {
+          console.eprintln("deck: option '{}' does not take a value", flag_name)
+          return .{ stop: true, code: 2 }
+        }
+        opts.quiet = true
+      }
+      "--file", "-f" => {
+        if has_eq {
+          opts.file = inline_val
+        } else {
+          if i + 1 >= args.len {
+            console.eprintln("deck: option '{}' requires a value", flag_name)
+            return .{ stop: true, code: 2 }
+          }
+          opts.file = args[i + 1]
+          i += 1
+        }
       }
       "--dam" => {
-        if i + 1 >= args.len {
-          console.eprintln("deck: unknown option '{}' for deck run (put the recipe's own arguments after its name)", a)
-          return .{ stop: true, code: 2 }
+        if has_eq {
+          opts.dam = inline_val
+        } else {
+          if i + 1 >= args.len {
+            console.eprintln("deck: option '{}' requires a value", flag_name)
+            return .{ stop: true, code: 2 }
+          }
+          opts.dam = args[i + 1]
+          i += 1
         }
-        opts.dam = args[i + 1]
-        i += 1
       }
       "--set" => {
-        if i + 1 >= args.len {
-          console.eprintln("deck: unknown option '{}' for deck run (put the recipe's own arguments after its name)", a)
-          return .{ stop: true, code: 2 }
+        kv: str = ""
+        if has_eq {
+          kv = inline_val
+        } else {
+          if i + 1 >= args.len {
+            console.eprintln("deck: option '{}' requires a value", flag_name)
+            return .{ stop: true, code: 2 }
+          }
+          kv = args[i + 1]
+          i += 1
         }
-        kv := args[i + 1]
-        eq := core.find_byte(kv, '=')
-        if eq == 0 || eq >= kv.len {
+        veq := core.find_byte(kv, '=')
+        if veq == 0 || veq >= kv.len {
           console.eprintln("deck: --set takes NAME=VALUE")
           return .{ stop: true, code: 2 }
         }
-        #push(&sets, core.KV{ name: kv[..eq], value: kv[eq + 1..] })
-        i += 1
+        #push(&sets, core.KV{ name: kv[..veq], value: kv[veq + 1..] })
       }
       "--help", "-h" => {
         print_usage()
@@ -292,7 +465,11 @@ fn cmd_run_any(args: []const str) i32 in region {
         path := core.find_recipe_path(cwd, "")
         if path.len == 0 { return cmd_run(args) }
         l := core.load_recipe_path(path, cwd)
-        if !l.ok || core.find_recipe(&l.file, sub) == nil { return cmd_run(args) }
+        if !l.ok {
+          console.eprintln("deck: {}", l.error)
+          return 2
+        }
+        if core.find_recipe(&l.file, sub) == nil { return cmd_run(args) }
       }
       break
     }
@@ -321,8 +498,22 @@ fn cmd_show(args: []const str) i32 in region {
 
 const StarterRecipes: str = "//@schema $deck/deck.schema.dcf\n// Recipes for `deck run` (docs: https://github.com/17robots/deck/blob/main/docs/recipes.md).\nshell = [bash, \"-euo\", pipefail, \"-c\"]\n\nrecipes {\n  build {\n    doc = \"Build the project\"\n    cmd = [echo, \"building...\"]\n  }\n  test {\n    doc = \"Run the tests\"\n    deps = [build]\n    sh = \"\"\"\n      echo \"testing $DECK_RECIPE\"\n      \"\"\"\n  }\n}\n"
 
-fn cmd_init(args: []const str) i32 {
-  path := if args.len > 0 { args[0] } else { core.RecipeFileName }
+fn cmd_init(args: []const str) i32 in region {
+  sc := scan_flags(args, [], [])
+  if sc.help {
+    print_usage()
+    return 0
+  }
+  if !sc.ok {
+    console.eprintln("deck init: {}", sc.error)
+    return 2
+  }
+  pos := positional_args(args, [])
+  if pos.len > 1 {
+    console.eprintln("usage: deck init [FILE]")
+    return 2
+  }
+  path := if pos.len == 1 { pos[0] } else { core.RecipeFileName }
   if fs.exists(path) {
     console.eprintln("deck: {} already exists", path)
     return 1
@@ -342,7 +533,7 @@ fn cmd_schemas(args: []const str) i32 {
 }
 
 fn cmd_completions(args: []const str) i32 {
-  cmds: [20]kit.CompletionCmd = [
+  cmds: [21]kit.CompletionCmd = [
     .{ name: "run", desc: "Run a recipe from deck.dcf" },
     .{ name: "r", desc: "Short alias for run" },
     .{ name: "list", desc: "List recipes in deck.dcf" },
@@ -351,6 +542,7 @@ fn cmd_completions(args: []const str) i32 {
     .{ name: "schemas", desc: "Install deck.schema.dcf for dcf lsp" },
     .{ name: "server", desc: "Run the deck pipeline server" },
     .{ name: "worker", desc: "Run a deck pipeline worker" },
+    .{ name: "whoami", desc: "Show authenticated principal for the current token" },
     .{ name: "stack", desc: "Manage stacks and pipelines" },
     .{ name: "pipeline", desc: "Alias for stack" },
     .{ name: "runs", desc: "List, trigger, inspect, or approve server runs" },

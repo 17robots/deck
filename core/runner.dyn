@@ -145,7 +145,15 @@ pub fn show_recipe(opts: *const LocalOptions) i32 {
     console.println("  args: {}", usage_of(r))
     if r.deps.len > 0 { console.println("  deps: {}", strings.join(r.deps, ", ")) }
     if r.aliases.len > 0 { console.println("  aliases: {}", strings.join(r.aliases, ", ")) }
+    if r.group.len > 0 { console.println("  group: {}", r.group) }
     if r.dir.len > 0 { console.println("  dir: {}", r.dir) }
+    if r.shell.len > 0 { console.println("  shell: {}", strings.join(r.shell, " ")) }
+    if r.interpolate_args { console.println("  interpolate_args: true (warning: arguments interpolated into sh code)") }
+    if r.env.len > 0 {
+      names := #alloc([]str, r.env.len)
+      for i in 0..r.env.len { names[i] = r.env[i].name }
+      console.println("  env: {}", strings.join(names, ", "))
+    }
     if r.private { console.println("  private") }
     secrets: [..]str
     #reserve(&secrets, f.secrets.len + r.secrets.len)
@@ -155,6 +163,10 @@ pub fn show_recipe(opts: *const LocalOptions) i32 {
     for *s in r.steps {
       region scratch {
         console.println("  step {}: {}", s.name, describe_step(s))
+        if s.doc.len > 0 { console.println("    doc: {}", s.doc) }
+        if s.dir.len > 0 { console.println("    dir: {}", s.dir) }
+        if s.artifacts.len > 0 { console.println("    artifacts: {}", strings.join(s.artifacts, ", ")) }
+        if s.changes_exit_code != 0 { console.println("    changes_exit_code: {}", s.changes_exit_code) }
       }
     }
     return 0
@@ -204,11 +216,20 @@ fn shell_runner(user: rawptr, argv: []const str, dir: str) ShellOut in region {
   lr := #cast(*LocalRun, user)
   env := env_entries(lr.base_env, [])
   path := program_path(argv[0], lr.base_env)
+  lift_watch(lr)
+  default_sigpipe()
   got := process.capture_text(path, argv, .{ environment: env, directory: dir }, .{ timeout: 600 * time.Second, output_limit: 1024 * 1024 }) catch {
+    ignore_sigpipe()
+    restore_watch(lr)
     return .{ error: strings.format("cannot start {}", argv[0]) }
   }
-  if got.exit.code != 0 || got.exit.signal != 0 {
-    return .{ error: strings.format("exit status {}: {}", got.exit.code, clip(trim_ascii(got.errors), 300)) }
+  ignore_sigpipe()
+  restore_watch(lr)
+  if got.exit.signal != 0 {
+    return .{ error: redact_all(lr.patterns, strings.format("killed by signal {}: {}", got.exit.signal, clip(trim_ascii(got.errors), 300))) }
+  }
+  if got.exit.code != 0 {
+    return .{ error: redact_all(lr.patterns, strings.format("exit status {}: {}", got.exit.code, clip(trim_ascii(got.errors), 300))) }
   }
   return .{ ok: true, output: got.output }
 }
@@ -243,6 +264,52 @@ fn program_path(name: str, env: []const KV) str in region {
   return found
 }
 
+/// Parses one dotenv value: strips inline `#` comments on unquoted values, handles matching
+/// single/double quotes (with standard escapes inside double quotes).
+fn parse_dotenv_value(raw: str) str in region {
+  v := trim_ascii(raw)
+  if v.len == 0 { return "" }
+  if v[0] == '\'' {
+    close := strings.find_byte(v[1..], '\'') catch { return #clone(v) }
+    return #clone(v[1..1 + close])
+  }
+  if v[0] == '"' {
+    b := strings.make_builder(v.len)
+    i: usize = 1
+    for i < v.len {
+      c := v[i]
+      if c == '\\' && i + 1 < v.len {
+        nx := v[i + 1]
+        if nx == 'n' {
+          strings.push_byte(&b, '\n')
+        } else if nx == 'r' {
+          strings.push_byte(&b, '\r')
+        } else if nx == 't' {
+          strings.push_byte(&b, '\t')
+        } else if nx == '"' || nx == '\\' {
+          strings.push_byte(&b, nx)
+        } else {
+          strings.push_byte(&b, '\\')
+          strings.push_byte(&b, nx)
+        }
+        i += 2
+        continue
+      }
+      if c == '"' { return strings.text(&b) }
+      strings.push_byte(&b, c)
+      i += 1
+    }
+    return #clone(v)
+  }
+  // Unquoted: strip trailing ` # ...` comment.
+  for i in 0..v.len {
+    if v[i] == '#' && i > 0 && (v[i - 1] == ' ' || v[i - 1] == '\t') {
+      return #clone(trim_ascii(v[..i]))
+    }
+  }
+  return #clone(v)
+}
+
 /// KEY=value lines of a dotenv file ('#' comments, optional quotes, optional `export `).
 pub fn parse_dotenv(data: str) []KV in region {
   out: [..]KV
@@ -257,14 +324,15 @@ pub fn parse_dotenv(data: str) []KV in region {
     line := trim_ascii(data[start..i])
     start = i + 1
     if line.len == 0 || line[0] == '#' { continue }
-    if strings.starts_with(line, "export ") { line = trim_ascii(line[7..]) }
+    if strings.starts_with(line, "export") && line.len > 6 && (line[6] == ' ' || line[6] == '\t') {
+      line = trim_ascii(line[7..])
+    }
     eq := find_byte(line, '=')
     if eq == 0 || eq >= line.len { continue }
     name := trim_ascii(line[..eq])
     if !valid_env_name(name) { continue }
-    v := trim_ascii(line[eq + 1..])
-    if v.len >= 2 && ((v[0] == '"' && v[v.len - 1] == '"') || (v[0] == '\'' && v[v.len - 1] == '\'')) { v = v[1..v.len - 1] }
-    #push(&out, .{ name: #clone(name), value: #clone(v) })
+    val := parse_dotenv_value(line[eq + 1..])
+    #push(&out, .{ name: #clone(name), value: val })
   }
   return out[..]
 }
@@ -291,7 +359,7 @@ pub fn shell_quote(s: str) str in region {
 }
 
 fn say(lr: *LocalRun, text: str) {
-  if lr.opts.quiet { return }
+  if lr.opts.quiet && !lr.opts.dry_run { return }
   region scratch {
     console.eprintln("{}", redact_all(lr.patterns, text))
   }
@@ -327,9 +395,10 @@ pub fn run_local(opts: *const LocalOptions) i32 {
           console.eprintln("deck: cannot read {}", p)
           return 2
         }
-        // The environment wins over the dotenv file.
+        // The process environment wins over the dotenv file, while later lines in the
+        // dotenv file override earlier lines in the same file.
         for *kv in parse_dotenv(data) {
-          if !env_lookup(base[..], kv.name).ok { #push(&base, kv.*) }
+          if !env_lookup(proc_env, kv.name).ok { set_kv(&base, kv.name, kv.value) }
         }
       } else if f.dotenv_required {
         console.eprintln("deck: the dotenv file {} is missing", p)
@@ -356,11 +425,11 @@ pub fn run_local(opts: *const LocalOptions) i32 {
       console.eprintln("deck: {}", plan.error)
       return 2
     }
-    // Secrets: required, and their values never reach the terminal.
+    // Secrets: read from the process environment only (never dotenv) and never reach the terminal.
     values: [..]str
     #reserve(&values, plan.secrets.len)
     for s in plan.secrets {
-      v := env_lookup(base[..], s)
+      v := env_lookup(proc_env, s)
       if !v.ok || v.value.len == 0 {
         if opts.dry_run { continue }
         console.eprintln("deck: secret {} is not set: export it, or run under `dial run -- deck run ...`", s)
@@ -382,7 +451,7 @@ pub fn run_local(opts: *const LocalOptions) i32 {
 fn run_one(lr: *LocalRun, st: *const FlatStep) i32 in region {
   rs := resolve_step(lr.ctx, st)
   if !rs.ok {
-    console.eprintln("deck: {}: {}", st.key, rs.error)
+    console.eprintln("deck: {}: {}", st.key, redact_all(lr.patterns, rs.error))
     return 2
   }
   argv: [..]str
@@ -473,7 +542,7 @@ fn approve_local(lr: *LocalRun, st: *const FlatStep, rs: *const ResolvedStep) i3
     console.eprintln("deck: {}: \"{}\" needs an answer: run in a terminal, or pass --yes", st.key, rs.approve)
     return 1
   }
-  console.eprint("deck: {} [y/N] ", rs.approve)
+  console.eprint("deck: {} [y/N] ", redact_all(lr.patterns, rs.approve))
   line := console.read_line() catch ""
   answer := trim_ascii(line)
   if answer == "y" || answer == "Y" || answer == "yes" || answer == "YES" { return 0 }
@@ -512,14 +581,16 @@ fn dam_local_argv(lr: *LocalRun, rs: *const ResolvedStep) DamArgv in region {
   abs := join_dir(lr.ctx.file.dir, rel)
   existing := find_plan(lr, dam_target(d))
   saved: str = ""
-  if existing != nil {
+  if existing != nil && !lr.opts.dry_run {
     if d.action == "apply" && !existing.changed { return .{ skip: "the plan found no changes; nothing to apply" } }
+    saved = existing.path
+  } else if existing != nil && lr.opts.dry_run && d.action == "apply" {
     saved = existing.path
   }
   if d.action == "plan" {
     if existing == nil {
-      #push(&lr.plans, .{ target: dam_target(d), path: abs })
-    } else {
+      #push(&lr.plans, .{ target: dam_target(d), path: abs, changed: lr.opts.dry_run })
+    } else if !lr.opts.dry_run {
       existing.changed = false
     }
   }
@@ -588,10 +659,17 @@ fn spawn_local(lr: *LocalRun, argv: []const str, dir: str, env: []const KV) Loca
   redacting := lr.patterns.len > 0
   if !redacting {
     lift_watch(lr)
+    if lr.stopped_by != 0 {
+      restore_watch(lr)
+      return .{ started: true, signal: #cast(u32, lr.stopped_by - 128) }
+    }
+    default_sigpipe()
     child := process.spawn(path, argv, .{ environment: entries, directory: dir }) catch {
+      ignore_sigpipe()
       restore_watch(lr)
       return .{}
     }
+    ignore_sigpipe()
     restore_watch(lr)
     defer process.close(child)
     for {
@@ -609,12 +687,21 @@ fn spawn_local(lr: *LocalRun, argv: []const str, dir: str, env: []const KV) Loca
   }
   defer process.close_pipe(errp.input)
   lift_watch(lr)
+  if lr.stopped_by != 0 {
+    restore_watch(lr)
+    process.close_pipe(outp.output)
+    process.close_pipe(errp.output)
+    return .{ started: true, signal: #cast(u32, lr.stopped_by - 128) }
+  }
+  default_sigpipe()
   child := process.spawn(path, argv, .{ output: process.redirect(outp.output), error: process.redirect(errp.output), environment: entries, directory: dir }) catch {
+    ignore_sigpipe()
     restore_watch(lr)
     process.close_pipe(outp.output)
     process.close_pipe(errp.output)
     return .{}
   }
+  ignore_sigpipe()
   restore_watch(lr)
   process.close_pipe(outp.output)
   process.close_pipe(errp.output)

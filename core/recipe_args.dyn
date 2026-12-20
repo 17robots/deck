@@ -92,7 +92,12 @@ pub fn form_args(params: []const RecipeParam, values: []const str) FormArgs in r
   // The last parameter with a value: everything before it must be given.
   last: usize = 0
   for i in 0..params.len {
-    if i < values.len && values[i].len > 0 { last = i + 1 }
+    if i >= values.len { continue }
+    if params[i].variadic.len > 0 {
+      if trim_ascii(values[i]).len > 0 { last = i + 1 }
+    } else if values[i].len > 0 {
+      last = i + 1
+    }
   }
   #reserve(&out, params.len)
   for i in 0..params.len {

@@ -88,10 +88,11 @@ What the gate does not cover:
   plan does. Canonical text covers the step, not the scripts or programs in the repository it
   calls: a commit can change `./build.sh` that a pre-gate step runs. If any of a commit's
   code must not run with the pipeline's secrets before review, put the approve step first or
-  protect every step (`protected_steps = ["*"]`): then nothing runs before approval.
-- A run has one gate. Later approve steps in the same recipe are satisfied by the same
-  approval (their `approvals` count toward the number needed). Use separate pipelines for
-  separately approved stages.
+  protect every step (`protected_steps = ["*"]`): then nothing runs before approval (and
+  gate questions are rendered without pipeline secrets and redacted).
+- **Multiple approval gates** in one recipe pause sequentially: each gate's approval satisfies
+  only that gate, runs the steps up to the next gate, produces a fresh artifact bundle, and
+  waits for fresh approvals before continuing.
 
 **Artifacts.** The steps before the gate produce a `deck-artifacts/v2` bundle: a manifest
 (the recipe, its arguments, the gate, whether the run waits, each step's canonical-text
@@ -451,7 +452,7 @@ branch, so a pull request's recipe is never what a tracked run executes.
   'self'; form-action 'self'; frame-ancestors 'none'`, `X-Frame-Options: DENY`,
   `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. All page text is HTML-escaped.
 
-## Known limits (0.3.0)
+## Known limits
 
 - Group claims from the identity provider are not used; each person is granted a role in
   deck.
@@ -460,7 +461,6 @@ branch, so a pull request's recipe is never what a tracked run executes.
 - With PostgreSQL, the servers serialize every change. deck's TLS client on macOS offers only
   X25519 (PostgreSQL 17 and older need `ssl_ecdh_curve = 'X25519'`).
 - Approval rules are per stack, not per path or resource.
-- A recipe run has one gate; separately approved stages need separate pipelines.
 - The apply-pool worker, not the server, reads the repository and places a recipe run's gate;
   the server checks the result against `protected_steps` and the run's arguments.
 - Destroy runs have no saved plan to review: they validate in the plan phase and run

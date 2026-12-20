@@ -49,6 +49,11 @@ pub struct ServerState {
   /// RefusalsAuditedPerMinute a minute, then counted and audited as one row (under
   /// deck.lock).
   refusals: RefusalWindow,
+  /// Refused unsigned/bad-signature webhooks, rate-limited so unauthenticated floods
+  /// cannot bloat the audit log.
+  webhook_refusals: RefusalWindow,
+  /// Failed UI token logins, rate-limited so brute-force floods cannot bloat the audit log.
+  login_refusals: RefusalWindow,
 }
 
 server_routes: [_]http.Route<ServerState> = [
@@ -137,21 +142,34 @@ const SecurityHeaders: [4]http.Header = [
   .{ name: "X-Frame-Options", value: "DENY" },
 ]
 
-fn send_json(res: *http.Response, status: u16, body: str) !io.IoErr {
-  try http.respond_str(res, body, .{ status: status, content_type: "application/json", headers: SecurityHeaders[..] })
+const SecurityHeadersTls: [5]http.Header = [
+  .{ name: "X-Content-Type-Options", value: "nosniff" },
+  .{ name: "Cache-Control", value: "no-store" },
+  .{ name: "Referrer-Policy", value: "no-referrer" },
+  .{ name: "X-Frame-Options", value: "DENY" },
+  .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
+]
+
+fn api_headers(st: *const ServerState) []const http.Header {
+  if st != nil && st.tls_on { return SecurityHeadersTls[..] }
+  return SecurityHeaders[..]
 }
 
-fn send_err(res: *http.Response, status: u16, msg: str) !io.IoErr in region {
-  try send_json(res, status, json_err(msg))
+fn send_json(res: *http.Response, st: *const ServerState, status: u16, body: str) !io.IoErr {
+  try http.respond_str(res, body, .{ status: status, content_type: "application/json", headers: api_headers(st) })
 }
 
-fn send_outcome(res: *http.Response, o: *const Outcome, key: str) !io.IoErr in region {
+fn send_err(res: *http.Response, st: *const ServerState, status: u16, msg: str) !io.IoErr in region {
+  try send_json(res, st, status, json_err(msg))
+}
+
+fn send_outcome(res: *http.Response, st: *const ServerState, o: *const Outcome, key: str) !io.IoErr in region {
   if !o.ok {
-    try send_err(res, o.status, o.error)
+    try send_err(res, st, o.status, o.error)
     return
   }
   note := if o.note.len > 0 { strings.format(",\"note\":{}", json_str(o.note)) } else { "" }
-  try send_json(res, 200, strings.format("{{\"{}\":{}{}}}", key, json_str(o.id), note))
+  try send_json(res, st, 200, strings.format("{{\"{}\":{}{}}}", key, json_str(o.id), note))
 }
 
 /// Ends a handler's critical section. False, with a 503 sent, when its transaction did not
@@ -161,7 +179,7 @@ pub const UnavailableText: str = "the database did not take this request (busy o
 
 fn end_section(res: *http.Response, st: *ServerState) bool!io.IoErr in region {
   if unlock_deck(st.deck) { return true }
-  try send_err(res, 503, UnavailableText)
+  try send_err(res, st, 503, UnavailableText)
   return false
 }
 
@@ -180,7 +198,7 @@ fn prepare_bearer(req: *const http.Request, st: *ServerState) BearerPreAuth in r
   raw := trim_ascii(auth[7..])
   if raw.len == 0 { return .{} }
   o := st.deck.oidc
-  if o != nil && o.cfg.api_tokens && strings.starts_with(raw, "eyJ") {
+  if o != nil && o.cfg.api_tokens && !strings.starts_with(raw, "deck_") && strings.contains(raw, ".") {
     idt := oidc_verify(o, &st.deck.outbound, raw, "")
     if !idt.ok { return .{} }
     return .{ present: true, is_oidc: true, oidc_sub: idt.sub }
@@ -239,8 +257,10 @@ pub struct StackView {
   target: str,
   policy_file: str,
   /// SHA-256 of the policy an admin set in deck ("" when none); the text itself is shown by
-  /// `deck stack show --policy`.
+  /// `deck stack show --policy` (or `?include_policy=1` for admins).
   policy_sha256: str,
+  /// Inline DCF policy text when explicitly requested by an admin (`?include_policy=1`); empty otherwise.
+  policy: str,
   autodeploy: bool,
   required_approvals: i64,
   allow_self_approval: bool,
@@ -384,54 +404,83 @@ pub struct RunDetail {
   outputs: []JobVar,
 }
 
-/// A run with its approvals and plan hash (empty run id when there is no such run).
-pub fn run_detail(d: *Deck, id: str) RunDetail in region out {
+/// Raw database rows for a run detail, fetched under `deck.lock` so plan artifact parsing
+/// (`plan_facts`) can run outside the lock.
+struct RunDetailRaw {
+  run: RunRecord,
+  approvals: []ApprovalRecord,
+  required_approvals: i64,
+  plan_sha256: str,
+  plan_data: []const u8,
+  commits: []RunCommit,
+  commits_truncated: bool,
+}
+
+/// Fetches all database records for `run_detail` under `deck.lock` without running `plan_facts`.
+fn run_detail_locked(d: *Deck, id: str) RunDetailRaw in region {
   r := get_run(d.store, id) catch { return .{} }
   s := get_stack(d.store, r.stack) catch .{ required_approvals: 1 }
   required := if r.gate_approvals > s.required_approvals { r.gate_approvals } else { s.required_approvals }
   apps := list_approvals(d.store, r.id) catch []
-  plan_sha := ""
+  art := get_artifact(d.store, r.id) catch .{}
+  rng := get_run_range(d.store, r.id) catch .{}
+  return .{
+    run: r,
+    approvals: apps,
+    required_approvals: required,
+    plan_sha256: art.sha256,
+    plan_data: art.data,
+    commits: rng.commits,
+    commits_truncated: rng.truncated,
+  }
+}
+
+/// Builds a `RunDetail` from `RunDetailRaw` outside `deck.lock` (decoding `plan_facts` without
+/// stalling other requests).
+fn finish_run_detail(raw: *const RunDetailRaw) RunDetail in region out {
+  if raw.run.id.len == 0 { return .{} }
   actions: []PlanAction
-  art_size := artifact_size(d.store, r.id) catch 0
-  if art_size > 0 && art_size <= 128 * KiB {
-    art := get_artifact(d.store, r.id) catch .{}
-    plan_sha = art.sha256
-    if art.data.len > 0 {
-      facts := plan_facts(art.data)
-      if facts.ok { actions = facts.actions }
-    }
-  } else if art_size > 128 * KiB {
-    // Decode a large plan artifact in a temporary scratch region so a multi-MB blob is
-    // reclaimed immediately; only the extracted sha256 and actions live in `out`.
+  if raw.plan_data.len > 0 && raw.plan_data.len <= 128 * KiB {
+    facts := plan_facts(raw.plan_data)
+    if facts.ok { actions = facts.actions }
+  } else if raw.plan_data.len > 128 * KiB {
     region scratch {
-      art := get_artifact(d.store, r.id) catch .{}
-      if art.sha256.len > 0 {
+      facts := plan_facts(raw.plan_data)
+      if facts.ok && facts.actions.len > 0 {
         in out {
-          plan_sha = #clone(art.sha256)
-        }
-        if art.data.len > 0 {
-          facts := plan_facts(art.data)
-          if facts.ok && facts.actions.len > 0 {
-            in out {
-              actions = #alloc([]PlanAction, facts.actions.len)
-              for i in 0..facts.actions.len {
-                a := &facts.actions[i]
-                actions[i] = .{
-                  stack: #clone(a.stack),
-                  address: #clone(a.address),
-                  action: #clone(a.action),
-                  kind: #clone(a.kind),
-                  summary: #clone(a.summary),
-                }
-              }
+          actions = #alloc([]PlanAction, facts.actions.len)
+          for i in 0..facts.actions.len {
+            a := &facts.actions[i]
+            actions[i] = .{
+              stack: #clone(a.stack),
+              address: #clone(a.address),
+              action: #clone(a.action),
+              kind: #clone(a.kind),
+              summary: #clone(a.summary),
             }
           }
         }
       }
     }
   }
-  rng := get_run_range(d.store, r.id) catch .{}
-  return .{ run: run_view(&r), approvals: apps, required_approvals: required, plan_sha256: plan_sha, policy: r.policy_json, actions: actions, commits: rng.commits, commits_truncated: rng.truncated, inputs: run_inputs(&r), outputs: run_outputs(&r) }
+  return .{
+    run: run_view(&raw.run),
+    approvals: raw.approvals,
+    required_approvals: raw.required_approvals,
+    plan_sha256: raw.plan_sha256,
+    policy: raw.run.policy_json,
+    actions: actions,
+    commits: raw.commits,
+    commits_truncated: raw.commits_truncated,
+    inputs: run_inputs(&raw.run),
+    outputs: run_outputs(&raw.run),
+  }
+}
+
+/// A run with its approvals and plan hash (empty run id when there is no such run).
+pub fn run_detail(d: *Deck, id: str) RunDetail in region out {
+  raw := run_detail_locked(d, id)
+  return finish_run_detail(&raw)
 }
 
 pub struct TokenView {
@@ -451,15 +500,18 @@ fn marshal_or<T>(value: T) str in region {
 
 // --- Handlers ---
 
-fn h_root(res: *http.Response, _req: *const http.Request, _st: *ServerState) !io.IoErr {
-  try http.redirect(res, "/ui", [])
+fn h_root(res: *http.Response, _req: *const http.Request, st: *ServerState) !io.IoErr {
+  try ui_redirect(res, st, "/ui", [])
 }
 
 fn h_health(res: *http.Response, _req: *const http.Request, st: *ServerState) !io.IoErr {
   buf: [4 * KiB]u8
   region req_mem(buf[..]) {
     store := if st.deck.ha != nil { "postgres" } else { "sqlite" }
-    try send_json(res, 200, strings.format("{{\"status\":\"ok\",\"version\":{},\"tls\":{},\"store\":\"{}\",\"leader\":{}}}", json_str(deck_version()), bool_text(st.tls_on), store, bool_text(ha_leading(st.deck.ha))))
+    healthy := ha_healthy(st.deck.ha)
+    code: u16 = if healthy { 200 } else { 503 }
+    status_str := if healthy { "ok" } else { "degraded" }
+    try send_json(res, st, code, strings.format("{{\"status\":\"{}\",\"version\":{},\"tls\":{},\"store\":\"{}\",\"leader\":{}}}", status_str, json_str(deck_version()), bool_text(st.tls_on), store, bool_text(ha_leading(st.deck.ha))))
   }
 }
 
@@ -467,22 +519,22 @@ fn h_whoami(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   region req_mem {
     pre := prepare_bearer(req, st)
     if !pre.present {
-      try send_err(res, 401, "missing, unknown, revoked or expired token")
+      try send_err(res, st, 401, "missing, unknown, revoked or expired token")
       return
     }
     lock_deck(st.deck)
     p := bearer_principal_locked(st, &pre)
     if !(try end_section(res, st)) { return }
     if !p.ok {
-      try send_err(res, 401, "missing, unknown, revoked or expired token")
+      try send_err(res, st, 401, "missing, unknown, revoked or expired token")
       return
     }
-    try send_json(res, 200, strings.format("{{\"subject\":{},\"role\":{},\"stacks\":{},\"pool\":{},\"token_id\":{}}}", json_str(p.subject), json_str(p.role), json_str(p.stacks), json_str(p.pool), json_str(p.token_id)))
+    try send_json(res, st, 200, strings.format("{{\"subject\":{},\"role\":{},\"stacks\":{},\"pool\":{},\"token_id\":{}}}", json_str(p.subject), json_str(p.role), json_str(p.stacks), json_str(p.pool), json_str(p.token_id)))
   }
 }
 
-fn h_fallback(res: *http.Response, _req: *const http.Request, _st: *ServerState) !io.IoErr {
-  try send_json(res, 404, "{\"error\":\"not found\"}")
+fn h_fallback(res: *http.Response, _req: *const http.Request, st: *ServerState) !io.IoErr {
+  try send_json(res, st, 404, "{\"error\":\"not found\"}")
 }
 
 fn dispatch(res: *http.Response, req: *const http.Request, table: *http.Router<ServerState>) !io.IoErr {
@@ -509,6 +561,8 @@ fn ticker_loop(t: *Ticker) {
       // Read after lock_deck, which may have just measured the database's clock.
       now := now_unix_secs()
       flush_refusals(t.st.deck.store, &t.st.refusals, now)
+      flush_refusals_for(t.st.deck.store, &t.st.webhook_refusals, now, "webhook", "webhook_rejected", "", "refused webhooks")
+      flush_refusals_for(t.st.deck.store, &t.st.login_refusals, now, "anonymous", "ui_login", "", "failed UI logins")
       // The leader's work only (see core/ha.dyn); always this server's on SQLite.
       if leader_holds(t.st.deck) {
         _ = reap_expired_leases(t.st.deck, now)
@@ -558,14 +612,16 @@ fn dispatcher_loop(t: *Dispatcher) {
   for {
     if dispatcher_stopping(t) { return }
     empty := true
+    did_work := false
     region batch {
-      now := now_unix_secs()
       d := t.st.deck
       empty_preps: []Prepared
       preps := empty_preps
       empty_rows: []OutboxRecord
       rows := empty_rows
       lock_deck(d)
+      // Read after lock_deck, which may have just measured PostgreSQL's clock.
+      now := now_unix_secs()
       // Only the leader sends (see core/ha.dyn); always this server on SQLite.
       if leader_holds(d) {
         rows = claim_outbox(d.store, now, OutboxBatch, OutboxHoldSecs) catch empty_rows
@@ -575,6 +631,8 @@ fn dispatcher_loop(t: *Dispatcher) {
         }
         if now - last_prune > 3600 {
           prune_outbox(d.store, now - 30 * 86400) catch {}
+          prune_expired_sessions(d.store, now) catch {}
+          prune_old_pushers(d.store, now - 90 * 86400) catch {}
           last_prune = now
         }
       }
@@ -596,6 +654,7 @@ fn dispatcher_loop(t: *Dispatcher) {
         }
         sent += 1
       }
+      did_work = sent > 0
       if sent < preps.len {
         // Give back what was not sent (fenced, stopping, or out of time): due again at once,
         // for whoever leads. Only rows still under this batch's claim change.
@@ -606,7 +665,7 @@ fn dispatcher_loop(t: *Dispatcher) {
         _ = unlock_deck(d)
       }
     }
-    if empty { time.sleep(time.Second) }
+    if empty || !did_work { time.sleep(time.Second) }
   }
 }
 
@@ -658,7 +717,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
     defer signal.close(&signals)
 
     spawner := posix.spawner()
-    pool := tasks.start_spawned(16, 256, 256 * KiB, &spawner) catch {
+    pool := tasks.start_spawned(64, 512, 256 * KiB, &spawner) catch {
       console.eprintln("deck: cannot start the worker-poll thread pool")
       fail .Unsupported
     }
@@ -671,13 +730,15 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
     ecfg := evented.default_config()
     ecfg.spawner = &spawner
     ecfg.pool = pool
-    ecfg.job_size = 1024
+    ecfg.job_size = 8192
     ecfg.connections_per_worker = 64
+    ecfg.receive_size = 128 * KiB
     ecfg.send_size = 16 * KiB
-    ecfg.overflow_send_size = 1 * MiB
+    ecfg.overflow_send_size = 12 * MiB
     ecfg.overflow_send_count = 2
     ecfg.upload_size = 12 * MiB
-    ecfg.upload_count = 1
+    ecfg.upload_count = 4
+    ecfg.write_timeout = 30 * time.Second
     ecfg.inbox_messages = 16
     ecfg.inbox_bytes = 4 * KiB
     api_tls := ApiTls{}
@@ -712,6 +773,10 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
     ht: *posix.Thread = nil
     if deck.ha != nil {
       ht = posix.spawn<Deck>(ha_loop, deck, .{ stack_size: 512 * KiB }) catch {
+        sync.lock(&disp.lock)
+        disp.stop = true
+        sync.unlock(&disp.lock)
+        posix.join(dt) catch {}
         evented.stop(workers[..])
         evented.join(workers[..]) catch {}
         console.eprintln("deck: cannot start the leader election thread")
@@ -722,6 +787,14 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
     ticker := #alloc(Ticker)
     ticker.* = .{ st: st, lock: sync.mutex() }
     tt := posix.spawn<Ticker>(ticker_loop, ticker, .{ stack_size: 512 * KiB }) catch {
+      sync.lock(&disp.lock)
+      disp.stop = true
+      sync.unlock(&disp.lock)
+      posix.join(dt) catch {}
+      if deck.ha != nil && ht != nil {
+        ha_stop(deck.ha)
+        posix.join(ht) catch {}
+      }
       evented.stop(workers[..])
       evented.join(workers[..]) catch {}
       console.eprintln("deck: cannot start the scheduler thread")

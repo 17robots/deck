@@ -47,9 +47,9 @@ pub fn is_worker(p: *const Principal) bool {
   return p.ok && p.role == RoleWorker
 }
 
-/// Reads stacks, runs, logs and plans: every role but worker.
+/// Reads stacks, runs, logs and plans: admin, writer or reader (explicit allowlist).
 pub fn can_read(p: *const Principal) bool {
-  return p.ok && p.role != RoleWorker
+  return p.ok && (p.role == RoleAdmin || p.role == RoleWriter || p.role == RoleReader)
 }
 
 /// Triggers and decides runs of `stack`.

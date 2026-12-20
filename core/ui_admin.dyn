@@ -6,6 +6,7 @@ use "core/parse"
 use json "heap/encoding/json"
 use "heap/strings"
 use "std/net/http"
+use "std/net/http/evented"
 
 // --- Stack Forms & CRUD (admin) ---
 
@@ -57,27 +58,29 @@ fn stack_form_fields(pg: *Page, s: *const StackRecord, is_create: bool, full_mod
   pg_print(pg, "</div>")
   pg_print(pg, "<div class=\"form-grid\">")
   pg_print(pg, "<label class=\"field full\">Inline policy (DCF, stored in deck)<textarea name=\"policy\" placeholder=\"Optional DCF policy enforced regardless of repo changes\">{}</textarea></label>", s.policy)
-  pg_print(pg, "<label class=\"field\">Environment variables (NAME=VALUE per line)<textarea name=\"env_lines\" placeholder=\"ENV=prod\"></textarea></label>")
-  pg_print(pg, "<label class=\"field\">Secrets (NAME=VALUE per line, sealed at rest)<textarea name=\"secret_lines\" placeholder=\"API_KEY=...\"></textarea></label>")
-  pg_print(pg, "<label class=\"field\">Plan-safe secrets (NAME=VALUE, also for PR runs)<textarea name=\"plan_safe_secret_lines\" placeholder=\"git_token=...\"></textarea></label>")
+  pg_print(pg, "<label class=\"field\">Environment variables (add or update, NAME=VALUE per line)<textarea name=\"env_lines\" placeholder=\"ENV=prod\"></textarea></label>")
+  pg_print(pg, "<label class=\"field\">Secrets (add or update, NAME=VALUE per line, sealed at rest)<textarea name=\"secret_lines\" placeholder=\"API_KEY=...\"></textarea></label>")
+  pg_print(pg, "<label class=\"field\">Plan-safe secrets (add or update, NAME=VALUE, also for PR runs)<textarea name=\"plan_safe_secret_lines\" placeholder=\"git_token=...\"></textarea></label>")
   pg_print(pg, "</div>")
   pg_print(pg, "</div></details>")
 }
 
 struct StackBodyResult {
   ok: bool,
+  status: u16,
   error: str,
   body: str,
 }
 
 fn build_stack_json_from_form(req: *const http.Request, is_create: bool) StackBodyResult in region {
-  repo := trim_ascii(form_value(req, "repo", 2048))
-  branch := trim_ascii(form_value(req, "branch", 300))
+  fc := FormCheck{}
+  repo := trim_ascii(read_form_value(&fc, req, "repo", 2048))
+  branch := trim_ascii(read_form_value(&fc, req, "branch", 300))
   if branch.len == 0 { branch = "main" }
-  path := trim_ascii(form_value(req, "path", 1024))
-  target_kind := trim_ascii(form_value(req, "target_kind", 32))
+  path := trim_ascii(read_form_value(&fc, req, "path", 1024))
+  target_kind := trim_ascii(read_form_value(&fc, req, "target_kind", 32))
   if target_kind.len == 0 { target_kind = TargetStack }
-  target := trim_ascii(form_value(req, "target", 1024))
+  target := trim_ascii(read_form_value(&fc, req, "target", 1024))
   if target.len == 0 && target_kind != TargetRecipe { target = "stack.dcf" }
   target_key := "stack_file"
   if target_kind == TargetProject {
@@ -85,40 +88,50 @@ fn build_stack_json_from_form(req: *const http.Request, is_create: bool) StackBo
   } else if target_kind == TargetRecipe {
     target_key = "recipe"
   } else if target_kind != TargetStack {
-    return .{ error: "target kind must be stack, project or recipe" }
+    return .{ status: 400, error: "target kind must be stack, project or recipe" }
   }
-  approvals_raw := trim_ascii(form_value(req, "required_approvals", 32))
+  approvals_raw := trim_ascii(read_form_value(&fc, req, "required_approvals", 32))
   approvals: i64 = 1
   if approvals_raw.len > 0 {
     approvals = parse.value<i64>(approvals_raw) catch {
-      return .{ error: "required_approvals must be an integer" }
+      return .{ status: 400, error: "required_approvals must be an integer" }
     }
   }
-  timeout_raw := trim_ascii(form_value(req, "timeout_secs", 32))
+  timeout_raw := trim_ascii(read_form_value(&fc, req, "timeout_secs", 32))
   timeout: i64 = 3600
   if timeout_raw.len > 0 {
     timeout = parse.value<i64>(timeout_raw) catch {
-      return .{ error: "timeout_secs must be an integer" }
+      return .{ status: 400, error: "timeout_secs must be an integer" }
     }
   }
-  worker_pool := trim_ascii(form_value(req, "worker_pool", 128))
+  worker_pool := trim_ascii(read_form_value(&fc, req, "worker_pool", 128))
   if worker_pool.len == 0 { worker_pool = "default" }
-  proposed_pool := trim_ascii(form_value(req, "proposed_pool", 128))
+  proposed_pool := trim_ascii(read_form_value(&fc, req, "proposed_pool", 128))
   if proposed_pool.len == 0 { proposed_pool = "proposed" }
-  policy_file := trim_ascii(form_value(req, "policy_file", 1024))
-  policy := strings.replace(form_value(req, "policy", MaxPolicyBytes + 16), "\r", "")
-  drift_schedule := trim_ascii(form_value(req, "drift_schedule", 256))
-  github_repo := trim_ascii(form_value(req, "github_repo", 300))
-  after_json := csv_json_array(form_value(req, "after", 2048))
-  protected_json := csv_json_array(form_value(req, "protected_steps", 4096))
-  unset_json := if !is_create { csv_json_array(form_value(req, "unset", 4096)) } else { "[]" }
+  policy_file := trim_ascii(read_form_value(&fc, req, "policy_file", 1024))
+  // Allow 2x MaxPolicyBytes before stripping '\r' so CRLF-encoded policies at the limit do not overflow.
+  policy_raw := read_form_value(&fc, req, "policy", MaxPolicyBytes * 2)
+  policy := strings.replace(policy_raw, "\r", "")
+  drift_schedule := trim_ascii(read_form_value(&fc, req, "drift_schedule", 256))
+  github_repo := trim_ascii(read_form_value(&fc, req, "github_repo", 300))
+  after_raw := read_form_value(&fc, req, "after", 2048)
+  protected_raw := read_form_value(&fc, req, "protected_steps", 4096)
+  unset_raw := if !is_create { read_form_value(&fc, req, "unset", 4096) } else { "" }
+  env_raw := read_form_value(&fc, req, "env_lines", 256 * 1024)
+  sec_raw := read_form_value(&fc, req, "secret_lines", 256 * 1024)
+  ps_raw := read_form_value(&fc, req, "plan_safe_secret_lines", 256 * 1024)
+  if fc.error.len > 0 { return .{ status: form_check_status(&fc), error: fc.error } }
 
-  env_kv := kv_lines_entries(form_value(req, "env_lines", 256 * 1024), false)
-  if !env_kv.ok { return .{ error: strings.format("env: {}", env_kv.error) } }
-  sec_kv := kv_lines_entries(form_value(req, "secret_lines", 256 * 1024), false)
-  if !sec_kv.ok { return .{ error: strings.format("secrets: {}", sec_kv.error) } }
-  ps_kv := kv_lines_entries(form_value(req, "plan_safe_secret_lines", 256 * 1024), true)
-  if !ps_kv.ok { return .{ error: strings.format("plan-safe secrets: {}", ps_kv.error) } }
+  after_json := csv_json_array(after_raw)
+  protected_json := csv_json_array(protected_raw)
+  unset_json := if !is_create { csv_json_array(unset_raw) } else { "[]" }
+
+  env_kv := kv_lines_entries(env_raw, false)
+  if !env_kv.ok { return .{ status: 400, error: strings.format("env: {}", env_kv.error) } }
+  sec_kv := kv_lines_entries(sec_raw, false)
+  if !sec_kv.ok { return .{ status: 400, error: strings.format("secrets: {}", sec_kv.error) } }
+  ps_kv := kv_lines_entries(ps_raw, true)
+  if !ps_kv.ok { return .{ status: 400, error: strings.format("plan-safe secrets: {}", ps_kv.error) } }
 
   sec_b := strings.make_builder(sec_kv.entries.len + ps_kv.entries.len + 4)
   strings.push_byte(&sec_b, '{')
@@ -158,15 +171,16 @@ fn ui_stack_create(res: *http.Response, req: *const http.Request, st: *ServerSta
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
-    csrf := form_value(req, "csrf", 128)
-    name := trim_ascii(form_value(req, "name", 128))
+    fc := FormCheck{}
+    csrf := read_form_value(&fc, req, "csrf", 128)
+    name := trim_ascii(read_form_value(&fc, req, "name", 128))
     built := build_stack_json_from_form(req, true)
     empty_obj: *const json.Value = nil
     obj := empty_obj
-    if built.ok { obj = json.parse_borrowed(built.body) catch empty_obj }
+    if fc.error.len == 0 && built.ok { obj = json.parse_borrowed(built.body) catch empty_obj }
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
     o := Outcome{}
@@ -174,13 +188,17 @@ fn ui_stack_create(res: *http.Response, req: *const http.Request, st: *ServerSta
       o = save_stack(st.deck, &p, name, obj, true)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Creating a stack requires an admin role.", "/ui")
       return
     }
+    if fc.error.len > 0 {
+      try error_page(res, req, st, &p, form_check_status(&fc), fc.error, "/ui")
+      return
+    }
     if !built.ok {
-      try error_page(res, req, st, &p, 400, built.error, "/ui")
+      try error_page(res, req, st, &p, built.status, built.error, "/ui")
       return
     }
     if obj == nil {
@@ -191,7 +209,7 @@ fn ui_stack_create(res: *http.Response, req: *const http.Request, st: *ServerSta
       try error_page(res, req, st, &p, o.status, o.error, "/ui")
       return
     }
-    try http.redirect(res, strings.format("/ui/stacks/{}", o.id), [])
+    try ui_redirect(res, st, strings.format("/ui/stacks/{}", o.id), [])
   }
 }
 
@@ -199,7 +217,7 @@ fn ui_stack_edit(res: *http.Response, req: *const http.Request, st: *ServerState
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
     csrf := form_value(req, "csrf", 128)
@@ -216,13 +234,13 @@ fn ui_stack_edit(res: *http.Response, req: *const http.Request, st: *ServerState
       o = save_stack(st.deck, &p, name, obj, false)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Editing a stack requires an admin role.", back)
       return
     }
     if !built.ok {
-      try error_page(res, req, st, &p, 400, built.error, back)
+      try error_page(res, req, st, &p, built.status, built.error, back)
       return
     }
     if obj == nil {
@@ -233,7 +251,7 @@ fn ui_stack_edit(res: *http.Response, req: *const http.Request, st: *ServerState
       try error_page(res, req, st, &p, o.status, o.error, back)
       return
     }
-    try http.redirect(res, back, [])
+    try ui_redirect(res, st, back, [])
   }
 }
 
@@ -241,7 +259,7 @@ fn ui_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerSta
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
     csrf := form_value(req, "csrf", 128)
@@ -254,7 +272,7 @@ fn ui_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerSta
       o = remove_stack(st.deck, &p, name)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Deleting a stack requires an admin role.", back)
       return
@@ -263,7 +281,7 @@ fn ui_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerSta
       try error_page(res, req, st, &p, o.status, o.error, back)
       return
     }
-    try http.redirect(res, "/ui", [])
+    try ui_redirect(res, st, "/ui", [])
   }
 }
 
@@ -313,7 +331,7 @@ fn render_tokens_page_data(res: *http.Response, req: *const http.Request, st: *S
   if toks.len == 0 {
     pg_print(pg, "<div class=\"empty\">No API tokens issued yet. Create a token above for a human user, CI workflow, or <code>deck worker</code>.</div>")
   } else {
-    pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>ID</th><th>Subject</th><th>Role</th><th>Stacks</th><th>Pool</th><th>Expires</th><th>Status</th><th class=\"actions-th\">Actions</th></tr>")
+    pg_print(pg, "<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">ID</th><th scope=\"col\">Subject</th><th scope=\"col\">Role</th><th scope=\"col\">Stacks</th><th scope=\"col\">Pool</th><th scope=\"col\">Expires</th><th scope=\"col\">Status</th><th scope=\"col\" class=\"actions-th\">Actions</th></tr></thead><tbody>")
     for *t in toks {
       exp := "never"
       if t.expires_at > 0 { exp = when(t.expires_at) }
@@ -333,24 +351,24 @@ fn render_tokens_page_data(res: *http.Response, req: *const http.Request, st: *S
       pg_print(pg, "<tr><td><code>{}</code></td><td>{}</td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td><code>{}</code></td><td class=\"faint\">{}</td><td><span class=\"{}\">{}</span></td><td class=\"actions-td\">",
         t.id, t.subject, role_badge_class(t.role), t.role, st_val, pl_val, exp, st_cls, st_lbl)
       if !t.revoked {
-        pg_print(pg, "<div class=\"actions-cell\"><form method=\"post\" action=\"/ui/tokens/{}/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs ghost-danger\">Revoke</button></form></div>", t.id, p.csrf)
+        pg_print(pg, "<div class=\"actions-cell\"><details><summary class=\"btn xs ghost-danger\">Revoke&hellip;</summary><form method=\"post\" action=\"/ui/tokens/{}/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs danger\">Confirm</button></form></details></div>", t.id, p.csrf)
       } else {
         pg_print(pg, "<span class=\"faint\">-</span>")
       }
       pg_print(pg, "</td></tr>")
     }
-    pg_print(pg, "</table></div>")
+    pg_print(pg, "</tbody></table></div>")
   }
   pg_print(pg, "</section>")
   page_end(pg)
-  try send_page(res, 200, pg)
+  try send_page(res, st, 200, pg)
 }
 
 fn ui_tokens(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, login_redirect_url(req), [])
       return
     }
     lock_deck(st.deck)
@@ -362,7 +380,7 @@ fn ui_tokens(res: *http.Response, req: *const http.Request, st: *ServerState) !i
       pending = pending_gates_locked(st.deck.store)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_principal(res, &p)) { return }
+    if !(try check_ui_principal(res, req, st, &p)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Managing tokens needs an admin token.", "/ui")
       return
@@ -375,15 +393,16 @@ fn ui_token_create(res: *http.Response, req: *const http.Request, st: *ServerSta
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
-    csrf := form_value(req, "csrf", 128)
-    subject := trim_ascii(form_value(req, "subject", 200))
-    role := trim_ascii(form_value(req, "role", 32))
-    stacks := trim_ascii(form_value(req, "stacks", 1024))
-    pool := trim_ascii(form_value(req, "pool", 128))
-    ttl_raw := trim_ascii(form_value(req, "ttl_secs", 32))
+    fc := FormCheck{}
+    csrf := read_form_value(&fc, req, "csrf", 128)
+    subject := trim_ascii(read_form_value(&fc, req, "subject", 200))
+    role := trim_ascii(read_form_value(&fc, req, "role", 32))
+    stacks := trim_ascii(read_form_value(&fc, req, "stacks", 1024))
+    pool := trim_ascii(read_form_value(&fc, req, "pool", 128))
+    ttl_raw := trim_ascii(read_form_value(&fc, req, "ttl_secs", 32))
     ttl: i64 = 0
     ttl_ok := true
     if ttl_raw.len > 0 {
@@ -397,7 +416,7 @@ fn ui_token_create(res: *http.Response, req: *const http.Request, st: *ServerSta
     nt := NewToken{}
     toks: []TokenRecord
     pending: i64 = 0
-    if csrf_matches(&p, csrf) && is_admin(&p) && ttl_ok {
+    if csrf_matches(&p, csrf) && is_admin(&p) && ttl_ok && fc.error.len == 0 {
       nt = create_token(st.deck, &p, subject, role, stacks, pool, ttl)
       if nt.ok {
         toks = list_tokens(st.deck.store) catch []
@@ -405,9 +424,13 @@ fn ui_token_create(res: *http.Response, req: *const http.Request, st: *ServerSta
       }
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Creating tokens needs an admin token.", "/ui")
+      return
+    }
+    if fc.error.len > 0 {
+      try error_page(res, req, st, &p, form_check_status(&fc), fc.error, "/ui/tokens")
       return
     }
     if !ttl_ok {
@@ -426,7 +449,7 @@ fn ui_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerSta
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
     csrf := form_value(req, "csrf", 128)
@@ -438,7 +461,7 @@ fn ui_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerSta
       o = revoke_token_by(st.deck, &p, id)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Revoking tokens needs an admin token.", "/ui")
       return
@@ -447,7 +470,7 @@ fn ui_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerSta
       try error_page(res, req, st, &p, o.status, o.error, "/ui/tokens")
       return
     }
-    try http.redirect(res, "/ui/tokens", [])
+    try ui_redirect(res, st, "/ui/tokens", [])
   }
 }
 
@@ -457,7 +480,7 @@ fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, login_redirect_url(req), [])
       return
     }
     lock_deck(st.deck)
@@ -471,7 +494,7 @@ fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io
       pending = pending_gates_locked(st.deck.store)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_principal(res, &p)) { return }
+    if !(try check_ui_principal(res, req, st, &p)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Managing users and identities needs an admin token.", "/ui")
       return
@@ -513,14 +536,14 @@ fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io
     if grants.len == 0 {
       pg_print(pg, "<div class=\"empty\">No user role grants yet. Grant a role above so an SSO user can sign in to deck.</div>")
     } else {
-      pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>Subject</th><th>Role</th><th>Stacks</th><th>Granted by</th><th>Updated</th><th class=\"actions-th\">Actions</th></tr>")
+      pg_print(pg, "<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">Subject</th><th scope=\"col\">Role</th><th scope=\"col\">Stacks</th><th scope=\"col\">Granted by</th><th scope=\"col\">Updated</th><th scope=\"col\" class=\"actions-th\">Actions</th></tr></thead><tbody>")
       for *g in grants {
         st_val := g.stacks
         if st_val.len == 0 { st_val = "-" }
-        pg_print(pg, "<tr><td><strong>{}</strong></td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td>{}</td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\"><form method=\"post\" action=\"/ui/users/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"subject\" value=\"{}\"><button class=\"btn xs ghost-danger\">Revoke</button></form></div></td></tr>",
+        pg_print(pg, "<tr><td><strong>{}</strong></td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td>{}</td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\"><details><summary class=\"btn xs ghost-danger\">Revoke&hellip;</summary><form method=\"post\" action=\"/ui/users/revoke\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"subject\" value=\"{}\"><button class=\"btn xs danger\">Confirm</button></form></details></div></td></tr>",
           g.subject, role_badge_class(g.role), g.role, st_val, g.created_by, when(g.updated_at), p.csrf, g.subject)
       }
-      pg_print(pg, "</table></div>")
+      pg_print(pg, "</tbody></table></div>")
     }
     pg_print(pg, "</section>")
 
@@ -528,17 +551,17 @@ fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io
     if idents.len == 0 {
       pg_print(pg, "<div class=\"empty\">No external identity mappings yet. Map a GitHub login, email address, or OIDC subject above to link commit authors and SSO accounts.</div>")
     } else {
-      pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>External identity</th><th>Deck subject</th><th>Mapped by</th><th>Created</th><th class=\"actions-th\">Actions</th></tr>")
+      pg_print(pg, "<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">External identity</th><th scope=\"col\">Deck subject</th><th scope=\"col\">Mapped by</th><th scope=\"col\">Created</th><th scope=\"col\" class=\"actions-th\">Actions</th></tr></thead><tbody>")
       for *m in idents {
-        pg_print(pg, "<tr><td class=\"wrap\"><code>{}</code></td><td><strong>{}</strong></td><td>{}</td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\"><form method=\"post\" action=\"/ui/identities/unmap\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"identity\" value=\"{}\"><button class=\"btn xs ghost-danger\">Unmap</button></form></div></td></tr>",
+        pg_print(pg, "<tr><td class=\"wrap\"><code>{}</code></td><td><strong>{}</strong></td><td>{}</td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\"><details><summary class=\"btn xs ghost-danger\">Unmap&hellip;</summary><form method=\"post\" action=\"/ui/identities/unmap\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"identity\" value=\"{}\"><button class=\"btn xs danger\">Confirm</button></form></details></div></td></tr>",
           m.external, m.subject, m.created_by, when(m.created_at), p.csrf, m.external)
       }
-      pg_print(pg, "</table></div>")
+      pg_print(pg, "</tbody></table></div>")
     }
     pg_print(pg, "</section>")
 
     page_end(pg)
-    try send_page(res, 200, pg)
+    try send_page(res, st, 200, pg)
   }
 }
 
@@ -546,29 +569,34 @@ fn ui_identity_map(res: *http.Response, req: *const http.Request, st: *ServerSta
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
-    csrf := form_value(req, "csrf", 128)
-    ext := form_value(req, "identity", 1024)
-    subject := form_value(req, "subject", 300)
+    fc := FormCheck{}
+    csrf := read_form_value(&fc, req, "csrf", 128)
+    ext := read_form_value(&fc, req, "identity", 1024)
+    subject := read_form_value(&fc, req, "subject", 300)
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
     o := Outcome{}
-    if csrf_matches(&p, csrf) && is_admin(&p) {
+    if csrf_matches(&p, csrf) && is_admin(&p) && fc.error.len == 0 {
       o = map_identity(st.deck, &p, ext, subject)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Mapping identities needs an admin token.", "/ui")
+      return
+    }
+    if fc.error.len > 0 {
+      try error_page(res, req, st, &p, form_check_status(&fc), fc.error, "/ui/users")
       return
     }
     if !o.ok {
       try error_page(res, req, st, &p, o.status, o.error, "/ui/users")
       return
     }
-    try http.redirect(res, "/ui/users", [])
+    try ui_redirect(res, st, "/ui/users", [])
   }
 }
 
@@ -576,28 +604,33 @@ fn ui_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerS
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
-    csrf := form_value(req, "csrf", 128)
-    ext := form_value(req, "identity", 1024)
+    fc := FormCheck{}
+    csrf := read_form_value(&fc, req, "csrf", 128)
+    ext := read_form_value(&fc, req, "identity", 1024)
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
     o := Outcome{}
-    if csrf_matches(&p, csrf) && is_admin(&p) {
+    if csrf_matches(&p, csrf) && is_admin(&p) && fc.error.len == 0 {
       o = unmap_identity(st.deck, &p, ext)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Unmapping identities needs an admin token.", "/ui")
+      return
+    }
+    if fc.error.len > 0 {
+      try error_page(res, req, st, &p, form_check_status(&fc), fc.error, "/ui/users")
       return
     }
     if !o.ok {
       try error_page(res, req, st, &p, o.status, o.error, "/ui/users")
       return
     }
-    try http.redirect(res, "/ui/users", [])
+    try ui_redirect(res, st, "/ui/users", [])
   }
 }
 
@@ -605,30 +638,35 @@ fn ui_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
-    csrf := form_value(req, "csrf", 128)
-    subject := trim_ascii(form_value(req, "subject", 200))
-    role := trim_ascii(form_value(req, "role", 32))
-    stacks := trim_ascii(form_value(req, "stacks", 1024))
+    fc := FormCheck{}
+    csrf := read_form_value(&fc, req, "csrf", 128)
+    subject := trim_ascii(read_form_value(&fc, req, "subject", 200))
+    role := trim_ascii(read_form_value(&fc, req, "role", 32))
+    stacks := trim_ascii(read_form_value(&fc, req, "stacks", 1024))
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
     o := Outcome{}
-    if csrf_matches(&p, csrf) && is_admin(&p) {
+    if csrf_matches(&p, csrf) && is_admin(&p) && fc.error.len == 0 {
       o = grant_user(st.deck, &p, subject, role, stacks)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Granting user roles needs an admin token.", "/ui")
+      return
+    }
+    if fc.error.len > 0 {
+      try error_page(res, req, st, &p, form_check_status(&fc), fc.error, "/ui/users")
       return
     }
     if !o.ok {
       try error_page(res, req, st, &p, o.status, o.error, "/ui/users")
       return
     }
-    try http.redirect(res, "/ui/users", [])
+    try ui_redirect(res, st, "/ui/users", [])
   }
 }
 
@@ -636,28 +674,33 @@ fn ui_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerStat
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
-    csrf := form_value(req, "csrf", 128)
-    subject := form_value(req, "subject", 200)
+    fc := FormCheck{}
+    csrf := read_form_value(&fc, req, "csrf", 128)
+    subject := read_form_value(&fc, req, "subject", 200)
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
     o := Outcome{}
-    if csrf_matches(&p, csrf) && is_admin(&p) {
+    if csrf_matches(&p, csrf) && is_admin(&p) && fc.error.len == 0 {
       o = revoke_user(st.deck, &p, subject)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Revoking user roles needs an admin token.", "/ui")
+      return
+    }
+    if fc.error.len > 0 {
+      try error_page(res, req, st, &p, form_check_status(&fc), fc.error, "/ui/users")
       return
     }
     if !o.ok {
       try error_page(res, req, st, &p, o.status, o.error, "/ui/users")
       return
     }
-    try http.redirect(res, "/ui/users", [])
+    try ui_redirect(res, st, "/ui/users", [])
   }
 }
 
@@ -667,9 +710,10 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, login_redirect_url(req), [])
       return
     }
+    before := parse.value<i64>(query_param(req, "before")) catch 0
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
     chans: []ChannelRecord
@@ -677,11 +721,15 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
     pending_gates: i64 = 0
     if is_admin(&p) {
       chans = list_channels(st.deck.store) catch []
-      deliveries = list_outbox(st.deck.store, "", 100) catch []
+      if before > 0 {
+        deliveries = list_outbox_before(st.deck.store, "", before, 100) catch []
+      } else {
+        deliveries = list_outbox(st.deck.store, "", 100) catch []
+      }
       pending_gates = pending_gates_locked(st.deck.store)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_principal(res, &p)) { return }
+    if !(try check_ui_principal(res, req, st, &p)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Managing notifications needs an admin token.", "/ui")
       return
@@ -719,8 +767,8 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
     pg_print(pg, "<div class=\"form-grid\">")
     pg_print(pg, "<label class=\"field\">Name<input type=\"text\" name=\"name\" placeholder=\"ops-alerts\" required maxlength=\"63\"></label>")
     pg_print(pg, "<label class=\"field\">Kind<select name=\"kind\"><option value=\"webhook\">webhook (signed JSON)</option><option value=\"slack\">slack (incoming webhook)</option><option value=\"email\">email (SMTP)</option></select></label>")
-    pg_print(pg, "<label class=\"field\">Target URL<input type=\"text\" name=\"url\" placeholder=\"https://... or smtps://user@smtp.host:465\" required maxlength=\"2048\"></label>")
-    pg_print(pg, "<label class=\"field\">Secret / SMTP password (leave empty for Slack)<input type=\"password\" name=\"secret\" autocomplete=\"new-password\" maxlength=\"4096\"></label>")
+    pg_print(pg, "<label class=\"field\">Target URL (leave empty to keep existing URL on update)<input type=\"text\" name=\"url\" placeholder=\"https://... or smtps://user@smtp.host:465\" maxlength=\"2048\"></label>")
+    pg_print(pg, "<label class=\"field\">Secret / SMTP password (leave empty to keep existing or for Slack)<input type=\"password\" name=\"secret\" autocomplete=\"new-password\" maxlength=\"4096\"></label>")
     pg_print(pg, "<label class=\"field\">Events (CSV or *)<input type=\"text\" name=\"events\" value=\"*\" placeholder=\"run.waiting,run.applied,run.failed,stack.drifted\" required maxlength=\"512\"></label>")
     pg_print(pg, "<label class=\"field\">Stacks (globs CSV or *)<input type=\"text\" name=\"stacks\" value=\"*\" placeholder=\"* or prod-*\" required maxlength=\"1000\"></label>")
     pg_print(pg, "<label class=\"field\">Email from (email kind only)<input type=\"email\" name=\"from\" placeholder=\"deck@example.com\" maxlength=\"254\"></label>")
@@ -731,7 +779,7 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
     if chans.len == 0 {
       pg_print(pg, "<div class=\"empty\">No notification channels configured yet. Add a webhook, Slack, or email target above to get alerted on approvals, failures, and drift.</div>")
     } else {
-      pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>Name</th><th>Kind</th><th>Target</th><th>Events</th><th>Stacks</th><th>Updated</th><th class=\"actions-th\">Actions</th></tr>")
+      pg_print(pg, "<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">Name</th><th scope=\"col\">Kind</th><th scope=\"col\">Target</th><th scope=\"col\">Events</th><th scope=\"col\">Stacks</th><th scope=\"col\">Updated</th><th scope=\"col\" class=\"actions-th\">Actions</th></tr></thead><tbody>")
       for *c in chans {
         v := channel_view(c)
         pg_print(pg, "<tr><td><strong>{}</strong></td><td><span class=\"badge\">{}</span></td><td class=\"wrap\"><code>{}</code>", v.name, v.kind, v.target)
@@ -739,18 +787,21 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
         if v.from.len > 0 { pg_print(pg, "<br><span class=\"faint\">{} &rarr; {}</span>", v.from, c.email_to) }
         pg_print(pg, "</td><td class=\"wrap\"><code>{}</code></td><td><code>{}</code></td><td class=\"faint\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\">", c.events, v.stacks, when(v.updated_at))
         pg_print(pg, "<form method=\"post\" action=\"/ui/notifications/{}/test\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs soft\">Test</button></form>", v.name, p.csrf)
-        pg_print(pg, "<form method=\"post\" action=\"/ui/notifications/{}/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs ghost-danger\">Delete</button></form>", v.name, p.csrf)
+        pg_print(pg, "<details><summary class=\"btn xs ghost-danger\">Delete&hellip;</summary><form method=\"post\" action=\"/ui/notifications/{}/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn xs danger\">Confirm</button></form></details>", v.name, p.csrf)
         pg_print(pg, "</div></td></tr>")
       }
-      pg_print(pg, "</table></div>")
+      pg_print(pg, "</tbody></table></div>")
     }
     pg_print(pg, "</section>")
 
-    pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Recent deliveries</h2><span class=\"faint\">latest {}</span></div>", deliveries.len)
+    pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Recent deliveries</h2><div class=\"row\"><span class=\"faint\">{} shown</span>", deliveries.len)
+    if before > 0 { pg_print(pg, "<a class=\"btn xs ghost\" href=\"/ui/notifications\">Newest</a>") }
+    if deliveries.len == 100 { pg_print(pg, "<a class=\"btn xs ghost\" href=\"/ui/notifications?before={}\">Older &rarr;</a>", deliveries[deliveries.len - 1].id) }
+    pg_print(pg, "</div></div>")
     if deliveries.len == 0 {
       pg_print(pg, "<div class=\"empty\">No notification deliveries yet. Trigger a run event or click <strong>Test</strong> on a channel above to verify delivery.</div>")
     } else {
-      pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>#</th><th>Channel</th><th>Kind</th><th>Event</th><th>Pipeline / Run</th><th>State</th><th>Attempts</th><th>Updated</th><th>Last error</th></tr>")
+      pg_print(pg, "<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">#</th><th scope=\"col\">Channel</th><th scope=\"col\">Kind</th><th scope=\"col\">Event</th><th scope=\"col\">Pipeline / Run</th><th scope=\"col\">State</th><th scope=\"col\">Attempts</th><th scope=\"col\">Updated</th><th scope=\"col\">Last error</th></tr></thead><tbody>")
       for *o in deliveries {
         dv := delivery_view(o)
         pg_print(pg, "<tr><td>{}</td><td><strong>{}</strong></td><td><span class=\"badge\">{}</span></td><td><code>{}</code></td><td>", dv.id, dv.channel, dv.kind, dv.event)
@@ -763,12 +814,12 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
         pg_print(pg, "</td><td><span class=\"{}\">{}</span></td><td>{}</td><td class=\"faint\">{}</td><td class=\"wrap\">{}</td></tr>",
           delivery_state_badge_class(dv.state), dv.state, dv.attempts, when(dv.updated_at), clip(dv.last_error, 200))
       }
-      pg_print(pg, "</table></div>")
+      pg_print(pg, "</tbody></table></div>")
     }
     pg_print(pg, "</section>")
 
     page_end(pg)
-    try send_page(res, 200, pg)
+    try send_page(res, st, 200, pg)
   }
 }
 
@@ -776,18 +827,19 @@ fn ui_channel_save(res: *http.Response, req: *const http.Request, st: *ServerSta
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
-    csrf := form_value(req, "csrf", 128)
-    name := trim_ascii(form_value(req, "name", 128))
-    kind := trim_ascii(form_value(req, "kind", 32))
-    url := trim_ascii(form_value(req, "url", 4096))
-    secret := form_value(req, "secret", 4100)
-    events := trim_ascii(form_value(req, "events", 1024))
-    stacks := trim_ascii(form_value(req, "stacks", 1024))
-    from := trim_ascii(form_value(req, "from", 300))
-    to := trim_ascii(form_value(req, "to", 2048))
+    fc := FormCheck{}
+    csrf := read_form_value(&fc, req, "csrf", 128)
+    name := trim_ascii(read_form_value(&fc, req, "name", 128))
+    kind := trim_ascii(read_form_value(&fc, req, "kind", 32))
+    url := trim_ascii(read_form_value(&fc, req, "url", 4096))
+    secret := read_form_value(&fc, req, "secret", 4100)
+    events := trim_ascii(read_form_value(&fc, req, "events", 1024))
+    stacks := trim_ascii(read_form_value(&fc, req, "stacks", 1024))
+    from := trim_ascii(read_form_value(&fc, req, "from", 300))
+    to := trim_ascii(read_form_value(&fc, req, "to", 2048))
 
     b := strings.make_builder(512)
     strings.push_format(&b, "{{\"name\":{},\"kind\":{},\"url\":{},\"events\":{},\"stacks\":{}",
@@ -798,7 +850,8 @@ fn ui_channel_save(res: *http.Response, req: *const http.Request, st: *ServerSta
     strings.push(&b, "}")
 
     empty_obj: *const json.Value = nil
-    obj := json.parse_borrowed(strings.text(&b)) catch empty_obj
+    obj := empty_obj
+    if fc.error.len == 0 { obj = json.parse_borrowed(strings.text(&b)) catch empty_obj }
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
     o := Outcome{}
@@ -806,9 +859,13 @@ fn ui_channel_save(res: *http.Response, req: *const http.Request, st: *ServerSta
       o = save_channel(st.deck, &p, obj)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Saving notification channels needs an admin token.", "/ui")
+      return
+    }
+    if fc.error.len > 0 {
+      try error_page(res, req, st, &p, form_check_status(&fc), fc.error, "/ui/notifications")
       return
     }
     if obj == nil {
@@ -819,7 +876,7 @@ fn ui_channel_save(res: *http.Response, req: *const http.Request, st: *ServerSta
       try error_page(res, req, st, &p, o.status, o.error, "/ui/notifications")
       return
     }
-    try http.redirect(res, "/ui/notifications", [])
+    try ui_redirect(res, st, "/ui/notifications", [])
   }
 }
 
@@ -827,7 +884,7 @@ fn ui_channel_test(res: *http.Response, req: *const http.Request, st: *ServerSta
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
     csrf := form_value(req, "csrf", 128)
@@ -839,7 +896,7 @@ fn ui_channel_test(res: *http.Response, req: *const http.Request, st: *ServerSta
       o = queue_test_notification(st.deck, &p, name)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Testing notification channels needs an admin token.", "/ui")
       return
@@ -848,7 +905,7 @@ fn ui_channel_test(res: *http.Response, req: *const http.Request, st: *ServerSta
       try error_page(res, req, st, &p, o.status, o.error, "/ui/notifications")
       return
     }
-    try http.redirect(res, "/ui/notifications", [])
+    try ui_redirect(res, st, "/ui/notifications", [])
   }
 }
 
@@ -856,7 +913,7 @@ fn ui_channel_delete(res: *http.Response, req: *const http.Request, st: *ServerS
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
     csrf := form_value(req, "csrf", 128)
@@ -868,7 +925,7 @@ fn ui_channel_delete(res: *http.Response, req: *const http.Request, st: *ServerS
       o = remove_channel(st.deck, &p, name)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "Deleting notification channels needs an admin token.", "/ui")
       return
@@ -877,79 +934,151 @@ fn ui_channel_delete(res: *http.Response, req: *const http.Request, st: *ServerS
       try error_page(res, req, st, &p, o.status, o.error, "/ui/notifications")
       return
     }
-    try http.redirect(res, "/ui/notifications", [])
+    try ui_redirect(res, st, "/ui/notifications", [])
   }
 }
 
 // --- Audit Log (admin) ---
 
-fn ui_audit(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
-    raw_sid := session_cookie_raw(req, st)
-    if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
-      return
+struct UiAuditJob {
+  st: *ServerState,
+  full_verify: bool,
+  before: i64,
+  ok: bool,
+  checked: i64,
+  last_id: i64,
+  broken_id: i64,
+  head_hash: [80]u8,
+  head_len: usize,
+  error_buf: [256]u8,
+  error_len: usize,
+}
+
+fn ui_audit_work(job: *UiAuditJob) {
+  region work {
+    v := if job.full_verify { verify_audit_in_steps(job.st.deck) } else { verify_audit_cached(job.st.deck) }
+    job.ok = v.ok
+    job.checked = v.checked
+    job.last_id = v.last_id
+    job.broken_id = v.broken_id
+    job.head_len = copy_into(job.head_hash[..], v.head_hash)
+    job.error_len = copy_into(job.error_buf[..], v.error)
+  }
+}
+
+fn render_ui_audit_page(res: *http.Response, req: *const http.Request, st: *ServerState, p: *const Principal, rows: []const AuditRecord, pending: i64, before: i64, v: *const AuditVerifyResult) !io.IoErr in region {
+  theme := ui_theme(req, st)
+  if !v.ok && v.error == AuditUnavailable {
+    try ui_unavailable(res, st, theme)
+    return
+  }
+  full_mode := ui_is_full(req, st)
+  pg := new_page()
+  shell_head(pg, "Audit", "Audit Log", "audit", pending, p, 0, full_mode, "/ui/audit", theme)
+  if v.ok {
+    pg_print(pg, "<span class=\"badge ok\">chain valid</span>")
+  } else {
+    pg_print(pg, "<span class=\"badge bad\">chain broken</span>")
+  }
+  topbar_actions(pg)
+  pg_print(pg, "<a class=\"btn sm\" href=\"/ui/audit?verify=full\">Verify full chain</a>")
+  topbar_end(pg)
+
+  if v.ok {
+    pg_print(pg, "<div class=\"banner ok\"><div><div class=\"banner-title\">HMAC audit chain verified</div><div class=\"banner-sub\">{} entries verified, head <code>{}</code>.</div></div><span class=\"badge ok\">valid</span></div>", v.checked, short_sha(v.head_hash))
+  } else {
+    pg_print(pg, "<div class=\"banner bad\"><div><div class=\"banner-title\">Audit chain verification FAILED</div><div class=\"banner-sub\">Broken at entry {}: {}</div></div><span class=\"badge bad\">invalid</span></div>", v.broken_id, v.error)
+  }
+
+  pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Audit entries</h2><div class=\"row\"><span class=\"faint\">{} shown</span>", rows.len)
+  if before > 0 { pg_print(pg, "<a class=\"btn xs ghost\" href=\"/ui/audit\">Newest</a>") }
+  if rows.len == 300 { pg_print(pg, "<a class=\"btn xs ghost\" href=\"/ui/audit?before={}\">Older &rarr;</a>", rows[rows.len - 1].id) }
+  pg_print(pg, "</div></div>")
+  if rows.len == 0 {
+    pg_print(pg, "<div class=\"empty\">No audit entries yet.</div>")
+  } else {
+    pg_print(pg, "<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">#</th><th scope=\"col\">When</th><th scope=\"col\">Who</th><th scope=\"col\">Action</th><th scope=\"col\">Target</th><th scope=\"col\">Outcome</th><th scope=\"col\">Detail</th></tr></thead><tbody>")
+    for *a in rows {
+      pg_print(pg, "<tr><td class=\"mono\">{}</td><td class=\"faint\">{}</td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td><span class=\"{}\">{}</span></td><td class=\"wrap\">{}</td></tr>",
+        a.id, when(a.created_at), a.subject, a.action, a.target, audit_outcome_badge_class(a.outcome), a.outcome, clip(a.detail, 300))
     }
+    pg_print(pg, "</tbody></table></div>")
+  }
+  pg_print(pg, "</section>")
+  page_end(pg)
+  try send_page(res, st, 200, pg)
+}
+
+fn ui_audit_finish(res: *http.Response, req: *const http.Request, job: *UiAuditJob) !io.IoErr {
+  region req_mem {
+    st := job.st
+    raw_sid := session_cookie_raw(req, st)
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
     rows: []AuditRecord
     pending: i64 = 0
-    v := AuditVerifyResult{}
-    v_ready := false
     if is_admin(&p) {
-      rows = list_audit(st.deck.store, 300) catch []
-      pending = pending_gates_locked(st.deck.store)
-      cache := st.deck.audit_cache
-      if cache.valid {
-        forged_ck := AuditCheckpoint{ forged: true }
-        ck := read_checkpoint(st.deck.store) catch forged_ck
-        if rows.len == 0 && cache.checked == 0 && !ck.present && !ck.forged {
-          v = AuditVerifyResult{ ok: true, checked: 0, last_id: 0, head_hash: "" }
-          v_ready = true
-        } else if rows.len > 0 && rows[0].id == cache.last_id && rows[0].entry_hash == #cast(str, cache.head_hash[..cache.head_len]) && ck.present && !ck.forged && ck.last_id == rows[0].id && ck.count == cache.checked && ck.head_hash == rows[0].entry_hash {
-          v = AuditVerifyResult{ ok: true, checked: cache.checked, last_id: cache.last_id, head_hash: rows[0].entry_hash }
-          v_ready = true
-        }
+      if job.before > 0 {
+        rows = list_audit_before(st.deck.store, job.before, 300) catch []
+      } else {
+        rows = list_audit(st.deck.store, 300) catch []
       }
+      pending = pending_gates_locked(st.deck.store)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_principal(res, &p)) { return }
+    if !(try check_ui_principal(res, req, st, &p)) { return }
     if !is_admin(&p) {
       try error_page(res, req, st, &p, 403, "The audit log needs an admin token.", "/ui")
       return
     }
-    if !v_ready { v = verify_audit_cached(st.deck) }
-    full_mode := ui_is_full(req, st)
-    theme := ui_theme(req, st)
-    pg := new_page()
-    shell_head(pg, "Audit", "Audit Log", "audit", pending, &p, 0, full_mode, "/ui/audit", theme)
-    if v.ok {
-      pg_print(pg, "<span class=\"badge ok\">chain valid</span>")
-    } else {
-      pg_print(pg, "<span class=\"badge bad\">chain broken</span>")
+    v := AuditVerifyResult{
+      ok: job.ok,
+      checked: job.checked,
+      last_id: job.last_id,
+      broken_id: job.broken_id,
+      head_hash: #cast(str, job.head_hash[..job.head_len]),
+      error: #cast(str, job.error_buf[..job.error_len]),
     }
-    topbar_actions(pg)
-    topbar_end(pg)
+    try render_ui_audit_page(res, req, st, &p, rows, pending, job.before, &v)
+  }
+}
 
-    if v.ok {
-      pg_print(pg, "<div class=\"banner ok\"><div><div class=\"banner-title\">HMAC audit chain verified</div><div class=\"banner-sub\">{} entries verified, head <code>{}</code>.</div></div><span class=\"badge ok\">valid</span></div>", v.checked, short_sha(v.head_hash))
-    } else {
-      pg_print(pg, "<div class=\"banner bad\"><div><div class=\"banner-title\">Audit chain verification FAILED</div><div class=\"banner-sub\">Broken at entry {}: {}</div></div><span class=\"badge bad\">invalid</span></div>", v.broken_id, v.error)
+fn ui_audit(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
+  region {
+    raw_sid := session_cookie_raw(req, st)
+    if raw_sid.len == 0 {
+      try ui_redirect(res, st, login_redirect_url(req), [])
+      return
     }
-
-    pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Audit entries</h2><span class=\"faint\">latest {}</span></div>", rows.len)
-    if rows.len == 0 {
-      pg_print(pg, "<div class=\"empty\">No audit entries yet.</div>")
-    } else {
-      pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>#</th><th>When</th><th>Who</th><th>Action</th><th>Target</th><th>Outcome</th><th>Detail</th></tr>")
-      for *a in rows {
-        pg_print(pg, "<tr><td class=\"mono\">{}</td><td class=\"faint\">{}</td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td><span class=\"{}\">{}</span></td><td class=\"wrap\">{}</td></tr>",
-          a.id, when(a.created_at), a.subject, a.action, a.target, audit_outcome_badge_class(a.outcome), a.outcome, clip(a.detail, 300))
+    before := parse.value<i64>(query_param(req, "before")) catch 0
+    full_verify := query_param(req, "verify") == "full"
+    lock_deck(st.deck)
+    p := session_principal_locked(st, raw_sid)
+    if !(try ui_end_section(res, req, st)) { return }
+    if !(try check_ui_principal(res, req, st, &p)) { return }
+    if !is_admin(&p) {
+      try error_page(res, req, st, &p, 403, "The audit log needs an admin token.", "/ui")
+      return
+    }
+    job := evented.job<UiAuditJob>(res)
+    if job != nil {
+      job.* = .{ st: st, full_verify: full_verify, before: before }
+      evented.run<UiAuditJob>(res, job, ui_audit_work, ui_audit_finish) catch {
+        try ui_unavailable(res, st, ui_theme(req, st))
       }
-      pg_print(pg, "</table></div>")
+      return
     }
-    pg_print(pg, "</section>")
-    page_end(pg)
-    try send_page(res, 200, pg)
+    v := if full_verify { verify_audit_in_steps(st.deck) } else { verify_audit_cached(st.deck) }
+    lock_deck(st.deck)
+    rows: []AuditRecord
+    pending: i64 = 0
+    if before > 0 {
+      rows = list_audit_before(st.deck.store, before, 300) catch []
+    } else {
+      rows = list_audit(st.deck.store, 300) catch []
+    }
+    pending = pending_gates_locked(st.deck.store)
+    if !(try ui_end_section(res, req, st)) { return }
+    try render_ui_audit_page(res, req, st, &p, rows, pending, before, &v)
   }
 }

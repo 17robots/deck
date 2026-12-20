@@ -42,11 +42,25 @@ pub struct WorkerConfig {
 struct Worker {
   cfg: *const WorkerConfig,
   client: *Client,
+  /// Short-timeout client for heartbeats so a slow server cannot stall pipe draining or deadlines.
+  beat_client: *Client,
   signals: *signal.Watch,
   stopping: bool,
   ps: str,
   /// The worker's own cgroup, under which each job gets one ("" without cgroup delegation).
   cgroup_base: str,
+}
+
+fn lift_worker_watch(w: *Worker) {
+  if !WatchIgnoresSignals { return }
+  _ = stop_requested(w)
+  signal.close(w.signals)
+}
+
+fn restore_worker_watch(w: *Worker) {
+  if !WatchIgnoresSignals { return }
+  nw := signal.watch(.{ interrupt: true, terminate: true }) catch { return }
+  w.signals.* = nw
 }
 
 fn stop_requested(w: *Worker) bool {
@@ -79,17 +93,26 @@ pub fn run_worker(cfg: *const WorkerConfig) i32 {
       return 1
     }
     defer signal.close(&signals)
-    client := new_client(cfg.server, cfg.token, cfg.ca_file, cfg.poll_wait_secs + 30) catch {
-      console.eprintln("deck worker: bad --server URL or --ca file")
+    if cfg.ca_file.len > 0 && !fs.exists(cfg.ca_file) {
+      console.eprintln("deck worker: --ca file '{}' does not exist", cfg.ca_file)
+      return 2
+    }
+    client := new_client(cfg.server, cfg.token, cfg.ca_file, cfg.poll_wait_secs + 30) catch err {
+      console.eprintln("deck worker: invalid --server '{}' or --ca '{}': {}", cfg.server, cfg.ca_file, err)
       return 2
     }
     defer close_client(client)
+    beat_client := new_client(cfg.server, cfg.token, cfg.ca_file, 15) catch err {
+      console.eprintln("deck worker: cannot initialize heartbeat client: {}", err)
+      return 2
+    }
+    defer close_client(beat_client)
     fs.make_directory_all(cfg.work_dir) catch {
       console.eprintln("deck worker: cannot create --work-dir '{}'", cfg.work_dir)
       return 1
     }
     ps := process.find_executable("ps") catch ""
-    w := Worker{ cfg: cfg, client: client, signals: &signals, ps: ps }
+    w := Worker{ cfg: cfg, client: client, beat_client: beat_client, signals: &signals, ps: ps }
     // Containment: orphans of a job are reparented to the worker (subreaper) and every
     // leftover process is killed after each step; with cgroup v2 delegated, each job also runs
     // in a cgroup of its own.
@@ -110,9 +133,17 @@ pub fn run_worker(cfg: *const WorkerConfig) i32 {
     for !stop_requested(&w) {
       region poll {
         body := strings.format("{{\"name\":{},\"wait_secs\":{}}}", json_str(cfg.name), cfg.poll_wait_secs)
-        rep := call(client, "POST", "/v1/worker/poll", body) catch .{}
+        poll_err: str = ""
+        rep := call(client, "POST", "/v1/worker/poll", body) catch err {
+          poll_err = strings.format("{}", err)
+          break .{}
+        }
         if rep.status == 0 || rep.status >= 500 {
-          console.eprintln("deck worker: server unreachable or busy; retrying in {}s", backoff)
+          if rep.status == 0 {
+            console.eprintln("deck worker: cannot reach {} ({}); retrying in {}s", client.base, poll_err, backoff)
+          } else {
+            console.eprintln("deck worker: server returned {} ({}); retrying in {}s", rep.status, clip(#cast(str, rep.body), 120), backoff)
+          }
           sleep_unless_stopped(&w, backoff)
           if backoff < 30 { backoff *= 2 }
           continue
@@ -161,10 +192,11 @@ nocopy struct Job {
   deadline: i64,
   /// Set once the job must stop: canceled, timed out, lost its lease or the worker stops.
   abort: str,
-  /// The environment of dam (the stack's variables and secrets) and of git (no stack
-  /// secrets; the git credentials only).
+  /// The environment of dam (the stack's variables and secrets), of local git commands (no
+  /// credentials), and of git fetch (with the git credential helper only).
   env: []str,
   git_env: []str,
+  git_fetch_env: []str,
   /// What redaction removes: every secret, in its likely encodings.
   patterns: []str,
   commit_sha: str,
@@ -197,54 +229,73 @@ fn take_log(job: *Job, all: bool) str in region out {
   return take_log_in(job, all, &out)
 }
 
-fn take_log_in(job: *Job, all: bool, job_mem: *region) str in region {
+/// Maximum pending log bytes buffered while disconnected from the server.
+const MaxPendingLog: usize = 4 * MiB
+
+/// Drops `cut` leading bytes from `job.pending`, preserving the remaining suffix.
+fn drop_pending_prefix(job: *Job, cut: usize) in region job_mem {
   data := strings.text(&job.pending)
-  if data.len == 0 { return "" }
-  cut := data.len
-  if !all {
-    nl := strings.find_last_byte(data, '\n') catch data.len
-    cut = if nl < data.len { nl + 1 } else if data.len >= MaxHeldLog { data.len } else { 0 }
+  if cut == 0 || data.len == 0 { return }
+  if cut >= data.len {
+    strings.clear(&job.pending)
+    return
   }
-  if cut == 0 { return "" }
-  taken := #clone(data[..cut])
   rem := data.len - cut
-  if rem > 0 {
-    if rem <= 4096 {
-      tmp: [4096]u8
-      for i in 0..rem { tmp[i] = data[cut + i] }
+  if rem <= 4096 {
+    tmp: [4096]u8
+    for i in 0..rem { tmp[i] = data[cut + i] }
+    strings.clear(&job.pending)
+    strings.push_bytes(&job.pending, tmp[..rem])
+  } else {
+    region scratch {
+      tail := #clone(data[cut..])
       strings.clear(&job.pending)
       in job_mem {
-        strings.push_bytes(&job.pending, tmp[..rem])
-      }
-    } else {
-      region scratch {
-        tail := #clone(data[cut..])
-        strings.clear(&job.pending)
-        in job_mem {
-          strings.push(&job.pending, tail)
-        }
+        strings.push(&job.pending, tail)
       }
     }
-  } else {
-    strings.clear(&job.pending)
   }
+}
+
+fn log_cut_len(data: str, all: bool) usize {
+  if data.len == 0 { return 0 }
+  if all { return data.len }
+  nl := strings.find_last_byte(data, '\n') catch data.len
+  return if nl < data.len { nl + 1 } else if data.len >= MaxHeldLog { data.len } else { 0 }
+}
+
+fn take_log_in(job: *Job, all: bool, job_mem: *region) str in region {
+  data := strings.text(&job.pending)
+  cut := log_cut_len(data, all)
+  if cut == 0 { return "" }
+  taken := #clone(data[..cut])
+  in job_mem { drop_pending_prefix(job, cut) }
   return taken
 }
 
-/// Sends a heartbeat with the output so far. Sets `abort` when the run was canceled or the
-/// lease is gone.
+/// Sends a heartbeat with the output so far. Retains unsent log bytes on transient failures,
+/// and sets `abort` when the run was canceled or the lease is gone.
 fn heartbeat(job: *Job, state: str, force: bool) in region out {
   now := time.monotonic_ns()
   if !force && now - job.last_beat < job.spec.heartbeat_secs * time.Second && strings.len(&job.pending) < 64 * 1024 { return }
   job.last_beat = now
   region beat {
-    body := json.marshal<ProgressIn>(.{ lease: job.spec.lease, state: state, commit_sha: job.commit_sha, log: take_log_in(job, false, &out) }) catch ""
-    rep := call(job.w.client, "POST", strings.format("/v1/worker/runs/{}/progress", job.spec.run_id), body) catch {
-      // The server is unreachable: keep going; the lease runs out if it stays that way.
+    data := strings.text(&job.pending)
+    cut := log_cut_len(data, false)
+    if cut > 256 * 1024 { cut = 256 * 1024 }
+    chunk := if cut > 0 { #clone(data[..cut]) } else { "" }
+    body := json.marshal<ProgressIn>(.{ lease: job.spec.lease, state: state, commit_sha: job.commit_sha, log: chunk }) catch ""
+    rep := call(job.w.beat_client, "POST", strings.format("/v1/worker/runs/{}/progress", job.spec.run_id), body) catch {
+      // The server is unreachable: keep unsent logs (up to MaxPendingLog) for the next heartbeat.
+      if strings.len(&job.pending) > MaxPendingLog {
+        in out { drop_pending_prefix(job, strings.len(&job.pending) - MaxPendingLog) }
+      }
       return
     }
     if rep.status == 200 {
-      if bytes.contains(rep.body, "\"cancel\":true") && job.abort.len == 0 { job.abort = "canceled" }
+      if cut > 0 { in out { drop_pending_prefix(job, cut) } }
+      doc := json.parse_borrowed_bytes(rep.body) catch &json.Nil
+      if (json.get<bool>(doc, "cancel") catch false) && job.abort.len == 0 { job.abort = "canceled" }
       return
     }
     if rep.status == 403 || rep.status == 404 || rep.status == 409 {
@@ -253,6 +304,10 @@ fn heartbeat(job: *Job, state: str, force: bool) in region out {
           job.abort = strings.format("lost the run: {}", clip(#cast(str, rep.body), 300))
         }
       }
+      return
+    }
+    if strings.len(&job.pending) > MaxPendingLog {
+      in out { drop_pending_prefix(job, strings.len(&job.pending) - MaxPendingLog) }
     }
   }
 }
@@ -262,6 +317,8 @@ struct StepResult {
   exit: process.Exit,
   /// Standard output, when the step captures it (unredacted: for parsing only).
   stdout: str,
+  /// True when captured stdout hit the 8 MiB limit and was truncated.
+  truncated: bool,
 }
 
 /// How a step's standard output is handled.
@@ -271,9 +328,14 @@ enum Out { Log, Capture, Both }
 /// stream), heartbeats while it runs, and the whole process tree killed when the job must
 /// stop.
 fn run_step(job: *Job, argv: []const str, dir: str, env: []const str, mode: Out, state: str) StepResult in region {
-  r := run_step_raw(job, argv, dir, env, mode, state)
+  r := run_step_raw(job, argv, dir, env, mode, state, true)
   step_cleanup(job)
   return r
+}
+
+/// Runs a trusted internal git plumbing command without per-invocation cgroup/proc sweeps.
+fn run_step_internal(job: *Job, argv: []const str, dir: str, env: []const str, mode: Out) StepResult in region {
+  return run_step_raw(job, argv, dir, env, mode, "", false)
 }
 
 /// Kills whatever the step left running: its cgroup, then every remaining descendant of the
@@ -284,7 +346,7 @@ fn step_cleanup(job: *Job) in region {
   if n > 0 { log_line(job, strings.format("deck: killed {} process(es) the step left running", n)) }
 }
 
-fn run_step_raw(job: *Job, argv: []const str, dir: str, env: []const str, mode: Out, state: str) StepResult in region {
+fn run_step_raw(job: *Job, argv: []const str, dir: str, env: []const str, mode: Out, state: str, contain: bool) StepResult in region {
   shown := strings.make_builder(128)
   for i in 0..argv.len {
     if i > 0 { strings.push(&shown, " ") }
@@ -317,13 +379,19 @@ fn run_step_raw(job: *Job, argv: []const str, dir: str, env: []const str, mode: 
     directory: dir,
     group: true,
   }
+  lift_worker_watch(job.w)
+  default_sigpipe()
   child := process.spawn(argv[0], argv, opts) catch {
+    ignore_sigpipe()
+    restore_worker_watch(job.w)
     process.close_pipe(outp.output)
     process.close_pipe(errp.output)
     log_line(job, strings.format("deck: cannot start {}", argv[0]))
     return .{}
   }
-  _ = job_cgroup_add(&job.cg, child.handle)
+  ignore_sigpipe()
+  restore_worker_watch(job.w)
+  if contain { _ = job_cgroup_add(&job.cg, child.handle) }
   process.close_pipe(outp.output)
   process.close_pipe(errp.output)
   defer process.close(child)
@@ -338,7 +406,7 @@ fn run_step_raw(job: *Job, argv: []const str, dir: str, env: []const str, mode: 
       n := process.read_pipe(h, buf[..]) catch 0
       if n > 0 {
         got = true
-        step_output(job, &redactors[idx], &captured, idx == 0, mode, buf[..n])
+        step_output(job, &redactors[idx], &captured, &res.truncated, idx == 0, mode, buf[..n])
       }
     }
     ex := process.wait(child, true) catch .{ finished: true, code: 255 }
@@ -350,7 +418,7 @@ fn run_step_raw(job: *Job, argv: []const str, dir: str, env: []const str, mode: 
         for k in 0..64 {
           n := process.read_pipe(h, buf[..]) catch 0
           if n == 0 { break }
-          step_output(job, &redactors[idx], &captured, idx == 0, mode, buf[..n])
+          step_output(job, &redactors[idx], &captured, &res.truncated, idx == 0, mode, buf[..n])
         }
       }
       res.exit = ex
@@ -371,7 +439,7 @@ fn run_step_raw(job: *Job, argv: []const str, dir: str, env: []const str, mode: 
       return res
     }
     heartbeat(job, state, false)
-    if !got { time.sleep(50 * time.Millisecond) }
+    if !got { time.sleep(20 * time.Millisecond) }
   }
   redact_flush(&redactors[0], &job.pending)
   redact_flush(&redactors[1], &job.pending)
@@ -379,9 +447,13 @@ fn run_step_raw(job: *Job, argv: []const str, dir: str, env: []const str, mode: 
   return res
 }
 
-fn step_output(job: *Job, r: *Redactor, captured: *strings.Builder, is_stdout: bool, mode: Out, data: []const u8) in region {
+fn step_output(job: *Job, r: *Redactor, captured: *strings.Builder, truncated: *bool, is_stdout: bool, mode: Out, data: []const u8) in region {
   if is_stdout && mode != .Log {
-    if strings.len(captured) < 8 * MiB { strings.push_bytes(captured, data) }
+    if strings.len(captured) + data.len <= 8 * MiB {
+      strings.push_bytes(captured, data)
+    } else {
+      truncated.* = true
+    }
     if mode == .Capture { return }
   }
   redact_feed(r, data, &job.pending)
@@ -399,18 +471,19 @@ fn exited_ok(r: *const StepResult) bool {
 /// The variables every step gets: a PATH, a private HOME and TMPDIR in the workspace, git
 /// locked down, the run's identity, and the names --inherit-env lists. Nothing else of the
 /// worker's own environment (its token included) reaches a job.
-fn base_env(w: *Worker, spec: *const JobSpec, ws: str, env: *[..]str) in region {
+fn base_env_kvs(w: *Worker, spec: *const JobSpec, ws: str, env: *[..]KV) in region {
   path := process.environment_or("PATH", "/usr/local/bin:/usr/bin:/bin")
-  #push(env, strings.format("PATH={}", path))
-  #push(env, strings.format("HOME={}/home", ws))
-  #push(env, strings.format("TMPDIR={}/tmp", ws))
-  #push(env, "LANG=C.UTF-8")
-  #push(env, "GIT_TERMINAL_PROMPT=0")
-  #push(env, "GIT_CONFIG_NOSYSTEM=1")
-  #push(env, "GIT_ALLOW_PROTOCOL=https:http:ssh:git:file")
-  #push(env, strings.format("DECK_RUN_ID={}", spec.run_id))
-  #push(env, strings.format("DECK_STACK={}", spec.stack))
-  #push(env, strings.format("DECK_RUN_TYPE={}", spec.run_type))
+  set_kv(env, "PATH", path)
+  set_kv(env, "HOME", strings.format("{}/home", ws))
+  set_kv(env, "TMPDIR", strings.format("{}/tmp", ws))
+  set_kv(env, "LANG", "C.UTF-8")
+  set_kv(env, "GIT_TERMINAL_PROMPT", "0")
+  set_kv(env, "GIT_CONFIG_NOSYSTEM", "1")
+  set_kv(env, "GIT_CONFIG_GLOBAL", "/dev/null")
+  set_kv(env, "GIT_ALLOW_PROTOCOL", "https:http:ssh:git:file")
+  set_kv(env, "DECK_RUN_ID", spec.run_id)
+  set_kv(env, "DECK_STACK", spec.stack)
+  set_kv(env, "DECK_RUN_TYPE", spec.run_type)
   start: usize = 0
   inh := w.cfg.inherit_env
   for i in 0..inh.len + 1 {
@@ -419,7 +492,7 @@ fn base_env(w: *Worker, spec: *const JobSpec, ws: str, env: *[..]str) in region 
     start = i + 1
     if name.len == 0 || !valid_env_name(name) || reserved_env_name(name) || worker_only_env(name) { continue }
     v := process.environment(name) catch { continue }
-    #push(env, strings.format("{}={}", name, v))
+    set_kv(env, name, v)
   }
 }
 
@@ -428,29 +501,28 @@ pub fn worker_only_env(name: str) bool {
   return strings.starts_with(name, "DECK_WORKER_") || name == "DECK_TOKEN" || strings.starts_with(name, "DECK_GIT_")
 }
 
-/// dam's environment: the base, then the stack's variables and secrets (so they win).
+/// dam's environment: the base, then the stack's variables and secrets (deduplicated so later
+/// entries always win for POSIX getenv()).
 fn job_env(w: *Worker, spec: *const JobSpec, ws: str) []str in region {
-  env: [..]str
-  base_env(w, spec, ws, &env)
-  #reserve(&env, env.len + spec.env.len + spec.secrets.len)
-  for *v in spec.env { #push(&env, strings.format("{}={}", v.name, v.value)) }
-  for *v in spec.secrets { #push(&env, strings.format("{}={}", v.name, v.value)) }
-  return env[..]
+  kvs: [..]KV
+  base_env_kvs(w, spec, ws, &kvs)
+  for *v in spec.env { set_kv(&kvs, v.name, v.value) }
+  for *v in spec.secrets { set_kv(&kvs, v.name, v.value) }
+  return env_entries(kvs[..], [])
 }
 
-/// git's environment: the base and, with a git_token, an askpass helper that answers git's
-/// credential prompts from DECK_GIT_USERNAME and DECK_GIT_TOKEN. The token is never in a URL
-/// or an argument, and never in dam's environment.
+/// git's environment: the base and, when `askpass` is non-empty, an askpass helper that
+/// answers git's credential prompts from DECK_GIT_USERNAME and DECK_GIT_TOKEN.
 fn git_env(w: *Worker, spec: *const JobSpec, ws: str, askpass: str) []str in region {
-  env: [..]str
-  base_env(w, spec, ws, &env)
+  kvs: [..]KV
+  base_env_kvs(w, spec, ws, &kvs)
   if askpass.len > 0 {
     user := if spec.git_username.len > 0 { spec.git_username } else { "x-access-token" }
-    #push(&env, strings.format("GIT_ASKPASS={}", askpass))
-    #push(&env, strings.format("DECK_GIT_USERNAME={}", user))
-    #push(&env, strings.format("DECK_GIT_TOKEN={}", spec.git_token))
+    set_kv(&kvs, "GIT_ASKPASS", askpass)
+    set_kv(&kvs, "DECK_GIT_USERNAME", user)
+    set_kv(&kvs, "DECK_GIT_TOKEN", spec.git_token)
   }
-  return env[..]
+  return env_entries(kvs[..], [])
 }
 
 pub const AskpassScript: str = "#!/bin/sh\n# deck: answers git's credential prompts from the environment.\ncase \"$1\" in\n  Username*) printf '%s\\n' \"$DECK_GIT_USERNAME\" ;;\n  *) printf '%s\\n' \"$DECK_GIT_TOKEN\" ;;\nesac\n"
@@ -470,22 +542,29 @@ fn join_path(a: str, b: str) str in region {
 }
 
 /// The plan files of `dam project plan --out DIR`, as one artifact (an empty bundle when dam
-/// saved none).
+/// saved none). Never follows a symbolic link on `dir` or any file inside it.
 fn bundle_dir(dir: str) str!io.IoErr in region out {
   files: [..]BundleFile
-  if fs.exists(dir) {
+  info := fs.link_metadata(dir) catch .{}
+  if info.mode != 0 {
+    if fs.is_symbolic_link(info) || !fs.is_directory(info) { fail .InvalidInput }
     storage: [4096]u8
     directory := try fs.open_directory(dir, storage[..])
     defer fs.close_directory(&directory)
+    total: usize = 0
     for {
       e := try fs.next_entry(&directory)
       if directory.ended { break }
       if !strings.ends_with(e.name, ".json") { continue }
+      if files.len >= MaxArtifactFiles { fail .InvalidInput }
+      rem := if total < MaxArtifactBytes { MaxArtifactBytes - total } else { 0 }
       region scratch {
         // Never through a link: one a job made could point at the worker's own environment.
-        rd := read_no_follow(strings.format("{}/{}", dir, e.name), MaxArtifactBytes)
+        rd := read_no_follow(strings.format("{}/{}", dir, e.name), rem)
         if !rd.ok { fail .InvalidInput }
         data := rd.data
+        total += data.len
+        if total > MaxArtifactBytes { fail .InvalidInput }
         in out {
           #push(&files, .{ name: #clone(e.name), data_b64: base64.encode_str(data) })
         }
@@ -581,7 +660,8 @@ fn run_job(w: *Worker, spec: *const JobSpec) str in region {
     if spec.git_token.len > 0 && askpass.len == 0 {
       out = .{ outcome: "failed", error: "cannot write the git credential helper" }
     } else {
-      job.git_env = git_env(w, spec, ws, askpass)
+      job.git_env = git_env(w, spec, ws, "")
+      job.git_fetch_env = git_env(w, spec, ws, askpass)
       out = job_steps(&job, ws)
       if recipe && out.outcome == "ok" && spec.run_type == TypeTracked { collect_outputs(&job, out_file) }
     }
@@ -614,7 +694,10 @@ fn run_job(w: *Worker, spec: *const JobSpec) str in region {
     recipe_params: job.recipe_params,
     outputs: job.outputs,
   }
-  body := json.marshal<CompleteIn>(inp) catch ""
+  body := json.marshal<CompleteIn>(inp) catch {
+    fallback := CompleteIn{ lease: spec.lease, outcome: "failed", error: "worker failed to encode job completion payload" }
+    break json.marshal<CompleteIn>(fallback) catch ""
+  }
   for attempt in 0..10 {
     region scratch {
       rep := call(w.client, "POST", strings.format("/v1/worker/runs/{}/complete", spec.run_id), body) catch .{}
@@ -688,7 +771,17 @@ fn git_ok(job: *Job, src: str, ws: str, args: []const str, mode: Out) StepResult
   #push(&argv, "-C")
   #push(&argv, src)
   for x in args { #push(&argv, x) }
-  return run_step(job, argv[..], ws, job.git_env, mode, "")
+  return run_step_internal(job, argv[..], ws, job.git_env, mode)
+}
+
+fn git_fetch_step(job: *Job, src: str, ws: str, args: []const str) StepResult in region {
+  argv: [..]str
+  #reserve(&argv, 3 + args.len)
+  #push(&argv, job.w.cfg.git)
+  #push(&argv, "-C")
+  #push(&argv, src)
+  for x in args { #push(&argv, x) }
+  return run_step(job, argv[..], ws, job.git_fetch_env, .Log, "")
 }
 
 /// Whether `ancestor` is an ancestor of (or is) `rev` in the checkout. Fails closed: a commit
@@ -707,19 +800,61 @@ fn is_ancestor(job: *Job, src: str, ws: str, ancestor: str, rev: str) bool in re
 fn checkout(job: *Job, ws: str, src: str) str in region {
   spec := job.spec
   cfg := job.w.cfg
-  r := run_step(job, [cfg.git, "init", "-q", src], ws, job.git_env, .Log, "")
-  if !exited_ok(&r) { return "git init failed" }
   if !valid_branch(spec.branch) || !valid_branch(spec.stack_branch) { return "the run's branch name is not valid" }
-  fetch: [..]str
-  #reserve(&fetch, 8)
-  for x in ["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--", spec.repo_url] { #push(&fetch, x) }
-  #push(&fetch, strings.format("+refs/heads/{}:{}", spec.branch, RunBranchRef))
-  if spec.branch != spec.stack_branch {
-    #push(&fetch, strings.format("+refs/heads/{}:{}", spec.stack_branch, StackBranchRef))
+  if spec.base_sha.len > 0 && !valid_commit_sha(spec.base_sha) { return "the run's base_sha is not valid" }
+  r := run_step_internal(job, [cfg.git, "init", "-q", "--template=", src], ws, job.git_env, .Log)
+  if !exited_ok(&r) { return "git init failed" }
+  // Reuse a per-(stack, repo) bare mirror cache inside work_dir so repeated runs fetch
+  // incrementally instead of cloning full history over the network each time.
+  fetched := false
+  if !strings.starts_with(spec.repo_url, "/") && !strings.starts_with(spec.repo_url, "file://") {
+    cache_root := strings.format("{}/.cache", cfg.work_dir)
+    cache_key := sha256_str(strings.format("{}\u{00}{}", spec.stack, spec.repo_url))
+    cache_dir := strings.format("{}/{}", cache_root, cache_key)
+    cache_ok := true
+    if !fs.exists(cache_root) { fs.make_directory_mode(cache_root, 448) catch { cache_ok = false } }
+    if cache_ok && !fs.exists(cache_dir) {
+      fs.make_directory_mode(cache_dir, 448) catch { cache_ok = false }
+      if cache_ok {
+        ci := run_step_internal(job, [cfg.git, "init", "--bare", "-q", "--template=", cache_dir], ws, job.git_env, .Log)
+        if !exited_ok(&ci) { cache_ok = false }
+      }
+    }
+    if cache_ok {
+      cfetch: [..]str
+      #reserve(&cfetch, 8)
+      for x in ["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--", spec.repo_url] { #push(&cfetch, x) }
+      #push(&cfetch, strings.format("+refs/heads/{}:refs/heads/{}", spec.branch, spec.branch))
+      if spec.branch != spec.stack_branch {
+        #push(&cfetch, strings.format("+refs/heads/{}:refs/heads/{}", spec.stack_branch, spec.stack_branch))
+      }
+      cr := git_fetch_step(job, cache_dir, ws, cfetch[..])
+      if job.abort.len > 0 { return "" }
+      if exited_ok(&cr) {
+        lfetch: [..]str
+        #reserve(&lfetch, 8)
+        for x in ["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--", cache_dir] { #push(&lfetch, x) }
+        #push(&lfetch, strings.format("+refs/heads/{}:{}", spec.branch, RunBranchRef))
+        if spec.branch != spec.stack_branch {
+          #push(&lfetch, strings.format("+refs/heads/{}:{}", spec.stack_branch, StackBranchRef))
+        }
+        lr := git_ok(job, src, ws, lfetch[..], .Log)
+        if exited_ok(&lr) { fetched = true }
+      }
+    }
   }
-  r = git_ok(job, src, ws, fetch[..], .Log)
-  if job.abort.len > 0 { return "" }
-  if !exited_ok(&r) { return strings.format("cannot fetch branch {} from {}", spec.branch, display_url(spec.repo_url)) }
+  if !fetched {
+    fetch: [..]str
+    #reserve(&fetch, 8)
+    for x in ["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--", spec.repo_url] { #push(&fetch, x) }
+    #push(&fetch, strings.format("+refs/heads/{}:{}", spec.branch, RunBranchRef))
+    if spec.branch != spec.stack_branch {
+      #push(&fetch, strings.format("+refs/heads/{}:{}", spec.stack_branch, StackBranchRef))
+    }
+    r = git_fetch_step(job, src, ws, fetch[..])
+    if job.abort.len > 0 { return "" }
+    if !exited_ok(&r) { return strings.format("cannot fetch branch {} from {}", spec.branch, display_url(spec.repo_url)) }
+  }
   want := spec.commit_sha
   if want.len == 0 {
     h := git_ok(job, src, ws, ["rev-parse", RunBranchRef], .Capture)
@@ -978,6 +1113,7 @@ pub fn merge_policy_reports(stdout: str) str in region {
     start = i + 1
     if !strings.starts_with(line, "{\"ok\":") { continue }
     rep := json.unmarshal<StackPolicyReport>(line) catch { continue }
+    if rep.denies < 0 || rep.warns < 0 { continue }
     found = true
     if !rep.ok { total.ok = false }
     total.denies += rep.denies
@@ -1013,6 +1149,9 @@ fn project_plan(job: *Job, ws: str, dir: str, policies: []const str) JobOutcome 
   }
   out := JobOutcome{ outcome: "ok" }
   if policies.len > 0 {
+    if r.truncated {
+      return job_failed(job, "dam project plan output exceeded 8 MiB; policy report may be truncated")
+    }
     out.policy_json = merge_policy_reports(r.stdout)
     if out.policy_json.len == 0 { return job_failed(job, "dam project plan printed no policy report") }
     if r.exit.code == 3 && policy_counts(out.policy_json).denies == 0 {
@@ -1059,6 +1198,9 @@ fn apply_phase(job: *Job, ws: str, dir: str, project: bool, policies: []const st
   #push(&args, "json")
   r := run_step(job, args[..], dir, job.env, .Capture, "")
   if job.abort.len > 0 || !exited_ok(&r) {
+    if r.stdout.len > 0 {
+      log_line(job, clip(trim_ascii(r.stdout), 4096))
+    }
     return job_failed(job, strings.format("dam apply failed ({}); if the plan went stale, trigger a new run to re-plan", exit_text(r.exit)))
   }
   if spec.run_type == TypeTracked { collect_dam_outputs(job, r.stdout) }

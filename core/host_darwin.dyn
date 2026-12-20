@@ -77,7 +77,10 @@ pub fn scrub_own_environment(names: []const str) bool {
   entries := heap_c.array(envp, count)
   left := false
   for p in entries {
-    entry := heap_c.bytes_from_string(p, 1024 * 1024) catch { continue }
+    entry := heap_c.bytes_from_string(p, 1024 * 1024) catch {
+      left = true
+      continue
+    }
     block := heap_c.array_mut(#cast(*u8, p), entry.len)
     _ = scrub_env_block(block, names)
     if env_block_holds(block, names) { left = true }

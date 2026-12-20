@@ -117,25 +117,37 @@ pub fn save_channel(d: *Deck, p: *const Principal, obj: *const json.Value) Outco
   if c.error.len > 0 { return outcome_err(400, c.error) }
   if !valid_name(name) { return outcome_err(400, "name: letters, digits, '-', '_' and '.', at most 63") }
   if secret.len > 4096 { return outcome_err(400, "secret: at most 4096 bytes") }
+  existing := get_channel(d.store, name) catch .{}
+  same_kind := existing.name.len > 0 && existing.kind == kind
+  keep_url := same_kind && url.len == 0
+  keep_secret := same_kind && secret.len == 0 && kind != "slack" && existing.secret.len > 0
   display: str = ""
   case kind {
     "webhook", "slack" => {
-      if !valid_out_url(url) { return outcome_err(400, "url: an http(s) URL without credentials in its user part") }
-      if !strings.starts_with(url, "https://") && !is_loopback_url(url) { return outcome_err(400, "url: https:// (http:// only to a loopback address)") }
+      if keep_url {
+        display = existing.display
+      } else {
+        if !valid_out_url(url) { return outcome_err(400, "url: an http(s) URL without credentials in its user part") }
+        if !strings.starts_with(url, "https://") && !is_loopback_url(url) { return outcome_err(400, "url: https:// (http:// only to a loopback address)") }
+        display = url_display(url)
+      }
       if kind == "slack" && secret.len > 0 { return outcome_err(400, "a Slack channel has no secret: its URL is its credential") }
       if from.len > 0 || to.len > 0 { return outcome_err(400, "from and to are for email channels") }
-      display = url_display(url)
     }
     "email" => {
-      u := parse_smtp_url(url)
-      if !u.ok { return outcome_err(400, strings.format("url: {}", u.error)) }
+      if keep_url {
+        display = existing.display
+      } else {
+        u := parse_smtp_url(url)
+        if !u.ok { return outcome_err(400, strings.format("url: {}", u.error)) }
+        if u.user.len > 0 && secret.len == 0 && !keep_secret { return outcome_err(400, "secret: the SMTP password for the URL's user") }
+        display = strings.format("{}://{}:{}", url[..strings.find(url, "://") catch 0], u.host, u.port)
+      }
       if !valid_mail_address(from) { return outcome_err(400, "from: one email address") }
       if to.len == 0 || to.len > MaxRecipients { return outcome_err(400, strings.format("to: 1 to {} email addresses", MaxRecipients)) }
       for a in to {
         if !valid_mail_address(a) { return outcome_err(400, strings.format("to: '{}' is not an email address", clip(a, 80))) }
       }
-      if u.user.len > 0 && secret.len == 0 { return outcome_err(400, "secret: the SMTP password for the URL's user") }
-      display = strings.format("{}://{}:{}", url[..strings.find(url, "://") catch 0], u.host, u.port)
     }
     _ => {
       return outcome_err(400, "kind: webhook, slack or email")
@@ -154,10 +166,17 @@ pub fn save_channel(d: *Deck, p: *const Principal, obj: *const json.Value) Outco
   for ch in stacks {
     if !(bytes.ascii_is_alpha(ch) || bytes.ascii_is_digit(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '*' || ch == ',' || ch == ' ') { return outcome_err(400, "stacks: pipeline names and globs, comma-separated") }
   }
-  sealed_url := seal_secret(&d.store.master_key, channel_aad(name), "url", url) catch { return outcome_err(500, "cannot seal the URL") }
+  sealed_url: str = ""
+  if keep_url {
+    sealed_url = existing.target
+  } else {
+    sealed_url = seal_secret(&d.store.master_key, channel_aad(name), "url", url) catch { return outcome_err(500, "cannot seal the URL") }
+  }
   sealed_secret: str = ""
   if secret.len > 0 {
     sealed_secret = seal_secret(&d.store.master_key, channel_aad(name), "secret", secret) catch { return outcome_err(500, "cannot seal the secret") }
+  } else if keep_secret {
+    sealed_secret = existing.secret
   }
   rec := ChannelRecord{
     name: name, kind: kind, target: sealed_url, secret: sealed_secret, display: display,
@@ -390,7 +409,7 @@ pub fn reply_excerpt(body: []const u8) str in region {
 fn http_result(r: *const OutReply) Delivered in region {
   if !r.ok { return .{ error: r.error } }
   if r.status >= 200 && r.status < 300 { return .{ ok: true } }
-  permanent := r.status >= 400 && r.status < 500 && r.status != 408 && r.status != 429
+  permanent := (r.status >= 300 && r.status < 400) || (r.status >= 400 && r.status < 500 && r.status != 408 && r.status != 429)
   return .{ permanent: permanent, error: strings.format("answered {}: {}", r.status, reply_excerpt(r.body)) }
 }
 
@@ -427,8 +446,8 @@ pub fn deliver_notification(ob: *const Outbound, p: *const Prepared) Delivered i
   }
   if p.kind == "email" {
     subject := strings.format("[deck] {}", clip(doc.text, 150))
-    why := smtp_send(ob, p.url, p.secret, p.from, p.to, subject, strings.format("{}\n\nEvent: {}\nPipeline: {}\nRun: {}\nCommit: {}\n", text, doc.event, doc.pipeline, doc.run.id, doc.run.commit_sha))
-    if why.len > 0 { return .{ error: why } }
+    res := smtp_send_result(ob, p.url, p.secret, p.from, p.to, subject, strings.format("{}\n\nEvent: {}\nPipeline: {}\nRun: {}\nCommit: {}\n", text, doc.event, doc.pipeline, doc.run.id, doc.run.commit_sha))
+    if res.error.len > 0 { return .{ permanent: res.permanent, error: res.error } }
     return .{ ok: true }
   }
   return .{ permanent: true, error: "unknown channel kind" }

@@ -10,6 +10,7 @@ use aead "core/crypto/chacha20poly1305"
 use "core/crypto/hmac"
 use "core/io"
 use "heap/strings"
+use "std/console"
 use "std/crypto/random"
 use "std/fs"
 
@@ -25,6 +26,21 @@ pub fn parse_master_key(text: str) [32]u8!io.IoErr {
   return key
 }
 
+/// Read-only load of `<data_dir>/master.key` (or `env_key` when set). Never creates
+/// directories or writes a new key file.
+pub fn read_master_key(data_dir: str, env_key: str) [32]u8!io.IoErr {
+  if trim_ascii(env_key).len > 0 { return try parse_master_key(env_key) }
+  region scratch {
+    path := strings.format("{}/master.key", data_dir)
+    info := try fs.link_metadata(path)
+    if (info.mode & 0o077) != 0 {
+      console.eprintln("deck: warning: {} is readable by group or others (expected mode 0600)", path)
+    }
+    raw := try fs.read_text_bounded(path, 256)
+    return try parse_master_key(raw)
+  }
+}
+
 /// Loads `<data_dir>/master.key`, creating it (mode 0600) with a fresh random key when it does
 /// not exist. `env_key` (DECK_MASTER_KEY), when set, wins and nothing is written.
 pub fn ensure_master_key(data_dir: str, env_key: str) [32]u8!io.IoErr {
@@ -33,14 +49,29 @@ pub fn ensure_master_key(data_dir: str, env_key: str) [32]u8!io.IoErr {
   region scratch {
     path := strings.format("{}/master.key", data_dir)
     if fs.exists(path) {
-      raw := try fs.read_text_bounded(path, 256)
-      return try parse_master_key(raw)
+      return try read_master_key(data_dir, "")
     }
     key: [32]u8
     random.fill(key[..]) catch { fail .InvalidInput }
-    f := try fs.create_private(path)
-    defer fs.close(&f)
-    try io.write_str(fs.writer(&f), strings.format("{}\n", hex_encode(key[..])))
+    tmp := strings.format("{}/master.key.tmp.{}", data_dir, random_hex(8))
+    f := try fs.create_private(tmp)
+    write_ok := true
+    io.write_str(fs.writer(&f), strings.format("{}\n", hex_encode(key[..]))) catch { write_ok = false }
+    fs.close(&f)
+    if !write_ok {
+      fs.remove(tmp) catch {}
+      fail .InvalidInput
+    }
+    // Race-safe publish: if another instance created master.key concurrently, keep theirs.
+    if fs.exists(path) {
+      fs.remove(tmp) catch {}
+      return try read_master_key(data_dir, "")
+    }
+    fs.rename(tmp, path) catch {
+      fs.remove(tmp) catch {}
+      if fs.exists(path) { return try read_master_key(data_dir, "") }
+      fail .InvalidInput
+    }
     return key
   }
 }

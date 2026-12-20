@@ -101,6 +101,8 @@ pub struct OidcLogin {
   nonce: str,
   verifier: str,
   expires_at: i64,
+  /// Post-login `/ui` path preserved across the IdP redirect.
+  next: str,
 }
 
 fn oidc_login_aad(cfg: *const OidcConfig) str in region {
@@ -142,7 +144,7 @@ pub fn new_oidc(cfg: OidcConfig) *Oidc in region {
 pub fn close_oidc(o: *Oidc) {
   sync.lock(&o.lock)
   o.updating = true
-  for o.readers > 0 {
+  for o.readers > 0 || o.fetching {
     sync.condition_wait(&o.fetched, &o.lock)
   }
   o.disc = .{}
@@ -344,16 +346,33 @@ fn copy_jwk(k: *const Jwk) Jwk in region {
     n: #clone(k.n), e: #clone(k.e), x: #clone(k.x), y: #clone(k.y) }
 }
 
-/// Copies the cached endpoints (and keys, with `want_keys`) into the caller's region
-/// outside `o.lock` while pinned as a reader, then releases the reader pin.
-fn copy_oidc_view(o: *Oidc, want_keys: bool) OidcView in region {
+/// Copies the cached endpoints (and keys, with `want_keys`; filtered to `kid_hint` when
+/// non-empty) into the caller's region outside `o.lock` while pinned as a reader, then
+/// releases the reader pin.
+fn copy_oidc_view(o: *Oidc, want_keys: bool, kid_hint: str) OidcView in region {
   disc := &o.disc
   kc := &o.keys_cache
   v := OidcView{ ok: true, authorization: #clone(disc.authorization_endpoint), token: #clone(disc.token_endpoint) }
   if want_keys {
-    keys := #alloc([]Jwk, kc.keys.len)
-    for i in 0..kc.keys.len { keys[i] = copy_jwk(&kc.keys[i]) }
-    v.keys = keys
+    if kid_hint.len > 0 {
+      n: usize = 0
+      for *k in kc.keys {
+        if k.kid == kid_hint { n += 1 }
+      }
+      keys := #alloc([]Jwk, n)
+      idx: usize = 0
+      for *k in kc.keys {
+        if k.kid == kid_hint {
+          keys[idx] = copy_jwk(k)
+          idx += 1
+        }
+      }
+      v.keys = keys
+    } else {
+      keys := #alloc([]Jwk, kc.keys.len)
+      for i in 0..kc.keys.len { keys[i] = copy_jwk(&kc.keys[i]) }
+      v.keys = keys
+    }
   }
   sync.lock(&o.lock)
   o.readers -= 1
@@ -364,7 +383,7 @@ fn copy_oidc_view(o: *Oidc, want_keys: bool) OidcView in region {
 
 /// The cached endpoints (and keys, with `want_keys`), fetching what is missing or stale;
 /// `force` refetches the keys (an unknown key id), at most every ForcedRefetchSecs.
-fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool) OidcView in region {
+fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool, kid_hint: str) OidcView in region {
   sync.lock(&o.lock)
   for {
     for o.updating {
@@ -377,7 +396,7 @@ fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool) OidcVi
     if !need_disc && !need_keys {
       o.readers += 1
       sync.unlock(&o.lock)
-      return copy_oidc_view(o, want_keys)
+      return copy_oidc_view(o, want_keys, kid_hint)
     }
     if o.failed_at > 0 && now - o.failed_at < FailureCacheSecs {
       why_buf: [240]u8
@@ -463,16 +482,20 @@ fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool) OidcVi
       o.failed_at = done
       for i in 0..why_len { o.failed_why[i] = why_buf[i] }
       o.failed_len = why_len
-    } else {
-      o.failed_at = 0
-      if need_disc {
-        o.disc = #take(&new_disc)
-        o.discovered_at = done
-      }
-      if fetch_keys {
-        o.keys_cache = #take(&new_keys)
-        o.keys_at = done
-      }
+      o.updating = false
+      o.fetching = false
+      sync.condition_broadcast(&o.fetched)
+      sync.unlock(&o.lock)
+      return .{ error: #clone(#cast(str, why_buf[..why_len])) }
+    }
+    o.failed_at = 0
+    if need_disc {
+      o.disc = #take(&new_disc)
+      o.discovered_at = done
+    }
+    if fetch_keys {
+      o.keys_cache = #take(&new_keys)
+      o.keys_at = done
     }
     o.updating = false
     o.fetching = false
@@ -482,7 +505,7 @@ fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool) OidcVi
 }
 
 pub fn oidc_endpoints(o: *Oidc, ob: *const Outbound) Endpoints in region {
-  v := oidc_view(o, ob, false, false)
+  v := oidc_view(o, ob, false, false, "")
   if !v.ok { return .{ error: v.error } }
   return .{ ok: true, authorization: v.authorization, token: v.token }
 }
@@ -520,10 +543,14 @@ fn numeric_date(v: *const json.Value, key: str, out: *i64) bool {
   return true
 }
 
-/// Whether an object has a key twice (parsers disagree about which one counts).
+/// Whether an object has a key twice (parsers disagree about which one counts) or exceeds
+/// 128 top-level keys (bounding duplicate checks against unauthenticated JWTs).
 fn has_duplicate_keys(v: *const json.Value) bool {
+  count: usize = 0
   a := v.first
   for a != nil {
+    count += 1
+    if count > 128 { return true }
     b := a.next
     for b != nil {
       if a.key == b.key { return true }
@@ -539,10 +566,10 @@ fn verify_signature(alg: str, signing_input: []const u8, sig: []const u8, k: *co
   if k.alg.len > 0 && k.alg != alg { return false }
   if alg == "RS256" {
     if k.kty != "RSA" { return false }
-    // At least 2048 bits.
+    // At least 2048 bits (MSB of 256-byte modulus must be set).
     n := k.n
     for n.len > 0 && n[0] == 0 { n = n[1..] }
-    if n.len < 256 || k.e.len == 0 { return false }
+    if n.len < 256 || (n.len == 256 && (n[0] & 0x80) == 0) || k.e.len == 0 { return false }
     return rsa.verify_pkcs1v15(.{ modulus: n, exponent: k.e }, .Sha256, signing_input, sig)
   }
   if alg == "ES256" {
@@ -636,8 +663,10 @@ pub fn verify_id_token(cfg: *const OidcConfig, keys: []const Jwk, token: str, no
     if !aud_ok {
       in out { return bad("the ID token is for another client") }
     }
-    azp := json_text(pay, "azp")
-    if (aud_count > 1 || azp.len > 0) && azp != cfg.client_id {
+    azp_val := json.object_get(pay, "azp")
+    azp_present := json.kind(azp_val) != .Missing
+    azp := if json.kind(azp_val) == .String { azp_val.text } else { "" }
+    if (aud_count > 1 || azp_present) && (json.kind(azp_val) != .String || azp != cfg.client_id) {
       in out { return bad("the ID token was issued to another party (azp)") }
     }
     exp: i64 = 0
@@ -645,15 +674,17 @@ pub fn verify_id_token(cfg: *const OidcConfig, keys: []const Jwk, token: str, no
     if !numeric_date(pay, "exp", &exp) || !numeric_date(pay, "iat", &iat) {
       in out { return bad("the ID token has no exp or iat") }
     }
-    if now > exp + OidcSkewSecs {
+    if now - OidcSkewSecs > exp {
       in out { return bad("the ID token expired") }
     }
     if iat > now + OidcSkewSecs {
       in out { return bad("the ID token was issued in the future") }
     }
-    nbf: i64 = 0
-    if numeric_date(pay, "nbf", &nbf) && nbf > now + OidcSkewSecs {
-      in out { return bad("the ID token is not valid yet") }
+    if json.kind(json.object_get(pay, "nbf")) != .Missing {
+      nbf: i64 = 0
+      if !numeric_date(pay, "nbf", &nbf) || nbf > now + OidcSkewSecs {
+        in out { return bad("the ID token is not valid yet") }
+      }
     }
     if nonce.len > 0 && !ct_equal(json_text(pay, "nonce"), nonce) {
       in out { return bad("the ID token's nonce does not match this sign-in") }
@@ -669,14 +700,30 @@ pub fn verify_id_token(cfg: *const OidcConfig, keys: []const Jwk, token: str, no
   }
 }
 
+/// Best-effort extraction of `kid` from a JWS header so `oidc_verify` copies only the
+/// matching key out of the cached JWKS instead of deep-cloning every key on every request.
+fn jwt_kid_hint(token: str) str in region out {
+  if token.len == 0 || token.len > MaxTokenBytes { return "" }
+  d1 := strings.find(token, ".") catch { return "" }
+  region scratch {
+    raw := b64url_decode(token[..d1]) catch { return "" }
+    hdr := json.parse_borrowed_bytes(raw) catch { return "" }
+    if json.kind(hdr) != .Object { return "" }
+    kid := json_text(hdr, "kid")
+    if kid.len == 0 || kid.len > 256 { return "" }
+    in out { return #clone(kid) }
+  }
+}
+
 /// Verifies an ID token with the provider's current keys, refetching them once when the
 /// token names a key deck has not seen.
 pub fn oidc_verify(o: *Oidc, ob: *const Outbound, token: str, nonce: str) IdToken in region {
-  v := oidc_view(o, ob, true, false)
+  hint := jwt_kid_hint(token)
+  v := oidc_view(o, ob, true, false, hint)
   if !v.ok { return bad(v.error) }
   r := verify_id_token(&o.cfg, v.keys, token, nonce, now_unix_secs())
   if !r.ok && r.unknown_key {
-    v2 := oidc_view(o, ob, true, true)
+    v2 := oidc_view(o, ob, true, true, hint)
     if !v2.ok { return bad(v2.error) }
     r = verify_id_token(&o.cfg, v2.keys, token, nonce, now_unix_secs())
   }

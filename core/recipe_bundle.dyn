@@ -11,6 +11,8 @@ use "heap/strings"
 /// v2: the manifest's `wait` is required, so a bundle that does not say whether the run
 /// waits for approval is refused rather than read as "no".
 pub const ArtifactFormat: str = "deck-artifacts/v2"
+/// Maximum number of individual files allowed inside a single artifact or plan bundle.
+pub const MaxArtifactFiles: usize = 1024
 
 pub struct ManifestStep {
   key: str,
@@ -20,6 +22,9 @@ pub struct ManifestStep {
   ran: bool,
   /// The step exited with its changes_exit_code (a dam plan or drift that found changes).
   changes: bool,
+  /// For dam plan steps: target and saved plan path, so apply does not re-resolve pre-gate sh vars.
+  dam_target: str,
+  dam_plan_rel: str,
 }
 
 pub struct RunManifest {
@@ -95,8 +100,15 @@ pub fn read_artifact_bundle(data: []const u8) BundleRead in region {
   if #cast(i64, m.steps.len) != m.total { return .{ error: "the manifest lists the wrong number of steps" } }
   if m.approvals < 0 || m.approvals > 10 { return .{ error: "the manifest asks for an impossible number of approvals" } }
   if manifest_waits(m) && m.approvals < 1 { return .{ error: "the manifest has a gate without approvals" } }
-  for *f in b.files {
+  if b.files.len > MaxArtifactFiles { return .{ error: strings.format("the artifact bundle holds more than {} files", MaxArtifactFiles) } }
+  for i in 0..b.files.len {
+    f := &b.files[i]
     if !safe_artifact_path(f.path) { return .{ error: strings.format("artifact path '{}' is not a relative path inside the recipe's directory", clip(f.path, 80)) } }
+    for j in 0..i {
+      if b.files[j].path == f.path {
+        return .{ error: strings.format("artifact path '{}' appears more than once in the bundle", clip(f.path, 80)) }
+      }
+    }
   }
   return .{ ok: true, bundle: b }
 }
@@ -148,7 +160,9 @@ pub fn manifest_summary(b: *const ArtifactBundle) str in region out_mem {
   }
   if m.changes { strings.push(&out, "; changes found") }
   for *f in b.files {
-    if !strings.starts_with(f.path, ".deck/plans/") || !strings.ends_with(f.path, ".plan") { continue }
+    is_stack_plan := strings.starts_with(f.path, ".deck/plans/") && strings.ends_with(f.path, ".plan")
+    is_proj_plan := strings.starts_with(f.path, ".deck/plans/") && strings.contains(f.path, ".plan/") && strings.ends_with(f.path, ".json")
+    if !is_stack_plan && !is_proj_plan { continue }
     region scratch {
       data := base64.decode_str(f.data_b64) catch { continue }
       facts := plan_facts(data)

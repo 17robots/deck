@@ -25,6 +25,7 @@ pub struct Ha {
   url: db.PgUrl,
   ca_file: str,
   lock: sync.Mutex,
+  wake: sync.Condition,
   leader: bool,
   epoch: i64,
   /// A leader-only section found a newer epoch: the election loop lets go of the lock.
@@ -32,11 +33,13 @@ pub struct Ha {
   stop: bool,
   /// When the database was last reported unreachable (to log it once a minute).
   warned_at: i64,
+  /// Set when the HA loop failed to reach PostgreSQL; cleared once connected/pinged.
+  unhealthy: bool,
 }
 
 pub fn new_ha(url: db.PgUrl, ca_file: str, name: str) *Ha in region {
   h := #alloc(Ha)
-  h.* = .{ name: name, url: url, ca_file: ca_file, lock: sync.mutex() }
+  h.* = .{ name: name, url: url, ca_file: ca_file, lock: sync.mutex(), wake: sync.condition() }
   return h
 }
 
@@ -46,6 +49,20 @@ pub fn ha_leading(h: *Ha) bool {
   sync.lock(&h.lock)
   defer sync.unlock(&h.lock)
   return h.leader
+}
+
+/// Whether this server's PostgreSQL connection is healthy (for /v1/health).
+pub fn ha_healthy(h: *Ha) bool {
+  if h == nil { return true }
+  sync.lock(&h.lock)
+  defer sync.unlock(&h.lock)
+  return !h.unhealthy
+}
+
+fn set_ha_unhealthy(h: *Ha, down: bool) {
+  sync.lock(&h.lock)
+  h.unhealthy = down
+  sync.unlock(&h.lock)
 }
 
 fn ha_warn(d: *Deck, what: str) {
@@ -80,10 +97,12 @@ pub fn lock_deck(d: *Deck) {
 /// Commits the critical section's transaction and releases the deck lock. False when it did
 /// not commit: nothing the section did happened, and the caller must not report success.
 pub fn unlock_deck(d: *Deck) bool {
-  ok := true
-  if db.is_postgres(d.store.db) && !db.lock_end(d.store.db) {
+  ok := db.lock_end(d.store.db)
+  if !ok {
     ha_warn(d, "a change did not commit")
-    ok = false
+    discard_pending_anchor(d.store)
+  } else {
+    flush_pending_anchor(d.store)
   }
   sync.unlock(&d.lock)
   return ok
@@ -122,9 +141,13 @@ pub fn verify_audit_in_steps(d: *Deck) AuditVerifyResult in region {
   return run_audit_walk(d, &w)
 }
 
+/// How long `/ui/audit` trusts an incremental audit cache before doing a full chain walk.
+const AuditCacheTtlSecs: i64 = 300
+
 /// Verifies the audit chain incrementally from the last verified tip cached on `d`:
-/// - O(1) (zero rows read) when the tip and checkpoint still match the verified cache;
-/// - O(delta) when new rows were appended since the last verification;
+/// - checks actual row count and tip row HMAC even on cache hit so historical deletion or
+///   in-place tip tampering is caught immediately;
+/// - periodically re-verifies the full chain every `AuditCacheTtlSecs` seconds;
 /// - falls back to a full verification from row 1 if uninitialized, truncated, or mismatched.
 pub fn verify_audit_cached(d: *Deck) AuditVerifyResult in region {
   lock_deck(d)
@@ -137,15 +160,22 @@ pub fn verify_audit_cached(d: *Deck) AuditVerifyResult in region {
     _ = unlock_deck(d)
     return .{ ok: false, error: "cannot read the audit log" }
   }
+  row_count := count_audit_rows(d.store) catch {
+    _ = unlock_deck(d)
+    return .{ ok: false, error: "cannot count the audit log" }
+  }
+  tip_mac_ok := !tip.present || verify_audit_row_mac(d.store, tip.last_id)
   if !unlock_deck(d) { return .{ ok: false, error: AuditUnavailable } }
-  if cache.valid {
-    if !tip.present && cache.checked == 0 && !ck.present && !ck.forged {
+  now := now_unix_secs()
+  fresh := cache.valid && (cache.cached_at == 0 || now - cache.cached_at < AuditCacheTtlSecs)
+  if fresh && tip_mac_ok {
+    if !tip.present && row_count == 0 && cache.checked == 0 && !ck.present && !ck.forged {
       return .{ ok: true, checked: 0, last_id: 0, head_hash: "" }
     }
-    if tip.present && tip.last_id == cache.last_id && tip.head_hash == #cast(str, cache.head_hash[..cache.head_len]) && ck.present && !ck.forged && ck.last_id == tip.last_id && ck.count == cache.checked && ck.head_hash == tip.head_hash {
+    if tip.present && tip.last_id == cache.last_id && row_count == cache.checked && ct_equal(tip.head_hash, #cast(str, cache.head_hash[..cache.head_len])) && ck.present && !ck.forged && ck.last_id == tip.last_id && ck.count == cache.checked && ct_equal(ck.head_hash, tip.head_hash) {
       return .{ ok: true, checked: cache.checked, last_id: cache.last_id, head_hash: tip.head_hash }
     }
-    if tip.present && tip.last_id > cache.last_id && ck.present && !ck.forged && ck.last_id > cache.last_id {
+    if tip.present && tip.last_id > cache.last_id && row_count > cache.checked && ck.present && !ck.forged && ck.last_id > cache.last_id && ck.count == row_count {
       w := AuditWalk{}
       audit_walk_from_cache(&w, &cache, ck, tip.last_id)
       return run_audit_walk(d, &w)
@@ -190,6 +220,15 @@ fn ha_stopping(h: *Ha) bool {
 pub fn ha_stop(h: *Ha) {
   sync.lock(&h.lock)
   h.stop = true
+  sync.condition_broadcast(&h.wake)
+  sync.unlock(&h.lock)
+}
+
+fn ha_sleep(h: *Ha, ns: i64) {
+  sync.lock(&h.lock)
+  if !h.stop {
+    _ = sync.condition_wait_timeout(&h.wake, &h.lock, ns) catch sync.Wait.TimedOut
+  }
   sync.unlock(&h.lock)
 }
 
@@ -203,15 +242,28 @@ fn set_leader(h: *Ha, leading: bool, epoch: i64) {
 
 /// Takes leadership on `conn`, whose session now holds LeaderLockId: bumps the epoch. The
 /// new epoch, or 0 when it could not be recorded.
-fn take_lead(conn: db.Database, name: str) i64 {
-  if !db.lock_begin(conn, StateLockId) { return 0 }
-  up := db.prepare(conn, "UPDATE deck_leader SET epoch = epoch + 1, holder = ?, since = ? WHERE id = 1") catch { return 0 }
+fn take_lead(conn: db.Database, state_lock: i64, name: str) i64 {
+  lid := if state_lock == 0 { StateLockId } else { state_lock }
+  if !db.lock_begin(conn, lid) { return 0 }
+  up := db.prepare(conn, "UPDATE deck_leader SET epoch = epoch + 1, holder = ?, since = ? WHERE id = 1") catch {
+    db.rollback(conn) catch {}
+    return 0
+  }
   defer db.finalize(&up.statement)
-  db.run(&up.statement, name, now_unix_secs()) catch { return 0 }
-  q := db.prepare(conn, "SELECT epoch FROM deck_leader WHERE id = 1") catch { return 0 }
+  db.run(&up.statement, name, now_unix_secs()) catch {
+    db.rollback(conn) catch {}
+    return 0
+  }
+  q := db.prepare(conn, "SELECT epoch FROM deck_leader WHERE id = 1") catch {
+    db.rollback(conn) catch {}
+    return 0
+  }
   defer db.finalize(&q.statement)
   found := db.first(&q.statement) catch false
-  if !found { return 0 }
+  if !found {
+    db.rollback(conn) catch {}
+    return 0
+  }
   epoch := db.integer(&q.statement, 0)
   if !db.lock_end(conn) { return 0 }
   return epoch
@@ -223,6 +275,7 @@ fn take_lead(conn: db.Database, name: str) i64 {
 pub fn ha_loop(d: *Deck) {
   h := d.ha
   region outer {
+    conn_mem: region
     conn: db.Database = nil
     app := strings.format("deck leader {}", h.name)
     for !ha_stopping(h) {
@@ -236,13 +289,23 @@ pub fn ha_loop(d: *Deck) {
         if conn != nil {
           db.close(conn)
           conn = nil
+          #clear(&conn_mem)
         }
         set_leader(h, false, 0)
-        time.sleep(5 * time.Second)
+        ha_sleep(h, 5 * time.Second)
         continue
       }
       if conn == nil {
-        conn = db.open_postgres(h.url, h.ca_file, app, "") catch nil
+        #clear(&conn_mem)
+        in conn_mem {
+          conn = db.open_postgres(h.url, h.ca_file, app, "") catch nil
+        }
+        if conn == nil {
+          set_ha_unhealthy(h, true)
+          #clear(&conn_mem)
+        } else {
+          set_ha_unhealthy(h, false)
+        }
       }
       if conn != nil {
         region step {
@@ -252,8 +315,12 @@ pub fn ha_loop(d: *Deck) {
             if !alive {
               console.eprintln("deck: lost the leader's database session ({}); no longer leading", db.last_error(conn))
               set_leader(h, false, 0)
+              set_ha_unhealthy(h, true)
               db.close(conn)
               conn = nil
+              #clear(&conn_mem)
+            } else {
+              set_ha_unhealthy(h, false)
             }
           } else {
             got := false
@@ -263,24 +330,34 @@ pub fn ha_loop(d: *Deck) {
               db.finalize(&q.statement)
             }
             if got {
-              epoch := take_lead(conn, h.name)
+              epoch := take_lead(conn, d.store.state_lock, h.name)
               if epoch > 0 {
                 set_leader(h, true, epoch)
+                set_ha_unhealthy(h, false)
                 console.println("deck: this server ({}) now leads (epoch {})", h.name, epoch)
               } else {
+                set_ha_unhealthy(h, true)
                 db.close(conn)
                 conn = nil
+                #clear(&conn_mem)
               }
             } else if db.last_error(conn).len > 0 && conn.broken {
+              set_ha_unhealthy(h, true)
               db.close(conn)
               conn = nil
+              #clear(&conn_mem)
+            } else {
+              set_ha_unhealthy(h, false)
             }
           }
         }
       }
-      time.sleep(2 * time.Second)
+      ha_sleep(h, 2 * time.Second)
     }
-    if conn != nil { db.close(conn) }
+    if conn != nil {
+      db.close(conn)
+      #clear(&conn_mem)
+    }
     set_leader(h, false, 0)
   }
 }

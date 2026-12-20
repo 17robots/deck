@@ -12,6 +12,7 @@ use html "core/html"
 use "heap/strings"
 use "std/console"
 use "std/net/http"
+use "std/net/http/evented"
 use kit "../deps/kit"
 
 const SessionCookie: str = "deck_session"
@@ -104,6 +105,67 @@ const PageHeaders: [5]http.Header = [
   .{ name: "X-Frame-Options", value: "DENY" },
 ]
 
+const PageHeadersTls: [6]http.Header = [
+  .{ name: "Content-Security-Policy", value: "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" },
+  .{ name: "X-Content-Type-Options", value: "nosniff" },
+  .{ name: "Cache-Control", value: "no-store" },
+  .{ name: "Referrer-Policy", value: "no-referrer" },
+  .{ name: "X-Frame-Options", value: "DENY" },
+  .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
+]
+
+fn page_headers(st: *const ServerState) []const http.Header {
+  if st != nil && st.tls_on { return PageHeadersTls[..] }
+  return PageHeaders[..]
+}
+
+fn ui_redirect(res: *http.Response, st: *const ServerState, location: str, cookies: []const http.Cookie) !io.IoErr {
+  if st != nil && st.tls_on {
+    try http.respond_str(res, "", .{
+      status: http.StatusSeeOther,
+      headers: [
+        .{ name: "Location", value: location },
+        .{ name: "Cache-Control", value: "no-store" },
+        .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
+      ],
+      cookies: cookies,
+    })
+  } else {
+    try http.respond_str(res, "", .{
+      status: http.StatusSeeOther,
+      headers: [
+        .{ name: "Location", value: location },
+        .{ name: "Cache-Control", value: "no-store" },
+      ],
+      cookies: cookies,
+    })
+  }
+}
+
+fn ui_url_encode(s: str) str in region {
+  b := strings.make_builder(s.len + 16)
+  hex := "0123456789ABCDEF"
+  for c in s {
+    if bytes.ascii_is_alpha(c) || bytes.ascii_is_digit(c) || c == '-' || c == '_' || c == '.' || c == '~' {
+      strings.push_byte(&b, c)
+    } else {
+      strings.push_byte(&b, '%')
+      strings.push_byte(&b, hex[c >> 4])
+      strings.push_byte(&b, hex[c & 15])
+    }
+  }
+  return strings.text(&b)
+}
+
+fn login_redirect_url(req: *const http.Request) str in region {
+  if req == nil || req.method != "GET" { return "/ui/login" }
+  next := safe_ui_next(req.path)
+  if next == "/ui" || next == "/ui/" || strings.starts_with(next, "/ui/login") || strings.starts_with(next, "/ui/oidc") {
+    return "/ui/login"
+  }
+  return strings.format("/ui/login?next={}", ui_url_encode(next))
+}
+
 nocopy struct Page {
   b: strings.Builder,
   current_path: str,
@@ -193,8 +255,8 @@ fn new_page() *Page in region {
   return pg
 }
 
-fn send_page(res: *http.Response, code: u16, pg: *const Page) !io.IoErr {
-  try http.respond(res, strings.bytes(&pg.b), .{ status: code, content_type: "text/html; charset=utf-8", headers: PageHeaders[..] })
+fn send_page(res: *http.Response, st: *const ServerState, code: u16, pg: *const Page) !io.IoErr {
+  try http.respond(res, strings.bytes(&pg.b), .{ status: code, content_type: "text/html; charset=utf-8", headers: page_headers(st) })
 }
 
 fn nav_cls(active: str, name: str) str {
@@ -220,7 +282,7 @@ fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i
   pg_print(pg, "<a class=\"{}\" href=\"/ui\"><span>Stacks &amp; Runs</span>", nav_cls(active, "stacks"))
   if pending_gates > 0 { pg_print(pg, "<span class=\"nav-count alert\">{}</span>", pending_gates) }
   pg_print(pg, "</a>")
-  if full_mode && is_admin(p) {
+  if is_admin(p) {
     pg_print(pg, "<div class=\"nav-label\">Administration</div>")
     pg_print(pg, "<a class=\"{}\" href=\"/ui/tokens\"><span>Tokens</span></a>", nav_cls(active, "tokens"))
     pg_print(pg, "<a class=\"{}\" href=\"/ui/users\"><span>Users &amp; Identities</span></a>", nav_cls(active, "users"))
@@ -229,13 +291,15 @@ fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i
   }
   pg_print(pg, "</nav></div>")
   if p.ok {
-    simple_cls := if full_mode { "" } else { "active" }
-    full_cls := if full_mode { "active" } else { "" }
     pg_print(pg, "<div class=\"sidebar-foot\">")
     suite := kit.suite_links_from_env()
     suite_html := kit.suite_links_html("deck", &suite)
     if suite_html.len > 0 { pg_print(pg, "{}", html.trusted(suite_html)) }
-    pg_print(pg, "<form class=\"theme-row\" method=\"post\" action=\"/ui/mode\" role=\"group\" aria-label=\"View mode\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"next\" value=\"{}\"><button type=\"submit\" name=\"mode\" value=\"simple\" class=\"{}\">Simple</button><button type=\"submit\" name=\"mode\" value=\"full\" class=\"{}\">Full</button></form>", p.csrf, next_path, simple_cls, full_cls)
+    if is_admin(p) {
+      simple_cls := if full_mode { "" } else { "active" }
+      full_cls := if full_mode { "active" } else { "" }
+      pg_print(pg, "<form class=\"theme-row\" method=\"post\" action=\"/ui/mode\" role=\"group\" aria-label=\"View mode\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"next\" value=\"{}\"><button type=\"submit\" name=\"mode\" value=\"simple\" class=\"{}\">Simple</button><button type=\"submit\" name=\"mode\" value=\"full\" class=\"{}\">Full</button></form>", p.csrf, next_path, simple_cls, full_cls)
+    }
     pg_print(pg, "<div class=\"theme-row\" role=\"group\" aria-label=\"Theme\"><a href=\"/ui/theme?t=dark&amp;next={}\" class=\"{}\">Dark</a><a href=\"/ui/theme?t=light&amp;next={}\" class=\"{}\">Light</a><a href=\"/ui/theme?t=warm&amp;next={}\" class=\"{}\">Warm</a></div>", next_path, theme_link_cls(theme, "dark"), next_path, theme_link_cls(theme, "light"), next_path, theme_link_cls(theme, "warm"))
     pg_print(pg, "<div class=\"user-box\"><span class=\"muted\">{} ({})</span><form method=\"post\" action=\"/ui/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn sm\">Sign out</button></form></div>", p.subject, p.role, p.csrf)
     pg_print(pg, "</div>")
@@ -349,9 +413,9 @@ fn session_cookie_raw(req: *const http.Request, st: *const ServerState) str {
   return http.cookie(req, cookie_name(st, SessionCookie)) catch ""
 }
 
-fn check_ui_principal(res: *http.Response, p: *const Principal) bool!io.IoErr {
+fn check_ui_principal(res: *http.Response, req: *const http.Request, st: *const ServerState, p: *const Principal) bool!io.IoErr in region {
   if p.ok { return true }
-  try http.redirect(res, "/ui/login", [])
+  try ui_redirect(res, st, login_redirect_url(req), [])
   return false
 }
 
@@ -359,13 +423,13 @@ fn csrf_matches(p: *const Principal, csrf: str) bool {
   return p.ok && csrf.len > 0 && ct_equal(csrf, p.csrf)
 }
 
-fn check_ui_post_principal(res: *http.Response, p: *const Principal, csrf: str) bool!io.IoErr {
+fn check_ui_post_principal(res: *http.Response, req: *const http.Request, st: *const ServerState, p: *const Principal, csrf: str) bool!io.IoErr in region {
   if !p.ok {
-    try http.redirect(res, "/ui/login", [])
+    try ui_redirect(res, st, "/ui/login", [])
     return false
   }
   if csrf.len == 0 || !ct_equal(csrf, p.csrf) {
-    try http.respond_str(res, "bad or missing CSRF token; reload the page and try again", .{ status: 403, content_type: "text/plain; charset=utf-8", headers: PageHeaders[..] })
+    try error_page(res, req, st, p, 403, "Bad or missing CSRF token; reload the page and try again.", "/ui")
     return false
   }
   return true
@@ -405,11 +469,38 @@ fn session_principal_locked(st: *ServerState, raw: str) Principal in region {
 fn ui_principal(res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr in region {
   p := session_principal(req, st)
   if p.unavailable {
-    try ui_unavailable(res, ui_theme(req, st))
+    try ui_unavailable(res, st, ui_theme(req, st))
     return p
   }
-  if !p.ok { try http.redirect(res, "/ui/login", []) }
+  if !p.ok { try ui_redirect(res, st, login_redirect_url(req), []) }
   return p
+}
+
+struct FormCheck {
+  error: str,
+  too_large: bool,
+}
+
+fn form_check_status(fc: *const FormCheck) u16 {
+  return if fc.too_large { 413 } else { 400 }
+}
+
+fn read_form_value(fc: *FormCheck, req: *const http.Request, name: str, max: usize) str in region {
+  buf := #alloc([]u8, max)
+  return http.form_or(req, name, buf, "") catch err {
+    if fc.error.len == 0 {
+      case err {
+        .Capacity => {
+          fc.too_large = true
+          fc.error = strings.format("form field '{}' exceeds maximum allowed size", name)
+        }
+        _ => {
+          fc.error = strings.format("form field '{}' has invalid encoding", name)
+        }
+      }
+    }
+    break ""
+  }
 }
 
 fn form_value(req: *const http.Request, name: str, max: usize) str in region {
@@ -427,34 +518,47 @@ fn form_bool(req: *const http.Request, name: str) bool {
 fn ui_post_principal(res: *http.Response, req: *const http.Request, st: *ServerState) Principal!io.IoErr in region {
   p := session_principal(req, st)
   if p.unavailable {
-    try ui_unavailable(res, ui_theme(req, st))
+    try ui_unavailable(res, st, ui_theme(req, st))
     return .{}
   }
   if !p.ok {
-    try http.redirect(res, "/ui/login", [])
+    try ui_redirect(res, st, "/ui/login", [])
     return .{}
   }
   csrf := form_value(req, "csrf", 128)
   if csrf.len == 0 || !ct_equal(csrf, p.csrf) {
-    try http.respond_str(res, "bad or missing CSRF token; reload the page and try again", .{ status: 403, content_type: "text/plain; charset=utf-8", headers: PageHeaders[..] })
+    try error_page(res, req, st, &p, 403, "Bad or missing CSRF token; reload the page and try again.", "/ui")
     return .{}
   }
   return p
 }
 
-fn ui_style(res: *http.Response, _req: *const http.Request, _st: *ServerState) !io.IoErr {
-  try http.respond(res, kit.console_css(), .{
-    status: 200,
-    content_type: "text/css; charset=utf-8",
-    headers: [
-      .{ name: "X-Content-Type-Options", value: "nosniff" },
-      .{ name: "Cache-Control", value: "max-age=300" },
-    ],
-  })
+fn ui_style(res: *http.Response, _req: *const http.Request, st: *ServerState) !io.IoErr {
+  if st != nil && st.tls_on {
+    try http.respond(res, kit.console_css(), .{
+      status: 200,
+      content_type: "text/css; charset=utf-8",
+      headers: [
+        .{ name: "X-Content-Type-Options", value: "nosniff" },
+        .{ name: "Cache-Control", value: "max-age=300" },
+        .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
+      ],
+    })
+  } else {
+    try http.respond(res, kit.console_css(), .{
+      status: 200,
+      content_type: "text/css; charset=utf-8",
+      headers: [
+        .{ name: "X-Content-Type-Options", value: "nosniff" },
+        .{ name: "Cache-Control", value: "max-age=300" },
+      ],
+    })
+  }
 }
 
-fn login_form(res: *http.Response, req: *const http.Request, st: *ServerState, code: u16, message: str) !io.IoErr in region {
+fn login_form_with_next(res: *http.Response, req: *const http.Request, st: *ServerState, code: u16, message: str, next_raw: str) !io.IoErr in region {
   csrf := random_hex(16)
+  next := safe_ui_next(next_raw)
   pg := new_page()
   html_open(pg, ui_theme(req, st))
   pg_print(pg, "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Sign in - deck</title><link rel=\"stylesheet\" href=\"/ui/style.css\"></head><body>")
@@ -463,12 +567,18 @@ fn login_form(res: *http.Response, req: *const http.Request, st: *ServerState, c
     pg_print(pg, "<div class=\"banner bad\"><p class=\"error\">{}</p></div>", message)
   }
   if st.deck.oidc != nil {
-    pg_print(pg, "<p><a class=\"btn primary\" href=\"/ui/oidc/start\">Sign in with {}</a></p><p class=\"muted\">Or sign in with a deck API token (admin, writer, or reader) to manage stacks, review plans, and approve runs.</p>", st.deck.oidc.cfg.label)
+    oidc_href := if next != "/ui" { strings.format("/ui/oidc/start?next={}", ui_url_encode(next)) } else { "/ui/oidc/start" }
+    pg_print(pg, "<p><a class=\"btn primary\" href=\"{}\">Sign in with {}</a></p><p class=\"muted\">Or sign in with a deck API token (admin, writer, or reader) to manage stacks, review plans, and approve runs.</p>", oidc_href, st.deck.oidc.cfg.label)
   } else {
     pg_print(pg, "<p class=\"muted\">Sign in with a deck API token (admin, writer, or reader) to manage stacks, review plans, and approve runs.</p>")
   }
-  pg_print(pg, "<form class=\"stack\" method=\"post\" action=\"/ui/login\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label class=\"field\">API token<input type=\"password\" name=\"token\" autocomplete=\"current-password\" required></label><button class=\"btn primary\">Sign in</button></form></div></div></body></html>", csrf)
-  try http.respond(res, strings.bytes(&pg.b), .{ status: code, content_type: "text/html; charset=utf-8", headers: PageHeaders[..], cookies: [ui_cookie(st, LoginCsrfCookie, csrf, "/ui", 3600, .Strict)] })
+  pg_print(pg, "<form class=\"stack\" method=\"post\" action=\"/ui/login\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"next\" value=\"{}\"><label class=\"field\">API token<input type=\"password\" name=\"token\" autocomplete=\"current-password\" required></label><button class=\"btn primary\">Sign in</button></form></div></div></body></html>", csrf, next)
+  try http.respond(res, strings.bytes(&pg.b), .{ status: code, content_type: "text/html; charset=utf-8", headers: page_headers(st), cookies: [ui_cookie(st, LoginCsrfCookie, csrf, "/ui", 3600, .Strict)] })
+}
+
+fn login_form(res: *http.Response, req: *const http.Request, st: *ServerState, code: u16, message: str) !io.IoErr in region {
+  next := query_param(req, "next")
+  try login_form_with_next(res, req, st, code, message, next)
 }
 
 fn ui_login_page(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -479,13 +589,19 @@ fn ui_login_page(res: *http.Response, req: *const http.Request, st: *ServerState
 
 fn ui_login(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
   region {
+    fc := FormCheck{}
     want := http.cookie(req, cookie_name(st, LoginCsrfCookie)) catch ""
-    got := form_value(req, "csrf", 128)
+    got := read_form_value(&fc, req, "csrf", 128)
+    next := safe_ui_next(trim_ascii(read_form_value(&fc, req, "next", 512)))
     if want.len == 0 || !ct_equal(want, got) {
-      try login_form(res, req, st, 403, "The login form expired; try again.")
+      try login_form_with_next(res, req, st, 403, "The login form expired; try again.", next)
       return
     }
-    raw := trim_ascii(form_value(req, "token", 512))
+    raw := trim_ascii(read_form_value(&fc, req, "token", 512))
+    if fc.error.len > 0 {
+      try login_form_with_next(res, req, st, form_check_status(&fc), fc.error, next)
+      return
+    }
     lock_deck(st.deck)
     p := authenticate_token(st.deck, raw)
     ok := can_read(&p)
@@ -496,14 +612,14 @@ fn ui_login(res: *http.Response, req: *const http.Request, st: *ServerState) !io
       create_session(st.deck.store, sid, p.token_id, "", csrf, now_unix_secs() + SessionTtlSecs) catch { ok = false }
       record_audit(st.deck.store, actor_name(&p), "ui_login", p.token_id, bool_text_outcome(ok), "") catch {}
     } else {
-      record_audit(st.deck.store, "anonymous", "ui_login", "", "denied", "unknown, revoked, expired or worker token") catch {}
+      audit_refusal_for(st.deck.store, &st.login_refusals, now_unix_secs(), "anonymous", "ui_login", "", "unknown, revoked, expired or worker token", "failed UI logins")
     }
     if !(try ui_end_section(res, req, st)) { return }
     if !ok {
-      try login_form(res, req, st, 401, "That token is unknown, revoked, expired, or a worker token.")
+      try login_form_with_next(res, req, st, 401, "That token is unknown, revoked, expired, or a worker token.", next)
       return
     }
-    try http.redirect(res, "/ui", [
+    try ui_redirect(res, st, next, [
       ui_cookie(st, SessionCookie, sid, "/ui", SessionTtlSecs, .Strict),
       ui_cookie(st, LoginCsrfCookie, "", "/ui", -1, .Strict),
     ])
@@ -529,6 +645,58 @@ fn clean_login_hint(h: str) str {
   return h
 }
 
+struct OidcStartJob {
+  st: *ServerState,
+  hint: [208]u8,
+  hint_len: usize,
+  next: [256]u8,
+  next_len: usize,
+  ok: bool,
+  auth_ep: [512]u8,
+  auth_len: usize,
+  err_buf: [256]u8,
+  err_len: usize,
+}
+
+fn oidc_start_work(job: *OidcStartJob) {
+  region work {
+    ep := oidc_endpoints(job.st.deck.oidc, &job.st.deck.outbound)
+    job.ok = ep.ok
+    if ep.ok {
+      job.auth_len = copy_into(job.auth_ep[..], ep.authorization)
+    } else {
+      job.err_len = copy_into(job.err_buf[..], ep.error)
+    }
+  }
+}
+
+fn oidc_start_respond(res: *http.Response, req: *const http.Request, st: *ServerState, ok: bool, auth_ep: str, ep_err: str, hint: str, next: str) !io.IoErr in region {
+  o := st.deck.oidc
+  if !ok {
+    console.eprintln("deck: sign-in: {}", ep_err)
+    try login_form_with_next(res, req, st, 502, "The identity provider cannot be reached; try again later, or log in with a token.", next)
+    return
+  }
+  l := OidcLogin{ state: random_hex(32), nonce: random_hex(24), verifier: random_hex(32), expires_at: now_unix_secs() + OidcLoginTtlSecs, next: safe_ui_next(next) }
+  sealed := seal_oidc_login(&st.deck.store.master_key, &o.cfg, &l) catch ""
+  if sealed.len == 0 {
+    try login_form_with_next(res, req, st, 500, "The sign-in could not be started.", next)
+    return
+  }
+  url := authorize_url(auth_ep, &o.cfg, oidc_redirect_uri(st), l.state, l.nonce, pkce_challenge(l.verifier), hint)
+  try ui_redirect(res, st, url, [ui_cookie(st, OidcCookie, sealed, OidcCookiePath, OidcLoginTtlSecs, .Lax)])
+}
+
+fn oidc_start_finish(res: *http.Response, req: *const http.Request, job: *OidcStartJob) !io.IoErr {
+  region req_mem {
+    try oidc_start_respond(res, req, job.st, job.ok,
+      #cast(str, job.auth_ep[..job.auth_len]),
+      #cast(str, job.err_buf[..job.err_len]),
+      #cast(str, job.hint[..job.hint_len]),
+      #cast(str, job.next[..job.next_len]))
+  }
+}
+
 /// Starts a sign-in: a fresh state, nonce and PKCE verifier, sealed into a cookie for ten
 /// minutes (nothing is stored on the server); the browser goes to the provider.
 fn ui_oidc_start(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -538,21 +706,20 @@ fn ui_oidc_start(res: *http.Response, req: *const http.Request, st: *ServerState
       try login_form(res, req, st, 404, "Single sign-on is not set up on this server.")
       return
     }
-    ep := oidc_endpoints(o, &st.deck.outbound)
-    if !ep.ok {
-      console.eprintln("deck: sign-in: {}", ep.error)
-      try login_form(res, req, st, 502, "The identity provider cannot be reached; try again later, or log in with a token.")
-      return
-    }
-    l := OidcLogin{ state: random_hex(32), nonce: random_hex(24), verifier: random_hex(32), expires_at: now_unix_secs() + OidcLoginTtlSecs }
-    sealed := seal_oidc_login(&st.deck.store.master_key, &o.cfg, &l) catch ""
-    if sealed.len == 0 {
-      try login_form(res, req, st, 500, "The sign-in could not be started.")
-      return
-    }
     hint := clean_login_hint(http.query_or(req, "login_hint", #alloc([]u8, 256), "") catch "")
-    url := authorize_url(ep.authorization, &o.cfg, oidc_redirect_uri(st), l.state, l.nonce, pkce_challenge(l.verifier), hint)
-    try http.redirect(res, url, [ui_cookie(st, OidcCookie, sealed, OidcCookiePath, OidcLoginTtlSecs, .Lax)])
+    next := safe_ui_next(query_param(req, "next"))
+    job := evented.job<OidcStartJob>(res)
+    if job != nil {
+      job.* = .{ st: st }
+      job.hint_len = copy_into(job.hint[..], hint)
+      job.next_len = copy_into(job.next[..], next)
+      evented.run<OidcStartJob>(res, job, oidc_start_work, oidc_start_finish) catch {
+        try login_form_with_next(res, req, st, 503, "The server is busy; try again.", next)
+      }
+      return
+    }
+    ep := oidc_endpoints(o, &st.deck.outbound)
+    try oidc_start_respond(res, req, st, ep.ok, ep.authorization, ep.error, hint, next)
   }
 }
 
@@ -565,29 +732,39 @@ pub struct RefusalWindow {
   dropped: i64,
 }
 
-/// Under the lock: closes a minute's window, auditing how many refusals were only counted.
-pub fn flush_refusals(store: *const Store, w: *RefusalWindow, now: i64) {
+/// Under the lock: closes a minute's window for a rate-limited audit bucket.
+pub fn flush_refusals_for(store: *const Store, w: *RefusalWindow, now: i64, actor: str, action: str, target: str, label: str) {
   if now - w.started < 60 { return }
   if w.dropped > 0 {
     region {
-      record_audit(store, "anonymous", "ui_login", "oidc", "denied", strings.format("{} more refused sign-in callbacks in the minute from {} (counted, not audited one by one)", w.dropped, w.started)) catch {}
+      record_audit(store, actor, action, target, "denied", strings.format("{} more {} in the minute from {} (counted, not audited one by one)", w.dropped, label, w.started)) catch {}
     }
   }
   w.* = .{ started: now }
 }
 
-/// Under the lock: audits a refused callback, or counts it past the minute's allowance, so
-/// anonymous junk cannot grow the audit log faster than about 21 rows a minute.
-pub fn audit_refusal(store: *const Store, w: *RefusalWindow, now: i64, detail: str) {
-  flush_refusals(store, w, now)
+/// Under the lock: audits one refusal in a rate-limited bucket, or counts it past the minute's allowance.
+pub fn audit_refusal_for(store: *const Store, w: *RefusalWindow, now: i64, actor: str, action: str, target: str, detail: str, label: str) {
+  flush_refusals_for(store, w, now, actor, action, target, label)
   if w.audited >= RefusalsAuditedPerMinute {
     w.dropped += 1
     return
   }
   w.audited += 1
   region {
-    record_audit(store, "anonymous", "ui_login", "oidc", "denied", clip(detail, 400)) catch {}
+    record_audit(store, actor, action, target, "denied", clip(detail, 400)) catch {}
   }
+}
+
+/// Under the lock: closes a minute's window, auditing how many refusals were only counted.
+pub fn flush_refusals(store: *const Store, w: *RefusalWindow, now: i64) {
+  flush_refusals_for(store, w, now, "anonymous", "ui_login", "oidc", "refused sign-in callbacks")
+}
+
+/// Under the lock: audits a refused callback, or counts it past the minute's allowance, so
+/// anonymous junk cannot grow the audit log faster than about 21 rows a minute.
+pub fn audit_refusal(store: *const Store, w: *RefusalWindow, now: i64, detail: str) {
+  audit_refusal_for(store, w, now, "anonymous", "ui_login", "oidc", detail, "refused sign-in callbacks")
 }
 
 fn oidc_refused(res: *http.Response, req: *const http.Request, st: *ServerState, code: u16, audit: str, message: str) !io.IoErr in region {
@@ -595,6 +772,118 @@ fn oidc_refused(res: *http.Response, req: *const http.Request, st: *ServerState,
   audit_refusal(st.deck.store, &st.refusals, now_unix_secs(), audit)
   if !(try ui_end_section(res, req, st)) { return }
   try login_form(res, req, st, code, message)
+}
+
+struct OidcCallbackJob {
+  st: *ServerState,
+  code: [4096]u8,
+  code_len: usize,
+  verifier: [96]u8,
+  verifier_len: usize,
+  nonce: [96]u8,
+  nonce_len: usize,
+  next: [256]u8,
+  next_len: usize,
+  ok: bool,
+  status: u16,
+  sub: [256]u8,
+  sub_len: usize,
+  email: [256]u8,
+  email_len: usize,
+  audit_err: [256]u8,
+  audit_err_len: usize,
+  user_msg: [256]u8,
+  user_msg_len: usize,
+}
+
+fn oidc_callback_work(job: *OidcCallbackJob) {
+  region work {
+    o := job.st.deck.oidc
+    ep := oidc_endpoints(o, &job.st.deck.outbound)
+    if !ep.ok {
+      job.status = 502
+      job.audit_err_len = copy_into(job.audit_err[..], ep.error)
+      job.user_msg_len = copy_into(job.user_msg[..], "The identity provider cannot be reached; try again later.")
+      return
+    }
+    ans := exchange_code(o, &job.st.deck.outbound, ep.token,
+      #cast(str, job.code[..job.code_len]),
+      oidc_redirect_uri(job.st),
+      #cast(str, job.verifier[..job.verifier_len]))
+    if !ans.ok {
+      job.status = 502
+      job.audit_err_len = copy_into(job.audit_err[..], ans.error)
+      job.user_msg_len = copy_into(job.user_msg[..], "The identity provider would not complete the sign-in.")
+      return
+    }
+    idt := oidc_verify(o, &job.st.deck.outbound, ans.id_token, #cast(str, job.nonce[..job.nonce_len]))
+    if !idt.ok {
+      job.status = 401
+      job.audit_err_len = copy_into(job.audit_err[..], idt.error)
+      job.user_msg_len = copy_into(job.user_msg[..], "The identity provider's answer did not check out; you are not signed in.")
+      return
+    }
+    job.ok = true
+    job.sub_len = copy_into(job.sub[..], idt.sub)
+    job.email_len = copy_into(job.email[..], idt.email)
+  }
+}
+
+fn oidc_callback_complete(res: *http.Response, req: *const http.Request, st: *ServerState, sub: str, email: str, next: str) !io.IoErr in region {
+  o := st.deck.oidc
+  ident := oidc_identity(o.cfg.issuer, sub)
+  lock_deck(st.deck)
+  acc := person_access_key(st.deck, ident)
+  sid: str = ""
+  ok := acc.why.len == 0
+  if ok {
+    sid = random_hex(32)
+    csrf := random_hex(24)
+    create_session(st.deck.store, sid, "", ident, csrf, now_unix_secs() + SessionTtlSecs) catch { ok = false }
+    record_audit(st.deck.store, acc.principal.subject, "ui_login", ident, bool_text_outcome(ok), strings.format("openid connect, email={} role={}", email, acc.principal.role)) catch {}
+  } else {
+    record_audit(st.deck.store, "anonymous", "ui_login", ident, "denied", strings.format("{} (email={})", acc.why, email)) catch {}
+  }
+  if !(try ui_end_section(res, req, st)) { return }
+  if !ok {
+    msg := if acc.subject.len > 0 {
+      strings.format("You signed in as {}, who has no role in deck. An admin can grant one with: deck user grant {} --role reader", acc.subject, acc.subject)
+    } else {
+      strings.format("You signed in as oidc:{} ({}), but {}. An admin can map and grant you with: deck identity map oidc:{} SUBJECT; deck user grant SUBJECT --role reader", sub, email, acc.why, sub)
+    }
+    try login_form(res, req, st, 403, msg)
+    return
+  }
+  dest := safe_ui_next(next)
+  // A page that moves on to `dest` itself: the session cookie is SameSite=Strict, and a browser
+  // does not send it on a redirect that started at the provider's site.
+  pg := new_page()
+  html_open(pg, ui_theme(req, st))
+  pg_print(pg, "<meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={}\"><title>Signed in - deck</title><link rel=\"stylesheet\" href=\"/ui/style.css\"></head><body><div class=\"auth-wrap\"><div class=\"auth-box\"><h1>Signed in</h1><p><a class=\"btn primary\" href=\"{}\">Continue to deck</a></p></div></div></body></html>", dest, dest)
+  try http.respond(res, strings.bytes(&pg.b), .{
+    status: 200,
+    content_type: "text/html; charset=utf-8",
+    headers: page_headers(st),
+    cookies: [
+      ui_cookie(st, SessionCookie, sid, "/ui", SessionTtlSecs, .Strict),
+      clear_oidc_cookie(st),
+    ],
+  })
+}
+
+fn oidc_callback_finish(res: *http.Response, req: *const http.Request, job: *OidcCallbackJob) !io.IoErr {
+  region req_mem {
+    if !job.ok {
+      try oidc_refused(res, req, job.st, job.status,
+        #cast(str, job.audit_err[..job.audit_err_len]),
+        #cast(str, job.user_msg[..job.user_msg_len]))
+      return
+    }
+    try oidc_callback_complete(res, req, job.st,
+      #cast(str, job.sub[..job.sub_len]),
+      #cast(str, job.email[..job.email_len]),
+      #cast(str, job.next[..job.next_len]))
+  }
 }
 
 /// The provider sends the browser back here: the state must match the cookie and a sign-in
@@ -629,6 +918,18 @@ fn ui_oidc_callback(res: *http.Response, req: *const http.Request, st: *ServerSt
       try oidc_refused(res, req, st, 400, "this sign-in's state was already used", "This sign-in was already used. Try again.")
       return
     }
+    job := evented.job<OidcCallbackJob>(res)
+    if job != nil {
+      job.* = .{ st: st }
+      job.code_len = copy_into(job.code[..], code)
+      job.verifier_len = copy_into(job.verifier[..], l.verifier)
+      job.nonce_len = copy_into(job.nonce[..], l.nonce)
+      job.next_len = copy_into(job.next[..], safe_ui_next(l.next))
+      evented.run<OidcCallbackJob>(res, job, oidc_callback_work, oidc_callback_finish) catch {
+        try login_form(res, req, st, 503, "The server is busy; try again.")
+      }
+      return
+    }
     ep := oidc_endpoints(o, &st.deck.outbound)
     if !ep.ok {
       try oidc_refused(res, req, st, 502, ep.error, "The identity provider cannot be reached; try again later.")
@@ -644,43 +945,7 @@ fn ui_oidc_callback(res: *http.Response, req: *const http.Request, st: *ServerSt
       try oidc_refused(res, req, st, 401, idt.error, "The identity provider's answer did not check out; you are not signed in.")
       return
     }
-    ident := oidc_identity(o.cfg.issuer, idt.sub)
-    lock_deck(st.deck)
-    acc := person_access_key(st.deck, ident)
-    sid: str = ""
-    ok := acc.why.len == 0
-    if ok {
-      sid = random_hex(32)
-      csrf := random_hex(24)
-      create_session(st.deck.store, sid, "", ident, csrf, now_unix_secs() + SessionTtlSecs) catch { ok = false }
-      record_audit(st.deck.store, acc.principal.subject, "ui_login", ident, bool_text_outcome(ok), strings.format("openid connect, email={} role={}", idt.email, acc.principal.role)) catch {}
-    } else {
-      record_audit(st.deck.store, "anonymous", "ui_login", ident, "denied", strings.format("{} (email={})", acc.why, idt.email)) catch {}
-    }
-    if !(try ui_end_section(res, req, st)) { return }
-    if !ok {
-      msg := if acc.subject.len > 0 {
-        strings.format("You signed in as {}, who has no role in deck. An admin can grant one with: deck user grant {} --role reader", acc.subject, acc.subject)
-      } else {
-        strings.format("You signed in as oidc:{} ({}), but {}. An admin can map and grant you with: deck identity map oidc:{} SUBJECT; deck user grant SUBJECT --role reader", idt.sub, idt.email, acc.why, idt.sub)
-      }
-      try login_form(res, req, st, 403, msg)
-      return
-    }
-    // A page that moves on to /ui itself: the session cookie is SameSite=Strict, and a browser
-    // does not send it on a redirect that started at the provider's site.
-    pg := new_page()
-    html_open(pg, ui_theme(req, st))
-    pg_print(pg, "<meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/ui\"><title>Signed in - deck</title><link rel=\"stylesheet\" href=\"/ui/style.css\"></head><body><div class=\"auth-wrap\"><div class=\"auth-box\"><h1>Signed in</h1><p><a class=\"btn primary\" href=\"/ui\">Continue to deck</a></p></div></div></body></html>")
-    try http.respond(res, strings.bytes(&pg.b), .{
-      status: 200,
-      content_type: "text/html; charset=utf-8",
-      headers: PageHeaders[..],
-      cookies: [
-        ui_cookie(st, SessionCookie, sid, "/ui", SessionTtlSecs, .Strict),
-        clear_oidc_cookie(st),
-      ],
-    })
+    try oidc_callback_complete(res, req, st, idt.sub, idt.email, l.next)
   }
 }
 
@@ -692,7 +957,7 @@ fn ui_logout(res: *http.Response, req: *const http.Request, st: *ServerState) !i
   region {
     raw := session_cookie_raw(req, st)
     if raw.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
     csrf := form_value(req, "csrf", 128)
@@ -702,8 +967,8 @@ fn ui_logout(res: *http.Response, req: *const http.Request, st: *ServerState) !i
       delete_session(st.deck.store, raw) catch {}
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
-    try http.redirect(res, "/ui/login", [ui_cookie(st, SessionCookie, "", "/ui", -1, .Strict)])
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
+    try ui_redirect(res, st, "/ui/login", [ui_cookie(st, SessionCookie, "", "/ui", -1, .Strict)])
   }
 }
 
@@ -714,7 +979,7 @@ fn ui_mode_set(res: *http.Response, req: *const http.Request, st: *ServerState) 
     mode := trim_ascii(form_value(req, "mode", 16))
     if mode != "full" { mode = "simple" }
     next := safe_ui_next(trim_ascii(form_value(req, "next", 512)))
-    try http.redirect(res, next, [ui_cookie(st, UiModeCookie, mode, "/ui", UiModeTtlSecs, .Strict)])
+    try ui_redirect(res, st, next, [ui_cookie(st, UiModeCookie, mode, "/ui", UiModeTtlSecs, .Strict)])
   }
 }
 
@@ -723,20 +988,32 @@ fn ui_theme_set(res: *http.Response, req: *const http.Request, st: *ServerState)
   raw_t := trim_ascii(http.query_or(req, "t", buf_t[..], "") catch "")
   theme := valid_ui_theme(raw_t)
   if theme.len == 0 {
-    try http.respond_str(res, "invalid theme; expected dark, light, or warm", .{ status: http.StatusBadRequest, content_type: "text/plain; charset=utf-8", headers: PageHeaders[..] })
+    try http.respond_str(res, "invalid theme; expected dark, light, or warm", .{ status: http.StatusBadRequest, content_type: "text/plain; charset=utf-8", headers: page_headers(st) })
     return
   }
   buf_next: [512]u8
   raw_next := trim_ascii(http.query_or(req, "next", buf_next[..], "/ui") catch "/ui")
   next := safe_ui_next(raw_next)
-  try http.respond_str(res, "", .{
-    status: http.StatusFound,
-    headers: [
-      .{ name: "Location", value: next },
-      .{ name: "Cache-Control", value: "no-store" },
-    ],
-    cookies: [ui_cookie(st, ThemeCookie, theme, "/", ThemeTtlSecs, .Lax)],
-  })
+  if st != nil && st.tls_on {
+    try http.respond_str(res, "", .{
+      status: http.StatusFound,
+      headers: [
+        .{ name: "Location", value: next },
+        .{ name: "Cache-Control", value: "no-store" },
+        .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
+      ],
+      cookies: [ui_cookie(st, ThemeCookie, theme, "/", ThemeTtlSecs, .Lax)],
+    })
+  } else {
+    try http.respond_str(res, "", .{
+      status: http.StatusFound,
+      headers: [
+        .{ name: "Location", value: next },
+        .{ name: "Cache-Control", value: "no-store" },
+      ],
+      cookies: [ui_cookie(st, ThemeCookie, theme, "/", ThemeTtlSecs, .Lax)],
+    })
+  }
 }
 
 // --- Shared Form Helpers ---
@@ -803,29 +1080,30 @@ fn not_found_page(res: *http.Response, req: *const http.Request, st: *const Serv
   page_head(pg, "Not found", "Not found", "", 0, p, 0, ui_is_full(req, st), "/ui", ui_theme(req, st))
   pg_print(pg, "<div class=\"banner bad\"><div><div class=\"banner-title\">Not found</div><div class=\"banner-sub\">{}</div></div><a class=\"btn sm\" href=\"/ui\">Back to stacks</a></div>", what)
   page_end(pg)
-  try send_page(res, 404, pg)
+  try send_page(res, st, 404, pg)
 }
 
 /// Ends a page's critical section; false, with a 503 page sent, when it did not commit.
 fn ui_end_section(res: *http.Response, req: *const http.Request, st: *ServerState) bool!io.IoErr in region {
   if unlock_deck(st.deck) { return true }
-  try ui_unavailable(res, ui_theme(req, st))
+  try ui_unavailable(res, st, ui_theme(req, st))
   return false
 }
 
-fn ui_unavailable(res: *http.Response, theme: str) !io.IoErr in region {
+fn ui_unavailable(res: *http.Response, st: *const ServerState, theme: str) !io.IoErr in region {
   pg := new_page()
   html_open(pg, theme)
   pg_print(pg, "<meta charset=\"utf-8\"><title>Busy - deck</title><link rel=\"stylesheet\" href=\"/ui/style.css\"></head><body><div class=\"auth-wrap\"><div class=\"auth-box\"><h1>Try again</h1><div class=\"banner bad\"><p class=\"error\">The database did not take this request (busy or unreachable); nothing was changed.</p></div></div></div></body></html>")
-  try send_page(res, 503, pg)
+  try send_page(res, st, 503, pg)
 }
 
 fn error_page(res: *http.Response, req: *const http.Request, st: *const ServerState, p: *const Principal, status: u16, msg: str, back: str) !io.IoErr in region {
+  safe_back := safe_ui_next(back)
   pg := new_page()
-  page_head(pg, "Error", "Request failed", "", 0, p, 0, ui_is_full(req, st), safe_ui_next(back), ui_theme(req, st))
-  pg_print(pg, "<div class=\"banner bad\"><div><div class=\"banner-title\">That did not work</div><div class=\"banner-sub\">{}</div></div><a class=\"btn sm\" href=\"{}\">Back</a></div>", msg, back)
+  page_head(pg, "Error", "Request failed", "", 0, p, 0, ui_is_full(req, st), safe_back, ui_theme(req, st))
+  pg_print(pg, "<div class=\"banner bad\"><div><div class=\"banner-title\">That did not work</div><div class=\"banner-sub\">{}</div></div><a class=\"btn sm\" href=\"{}\">Back</a></div>", msg, safe_back)
   page_end(pg)
-  try send_page(res, status, pg)
+  try send_page(res, st, status, pg)
 }
 
 
@@ -835,9 +1113,10 @@ fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !i
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, login_redirect_url(req), [])
       return
     }
+    before := query_param(req, "before")
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
     stacks: []StackRecord
@@ -845,11 +1124,15 @@ fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !i
     pending: i64 = 0
     if p.ok {
       stacks = list_stacks(st.deck.store) catch []
-      runs = list_runs(st.deck.store, "", "", 30) catch []
+      if before.len > 0 {
+        runs = list_runs_before(st.deck.store, "", "", before, 30) catch []
+      } else {
+        runs = list_runs(st.deck.store, "", "", 30) catch []
+      }
       pending = pending_gates_locked(st.deck.store)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_principal(res, &p)) { return }
+    if !(try check_ui_principal(res, req, st, &p)) { return }
     drifted: i64 = 0
     for *s in stacks {
       if s.drifted { drifted += 1 }
@@ -891,7 +1174,7 @@ fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !i
       if is_admin(&p) { pg_print(pg, "<a class=\"btn sm soft\" href=\"#create-stack\">Create first stack</a>") }
       pg_print(pg, "</div>")
     } else {
-      pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>Name</th><th>Repository</th><th>Branch</th><th>Target</th><th>Autodeploy</th><th>Drift</th><th>Last applied</th><th class=\"actions-th\">Actions</th></tr>")
+      pg_print(pg, "<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">Name</th><th scope=\"col\">Repository</th><th scope=\"col\">Branch</th><th scope=\"col\">Target</th><th scope=\"col\">Autodeploy</th><th scope=\"col\">Drift</th><th scope=\"col\">Last applied</th><th scope=\"col\" class=\"actions-th\">Actions</th></tr></thead><tbody>")
       for *s in stacks {
         auto_cls := if s.autodeploy { "badge ok" } else { "badge" }
         auto_lbl := if s.autodeploy { "on" } else { "off" }
@@ -901,16 +1184,19 @@ fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !i
         pg_print(pg, "<tr><td><a href=\"/ui/stacks/{}\">{}</a></td><td class=\"wrap\">{}</td><td><code>{}</code></td><td><span class=\"badge\">{}</span> <code>{}</code></td><td><span class=\"{}\">{}</span></td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td class=\"actions-td\"><div class=\"actions-cell\"><a class=\"btn xs ghost\" href=\"/ui/stacks/{}\">Open</a></div></td></tr>",
           s.name, s.name, display_url(s.repo_url), s.branch, s.target_kind, tgt, auto_cls, auto_lbl, drift_cls, drift_lbl, short_sha(s.last_applied_sha), s.name)
       }
-      pg_print(pg, "</table></div>")
+      pg_print(pg, "</tbody></table></div>")
     }
     pg_print(pg, "</section>")
 
-    pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Recent runs</h2><span class=\"faint\">latest {}</span></div>", runs.len)
+    pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Recent runs</h2><div class=\"row\"><span class=\"faint\">{} shown</span>", runs.len)
+    if before.len > 0 { pg_print(pg, "<a class=\"btn xs ghost\" href=\"/ui\">Newest</a>") }
+    if runs.len == 30 { pg_print(pg, "<a class=\"btn xs ghost\" href=\"/ui?before={}\">Older &rarr;</a>", runs[runs.len - 1].id) }
+    pg_print(pg, "</div></div>")
     run_rows(pg, runs, true, stacks.len > 0)
     pg_print(pg, "</section>")
 
     page_end(pg)
-    try send_page(res, 200, pg)
+    try send_page(res, st, 200, pg)
   }
 }
 

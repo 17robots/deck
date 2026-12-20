@@ -34,6 +34,7 @@ pub fn redaction_patterns(secrets: []const str) []str in region {
     add_pattern(&list, url_encoded(s, true, false), MinSecretLen)
     add_pattern(&list, url_encoded(s, false, false), MinSecretLen)
     add_pattern(&list, url_encoded(s, true, true), MinSecretLen)
+    add_pattern(&list, url_encoded(s, false, true), MinSecretLen)
     for k in 0..3 {
       b := base64_core(s, k)
       add_pattern(&list, b, MinEncodedLen)
@@ -69,7 +70,7 @@ const HexLower: str = "0123456789abcdef"
 pub fn json_escaped(s: str, slash: bool) str in region {
   out_len: usize = 0
   for c in s {
-    if c == '"' || c == '\\' || (c == '/' && slash) || c == '\n' || c == '\r' || c == '\t' {
+    if c == '"' || c == '\\' || (c == '/' && slash) || c == '\n' || c == '\r' || c == '\t' || c == 0x08 || c == 0x0c {
       out_len += 2
     } else if c < 0x20 || c == 0x7f {
       out_len += 6
@@ -86,6 +87,10 @@ pub fn json_escaped(s: str, slash: bool) str in region {
       strings.push(&b, "\\\\")
     } else if c == '/' && slash {
       strings.push(&b, "\\/")
+    } else if c == 0x08 {
+      strings.push(&b, "\\b")
+    } else if c == 0x0c {
+      strings.push(&b, "\\f")
     } else if c == '\n' {
       strings.push(&b, "\\n")
     } else if c == '\r' {
@@ -180,32 +185,53 @@ fn url_alphabet(b: str) str in region {
   return strings.text(&out)
 }
 
-fn build_starts(patterns: []const str) [256]bool {
-  starts: [256]bool
-  for p in patterns {
-    if p.len > 0 { starts[p[0]] = true }
-  }
-  return starts
+/// First-byte bucket index over `patterns` (sorted longest-first): each bucket chains pattern
+/// indices in longest-first order so `match_at_idx` only tests patterns sharing `data[i]`.
+struct PatternIndex {
+  heads: [256]i32,
+  next: []i32,
 }
 
-fn match_at(patterns: []const str, data: []const u8, i: usize) usize {
-  first := data[i]
+fn build_index(patterns: []const str) PatternIndex in region {
+  idx := PatternIndex{}
+  for b in 0..256 { idx.heads[b] = -1 }
+  if patterns.len == 0 { return idx }
+  idx.next = #alloc([]i32, patterns.len)
+  i := patterns.len
+  for i > 0 {
+    i -= 1
+    p := patterns[i]
+    if p.len == 0 {
+      idx.next[i] = -1
+      continue
+    }
+    b := p[0]
+    idx.next[i] = idx.heads[b]
+    idx.heads[b] = #cast(i32, i)
+  }
+  return idx
+}
+
+fn match_at_idx(patterns: []const str, idx: *const PatternIndex, data: []const u8, i: usize) usize {
   rem := data.len - i
-  for p in patterns {
-    if p.len <= rem && p[0] == first && bytes.equal(data[i..i + p.len], p) { return p.len }
+  cur := idx.heads[data[i]]
+  for cur >= 0 {
+    p := patterns[cur]
+    if p.len <= rem && bytes.equal(data[i..i + p.len], p) { return p.len }
+    cur = idx.next[cur]
   }
   return 0
 }
 
 /// Copies `data` into `out` with every pattern replaced, stopping before the last `keep` bytes
 /// (unless a match runs into them). Returns where it stopped.
-fn scan(patterns: []const str, starts: []const bool, data: []const u8, keep: usize, out: *strings.Builder) usize in region {
+fn scan_idx(patterns: []const str, idx: *const PatternIndex, data: []const u8, keep: usize, out: *strings.Builder) usize in region {
   stop := if data.len > keep { data.len - keep } else { 0 }
   i: usize = 0
   lit: usize = 0
   for i < stop {
-    if starts[data[i]] {
-      m := match_at(patterns, data, i)
+    if idx.heads[data[i]] >= 0 {
+      m := match_at_idx(patterns, idx, data, i)
       if m > 0 {
         if i > lit { strings.push_bytes(out, data[lit..i]) }
         strings.push(out, Redacted)
@@ -221,47 +247,55 @@ fn scan(patterns: []const str, starts: []const bool, data: []const u8, keep: usi
 }
 
 /// Appends `text` into `out` with every pattern replaced.
-pub fn redact_into(patterns: []const str, text: str, out: *strings.Builder) in region {
+pub fn redact_into(patterns: []const str, text: str, out: *strings.Builder) in region out_mem {
   if text.len == 0 { return }
   if patterns.len == 0 {
     strings.push(out, text)
     return
   }
-  starts := build_starts(patterns)
-  _ = scan(patterns, starts[..], text, 0, out)
+  region scratch {
+    idx := build_index(patterns)
+    in out_mem {
+      _ = scan_idx(patterns, &idx, text, 0, out)
+    }
+  }
 }
 
 /// `text` with every pattern replaced.
-pub fn redact_all(patterns: []const str, text: str) str in region {
+pub fn redact_all(patterns: []const str, text: str) str in region out_mem {
   if patterns.len == 0 || text.len == 0 { return text }
-  starts := build_starts(patterns)
-  data := #cast([]const u8, text)
-  first: usize = 0
-  first_m: usize = 0
-  for first < data.len {
-    if starts[data[first]] {
-      m := match_at(patterns, data, first)
-      if m > 0 {
-        first_m = m
-        break
+  region scratch {
+    idx := build_index(patterns)
+    data := #cast([]const u8, text)
+    first: usize = 0
+    first_m: usize = 0
+    for first < data.len {
+      if idx.heads[data[first]] >= 0 {
+        m := match_at_idx(patterns, &idx, data, first)
+        if m > 0 {
+          first_m = m
+          break
+        }
       }
+      first += 1
     }
-    first += 1
+    if first_m == 0 { return text }
+    in out_mem {
+      b := strings.make_builder(text.len + Redacted.len * 4)
+      if first > 0 { strings.push_bytes(&b, data[..first]) }
+      strings.push(&b, Redacted)
+      _ = scan_idx(patterns, &idx, data[first + first_m..], 0, &b)
+      return strings.text(&b)
+    }
   }
-  if first_m == 0 { return text }
-  b := strings.make_builder(text.len + Redacted.len * 4)
-  if first > 0 { strings.push_bytes(&b, data[..first]) }
-  strings.push(&b, Redacted)
-  _ = scan(patterns, starts[..], data[first + first_m..], 0, &b)
-  return strings.text(&b)
 }
 
 pub nocopy struct Redactor {
   patterns: []const str,
-  starts: [256]bool,
+  idx: PatternIndex,
   longest: usize,
   carry: strings.Builder,
-  scratch: strings.Builder,
+  carry_off: usize,
 }
 
 pub fn make_redactor(patterns: []const str) Redactor in region {
@@ -271,40 +305,63 @@ pub fn make_redactor(patterns: []const str) Redactor in region {
   }
   return .{
     patterns: patterns,
-    starts: build_starts(patterns),
+    idx: build_index(patterns),
     longest: longest,
-    carry: strings.make_builder(longest),
-    scratch: strings.make_builder(0),
+    carry: strings.make_builder(longest * 2),
+    carry_off: 0,
   }
 }
 
 /// Redacts the next piece of a stream into `out`, holding back a tail that may start a secret.
-pub fn redact_feed(r: *Redactor, chunk: []const u8, out: *strings.Builder) in region {
+/// Uses an amortized sliding window over `r.carry` to avoid copying `carry` on every chunk.
+pub fn redact_feed(r: *Redactor, chunk: []const u8, out: *strings.Builder) in region out_mem {
   if r.longest == 0 {
     strings.push_bytes(out, chunk)
     return
   }
   if chunk.len == 0 { return }
-  carry_len := strings.len(&r.carry)
-  if carry_len == 0 {
-    at := scan(r.patterns, r.starts[..], chunk, r.longest - 1, out)
-    if at < chunk.len { strings.push_bytes(&r.carry, chunk[at..]) }
+  total_len := strings.len(&r.carry)
+  avail := total_len - r.carry_off
+  if avail == 0 {
+    at := scan_idx(r.patterns, &r.idx, chunk, r.longest - 1, out)
+    if at < chunk.len {
+      strings.clear(&r.carry)
+      r.carry_off = 0
+      strings.push_bytes(&r.carry, chunk[at..])
+    }
     return
   }
-  strings.clear(&r.scratch)
-  strings.reserve(&r.scratch, carry_len + chunk.len)
-  strings.push_bytes(&r.scratch, strings.bytes(&r.carry))
-  strings.push_bytes(&r.scratch, chunk)
-  data := strings.bytes(&r.scratch)
-  at := scan(r.patterns, r.starts[..], data, r.longest - 1, out)
-  strings.clear(&r.carry)
-  if at < data.len { strings.push_bytes(&r.carry, data[at..]) }
+  strings.push_bytes(&r.carry, chunk)
+  all := strings.bytes(&r.carry)
+  data := all[r.carry_off..]
+  at := scan_idx(r.patterns, &r.idx, data, r.longest - 1, out)
+  r.carry_off += at
+  if r.carry_off >= all.len {
+    strings.clear(&r.carry)
+    r.carry_off = 0
+  } else if r.carry_off >= 4096 && r.carry_off * 2 >= all.len {
+    // Compact remaining tail in-place using a temporary copy only when half the buffer is consumed.
+    rem := all.len - r.carry_off
+    region scratch {
+      tail := #clone(all[r.carry_off..])
+      strings.clear(&r.carry)
+      r.carry_off = 0
+      in out_mem {
+        strings.push_bytes(&r.carry, tail[..rem])
+      }
+    }
+  }
 }
 
 /// Ends the stream: what was held back, redacted, into `out`.
 pub fn redact_flush(r: *Redactor, out: *strings.Builder) in region {
-  data := strings.bytes(&r.carry)
-  if data.len == 0 { return }
-  _ = scan(r.patterns, r.starts[..], data, 0, out)
+  all := strings.bytes(&r.carry)
+  if r.carry_off >= all.len {
+    strings.clear(&r.carry)
+    r.carry_off = 0
+    return
+  }
+  _ = scan_idx(r.patterns, &r.idx, all[r.carry_off..], 0, out)
   strings.clear(&r.carry)
+  r.carry_off = 0
 }

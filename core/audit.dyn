@@ -13,6 +13,7 @@ use "core/crypto/hmac"
 use "core/io"
 use "core/parse"
 use "heap/strings"
+use "std/console"
 use "std/fs"
 use db "../db"
 
@@ -47,13 +48,14 @@ pub struct AuditVerifyResult {
 }
 
 /// Cached verified tip of the audit chain (guarded by Deck.lock), so `/ui/audit` is O(1) for
-/// already-verified history and only verifies newly appended rows incrementally.
+/// Already-verified history tip, used by `/ui/audit` for fast incremental checks.
 pub struct AuditCache {
   valid: bool,
   last_id: i64,
   checked: i64,
   head_hash: [64]u8,
   head_len: usize,
+  cached_at: i64,
 }
 
 fn fmt_i64_buf(buf: []u8, v: i64) str {
@@ -238,12 +240,9 @@ fn record_audit_in(store: *const Store, subject_in: str, action_in: str, target_
   prev := try read_tip(store)
   old := try read_checkpoint_with(store, &key)
   if prev.present {
-    if old.present && !old.forged && old.last_id == prev.last_id && old.head_hash == prev.head_hash {
-      // O(1) path: tip matches the verified checkpoint, so reuse its row count without COUNT(*).
-      prev.count = old.count
-    } else {
-      prev.count = try count_audit_rows(store)
-    }
+    // Always verify actual row count before advancing the checkpoint so deleting earlier rows
+    // 1..(N-1) never advances checkpoint/anchor with a fabricated count.
+    prev.count = try count_audit_rows(store)
   }
   prev_hash: str = "genesis"
   if prev.present { prev_hash = prev.head_hash }
@@ -267,7 +266,15 @@ fn record_audit_in(store: *const Store, subject_in: str, action_in: str, target_
     advanced = true
   }
   try db.commit(store.db)
-  if advanced && store.audit_anchor.len > 0 { write_anchor_with(store, &key, &ck) }
+  if advanced && store.audit_anchor.len > 0 {
+    line := strings.format("{}\n", format_checkpoint_with(&key, &ck))
+    if db.in_transaction(store.db) {
+      // Outer critical section has not committed yet: buffer until unlock_deck confirms COMMIT.
+      stage_pending_anchor(store, line)
+    } else {
+      write_anchor_line(store.audit_anchor, line)
+    }
+  }
 }
 
 /// Appends one row to the chain and advances the checkpoint, in one transaction.
@@ -285,10 +292,71 @@ pub fn record_audit(store: *const Store, subject_in: str, action_in: str, target
   }
 }
 
+/// Buffers a checkpoint line on `store` to be flushed after the outer transaction commits.
+fn stage_pending_anchor(store: *const Store, line: str) {
+  s := #cast(*Store, store)
+  if line.len > s.pending_anchor_buf.len { return }
+  for i in 0..line.len { s.pending_anchor_buf[i] = line[i] }
+  s.pending_anchor_len = line.len
+  s.pending_anchor_ready = true
+}
+
+/// Flushes any staged audit anchor line to disk (called by unlock_deck AFTER COMMIT succeeds).
+pub fn flush_pending_anchor(store: *Store) {
+  if !store.pending_anchor_ready { return }
+  store.pending_anchor_ready = false
+  if store.audit_anchor.len == 0 || store.pending_anchor_len == 0 { return }
+  line := #cast(str, store.pending_anchor_buf[..store.pending_anchor_len])
+  write_anchor_line(store.audit_anchor, line)
+}
+
+/// Discards any staged audit anchor line (called by unlock_deck when COMMIT fails/rolls back).
+pub fn discard_pending_anchor(store: *Store) {
+  store.pending_anchor_ready = false
+  store.pending_anchor_len = 0
+}
+
+/// Writes `line` atomically to `anchor_path` using a unique temp file; warns on stderr on failure.
+fn write_anchor_line(anchor_path: str, line: str) {
+  region scratch {
+    tmp := strings.format("{}.tmp.{}", anchor_path, random_hex(6))
+    fs.write_atomic_text(anchor_path, tmp, line) catch err {
+      fs.remove(tmp) catch {}
+      console.eprintln("deck: warning: failed to update --audit-anchor '{}': {}", anchor_path, err)
+    }
+  }
+}
+
 /// Mirrors the checkpoint to the anchor file (written to a temporary file, then renamed).
 fn write_anchor_with(store: *const Store, key: *const [32]u8, ck: *const AuditCheckpoint) in region {
-  tmp := strings.format("{}.tmp", store.audit_anchor)
-  fs.write_atomic_text(store.audit_anchor, tmp, strings.format("{}\n", format_checkpoint_with(key, ck))) catch {}
+  write_anchor_line(store.audit_anchor, strings.format("{}\n", format_checkpoint_with(key, ck)))
+}
+
+/// Verifies the HMAC of a single audit row by `id` (used by verify_audit_cached to catch
+/// in-place tampering of the tip row's payload).
+pub fn verify_audit_row_mac(store: *const Store, id: i64) bool {
+  region scratch {
+    q := db.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log WHERE id = ?") catch { return false }
+    defer db.finalize(&q.statement)
+    found := db.first(&q.statement, id) catch { return false }
+    if !found { return false }
+    r := AuditRecord{
+      id: db.integer(&q.statement, 0),
+      subject: db.text(&q.statement, 1),
+      action: db.text(&q.statement, 2),
+      target: db.text(&q.statement, 3),
+      outcome: db.text(&q.statement, 4),
+      detail: db.text(&q.statement, 5),
+      created_at: db.integer(&q.statement, 6),
+      prev_hash: db.text(&q.statement, 7),
+      entry_hash: db.text(&q.statement, 8),
+    }
+    key := audit_key(store)
+    pre := audit_preimage(r.id, r.prev_hash, r.created_at, r.subject, r.action, r.target, r.outcome, r.detail)
+    want_buf: [64]u8
+    want := hmac_sha256_hex_buf(want_buf[..], key[..], pre)
+    return ct_equal(want, r.entry_hash)
+  }
 }
 
 /// Checks the chain against an anchor file written by a server with --audit-anchor: the
@@ -312,9 +380,22 @@ pub fn check_audit_anchor(store: *const Store, anchor_path: str) str in region {
 
 /// The newest audit rows, newest first.
 pub fn list_audit(store: *const Store, limit: i64) []AuditRecord!io.IoErr in region {
-  q := try db.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?")
+  return try list_audit_before(store, 0, limit)
+}
+
+/// Audit rows older than `before_id` (or newest when `before_id <= 0`), newest first.
+pub fn list_audit_before(store: *const Store, before_id: i64, limit: i64) []AuditRecord!io.IoErr in region {
+  q: db.Prepared
+  if before_id > 0 {
+    q = try db.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log WHERE id < ? ORDER BY id DESC LIMIT ?")
+    errdefer db.finalize(&q.statement)
+    try db.query(&q.statement, before_id, limit)
+  } else {
+    q = try db.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log ORDER BY id DESC LIMIT ?")
+    errdefer db.finalize(&q.statement)
+    try db.query(&q.statement, limit)
+  }
   defer db.finalize(&q.statement)
-  try db.query(&q.statement, limit)
   rows: [..]AuditRecord
   if limit > 0 {
     cap := if limit > 32 { 32 } else { limit }
@@ -439,7 +520,7 @@ pub fn audit_walk_check(store: *const Store, w: *AuditWalk, rows: []const AuditR
       strings.clear(&pre)
       audit_preimage_into(&pre, r.id, r.prev_hash, r.created_at, r.subject, r.action, r.target, r.outcome, r.detail)
       want := hmac_sha256_hex_buf(want_buf[..], key[..], strings.bytes(&pre))
-      if want != r.entry_hash || r.entry_hash.len > w.expected_prev.len {
+      if !ct_equal(want, r.entry_hash) || r.entry_hash.len > w.expected_prev.len {
         audit_walk_fail(w, .Tampered, .{ ok: false, checked: w.checked, broken_id: r.id, last_id: w.last_id })
         return
       }
@@ -537,5 +618,6 @@ pub fn audit_cache_update(cache: *AuditCache, r: *const AuditVerifyResult) {
   cache.last_id = r.last_id
   cache.checked = r.checked
   cache.head_len = r.head_hash.len
+  cache.cached_at = now_unix_secs()
   for i in 0..r.head_hash.len { cache.head_hash[i] = r.head_hash[i] }
 }

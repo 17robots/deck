@@ -7,8 +7,8 @@
 // stack's secrets. Delivery ids are remembered for a week, so a replayed delivery is ignored.
 //
 // Generic (POST /v1/webhooks/generic/:stack): X-Deck-Timestamp (unix seconds) and
-// X-Deck-Signature: sha256=HMAC(secret, "<timestamp>.<body>") with the server's webhook secret.
-// The timestamp must be within five minutes, and each signature is accepted once.
+// X-Deck-Signature: sha256=HMAC(secret, "<timestamp>.<stack>.<body>") with the server's
+// webhook secret. The timestamp must be within five minutes, and each signature is accepted once.
 
 use "core/parse"
 use json "heap/encoding/json"
@@ -92,16 +92,31 @@ fn first_line(s: str) str {
   return s[..find_byte(s, '\n')]
 }
 
+fn is_zero_sha(sha: str) bool {
+  if sha.len != 40 && sha.len != 64 { return false }
+  for c in sha {
+    if c != '0' { return false }
+  }
+  return true
+}
+
 pub fn github_webhook(d: *Deck, secret: str, event: str, delivery: str, signature: str, payload: []const u8) HookResult in region {
   if secret.len == 0 { return hook(404, "GitHub webhooks are off: start the server with --github-secret-file (or DECK_GITHUB_WEBHOOK_SECRET)") }
   if !verify_hmac_signature(secret, payload, signature) {
     record_audit(d.store, "github", "webhook_rejected", "", "denied", "bad or missing X-Hub-Signature-256") catch {}
     return hook(401, "bad or missing X-Hub-Signature-256")
   }
+  return github_webhook_verified(d, event, delivery, payload)
+}
+
+/// Processes a GitHub webhook whose signature was already verified outside `deck.lock`.
+pub fn github_webhook_verified(d: *Deck, event: str, delivery: str, payload: []const u8) HookResult in region {
   // Deduplicate on the signed body, not the X-GitHub-Delivery header (which is not signed and
   // so could be changed on a replay). A redelivery of the same event is refused too.
   _ = delivery
-  fresh := record_delivery(d.store, strings.format("github:{}", sha256_hex(payload)), "github") catch false
+  fresh := record_delivery(d.store, strings.format("github:{}", sha256_hex(payload)), "github") catch {
+    return hook(503, "the database did not answer; try again")
+  }
   if !fresh { return hook(409, "this delivery was received before (replay)") }
   if event == "ping" { return hook(200, "ping") }
   v := json.parse_borrowed_bytes(payload) catch { return hook(400, "the body is not JSON") }
@@ -119,16 +134,16 @@ fn github_push(d: *Deck, v: *const json.Value, repo: *const json.Value) HookResu
   branch := ref[11..]
   deleted := json.get<bool>(v, "deleted") catch false
   sha := obj_str(v, "after")
-  if deleted || !valid_commit_sha(sha) || sha == "0000000000000000000000000000000000000000" { return hook(200, "branch deleted") }
+  if deleted || !valid_commit_sha(sha) || is_zero_sha(sha) { return hook(200, "branch deleted") }
   // The GitHub account that pushed: `sender` is the authenticated user, `pusher.name` the
   // same login for a push. Recorded against every commit the push brought, so approvals of
   // any run that would apply them can be checked, whatever triggers that run.
   login := obj_str(json.object_get(v, "sender"), "login")
   if login.len == 0 { login = obj_str(json.object_get(v, "pusher"), "name") }
   pusher := normalize_identity(strings.format("github:{}", login))
-  if pusher.len > 0 { record_push(d, repo, v, sha, pusher) }
-  message := first_line(obj_str(json.object_get(v, "head_commit"), "message"))
   repo_urls := collect_repo_urls(repo)
+  if pusher.len > 0 { record_push(d, &repo_urls, v, sha, pusher) }
+  message := first_line(obj_str(json.object_get(v, "head_commit"), "message"))
   stacks := list_stacks(d.store) catch []
   ids: [..]str
   errs: [..]str
@@ -150,20 +165,12 @@ fn github_push(d: *Deck, v: *const json.Value, repo: *const json.Value) HookResu
   return hook_runs(ids[..], errs[..])
 }
 
-/// Records `pusher` against the pushed head and every commit the push lists.
-fn record_push(d: *Deck, repo: *const json.Value, v: *const json.Value, after: str, pusher: str) {
-  url := ""
-  keys: [4]str = ["clone_url", "ssh_url", "html_url", "git_url"]
-  for k in keys {
-    u := obj_str(repo, k)
-    if u.len > 0 {
-      url = u
-      break
-    }
-  }
-  if url.len == 0 { return }
-  region scratch {
-    norm := normalize_repo_url(url)
+/// Records `pusher` against the pushed head and every commit the push lists, under every
+/// normalized URL form of the repository so stacks using SSH/HTTPS/custom ports match.
+fn record_push(d: *Deck, urls: *const RepoUrls, v: *const json.Value, after: str, pusher: str) {
+  if urls.len == 0 { return }
+  for ui in 0..urls.len {
+    norm := urls.urls[ui]
     record_pusher(d.store, norm, after, pusher) catch {}
     list := json.object_get(v, "commits")
     if json.kind(list) == .Array {
@@ -212,6 +219,13 @@ fn github_pull_request(d: *Deck, v: *const json.Value, repo: *const json.Value) 
   errs: [..]str
   for *s in stacks {
     if s.branch != base_ref || !repo_urls_match(&repo_urls, s.repo_url) { continue }
+    // Prevent replays after the 7-day delivery table retention window: a PR head commit already
+    // planned for this stack is not re-queued by a replayed webhook.
+    seen := run_exists_for_commit(d.store, s.name, TypeProposed, sha) catch true
+    if seen {
+      #push(&errs, strings.format("{}: pull request commit {} was already planned", s.name, sha))
+      continue
+    }
     req := RunRequest{ stack: s.name, run_type: TypeProposed, trigger: "github_pull_request", actor: author, author: author, branch: head_ref, commit_sha: sha, pr_number: number, message: title }
     o := create_run(d, &req)
     if o.ok { #push(&ids, o.id) } else { #push(&errs, strings.format("{}: {}", s.name, o.error)) }
@@ -234,8 +248,15 @@ pub fn generic_webhook(d: *Deck, secret: str, stack: str, timestamp: str, signat
     record_audit(d.store, "webhook", "webhook_rejected", stack, "denied", "bad or missing X-Deck-Signature") catch {}
     return hook(401, "bad or missing X-Deck-Signature")
   }
+  return generic_webhook_verified(d, stack, signed, payload)
+}
+
+/// Processes a generic webhook whose timestamp and signature were already verified outside `deck.lock`.
+pub fn generic_webhook_verified(d: *Deck, stack: str, signed: str, payload: []const u8) HookResult in region {
   // Keyed on what was signed, so the same delivery with its hex in another case is a replay.
-  fresh := record_delivery(d.store, strings.format("generic:{}", sha256_str(signed)), "generic") catch false
+  fresh := record_delivery(d.store, strings.format("generic:{}", sha256_str(signed)), "generic") catch {
+    return hook(503, "the database did not answer; try again")
+  }
   if !fresh { return hook(409, "this signature was used before (replay)") }
   v := json.parse_borrowed_bytes(payload) catch { return hook(400, "the body is not JSON") }
   if json.kind(v) != .Object { return hook(400, "the body is not a JSON object") }

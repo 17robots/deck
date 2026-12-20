@@ -22,7 +22,12 @@ pub fn parse_listen_addr(text: str) BindAddr! {
   if colon == 0 { fail }
   host := text[..colon]
   port := parse.value<u16>(text[colon + 1..]) catch { fail }
-  if host.len >= 2 && host[0] == '[' && host[host.len - 1] == ']' { host = host[1..host.len - 1] }
+  bracketed := host.len >= 2 && host[0] == '[' && host[host.len - 1] == ']'
+  if bracketed {
+    host = host[1..host.len - 1]
+  } else if strings.contains(host, ":") || strings.contains(host, "[") || strings.contains(host, "]") {
+    fail
+  }
   b := try parse_bind_host(host)
   b.port = port
   return b

@@ -107,6 +107,21 @@ const Migrations: [_]str = [
   ALTER TABLE runs ADD COLUMN log_bytes INTEGER NOT NULL DEFAULT 0;
   UPDATE runs SET log_bytes = COALESCE((SELECT SUM(LENGTH(data)) FROM run_logs WHERE run_logs.run_id = runs.id), 0);
   `,
+  // 13: hot-path indexes for runs listing/filtering, webhook delivery pruning, session/identity
+  // lookups and revocation, outbox run listing/pruning, OIDC state pruning, and commit pushers.
+  `
+  CREATE INDEX IF NOT EXISTS runs_created ON runs (created_at);
+  CREATE INDEX IF NOT EXISTS runs_stack_state ON runs (stack, state, created_at);
+  CREATE INDEX IF NOT EXISTS deliveries_received ON deliveries (received_at);
+  CREATE INDEX IF NOT EXISTS sessions_token ON sessions (token_id);
+  CREATE INDEX IF NOT EXISTS sessions_expires ON sessions (expires_at);
+  CREATE INDEX IF NOT EXISTS sessions_subject ON sessions (subject);
+  CREATE INDEX IF NOT EXISTS identities_subject ON identities (subject);
+  CREATE INDEX IF NOT EXISTS outbox_run ON outbox (run_id, id);
+  CREATE INDEX IF NOT EXISTS outbox_state_updated ON outbox (state, updated_at);
+  CREATE INDEX IF NOT EXISTS oidc_used_expires ON oidc_used (expires_at);
+  CREATE INDEX IF NOT EXISTS commit_pushers_created ON commit_pushers (created_at);
+  `,
 ]
 
 /// Largest plan artifact a run may store.
@@ -130,6 +145,11 @@ pub struct Store {
   /// When set, the audit checkpoint is also written to this file after every audit row, so a
   /// database restored from an older copy is caught by `deck audit --verify --anchor`.
   audit_anchor: str,
+  /// Buffered checkpoint text waiting for the outer DB transaction to commit before flushing
+  /// to `audit_anchor` (so rolled-back transactions never advance the external anchor).
+  pending_anchor_ready: bool,
+  pending_anchor_len: usize,
+  pending_anchor_buf: [256]u8,
 }
 
 pub struct StackRecord {
@@ -310,6 +330,7 @@ pub fn open_pg_store(url: db.PgUrl, ca_file: str, master_key: [32]u8, app_name: 
 /// Why a PostgreSQL store does not open, for the operator.
 pub fn pg_open_error(url: db.PgUrl, ca_file: str, err: io.IoErr) str in region {
   if err == .PermissionDenied { return "this server's master key is not the one the database was set up with: every server sharing a database needs the same DECK_MASTER_KEY" }
+  if err == .InvalidInput { return strings.format("the database schema is newer than this deck binary (supports up to schema v{}); upgrade deck", Migrations.len) }
   if err == .Unsupported {
     why := db.dial_error(url, ca_file)
     if why.len > 0 { return why }
@@ -359,7 +380,7 @@ pub fn migrate(store: *const Store) !io.IoErr {
     db.rollback(store.db) catch {}
   }
   current := try schema_version(store)
-  if current > #cast(i64, Migrations.len) { fail .Unsupported }
+  if current > #cast(i64, Migrations.len) { fail .InvalidInput }
   v := current
   for v < #cast(i64, Migrations.len) {
     try db.begin(store.db)
@@ -485,12 +506,15 @@ pub fn list_stacks(store: *const Store) []StackRecord!io.IoErr in region {
   return rows[..]
 }
 
-/// Deletes a stack with its variables, runs, logs, artifacts and approvals.
+/// Deletes a stack with its variables, runs, logs, artifacts, approvals, commit ranges, and outbox.
 pub fn delete_stack(store: *const Store, name: str) bool!io.IoErr {
   try db.begin(store.db)
   errdefer db.rollback(store.db) catch {}
-  sqls: [6]str = [
+  sqls: [9]str = [
     "DELETE FROM github_comments WHERE stack = ?",
+    "DELETE FROM outbox WHERE stack = ?",
+    "DELETE FROM run_commits WHERE run_id IN (SELECT id FROM runs WHERE stack = ?)",
+    "DELETE FROM run_ranges WHERE run_id IN (SELECT id FROM runs WHERE stack = ?)",
     "DELETE FROM run_logs WHERE run_id IN (SELECT id FROM runs WHERE stack = ?)",
     "DELETE FROM run_artifacts WHERE run_id IN (SELECT id FROM runs WHERE stack = ?)",
     "DELETE FROM approvals WHERE run_id IN (SELECT id FROM runs WHERE stack = ?)",
@@ -541,6 +565,22 @@ pub fn unset_stack_var(store: *const Store, stack: str, name: str) bool!io.IoErr
   defer db.finalize(&p.statement)
   try db.run(&p.statement, stack, name)
   return db.changes(store.db) > 0
+}
+
+pub struct NamedStackVar {
+  stack: str,
+  v: StackVar,
+}
+
+/// All variables across every stack in one query (eliminates N+1 in list_stacks endpoints).
+pub fn list_all_stack_vars(store: *const Store) []NamedStackVar!io.IoErr in region {
+  q := try db.prepare(store.db, "SELECT stack, name, value, secret, plan_safe FROM stack_vars ORDER BY stack, name")
+  defer db.finalize(&q.statement)
+  rows: [..]NamedStackVar
+  for try db.next(&q.statement) {
+    #push(&rows, .{ stack: db.text(&q.statement, 0), v: .{ name: db.text(&q.statement, 1), value: db.text(&q.statement, 2), secret: db.integer(&q.statement, 3) != 0, plan_safe: db.integer(&q.statement, 4) != 0 } })
+  }
+  return rows[..]
 }
 
 pub fn list_stack_vars(store: *const Store, stack: str) []StackVar!io.IoErr in region {
@@ -673,8 +713,77 @@ pub struct ClaimCandidate {
   stack_config_version: i64,
 }
 
+/// Runs older than cursor run `before_id` (keyset pagination), newest first.
+pub fn list_runs_before(store: *const Store, stack: str, state: str, before_id: str, limit: i64) []RunRecord!io.IoErr in region {
+  if before_id.len == 0 { return try list_runs(store, stack, state, limit) }
+  cq := try db.prepare(store.db, "SELECT created_at, rowid FROM runs WHERE id = ?")
+  defer db.finalize(&cq.statement)
+  if !(try db.first(&cq.statement, before_id)) { return [] }
+  b_created := db.integer(&cq.statement, 0)
+  b_rowid := db.integer(&cq.statement, 1)
+  q: db.Prepared
+  if stack.len > 0 && state.len > 0 {
+    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE stack = ? AND state = ? AND (created_at < ? OR (created_at = ? AND rowid < ?)) ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    errdefer db.finalize(&q.statement)
+    try db.query(&q.statement, stack, state, b_created, b_created, b_rowid, limit)
+  } else if stack.len > 0 {
+    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE stack = ? AND (created_at < ? OR (created_at = ? AND rowid < ?)) ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    errdefer db.finalize(&q.statement)
+    try db.query(&q.statement, stack, b_created, b_created, b_rowid, limit)
+  } else if state.len > 0 {
+    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE state = ? AND (created_at < ? OR (created_at = ? AND rowid < ?)) ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    errdefer db.finalize(&q.statement)
+    try db.query(&q.statement, state, b_created, b_created, b_rowid, limit)
+  } else {
+    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE (created_at < ? OR (created_at = ? AND rowid < ?)) ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    errdefer db.finalize(&q.statement)
+    try db.query(&q.statement, b_created, b_created, b_rowid, limit)
+  }
+  defer db.finalize(&q.statement)
+  rows: [..]RunRecord
+  for try db.next(&q.statement) {
+    #push(&rows, read_run_row(&q.statement))
+  }
+  return rows[..]
+}
+
+/// First active worker run (`preparing`, `planning`, `applying`) of `stack`, if any.
+pub struct ActiveRunInfo {
+  found: bool,
+  id: str,
+  state: str,
+}
+
+pub fn stack_active_worker_run(store: *const Store, stack: str) ActiveRunInfo!io.IoErr in region {
+  q := try db.prepare(store.db, "SELECT id, state FROM runs WHERE stack = ? AND state IN ('preparing','planning','applying') LIMIT 1")
+  defer db.finalize(&q.statement)
+  if !(try db.first(&q.statement, stack)) { return .{} }
+  return .{ found: true, id: db.text(&q.statement, 0), state: db.text(&q.statement, 1) }
+}
+
+/// Whether `stack` has any non-terminal drift, tracked, or destroy run.
+pub fn stack_has_pending_drift_or_apply(store: *const Store, stack: str) bool!io.IoErr {
+  q := try db.prepare(store.db, "SELECT 1 FROM runs WHERE stack = ? AND state NOT IN ('finished','failed','discarded','canceled') AND run_type IN ('drift','tracked','destroy') LIMIT 1")
+  defer db.finalize(&q.statement)
+  return try db.first(&q.statement, stack)
+}
+
+/// Active worker runs whose lease has already expired at `now`.
+pub fn list_expired_leased_runs(store: *const Store, now: i64) []RunRecord!io.IoErr in region {
+  q := try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE state IN ('preparing','planning','applying') AND lease_expires > 0 AND lease_expires <= ? ORDER BY created_at ASC, rowid ASC", RunCols))
+  defer db.finalize(&q.statement)
+  try db.query(&q.statement, now)
+  rows: [..]RunRecord
+  for try db.next(&q.statement) {
+    #push(&rows, read_run_row(&q.statement))
+  }
+  return rows[..]
+}
+
 pub fn list_claimable_runs(store: *const Store, pool: str) []ClaimCandidate!io.IoErr in region {
-  q := try db.prepare(store.db, "SELECT r.id, r.stack, r.run_type, r.state, r.commit_sha, r.config_version, s.config_version FROM runs r JOIN stacks s ON s.name = r.stack WHERE r.state IN ('queued','confirmed') AND ((r.run_type = 'proposed' AND s.proposed_pool = ?) OR (r.run_type != 'proposed' AND s.worker_pool = ?)) ORDER BY r.created_at ASC, r.rowid ASC")
+  // Prioritize `confirmed` (approved applies) ahead of `queued` runs so approved applies are
+  // never blocked by an older queued run after a clock step.
+  q := try db.prepare(store.db, "SELECT r.id, r.stack, r.run_type, r.state, r.commit_sha, r.config_version, s.config_version FROM runs r JOIN stacks s ON s.name = r.stack WHERE r.state IN ('queued','confirmed') AND ((r.run_type = 'proposed' AND s.proposed_pool = ?) OR (r.run_type != 'proposed' AND s.worker_pool = ?)) ORDER BY CASE WHEN r.state = 'confirmed' THEN 0 ELSE 1 END, r.created_at ASC, r.rowid ASC")
   defer db.finalize(&q.statement)
   try db.query(&q.statement, pool, pool)
   rows: [..]ClaimCandidate
@@ -692,10 +801,10 @@ pub fn list_claimable_runs(store: *const Store, pool: str) []ClaimCandidate!io.I
   return rows[..]
 }
 
-/// Stacks that currently have an active tracked or destroy run past `queued` (excluding
-/// `confirmed`, which is claimed directly).
+/// Stacks that currently have an active tracked or destroy run past `queued` (including
+/// `confirmed`, so a queued run can never race with an approved apply on the same stack).
 pub fn list_held_stacks(store: *const Store) []str!io.IoErr in region {
-  q := try db.prepare(store.db, "SELECT DISTINCT stack FROM runs WHERE state IN ('preparing','planning','unconfirmed','applying') AND run_type IN ('tracked','destroy')")
+  q := try db.prepare(store.db, "SELECT DISTINCT stack FROM runs WHERE state IN ('preparing','planning','unconfirmed','confirmed','applying') AND run_type IN ('tracked','destroy')")
   defer db.finalize(&q.statement)
   rows: [..]str
   for try db.next(&q.statement) {
@@ -822,6 +931,10 @@ pub fn get_artifact(store: *const Store, run_id: str) ArtifactRecord!io.IoErr in
   defer db.finalize(&q.statement)
   if !(try db.first(&q.statement, run_id)) { fail .NotFound }
   raw := db.blob(&q.statement, 1)
+  if db.is_postgres(store.db) {
+    // On PostgreSQL db.blob already allocated into the active region.
+    return .{ sha256: db.text(&q.statement, 0), data: raw }
+  }
   copy := #alloc([]u8, raw.len)
   for b, i in raw { copy[i] = b }
   return .{ sha256: db.text(&q.statement, 0), data: copy }
@@ -893,6 +1006,15 @@ pub fn list_log_tail(store: *const Store, run_id: str, max_bytes: usize) LogTail
       before_id = eid
       entry := LogEntry{ id: eid, phase: db.text(&q.statement, 1), data: db.text(&q.statement, 2), created_at: db.integer(&q.statement, 3) }
       if total + entry.data.len > max_bytes {
+        // Never return 0 entries if the newest single log chunk alone exceeds max_bytes:
+        // slice its trailing UTF-8-aligned tail so the UI still shows recent output.
+        if tmp.len == 0 && max_bytes > 0 {
+          start := entry.data.len - max_bytes
+          for start < entry.data.len && (entry.data[start] & 0xc0) == 0x80 { start += 1 }
+          entry.data = #clone(entry.data[start..])
+          total = entry.data.len
+          #push(&tmp, entry)
+        }
         truncated = true
         done = true
         break
@@ -1063,10 +1185,24 @@ pub fn get_session(store: *const Store, raw_id: str) SessionRecord!io.IoErr in r
 }
 
 pub fn delete_session(store: *const Store, raw_id: str) !io.IoErr {
-  p := try db.prepare(store.db, "DELETE FROM sessions WHERE id_hash = ? OR expires_at < ?")
+  p := try db.prepare(store.db, "DELETE FROM sessions WHERE id_hash = ?")
   defer db.finalize(&p.statement)
   hbuf: [64]u8
-  try db.run(&p.statement, sha256_hex_buf(hbuf[..], raw_id), now_unix_secs())
+  try db.run(&p.statement, sha256_hex_buf(hbuf[..], raw_id))
+}
+
+/// Removes expired UI sessions (uses `sessions_expires` index).
+pub fn prune_expired_sessions(store: *const Store, now: i64) !io.IoErr {
+  p := try db.prepare(store.db, "DELETE FROM sessions WHERE expires_at < ?")
+  defer db.finalize(&p.statement)
+  try db.run(&p.statement, now)
+}
+
+/// Removes old commit pusher records older than `before` (e.g., 90 days) to bound table growth.
+pub fn prune_old_pushers(store: *const Store, before: i64) !io.IoErr {
+  p := try db.prepare(store.db, "DELETE FROM commit_pushers WHERE created_at < ?")
+  defer db.finalize(&p.statement)
+  try db.run(&p.statement, before)
 }
 
 // --- Webhook deliveries ---
@@ -1112,13 +1248,20 @@ pub fn delete_identity(store: *const Store, external: str) bool!io.IoErr {
   return found
 }
 
-/// Moves a mapping to another key (a mapping already under `to` wins); false when `from`
-/// had none.
-pub fn rename_identity(store: *const Store, from: str, to: str) bool!io.IoErr {
+pub struct RenameIdentityResult {
+  existed: bool,
+  moved: bool,
+}
+
+/// Moves a mapping to another key (a mapping already under `to` wins); reports both whether
+/// `from` existed and whether it actually moved to `to` (vs being dropped as a duplicate).
+pub fn rename_identity(store: *const Store, from: str, to: str) RenameIdentityResult!io.IoErr {
   p := try db.prepare(store.db, "INSERT INTO identities (external, subject, created_by, created_at) SELECT ?, subject, created_by, created_at FROM identities WHERE external = ? ON CONFLICT (external) DO NOTHING")
   defer db.finalize(&p.statement)
   try db.run(&p.statement, to, from)
-  return try delete_identity(store, from)
+  moved := db.changes(store.db) > 0
+  existed := try delete_identity(store, from)
+  return .{ existed: existed, moved: moved }
 }
 
 /// Ends people's sessions whose identity does not name its issuer (`oidc:<sub>`).
@@ -1154,6 +1297,19 @@ pub fn record_pusher(store: *const Store, repo: str, sha: str, identity: str) !i
   p := try db.prepare(store.db, "INSERT INTO commit_pushers (repo, sha, identity, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING")
   defer db.finalize(&p.statement)
   try db.run(&p.statement, repo, sha, identity, now_unix_secs())
+}
+
+/// Everyone recorded as having pushed any commit in `run_id`'s commit range to `repo`
+/// (single batched JOIN query instead of N+1 `pushers_of` calls).
+pub fn pushers_for_run(store: *const Store, repo: str, run_id: str) []str!io.IoErr in region {
+  q := try db.prepare(store.db, "SELECT DISTINCT cp.identity FROM run_commits rc JOIN commit_pushers cp ON cp.repo = ? AND cp.sha = rc.sha WHERE rc.run_id = ?")
+  defer db.finalize(&q.statement)
+  try db.query(&q.statement, repo, run_id)
+  rows: [..]str
+  for try db.next(&q.statement) {
+    #push(&rows, db.text(&q.statement, 0))
+  }
+  return rows[..]
 }
 
 /// Everyone recorded as having pushed `sha` to `repo`.
@@ -1348,12 +1504,18 @@ pub fn claim_outbox(store: *const Store, now: i64, limit: i64, hold_secs: i64) [
   out := rows[..]
   if out.len == 0 { return out }
   claim := random_hex(16)
-  u := try db.prepare(store.db, "UPDATE outbox SET next_at = ?, updated_at = ?, claim = ? WHERE id = ? AND state = 'pending'")
-  defer db.finalize(&u.statement)
-  for *r in out {
-    try db.run(&u.statement, now + hold_secs, now, claim, r.id)
+  // Batch the claim update into one round-trip instead of N sequential UPDATEs.
+  id_b := strings.make_builder(out.len * 10 + 96)
+  strings.push(&id_b, "UPDATE outbox SET next_at = ?, updated_at = ?, claim = ? WHERE state = 'pending' AND id IN (")
+  for *r, i in out {
+    if i > 0 { strings.push_byte(&id_b, ',') }
+    strings.push_format(&id_b, "{}", r.id)
     r.claim = claim
   }
+  strings.push_byte(&id_b, ')')
+  u := try db.prepare_uncached(store.db, strings.text(&id_b))
+  defer db.finalize(&u.statement)
+  try db.run(&u.statement, now + hold_secs, now, claim)
   return out
 }
 
@@ -1392,6 +1554,25 @@ pub fn list_outbox(store: *const Store, run_id: str, limit: i64) []OutboxRecord!
     q = try db.prepare(store.db, SqlListOutboxAll)
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, limit)
+  }
+  defer db.finalize(&q.statement)
+  rows: [..]OutboxRecord
+  for try db.next(&q.statement) { #push(&rows, read_outbox_row(&q.statement)) }
+  return rows[..]
+}
+
+/// Deliveries older than `before_id` (keyset pagination), newest first.
+pub fn list_outbox_before(store: *const Store, run_id: str, before_id: i64, limit: i64) []OutboxRecord!io.IoErr in region {
+  if before_id <= 0 { return try list_outbox(store, run_id, limit) }
+  q: db.Prepared
+  if run_id.len > 0 {
+    q = try db.prepare(store.db, strings.format("SELECT {} FROM outbox WHERE run_id = ? AND id < ? ORDER BY id DESC LIMIT ?", OutboxCols))
+    errdefer db.finalize(&q.statement)
+    try db.query(&q.statement, run_id, before_id, limit)
+  } else {
+    q = try db.prepare(store.db, strings.format("SELECT {} FROM outbox WHERE id < ? ORDER BY id DESC LIMIT ?", OutboxCols))
+    errdefer db.finalize(&q.statement)
+    try db.query(&q.statement, before_id, limit)
   }
   defer db.finalize(&q.statement)
   rows: [..]OutboxRecord

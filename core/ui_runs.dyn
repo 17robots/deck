@@ -18,9 +18,9 @@ fn run_rows(pg: *Page, runs: []const RunRecord, with_stack: bool, can_cta: bool)
     }
     return
   }
-  pg_print(pg, "<div class=\"table-wrap\"><table><tr><th>Run</th>")
-  if with_stack { pg_print(pg, "<th>Stack</th>") }
-  pg_print(pg, "<th>Type</th><th>State</th><th>Commit</th><th>Trigger</th><th>Created</th><th>Summary</th><th class=\"actions-th\">Actions</th></tr>")
+  pg_print(pg, "<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">Run</th>")
+  if with_stack { pg_print(pg, "<th scope=\"col\">Stack</th>") }
+  pg_print(pg, "<th scope=\"col\">Type</th><th scope=\"col\">State</th><th scope=\"col\">Commit</th><th scope=\"col\">Trigger</th><th scope=\"col\">Created</th><th scope=\"col\">Summary</th><th scope=\"col\" class=\"actions-th\">Actions</th></tr></thead><tbody>")
   for *r in runs {
     pg_print(pg, "<tr><td><a class=\"mono\" href=\"/ui/runs/{}\">{}</a></td>", r.id, r.id)
     if with_stack { pg_print(pg, "<td><a href=\"/ui/stacks/{}\">{}</a></td>", r.stack, r.stack) }
@@ -33,17 +33,18 @@ fn run_rows(pg: *Page, runs: []const RunRecord, with_stack: bool, can_cta: bool)
     pg_print(pg, "<td><span class=\"badge\">{}</span></td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td>{}</td><td class=\"faint\">{}</td><td class=\"wrap\">{}</td><td class=\"actions-td\"><div class=\"actions-cell\"><a class=\"{}\" href=\"/ui/runs/{}\">{}</a></div></td></tr>",
       r.run_type, state_badge_class(r.state), r.state, short_sha(r.commit_sha), r.trigger, when(r.created_at), clip(r.plan_summary, 120), act_cls, r.id, act_lbl)
   }
-  pg_print(pg, "</table></div>")
+  pg_print(pg, "</tbody></table></div>")
 }
 
 fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, login_redirect_url(req), [])
       return
     }
     name := http.param(req, "name") catch ""
+    before := query_param(req, "before")
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
     s := StackRecord{}
@@ -54,12 +55,16 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
       s = get_stack(st.deck.store, name) catch .{}
       if s.name.len > 0 {
         vars = list_stack_vars(st.deck.store, name) catch []
-        runs = list_runs(st.deck.store, name, "", 50) catch []
+        if before.len > 0 {
+          runs = list_runs_before(st.deck.store, name, "", before, 50) catch []
+        } else {
+          runs = list_runs(st.deck.store, name, "", 50) catch []
+        }
       }
       pending = pending_gates_locked(st.deck.store)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_principal(res, &p)) { return }
+    if !(try check_ui_principal(res, req, st, &p)) { return }
     if s.name.len == 0 {
       try not_found_page(res, req, st, &p, "There is no such stack.")
       return
@@ -123,8 +128,10 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
 
     if can_operate(&p, s.name) {
       pg_print(pg, "<section class=\"card\" id=\"trigger-run\"><div class=\"card-hd\"><h2>Trigger a run</h2><span class=\"faint\">Plan, review, then approve before apply</span></div><div class=\"card-bd\"><p class=\"muted\">Queue a tracked run (plan and apply after approval), a proposed dry run (plan only), or a drift check against this repository.</p><form class=\"stack\" method=\"post\" action=\"/ui/stacks/{}/trigger\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", s.name, p.csrf)
-      pg_print(pg, "<div class=\"form-grid\"><label class=\"field\">Type<select name=\"type\"><option value=\"tracked\">tracked (plan, then apply)</option><option value=\"proposed\">proposed (plan only)</option><option value=\"drift\">drift check</option><option value=\"destroy\">destroy</option></select></label>")
-      pg_print(pg, "<label class=\"field\">Branch<input type=\"text\" name=\"branch\" value=\"{}\"></label><label class=\"field\">Commit (empty: branch head)<input type=\"text\" name=\"commit_sha\" pattern=\"[0-9a-f]{{40}}|[0-9a-f]{{64}}\"></label><label class=\"field\">Message<input type=\"text\" name=\"message\" maxlength=\"200\"></label></div>", s.branch)
+      pg_print(pg, "<div class=\"form-grid\"><label class=\"field\">Type<select name=\"type\"><option value=\"tracked\">tracked (plan, then apply)</option><option value=\"proposed\">proposed (plan only)</option><option value=\"drift\">drift check</option>")
+      if s.target_kind != TargetRecipe { pg_print(pg, "<option value=\"destroy\">destroy</option>") }
+      pg_print(pg, "</select></label>")
+      pg_print(pg, "<label class=\"field\">Branch<input type=\"text\" name=\"branch\" value=\"{}\"></label><label class=\"field\">Commit (empty: branch head)<input type=\"text\" name=\"commit_sha\" pattern=\"[0-9a-f]{{40}}|[0-9a-f]{{64}}\" placeholder=\"40- or 64-char hex SHA\" title=\"40- or 64-character lowercase hexadecimal commit SHA\"></label><label class=\"field\">Message<input type=\"text\" name=\"message\" maxlength=\"200\"></label></div>", s.branch)
       if is_admin(&p) { pg_print(pg, "<label class=\"check-lbl\"><input type=\"checkbox\" name=\"rollback\" value=\"1\"> Rollback (tracked: apply an older commit)</label>") }
       if s.target_kind == TargetRecipe { arg_fields(pg, &s) }
       pg_print(pg, "<div><button class=\"btn primary\">Queue run</button></div></form></div></section>")
@@ -135,14 +142,17 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
       stack_form_fields(pg, &s, false, full_mode)
       pg_print(pg, "<div><button class=\"btn soft\">Save changes</button></div></form></div></details>")
 
-      pg_print(pg, "<details class=\"panel\"><summary><span>Delete stack</span><span class=\"faint\">Danger zone</span></summary><div class=\"card-bd\"><div class=\"banner bad\"><div><div class=\"banner-title\">Delete {}</div><div class=\"banner-sub\">Removes this stack and its configuration. Active runs or downstream dependencies must be cleared first.</div></div><form method=\"post\" action=\"/ui/stacks/{}/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn danger\">Delete stack</button></form></div></div></details>", s.name, s.name, p.csrf)
+      pg_print(pg, "<details class=\"panel\"><summary><span>Delete stack</span><span class=\"faint\">Danger zone</span></summary><div class=\"card-bd\"><div class=\"banner bad\"><div><div class=\"banner-title\">Delete {}</div><div class=\"banner-sub\">Removes this stack and its configuration. Active runs or downstream dependencies must be cleared first.</div></div><details><summary class=\"btn danger\">Delete stack&hellip;</summary><form method=\"post\" action=\"/ui/stacks/{}/delete\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn danger\">Confirm delete {}</button></form></details></div></div></details>", s.name, s.name, p.csrf, s.name)
     }
 
-    pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Runs</h2><span class=\"faint\">{} shown</span></div>", runs.len)
+    pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Runs</h2><div class=\"row\"><span class=\"faint\">{} shown</span>", runs.len)
+    if before.len > 0 { pg_print(pg, "<a class=\"btn xs ghost\" href=\"/ui/stacks/{}\">Newest</a>", s.name) }
+    if runs.len == 50 { pg_print(pg, "<a class=\"btn xs ghost\" href=\"/ui/stacks/{}?before={}\">Older &rarr;</a>", s.name, runs[runs.len - 1].id) }
+    pg_print(pg, "</div></div>")
     run_rows(pg, runs, false, can_operate(&p, s.name))
     pg_print(pg, "</section>")
     page_end(pg)
-    try send_page(res, 200, pg)
+    try send_page(res, st, 200, pg)
   }
 }
 
@@ -190,11 +200,12 @@ fn arg_fields(pg: *Page, s: *const StackRecord) in region {
 }
 
 /// The arguments the trigger form posted (see arg_fields).
-fn posted_args(req: *const http.Request, s: *const StackRecord) FormArgs in region {
+fn posted_args(fc: *FormCheck, req: *const http.Request, s: *const StackRecord) FormArgs in region {
   params := stack_params(s)
   if params.len == 0 {
     out: [..]str
-    raw := form_value(req, "args", MaxRunArgs * (MaxRunArgBytes + 2))
+    raw := read_form_value(fc, req, "args", MaxRunArgs * (MaxRunArgBytes + 2))
+    if fc.error.len > 0 { return .{ error: fc.error } }
     lines := strings.splitter(raw, "\n")
     for strings.next(&lines) {
       line := lines.item
@@ -206,7 +217,8 @@ fn posted_args(req: *const http.Request, s: *const StackRecord) FormArgs in regi
   values := #alloc([]str, params.len)
   for i in 0..params.len {
     max := if params[i].variadic.len > 0 { MaxRunArgs * (MaxRunArgBytes + 2) } else { MaxRunArgBytes }
-    values[i] = strings.replace(form_value(req, strings.format("arg_{}", i), max), "\r", "")
+    values[i] = strings.replace(read_form_value(fc, req, strings.format("arg_{}", i), max), "\r", "")
+    if fc.error.len > 0 { return .{ error: fc.error } }
   }
   return form_args(params, values)
 }
@@ -215,27 +227,28 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
-    csrf := form_value(req, "csrf", 128)
+    fc := FormCheck{}
+    csrf := read_form_value(&fc, req, "csrf", 128)
     name := http.param(req, "name") catch ""
-    rollback := form_value(req, "rollback", 8) == "1"
-    run_type := form_value(req, "type", 32)
-    branch := trim_ascii(form_value(req, "branch", 300))
-    commit_sha := trim_ascii(form_value(req, "commit_sha", 80))
-    message := form_value(req, "message", 1024)
+    rollback := read_form_value(&fc, req, "rollback", 8) == "1"
+    run_type := read_form_value(&fc, req, "type", 32)
+    branch := trim_ascii(read_form_value(&fc, req, "branch", 300))
+    commit_sha := trim_ascii(read_form_value(&fc, req, "commit_sha", 80))
+    message := read_form_value(&fc, req, "message", 1024)
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
     o := outcome_err(400, "bad form")
-    if csrf_matches(&p, csrf) {
+    if csrf_matches(&p, csrf) && fc.error.len == 0 {
       s := get_stack(st.deck.store, name) catch .{}
       args_json: str = "[]"
       args_ok := true
       if s.target_kind == TargetRecipe {
-        fa := posted_args(req, &s)
+        fa := posted_args(&fc, req, &s)
         if !fa.ok {
-          o = outcome_err(400, fa.error)
+          o = outcome_err(if fc.too_large { 413 } else { 400 }, fa.error)
           args_ok = false
         } else {
           args_json = json.marshal<[]str>(fa.args) catch "[]"
@@ -251,12 +264,16 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
       }
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
+    if fc.error.len > 0 {
+      try error_page(res, req, st, &p, form_check_status(&fc), fc.error, strings.format("/ui/stacks/{}", name))
+      return
+    }
     if !o.ok {
       try error_page(res, req, st, &p, o.status, o.error, strings.format("/ui/stacks/{}", name))
       return
     }
-    try http.redirect(res, strings.format("/ui/runs/{}", o.id), [])
+    try ui_redirect(res, st, strings.format("/ui/runs/{}", o.id), [])
   }
 }
 
@@ -264,6 +281,10 @@ fn action_form(pg: *Page, p: *const Principal, run_id: str, action: str, label: 
   pg_print(pg, "<form class=\"row\" method=\"post\" action=\"/ui/runs/{}/{}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", run_id, action, p.csrf)
   if with_note { pg_print(pg, "<input type=\"text\" name=\"note\" placeholder=\"Optional note\" size=\"20\" maxlength=\"500\">") }
   pg_print(pg, "<button class=\"btn {}\">{}</button></form>", cls, label)
+}
+
+fn confirmed_action_form(pg: *Page, p: *const Principal, run_id: str, action: str, label: str, confirm_label: str, cls: str) in region {
+  pg_print(pg, "<details><summary class=\"btn {}\">{}</summary><form class=\"row\" method=\"post\" action=\"/ui/runs/{}/{}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn {}\">{}</button></form></details>", cls, label, run_id, action, p.csrf, cls, confirm_label)
 }
 
 fn render_policy_card(pg: *Page, raw: str, denies: i64, warns: i64) in region {
@@ -299,19 +320,20 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, login_redirect_url(req), [])
       return
     }
     id := http.param(req, "id") catch ""
+    norefresh := query_param(req, "norefresh") == "1"
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
-    dt := RunDetail{}
+    raw := RunDetailRaw{}
     size: i64 = 0
     tail := LogTail{}
     pending: i64 = 0
     if p.ok {
-      dt = run_detail(st.deck, id)
-      if dt.run.id.len > 0 {
+      raw = run_detail_locked(st.deck, id)
+      if raw.run.id.len > 0 {
         size = run_log_size(st.deck.store, id) catch 0
         if size > 0 {
           tail = list_log_tail(st.deck.store, id, PageLogBytes) catch .{}
@@ -320,13 +342,15 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
       pending = pending_gates_locked(st.deck.store)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_principal(res, &p)) { return }
-    r := &dt.run
-    if r.id.len == 0 {
+    if !(try check_ui_principal(res, req, st, &p)) { return }
+    if raw.run.id.len == 0 {
       try not_found_page(res, req, st, &p, "There is no such run.")
       return
     }
-    refresh: i64 = if !terminal_state(r.state) && r.state != StateUnconfirmed { 3 } else { 0 }
+    dt := finish_run_detail(&raw)
+    r := &dt.run
+    active_run := !terminal_state(r.state) && r.state != StateUnconfirmed
+    refresh: i64 = if active_run && !norefresh { 3 } else { 0 }
     approved := count_approved_for_gate(dt.approvals, r.gate_index)
     change_count: i64 = 0
     for *pa in dt.actions {
@@ -336,9 +360,17 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     full_mode := ui_is_full(req, st)
     theme := ui_theme(req, st)
     pg := new_page()
-    shell_head(pg, r.id, strings.format("Run {}", r.id), "stacks", pending, &p, refresh, full_mode, strings.format("/ui/runs/{}", r.id), theme)
+    run_path := if norefresh { strings.format("/ui/runs/{}?norefresh=1", r.id) } else { strings.format("/ui/runs/{}", r.id) }
+    shell_head(pg, r.id, strings.format("Run {}", r.id), "stacks", pending, &p, refresh, full_mode, run_path, theme)
     pg_print(pg, "<span class=\"{}\">{}</span><span class=\"badge\">{}</span>", state_badge_class(r.state), r.state, r.run_type)
     topbar_actions(pg)
+    if active_run {
+      if norefresh {
+        pg_print(pg, "<a class=\"btn sm\" href=\"/ui/runs/{}\">Resume auto-refresh</a>", r.id)
+      } else {
+        pg_print(pg, "<a class=\"btn sm\" href=\"/ui/runs/{}?norefresh=1\">Pause auto-refresh</a>", r.id)
+      }
+    }
     if dt.plan_sha256.len > 0 { pg_print(pg, "<a class=\"btn sm\" href=\"/ui/runs/{}/plan\">Download plan</a>", r.id) }
     pg_print(pg, "<a class=\"btn sm\" href=\"/ui/stacks/{}\">Stack {}</a>", r.stack, r.stack)
     topbar_end(pg)
@@ -358,12 +390,18 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
         pg_print(pg, "<div class=\"banner\"><div><div class=\"banner-title\">{}</div><div class=\"banner-sub\">{}</div></div><div class=\"row\">", gate_title, gate_sub)
         action_form(pg, &p, r.id, "approve", "Approve", "primary", true)
         action_form(pg, &p, r.id, "reject", "Reject", "danger", true)
-        action_form(pg, &p, r.id, "discard", "Discard", "ghost", false)
+        confirmed_action_form(pg, &p, r.id, "discard", "Discard...", "Confirm discard", "ghost")
         pg_print(pg, "</div></div>")
       } else {
-        sub := if r.cancel_requested { "Cancel requested — the worker will stop the job at its next heartbeat." } else { "Run in progress. Auto-refreshing every 3 seconds." }
+        sub := if r.cancel_requested {
+          "Cancel requested — the worker will stop the job at its next heartbeat."
+        } else if norefresh {
+          "Run in progress. Auto-refresh is paused."
+        } else {
+          "Run in progress. Auto-refreshing every 3 seconds."
+        }
         pg_print(pg, "<div class=\"banner info\"><div><div class=\"banner-title\">Run is {}</div><div class=\"banner-sub\">{}</div></div><div class=\"row\">", r.state, sub)
-        action_form(pg, &p, r.id, "cancel", "Cancel run", "danger", false)
+        confirmed_action_form(pg, &p, r.id, "cancel", "Cancel run...", "Confirm cancel", "danger")
         pg_print(pg, "</div></div>")
       }
     }
@@ -429,18 +467,18 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     }
 
     if dt.commits.len > 0 {
-      pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Commits since last applied</h2><span class=\"faint\">Pushers, authors &amp; committers cannot approve</span></div><div class=\"table-wrap\"><table><tr><th>Commit</th><th>Author</th><th>Committer</th></tr>")
+      pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Commits since last applied</h2><span class=\"faint\">Pushers, authors &amp; committers cannot approve</span></div><div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">Commit</th><th scope=\"col\">Author</th><th scope=\"col\">Committer</th></tr></thead><tbody>")
       for *c in dt.commits {
         pg_print(pg, "<tr><td><code>{}</code></td><td>{}</td><td>{}</td></tr>", short_sha(c.sha), c.author, c.committer)
       }
       if dt.commits_truncated { pg_print(pg, "<tr><td colspan=\"3\" class=\"muted\">more not listed</td></tr>") }
-      pg_print(pg, "</table></div></section>")
+      pg_print(pg, "</tbody></table></div></section>")
     }
 
-    if dt.actions.len > 0 {
+    if change_count > 0 {
       pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Planned changes</h2><div class=\"row\"><span class=\"faint\">From stored plan artifact</span>")
       if dt.plan_sha256.len > 0 { pg_print(pg, "<a class=\"btn sm\" href=\"/ui/runs/{}/plan\">Download raw plan</a>", r.id) }
-      pg_print(pg, "</div></div><div class=\"table-wrap\"><table><tr><th>Action</th><th>Address</th><th>Kind</th><th>Summary</th></tr>")
+      pg_print(pg, "</div></div><div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">Action</th><th scope=\"col\">Address</th><th scope=\"col\">Kind</th><th scope=\"col\">Summary</th></tr></thead><tbody>")
       shown: usize = 0
       for *pa in dt.actions {
         if pa.action == "noop" || pa.action == "unchanged" { continue }
@@ -452,7 +490,7 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
         addr := if pa.stack.len > 0 { strings.format("{}: {}", pa.stack, pa.address) } else { pa.address }
         pg_print(pg, "<tr><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td>{}</td><td class=\"wrap\">{}</td></tr>", plan_action_badge_class(pa.action), pa.action, addr, pa.kind, clip(pa.summary, 300))
       }
-      pg_print(pg, "</table></div></section>")
+      pg_print(pg, "</tbody></table></div></section>")
     }
 
     pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Log</h2><div class=\"row\">")
@@ -461,14 +499,14 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     if size == 0 {
       pg_print(pg, "<div class=\"empty\">No output yet.</div>")
     } else {
-      if tail.truncated { pg_print(pg, "<p class=\"muted\">Showing the last {} bytes; <code>deck run logs {}</code> prints it all.</p>", tail.bytes, r.id) }
+      if tail.truncated { pg_print(pg, "<p class=\"muted\">Showing the last {} bytes; <code>deck runs logs {}</code> prints it all.</p>", tail.bytes, r.id) }
       pg_print(pg, "<pre class=\"terminal\">")
       for *e in tail.entries { pg_text(pg, e.data) }
       pg_print(pg, "</pre>")
     }
     pg_print(pg, "</div></section>")
     page_end(pg)
-    try send_page(res, 200, pg)
+    try send_page(res, st, 200, pg)
   }
 }
 
@@ -476,7 +514,7 @@ fn ui_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) 
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, login_redirect_url(req), [])
       return
     }
     id := http.param(req, "id") catch ""
@@ -491,22 +529,40 @@ fn ui_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) 
       }
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_principal(res, &p)) { return }
+    if !(try check_ui_principal(res, req, st, &p)) { return }
     if r.id.len == 0 || art.sha256.len == 0 {
       try not_found_page(res, req, st, &p, "This run has no stored plan artifact.")
       return
     }
     disp := strings.format("attachment; filename=\"{}.plan\"", r.id)
-    try http.respond(res, art.data, .{
-      status: 200,
-      content_type: "application/octet-stream",
-      headers: [
-        .{ name: "X-Deck-Plan-Sha256", value: art.sha256 },
-        .{ name: "Content-Disposition", value: disp },
-        .{ name: "X-Content-Type-Options", value: "nosniff" },
-        .{ name: "Cache-Control", value: "no-store" },
-      ],
-    })
+    if st.tls_on {
+      try http.respond(res, art.data, .{
+        status: 200,
+        content_type: "application/octet-stream",
+        headers: [
+          .{ name: "X-Deck-Plan-Sha256", value: art.sha256 },
+          .{ name: "Content-Disposition", value: disp },
+          .{ name: "X-Content-Type-Options", value: "nosniff" },
+          .{ name: "Cache-Control", value: "no-store" },
+          .{ name: "Referrer-Policy", value: "no-referrer" },
+          .{ name: "X-Frame-Options", value: "DENY" },
+          .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
+        ],
+      })
+    } else {
+      try http.respond(res, art.data, .{
+        status: 200,
+        content_type: "application/octet-stream",
+        headers: [
+          .{ name: "X-Deck-Plan-Sha256", value: art.sha256 },
+          .{ name: "Content-Disposition", value: disp },
+          .{ name: "X-Content-Type-Options", value: "nosniff" },
+          .{ name: "Cache-Control", value: "no-store" },
+          .{ name: "Referrer-Policy", value: "no-referrer" },
+          .{ name: "X-Frame-Options", value: "DENY" },
+        ],
+      })
+    }
   }
 }
 
@@ -540,32 +596,37 @@ fn ui_run_action(res: *http.Response, req: *const http.Request, st: *ServerState
   region {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
-      try http.redirect(res, "/ui/login", [])
+      try ui_redirect(res, st, "/ui/login", [])
       return
     }
-    csrf := form_value(req, "csrf", 128)
+    fc := FormCheck{}
+    csrf := read_form_value(&fc, req, "csrf", 128)
     id := http.param(req, "id") catch ""
     action := http.param(req, "action") catch ""
     valid_action := action == "approve" || action == "reject" || action == "cancel" || action == "discard"
-    note := form_value(req, "note", 2048)
+    note := read_form_value(&fc, req, "note", 2048)
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
     o := Outcome{}
-    if csrf_matches(&p, csrf) && valid_action {
+    if csrf_matches(&p, csrf) && valid_action && fc.error.len == 0 {
       o = decide_run(st.deck, &p, id, action, note)
     }
     if !(try ui_end_section(res, req, st)) { return }
-    if !(try check_ui_post_principal(res, &p, csrf)) { return }
+    if !(try check_ui_post_principal(res, req, st, &p, csrf)) { return }
     if !valid_action {
       try error_page(res, req, st, &p, 404, "unknown action", "/ui")
       return
     }
     back := strings.format("/ui/runs/{}", id)
+    if fc.error.len > 0 {
+      try error_page(res, req, st, &p, form_check_status(&fc), fc.error, back)
+      return
+    }
     if !o.ok {
       try error_page(res, req, st, &p, o.status, o.error, back)
       return
     }
-    try http.redirect(res, back, [])
+    try ui_redirect(res, st, back, [])
   }
 }
 

@@ -196,6 +196,11 @@ fn interpolate_in(ctx: *RecipeCtx, s: str, bound: []const Bound, recipe: *const 
   out := strings.make_builder(s.len + 32)
   i: usize = 0
   for i < s.len {
+    if s[i] == '\\' && i + 2 < s.len && s[i + 1] == '{' && s[i + 2] == '{' {
+      strings.push(&out, "{{")
+      i += 3
+      continue
+    }
     if i + 1 < s.len && s[i] == '{' && s[i + 1] == '{' {
       j := i + 2
       found := false
@@ -327,26 +332,47 @@ fn visit(ctx: *RecipeCtx, w: *Walk, r: *const RecipeDef, args: []const str) Text
       return text_err(strings.format("dependency cycle: {} -> {}", chain, r.name))
     }
   }
-  key := if args.len == 0 {
-    r.name
-  } else {
-    strings.format("{}\u{1f}{}", r.name, strings.join(args, "\u{1f}"))
-  }
-  for d in w.done {
-    if d == key { return text_ok("") }
-  }
   bb := bind_args(ctx, r, args)
   if !bb.ok { return text_err(bb.error) }
   bound := bb.bound
+  // Deduplicate by resolved bound values so `deps = ["build", "build prod"]` runs once when prod is default.
+  key_b := strings.make_builder(r.name.len + 32)
+  strings.push(&key_b, r.name)
+  for *b in bound {
+    strings.push_byte(&key_b, 0x1e)
+    for v in b.values {
+      strings.push_byte(&key_b, 0x1f)
+      strings.push(&key_b, v)
+    }
+  }
+  key := strings.text(&key_b)
+  for d in w.done {
+    if d == key { return text_ok("") }
+  }
   #push(&w.path, r.name)
   for dep in r.deps {
-    t := interpolate_in(ctx, dep, bound, r, true, 0)
-    if !t.ok { return t }
-    words := split_words(t.value)
-    if words.len == 0 { return text_err(strings.format("recipe '{}': dep '{}' is empty", r.name, dep)) }
-    target := find_recipe(ctx.file, words[0])
-    if target == nil { return text_err(strings.format("recipe '{}': dep '{}' is not a recipe", r.name, words[0])) }
-    t2 := visit(ctx, w, target, words[1..])
+    raw_words := split_words(dep)
+    if raw_words.len == 0 { return text_err(strings.format("recipe '{}': dep '{}' is empty", r.name, dep)) }
+    t0 := interpolate_in(ctx, raw_words[0], bound, r, true, 0)
+    if !t0.ok { return t0 }
+    target := find_recipe(ctx.file, t0.value)
+    if target == nil { return text_err(strings.format("recipe '{}': dep '{}' is not a recipe", r.name, t0.value)) }
+    dep_args: [..]str
+    #reserve(&dep_args, raw_words.len)
+    for part in raw_words[1..] {
+      sole := sole_template_name(part)
+      if sole.len > 0 {
+        b := find_bound(bound, sole)
+        if b != nil && b.variadic {
+          for v in b.values { #push(&dep_args, v) }
+          continue
+        }
+      }
+      t := interpolate_in(ctx, part, bound, r, true, 0)
+      if !t.ok { return t }
+      #push(&dep_args, t.value)
+    }
+    t2 := visit(ctx, w, target, dep_args[..])
     if !t2.ok { return t2 }
   }
   _ = #pop(&w.path) catch r.name
@@ -529,17 +555,26 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep in region
       if s.dam.stack.len > 0 {
         t := interpolate_in(ctx, s.dam.stack, st.bound, r, true, 0)
         if !t.ok { return resolved_err(t.error) }
+        if t.value.len == 0 || !valid_rel_path(t.value) || t.value[0] == '-' {
+          return resolved_err(strings.format("dam stack '{}' must be a relative path without '..' or leading '-'", clip(t.value, 80)))
+        }
         d.stack = t.value
       }
       if s.dam.project.len > 0 {
         t := interpolate_in(ctx, s.dam.project, st.bound, r, true, 0)
         if !t.ok { return resolved_err(t.error) }
+        if t.value.len == 0 || !valid_rel_path(t.value) || t.value[0] == '-' {
+          return resolved_err(strings.format("dam project '{}' must be a relative path without '..' or leading '-'", clip(t.value, 80)))
+        }
         d.project = t.value
       }
       pol := #alloc([]str, s.dam.policy.len)
       for i in 0..s.dam.policy.len {
         t := interpolate_in(ctx, s.dam.policy[i], st.bound, r, true, 0)
         if !t.ok { return resolved_err(t.error) }
+        if t.value.len == 0 || !valid_rel_path(t.value) || t.value[0] == '-' {
+          return resolved_err(strings.format("dam policy '{}' must be a relative path without '..' or leading '-'", clip(t.value, 80)))
+        }
         pol[i] = t.value
       }
       d.policy = pol
@@ -559,7 +594,11 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep in region
 /// apply of the same stack applies it, and on the server it is one of the run's artifacts.
 pub fn dam_plan_path(d: *const DamDef) str in region {
   target := if d.stack.len > 0 { d.stack } else { d.project }
-  return strings.format(".deck/plans/{}.plan", sanitize_path_name(target))
+  clean := sanitize_path_name(target)
+  if clean == target {
+    return strings.format(".deck/plans/{}.plan", clean)
+  }
+  return strings.format(".deck/plans/{}-{}.plan", clean, sha256_str(target)[..8])
 }
 
 fn sanitize_path_name(s: str) str in region {
@@ -584,6 +623,8 @@ pub struct GateSource {
   label: str,
   canons: []str,
   keys: []str,
+  /// Recipe aliases for each step (parallel to `keys`), so protected_steps cannot be bypassed via aliases.
+  aliases: [][]str,
   /// Index of its first approve step; canons.len when it has none.
   gate: usize,
   /// All approve steps in order.
@@ -597,6 +638,7 @@ pub struct GateSource {
 pub fn gate_source(label: str, plan: *const FlatPlan) GateSource in region {
   canons := #alloc([]str, plan.steps.len)
   keys := #alloc([]str, plan.steps.len)
+  aliases := #alloc([][]str, plan.steps.len)
   gates: [..]GateStop
   g := plan.steps.len
   approvals: i64 = 0
@@ -604,6 +646,7 @@ pub fn gate_source(label: str, plan: *const FlatPlan) GateSource in region {
     st := &plan.steps[i]
     canons[i] = st.canon
     keys[i] = st.key
+    aliases[i] = st.recipe.aliases
     if st.step.kind == .Approve {
       if g == plan.steps.len { g = i }
       req := st.step.approvals
@@ -612,7 +655,7 @@ pub fn gate_source(label: str, plan: *const FlatPlan) GateSource in region {
       if req > approvals { approvals = req }
     }
   }
-  return .{ label: label, canons: canons, keys: keys, gate: g, gates: gates[..], approvals: approvals }
+  return .{ label: label, canons: canons, keys: keys, aliases: aliases, gate: g, gates: gates[..], approvals: approvals }
 }
 
 pub struct GateDecision {
@@ -635,6 +678,24 @@ pub fn protected_match(protected: []const str, key: str) bool {
   for p in protected {
     if p == "*" || p == key { return true }
     if slash < key.len && p == key[..slash] { return true }
+  }
+  return false
+}
+
+/// Whether step key `key` ("recipe/step") or any alias of its recipe is named by `protected`
+/// ("*", "recipe" or "recipe/step").
+pub fn protected_match_step(protected: []const str, key: str, aliases: []const str) bool {
+  if protected_match(protected, key) { return true }
+  if aliases.len == 0 { return false }
+  slash := find_byte(key, '/')
+  step_part := if slash < key.len { key[slash + 1..] } else { "" }
+  for al in aliases {
+    for p in protected {
+      if p == al { return true }
+      if step_part.len > 0 && p.len == al.len + 1 + step_part.len && strings.starts_with(p, al) && p[al.len] == '/' && p[al.len + 1..] == step_part {
+        return true
+      }
+    }
   }
   return false
 }
@@ -696,7 +757,8 @@ pub fn merge_gate_from(commit: *const GateSource, trusted: []const GateSource, p
       }
       sg := src.gate
       for i in 0..sg {
-        if protected_match(protected, src.keys[i]) {
+        als: []const str = if i < src.aliases.len { src.aliases[i] } else { [] }
+        if protected_match_step(protected, src.keys[i], als) {
           sg = i
           break
         }
@@ -754,7 +816,8 @@ pub fn merge_gate_from(commit: *const GateSource, trusted: []const GateSource, p
   if gate_index == 0 {
     for i in 0..n {
       if i >= g { break }
-      if protected_match(protected, commit.keys[i]) {
+      als: []const str = if i < commit.aliases.len { commit.aliases[i] } else { [] }
+      if protected_match_step(protected, commit.keys[i], als) {
         g = i
         wait = true
         reason = strings.format("the pipeline protects step {}", commit.keys[i])

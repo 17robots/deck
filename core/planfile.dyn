@@ -71,17 +71,21 @@ struct AddPlanResult {
   error: str,
 }
 
+const MaxPlanCount: i64 = 1000000000
+
+fn add_count(dst: *i64, n: i64) bool {
+  if n < 0 || n > MaxPlanCount || dst.* > MaxPlanCount - n { return false }
+  dst.* += n
+  return true
+}
+
 fn add_plan(data: []const u8, f: *PlanFacts, actions: *[..]PlanAction) AddPlanResult in region {
   p := json.unmarshal_bytes<SavedPlan>(data) catch { return .{ error: "a plan file is not JSON" } }
   if p.format != DamPlanFormat { return .{ error: strings.format("a plan file has format '{}', not {}", clip(p.format, 40), DamPlanFormat) } }
   c := &f.counts
-  if p.summary.creates < 0 || p.summary.updates < 0 || p.summary.moves < 0 || p.summary.drifts < 0 || p.summary.destroys < 0 || p.summary.unchanged < 0 { return .{ error: "a plan file has negative counts" } }
-  c.creates += p.summary.creates
-  c.updates += p.summary.updates
-  c.moves += p.summary.moves
-  c.drifts += p.summary.drifts
-  c.destroys += p.summary.destroys
-  c.unchanged += p.summary.unchanged
+  if !add_count(&c.creates, p.summary.creates) || !add_count(&c.updates, p.summary.updates) || !add_count(&c.moves, p.summary.moves) || !add_count(&c.drifts, p.summary.drifts) || !add_count(&c.destroys, p.summary.destroys) || !add_count(&c.unchanged, p.summary.unchanged) {
+    return .{ error: "a plan file has invalid counts" }
+  }
   #reserve(actions, actions.len + p.actions.len)
   for *a in p.actions {
     #push(actions, .{ stack: p.stack_name, address: a.address, action: a.action, kind: a.kind, summary: a.summary })
@@ -113,7 +117,7 @@ pub fn plan_facts(data: []const u8) PlanFacts in region {
     if !res.ok { return .{ error: res.error } }
   }
   c := &f.counts
-  if c.creates + c.updates + c.moves + c.drifts + c.destroys > 0 { f.has_changes = true }
+  if c.creates > 0 || c.updates > 0 || c.moves > 0 || c.drifts > 0 || c.destroys > 0 { f.has_changes = true }
   f.ok = true
   f.summary = counts_text(c)
   f.actions = actions[..]

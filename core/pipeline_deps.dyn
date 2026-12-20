@@ -23,6 +23,11 @@ pub struct RunInputs {
   run: str,
   commit_sha: str,
   outputs: []JobVar,
+  /// External/deck identities behind the upstream run (commit authors, committers, pushers,
+  /// and chained upstreams) so self-approval checks follow changes across `after` pipelines.
+  authors: []str,
+  /// True when the upstream run had an unmapped/empty commit author or truncated range.
+  unmapped_authors: bool,
 }
 
 /// An output's name: a letter or '_', then letters, digits and '_' (it becomes part of an
@@ -75,7 +80,8 @@ pub fn parse_outputs(data: []const u8) ParsedOutputs in region {
     n += 1
     line := lines.item
     if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
-    if trim_ascii(line).len == 0 || line[0] == '#' { continue }
+    trimmed := trim_ascii(line)
+    if trimmed.len == 0 || trimmed[0] == '#' { continue }
     why: str = ""
     eq := strings.find(line, "=") catch line.len
     if eq == line.len {
@@ -96,13 +102,13 @@ pub fn parse_outputs(data: []const u8) ParsedOutputs in region {
   return .{ vars: vars[..], warnings: warns[..] }
 }
 
-/// Normalizes a `dam` output name into an uppercase environment-variable suffix (replacing `-`
-/// with `_`). Returns "" when the result is not a valid output name.
+/// Normalizes a `dam` output name into an uppercase environment-variable suffix (replacing
+/// `-`, `/` and `.` with `_`). Returns "" when the result is not a valid output name.
 pub fn normalize_dam_output_name(raw: str) str in region {
   if raw.len == 0 || raw.len > MaxOutputNameBytes { return "" }
   out := strings.make_builder(raw.len)
   for c in raw {
-    strings.push_byte(&out, if c == '-' { '_' } else { bytes.ascii_upper(c) })
+    strings.push_byte(&out, if c == '-' || c == '/' || c == '.' { '_' } else { bytes.ascii_upper(c) })
   }
   res := strings.text(&out)
   if !valid_output_name(res) { return "" }
@@ -111,7 +117,7 @@ pub fn normalize_dam_output_name(raw: str) str in region {
 
 fn dam_scalar_value(v: *const json.Value) str {
   return case json.kind(v) {
-    .String => if v.text.len == 0 || v.text == "<sensitive>" || v.text == "<redacted>" { "" } else { v.text }
+    .String => if v.text.len == 0 || v.text == "<sensitive>" || v.text == "<redacted>" || v.text == "[redacted]" { "" } else { v.text }
     .Number => v.text
     .Bool => if v.boolean { "true" } else { "false" }
     _ => ""
@@ -414,7 +420,29 @@ pub fn trigger_downstream(d: *Deck, run_id: str) {
     if r.run_type != TypeTracked { return }
     downs := downstream_of(d, r.stack)
     if downs.len == 0 { return }
-    inp := RunInputs{ upstream: r.stack, run: r.id, commit_sha: r.commit_sha, outputs: run_outputs(&r) }
+    // Collect upstream commit authors, committers, pushers, and chained upstream authors so
+    // nobody who authored or pushed the upstream change can self-approve downstream pipelines.
+    up_authors: [..]str
+    up_unmapped := false
+    if !system_author(r.author) { add_unique(&up_authors, r.author) }
+    prev_in := run_inputs(&r)
+    for a in prev_in.authors { add_unique(&up_authors, a) }
+    if prev_in.unmapped_authors { up_unmapped = true }
+    up_stack := get_stack(d.store, r.stack) catch .{}
+    rng := get_run_range(d.store, r.id) catch .{}
+    if rng.reported {
+      if rng.truncated { up_unmapped = true }
+      for *c in rng.commits {
+        if c.author.len > 0 { add_unique(&up_authors, strings.format("email:{}", c.author)) } else { up_unmapped = true }
+        if c.committer.len > 0 { add_unique(&up_authors, strings.format("email:{}", c.committer)) } else { up_unmapped = true }
+      }
+      if up_stack.repo_url.len > 0 {
+        repo := normalize_repo_url(up_stack.repo_url)
+        ps := pushers_for_run(d.store, repo, r.id) catch []
+        for x in ps { add_unique(&up_authors, x) }
+      }
+    }
+    inp := RunInputs{ upstream: r.stack, run: r.id, commit_sha: r.commit_sha, outputs: run_outputs(&r), authors: up_authors[..], unmapped_authors: up_unmapped }
     inputs := json.marshal<RunInputs>(inp) catch { return }
     sha := r.commit_sha
     if sha.len > 12 { sha = sha[..12] }

@@ -99,6 +99,7 @@ pub fn validate_stack(s: *const StackRecord) str in region {
   if s.target_kind == TargetRecipe {
     if !valid_recipe_name(s.target) { return "recipe must be a recipe name: letters, digits, '_', '-' and '.'" }
     if s.autodeploy { return "autodeploy is for dam stacks; a recipe pipeline's approve steps and protected steps decide what waits for approval" }
+    if s.policy.len > 0 || s.policy_file.len > 0 { return "stack policy / policy_file is for dam stacks and projects; recipe pipelines pass policies on their dam steps" }
   } else {
     if s.target_kind != TargetStack && s.target_kind != TargetProject { return "target kind must be stack, project or recipe" }
     if s.target.len == 0 || !valid_rel_path(s.target) { return "stack_file / project_file must be a path relative to the stack path, without '..'" }
@@ -353,6 +354,7 @@ pub fn save_stack(d: *Deck, p: *const Principal, name: str, obj: *const json.Val
   if !create {
     s = get_stack(d.store, name) catch { return outcome_err(404, "stack not found") }
   }
+  old_drift_schedule := s.drift_schedule
   c := BodyCheck{}
   ch := apply_stack_json(&c, &s, obj)
   if c.error.len > 0 { return outcome_err(400, c.error) }
@@ -367,8 +369,24 @@ pub fn save_stack(d: *Deck, p: *const Principal, name: str, obj: *const json.Val
     vw := validate_var(v)
     if vw.len > 0 { return outcome_err(400, vw) }
   }
-  existing := list_stack_vars(d.store, name) catch []
-  if !create && existing.len + ch.set.len > MaxVarsPerStack + ch.unset.len {
+  // Compute exact final variable count so create cannot exceed MaxVarsPerStack, updates at
+  // the limit succeed, and nonexistent names in `unset` cannot inflate the limit.
+  final_names: [..]str
+  if !create {
+    existing := list_stack_vars(d.store, name) catch []
+    for *ev in existing {
+      removed := false
+      for u in ch.unset {
+        if u == ev.name {
+          removed = true
+          break
+        }
+      }
+      if !removed { add_unique(&final_names, ev.name) }
+    }
+  }
+  for *v in ch.set { add_unique(&final_names, v.name) }
+  if final_names.len > MaxVarsPerStack {
     return outcome_err(400, strings.format("a stack holds at most {} variables", MaxVarsPerStack))
   }
   if create {
@@ -380,6 +398,10 @@ pub fn save_stack(d: *Deck, p: *const Principal, name: str, obj: *const json.Val
     // Bumps config_version: a run planned before any change of the settings or variables
     // is refused at apply.
     update_stack(d.store, &s) catch { return outcome_err(500, "cannot save the stack") }
+    if s.drift_schedule.len > 0 && s.drift_schedule != old_drift_schedule {
+      // Avoid retroactively firing a drift run for minutes before the schedule was added.
+      set_stack_drift_checked(d.store, name, now_unix_secs()) catch {}
+    }
   }
   names: [..]str
   #reserve(&names, ch.set.len + ch.unset.len)
@@ -408,10 +430,8 @@ fn policy_digest(policy: str) str in region {
 
 pub fn remove_stack(d: *Deck, p: *const Principal, name: str) Outcome in region {
   if !is_admin(p) { return outcome_err(403, "admin role required") }
-  active := list_runs(d.store, name, "", 1000) catch []
-  for *r in active {
-    if worker_state(r.state) { return outcome_err(409, strings.format("run {} is {}; cancel it first", r.id, r.state)) }
-  }
+  act := stack_active_worker_run(d.store, name) catch { return outcome_err(500, "cannot check active runs") }
+  if act.found { return outcome_err(409, strings.format("run {} is {}; cancel it first", act.id, act.state)) }
   downs := downstream_of(d, name)
   if downs.len > 0 { return outcome_err(409, strings.format("{} run(s) after this pipeline; take it out of their 'after' first", strings.join(downs, ", "))) }
   found := delete_stack(d.store, name) catch { return outcome_err(500, "cannot delete the stack") }
@@ -499,6 +519,7 @@ pub fn create_run(d: *Deck, req: *const RunRequest) Outcome in region {
   if sha.len > 0 && !valid_commit_sha(sha) { return outcome_err(400, "commit_sha must be a full 40- or 64-digit lowercase hex commit id") }
   if req.run_type == TypeDrift {
     // A drift run checks what was applied, and nothing else.
+    if s.last_applied_sha.len == 0 { return outcome_err(400, "cannot check drift before the stack has been applied at least once") }
     if sha.len > 0 && sha != s.last_applied_sha { return outcome_err(400, "a drift run checks the last applied commit; it takes no other commit_sha") }
     sha = s.last_applied_sha
   }
@@ -596,7 +617,7 @@ pub fn claim_next(d: *Deck, pool: str, worker: str, now: i64) Claim in region ou
     }
   }
   if needs_held {
-    hs := list_held_stacks(d.store) catch []
+    hs := list_held_stacks(d.store) catch { return .{} }
     #reserve(&held, hs.len + candidates.len)
     for sname in hs { #push(&held, sname) }
   }
@@ -860,23 +881,28 @@ pub struct CompleteIn {
 /// The most commits of a run's range a worker reports.
 pub const MaxRangeCommits: usize = 1000
 
+fn persist_worker_meta(d: *Deck, r: *const RunRecord, inp: *const CompleteIn, record_out: bool) {
+  if inp.recipe_params.len > 0 && r.run_type == TypeTracked {
+    // Only the apply pool's tracked runs, which run commits of the tracked branch, say what
+    // the UI's form offers; a pull request's recipe does not.
+    region scratch {
+      clean := clean_recipe_params(inp.recipe_params)
+      if clean.len > 0 {
+        set_stack_params(d.store, r.stack, clean) catch {}
+      }
+    }
+  }
+  if record_out && inp.outputs.len > 0 && r.run_type == TypeTracked && inp.outcome == "ok" {
+    record_outputs(d, r, inp.outputs)
+  }
+}
+
 /// A worker's result for the phase it holds.
 pub fn worker_complete(d: *Deck, run_id: str, pool: str, inp: *const CompleteIn) Outcome in region {
   lr := leased_run(d, run_id, inp.lease, pool)
   if !lr.ok { return lr.outcome }
   r := lr.run
   append_run_log(d, &r, inp.log)
-  if inp.recipe_params.len > 0 && r.run_type == TypeTracked {
-    // Only the apply pool's tracked runs, which run commits of the tracked branch, say what
-    // the UI's form offers; a pull request's recipe does not.
-    clean := clean_recipe_params(inp.recipe_params)
-    if clean.len > 0 {
-      set_stack_params(d.store, r.stack, clean) catch {}
-    }
-  }
-  if inp.outputs.len > 0 && r.run_type == TypeTracked && inp.outcome == "ok" {
-    record_outputs(d, &r, inp.outputs)
-  }
   worker_actor := strings.format("worker:{}", r.worker)
   applying := r.state == StateApplying
   if inp.outcome == "canceled" {
@@ -887,6 +913,9 @@ pub fn worker_complete(d: *Deck, run_id: str, pool: str, inp: *const CompleteIn)
     return outcome_ok(r.id)
   }
   if inp.outcome != "ok" {
+    // Keep tracked recipe_params even when a run fails (e.g. bad recipe arguments) so the UI
+    // trigger form learns the recipe's parameters; never record outputs on failure.
+    persist_worker_meta(d, &r, inp, false)
     msg := clip(inp.error, 2000)
     if msg.len == 0 { msg = "the worker reported a failure" }
     _ = move_run(d, &r, StateFailed, msg) catch false
@@ -896,7 +925,12 @@ pub fn worker_complete(d: *Deck, run_id: str, pool: str, inp: *const CompleteIn)
     return outcome_ok(r.id)
   }
   if applying {
-    if inp.plan_b64.len > 0 { return recipe_apply_gate(d, &r, inp) }
+    if inp.plan_b64.len > 0 {
+      res := recipe_apply_gate(d, &r, inp)
+      if res.ok { persist_worker_meta(d, &r, inp, true) }
+      return res
+    }
+    persist_worker_meta(d, &r, inp, true)
     if !(move_run(d, &r, StateFinished, "") catch false) { return outcome_err(409, "run changed state") }
     mark_applied(d, &r, true)
     record_audit(d.store, worker_actor, "run_apply", r.stack, "ok", strings.format("run={} sha={}", r.id, r.commit_sha)) catch {}
@@ -908,9 +942,15 @@ pub fn worker_complete(d: *Deck, run_id: str, pool: str, inp: *const CompleteIn)
 fn plan_complete(d: *Deck, run: *const RunRecord, inp: *const CompleteIn) Outcome in region {
   r := run.*
   s := get_stack(d.store, r.stack) catch { return outcome_err(404, "stack not found") }
-  if inp.commit_sha.len > 0 && r.commit_sha.len == 0 && valid_commit_sha(inp.commit_sha) {
-    set_run_commit(d.store, r.id, inp.commit_sha) catch {}
-    r.commit_sha = inp.commit_sha
+  if inp.commit_sha.len > 0 {
+    if !valid_commit_sha(inp.commit_sha) { return outcome_err(400, "commit_sha is not a valid commit id") }
+    if r.commit_sha.len > 0 && r.commit_sha != inp.commit_sha {
+      return outcome_err(409, strings.format("the run is pinned to commit {}, not {}", r.commit_sha, inp.commit_sha))
+    }
+    if r.commit_sha.len == 0 {
+      set_run_commit(d.store, r.id, inp.commit_sha) catch {}
+      r.commit_sha = inp.commit_sha
+    }
   }
   if r.commit_sha.len == 0 { return outcome_err(400, "the worker did not report the commit it planned") }
   if r.run_type == TypeTracked {
@@ -958,6 +998,7 @@ fn plan_complete(d: *Deck, run: *const RunRecord, inp: *const CompleteIn) Outcom
   }
   f := PlanFields{ has_changes: has_changes, plan_summary: clip(summary, 2000), policy_json: clip(policy, 256 * 1024), policy_denies: denies, policy_warns: warns }
   set_run_plan(d.store, r.id, &f) catch { return outcome_err(500, "cannot store the plan result") }
+  if denies == 0 { persist_worker_meta(d, &r, inp, true) }
   if r.state == StatePreparing {
     if !(move_run(d, &r, StatePlanning, "") catch false) { return outcome_err(409, "run changed state") }
     r.state = StatePlanning
@@ -1021,15 +1062,18 @@ fn recipe_plan_complete(d: *Deck, run: *const RunRecord, s: *const StackRecord, 
   m := &br.bundle.manifest
   if m.recipe != s.target { return outcome_err(400, "the artifact is for another recipe") }
   if !manifest_args_match(r.args, m.args) { return outcome_err(400, "the artifact was made with other arguments than the run's") }
-  // The worker places the gate; the server still holds it to the admin's protected steps.
+  // The worker places the gate; the server still holds it to the admin's protected steps
+  // (including protecting the target recipe name itself against alias evasion).
   protected := protected_list(s.protected_steps)
+  recipe_protected := protected_match(protected, strings.format("{}/", m.recipe))
   for i in 0..m.steps.len {
     if #cast(i64, i) >= m.gate { break }
-    if m.steps[i].ran && protected_match(protected, m.steps[i].key) {
+    if m.steps[i].ran && (recipe_protected || protected_match(protected, m.steps[i].key)) {
       return outcome_err(400, strings.format("the artifact ran protected step {} before approval", clip(m.steps[i].key, 130)))
     }
   }
   put_artifact(d.store, r.id, sha, data) catch { return outcome_err(500, "cannot store the artifact") }
+  persist_worker_meta(d, &r, inp, true)
   waiting := manifest_waits(m)
   has_changes := m.changes
   if r.run_type == TypeTracked { has_changes = waiting }
@@ -1144,7 +1188,9 @@ pub fn decide_run(d: *Deck, p: *const Principal, run_id: str, action: str, note:
     added := add_approval(d.store, r.id, r.gate_index, p.subject, decision, n) catch { return outcome_err(500, "cannot record the decision") }
     if !added { return outcome_err(409, strings.format("{} already decided on this run; approvals must come from distinct people", p.subject)) }
     if decision == "reject" {
-      _ = move_run(d, &r, StateDiscarded, strings.format("rejected by {}", p.subject)) catch false
+      if !(move_run(d, &r, StateDiscarded, strings.format("rejected by {}", p.subject)) catch false) {
+        return outcome_err(409, "run changed state")
+      }
       record_audit(d.store, actor, "run_reject", r.stack, "ok", strings.format("run={} gate={} note={}", r.id, r.gate_index + 1, n)) catch {}
       return outcome_ok(r.id)
     }
@@ -1153,7 +1199,9 @@ pub fn decide_run(d: *Deck, p: *const Principal, run_id: str, action: str, note:
     if r.gate_approvals > need { need = r.gate_approvals }
     record_audit(d.store, actor, "run_approve", r.stack, "ok", strings.format("run={} gate={} approvals={}/{} note={}", r.id, r.gate_index + 1, count, need, n)) catch {}
     if approvals_met(count, need) {
-      _ = move_run(d, &r, StateConfirmed, "") catch false
+      if !(move_run(d, &r, StateConfirmed, "") catch false) {
+        return outcome_err(409, "run changed state")
+      }
       return outcome_ok(r.id)
     }
     o := outcome_ok(r.id)
@@ -1162,7 +1210,9 @@ pub fn decide_run(d: *Deck, p: *const Principal, run_id: str, action: str, note:
   }
   if action == "discard" {
     if r.state != StateUnconfirmed { return outcome_err(409, strings.format("run is {}; only unconfirmed runs are discarded", r.state)) }
-    _ = move_run(d, &r, StateDiscarded, strings.format("discarded by {}", p.subject)) catch false
+    if !(move_run(d, &r, StateDiscarded, strings.format("discarded by {}", p.subject)) catch false) {
+      return outcome_err(409, "run changed state")
+    }
     record_audit(d.store, actor, "run_discard", r.stack, "ok", strings.format("run={} note={}", r.id, n)) catch {}
     return outcome_ok(r.id)
   }
@@ -1176,7 +1226,9 @@ pub fn decide_run(d: *Deck, p: *const Principal, run_id: str, action: str, note:
       o.note = "cancel requested: the worker stops the job at its next heartbeat"
       return o
     }
-    _ = move_run(d, &r, StateCanceled, strings.format("canceled by {}", p.subject)) catch false
+    if !(move_run(d, &r, StateCanceled, strings.format("canceled by {}", p.subject)) catch false) {
+      return outcome_err(409, "run changed state")
+    }
     return outcome_ok(r.id)
   }
   return outcome_err(400, "action must be approve, reject, discard or cancel")
@@ -1212,43 +1264,67 @@ fn clean_email(e: str) str in region {
 /// authors.
 pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, approver: str) str in region out {
   externals: [..]str
+  unmapped: [..]str
   if !system_author(r.author) {
-    if strings.starts_with(r.author, "github:") {
+    if strings.starts_with(r.author, "github:") || strings.starts_with(r.author, "email:") || strings.starts_with(r.author, "oidc:") {
       add_unique(&externals, r.author)
     } else if r.author == approver {
       return "you triggered this run; another person must approve it (the stack does not allow self-approval)"
     }
   }
+  // Upstream pipeline authorship (propagated via RunInputs on `after` chains).
+  up_in := run_inputs(r)
+  for a in up_in.authors {
+    if strings.starts_with(a, "github:") || strings.starts_with(a, "email:") || strings.starts_with(a, "oidc:") {
+      add_unique(&externals, a)
+    } else if !system_author(a) && a == approver {
+      return "you triggered the upstream run behind this change; another person must approve it (the stack does not allow self-approval)"
+    }
+  }
+  if up_in.unmapped_authors && !s.allow_unmapped_authors {
+    return "cannot tell whether you wrote the upstream change: the upstream run had an unmapped or unknown commit author; an admin sets allow_unmapped_authors on the stack"
+  }
   if r.run_type == TypeTracked {
     rng := get_run_range(d.store, r.id) catch { return "cannot read the run's commit range" }
     if !rng.reported { return "the run has no commit range report, so its authors are unknown; trigger a new run" }
-    repo := normalize_repo_url(s.repo_url)
     for *c in rng.commits {
-      if c.author.len > 0 { add_unique(&externals, strings.format("email:{}", c.author)) }
-      if c.committer.len > 0 { add_unique(&externals, strings.format("email:{}", c.committer)) }
-      region scratch {
-        pushers := pushers_of(d.store, repo, c.sha) catch []
-        for x in pushers {
-          in out { add_unique(&externals, #clone(x)) }
-        }
+      if c.author.len > 0 {
+        add_unique(&externals, strings.format("email:{}", c.author))
+      } else {
+        sha_short := if c.sha.len > 12 { c.sha[..12] } else { c.sha }
+        add_unique(&unmapped, strings.format("email:<empty> (commit {})", sha_short))
+      }
+      if c.committer.len > 0 {
+        add_unique(&externals, strings.format("email:{}", c.committer))
+      } else {
+        sha_short := if c.sha.len > 12 { c.sha[..12] } else { c.sha }
+        add_unique(&unmapped, strings.format("email:<empty> (committer {})", sha_short))
       }
     }
+    repo := normalize_repo_url(s.repo_url)
+    pushers := pushers_for_run(d.store, repo, r.id) catch { return "cannot read the run's commit pushers" }
+    for x in pushers { add_unique(&externals, x) }
     if rng.truncated && !s.allow_unmapped_authors {
       return strings.format("the run spans more than {} commits, so not all of their authors are known; apply it in smaller steps, or an admin sets allow_unmapped_authors on the stack", MaxRangeCommits)
     }
   }
-  unmapped: [..]str
-  for x in externals[..] {
-    region scratch {
-      who := identity_subject(d.store, x) catch { return "cannot read the identity map" }
+  if externals.len > 0 {
+    // Load the identity map once instead of issuing up to 2,000+ N+1 queries inside the lock.
+    id_map := list_identities(d.store) catch { return "cannot read the identity map" }
+    for x in externals[..] {
+      who: str = ""
+      for *rec in id_map {
+        if rec.external == x {
+          who = rec.subject
+          break
+        }
+      }
       if who.len == 0 {
-        in out { #push(&unmapped, x) }
+        add_unique(&unmapped, x)
         continue
       }
       if who == approver {
-        in out {
-          return strings.format("you are {} in this run (its author, or a pusher or author of its commits); another person must approve it", x)
-        }
+        return strings.format("you are {} in this run (its author, or a pusher or author of its commits); another person must approve it", x)
       }
     }
   }
@@ -1372,6 +1448,9 @@ pub fn release_unhanded_claim(d: *Deck, run_id: str, lease: str, why: str) bool 
 }
 
 fn requeue_claimed(d: *Deck, r: *const RunRecord, why: str) bool in region {
+  if r.cancel_requested {
+    return move_run(d, r, StateCanceled, "canceled before reaching a worker") catch false
+  }
   to := unclaimed_state(r)
   if to.len == 0 { return false }
   if !(unclaim_run(d.store, r.id, r.state, to, r.lease_hash) catch false) { return false }
@@ -1386,10 +1465,9 @@ fn requeue_claimed(d: *Deck, r: *const RunRecord, why: str) bool in region {
 /// many it ended or requeued.
 pub fn reap_expired_leases(d: *Deck, now: i64) i64 {
   region {
-    runs := list_runs_in_states(d.store, "'preparing','planning','applying'") catch []
+    runs := list_expired_leased_runs(d.store, now) catch []
     n: i64 = 0
     for *r in runs {
-      if r.lease_expires == 0 || r.lease_expires > now { continue }
       if r.cancel_requested {
         if move_run(d, r, StateCanceled, "canceled (the worker stopped responding)") catch false { n += 1 }
         continue
@@ -1423,12 +1501,21 @@ pub fn drift_tick(d: *Deck, now: i64) i64 {
   region {
     stacks := list_stacks(d.store) catch []
     n: i64 = 0
+    minute_now := now - (now % 60)
     for *s in stacks {
-      if s.drift_schedule.len == 0 { continue }
+      if s.drift_schedule.len == 0 || s.last_applied_sha.len == 0 { continue }
+      if s.drift_checked_at >= minute_now { continue }
       since := s.drift_checked_at + 1
       if s.drift_checked_at == 0 { since = s.created_at }
       due := latest_cron_minute(s.drift_schedule, since, now)
-      if due < 0 || due <= s.drift_checked_at { continue }
+      if due < 0 || due <= s.drift_checked_at {
+        // Advance drift_checked_at to the scanned minute so monthly/weekly schedules never
+        // re-scan 7 days on every 10-second tick.
+        if minute_now > s.drift_checked_at {
+          set_stack_drift_checked(d.store, s.name, minute_now) catch {}
+        }
+        continue
+      }
       set_stack_drift_checked(d.store, s.name, due) catch { continue }
       region scratch {
         if stack_busy_for_drift(d, s.name) { continue }
@@ -1441,14 +1528,8 @@ pub fn drift_tick(d: *Deck, now: i64) i64 {
   }
 }
 
-fn stack_busy_for_drift(d: *Deck, stack: str) bool in region {
-  runs := list_runs(d.store, stack, "", 50) catch []
-  for *r in runs {
-    if terminal_state(r.state) { continue }
-    if r.run_type == TypeDrift { return true }
-    if type_applies(r.run_type) { return true }
-  }
-  return false
+fn stack_busy_for_drift(d: *Deck, stack: str) bool {
+  return stack_has_pending_drift_or_apply(d.store, stack) catch true
 }
 
 // --- Tokens ---
@@ -1467,11 +1548,11 @@ pub fn create_token(d: *Deck, p: *const Principal, subject: str, role: str, stac
   for c in subject {
     if c < ' ' || c == 127 { return .{ status: 400, error: "subject must not hold control characters" } }
   }
-  if strings.starts_with(subject, "deck") || strings.starts_with(subject, "worker:") { return .{ status: 400, error: "subjects starting with 'deck' or 'worker:' are reserved" } }
+  if reserved_subject_name(subject) { return .{ status: 400, error: "subjects named 'webhook' or starting with 'deck', 'worker:', 'upstream:', 'github:', 'email:' or 'oidc:' are reserved" } }
   if !valid_role(role) { return .{ status: 400, error: "role must be admin, writer, reader or worker" } }
   if ttl_secs < 0 || ttl_secs > MaxTokenTtlSecs { return .{ status: 400, error: strings.format("ttl_secs must be between 0 (no expiry) and {}", MaxTokenTtlSecs) } }
   st := trim_ascii(stacks)
-  if role == RoleWriter && st.len == 0 { return .{ status: 400, error: "a writer token needs stacks: the names or globs it may operate ('*' for every stack)" } }
+  if role == RoleWriter && !valid_stacks_csv(st) { return .{ status: 400, error: "a writer token needs valid stacks: comma-separated pipeline names or '*' globs" } }
   pl := pool
   if role == RoleWorker {
     if pl.len == 0 { pl = "default" }
@@ -1479,8 +1560,9 @@ pub fn create_token(d: *Deck, p: *const Principal, subject: str, role: str, stac
   } else {
     pl = ""
   }
-  exp: i64 = if ttl_secs > 0 { now_unix_secs() + ttl_secs } else { 0 }
-  rec := TokenRecord{ id: strings.format("tok-{}", random_hex(6)), subject: subject, role: role, stacks: st, pool: pl, expires_at: exp }
+  now := now_unix_secs()
+  exp: i64 = if ttl_secs > 0 { now + ttl_secs } else { 0 }
+  rec := TokenRecord{ id: strings.format("tok-{}", random_hex(6)), subject: subject, role: role, stacks: st, pool: pl, expires_at: exp, created_at: now }
   raw := new_token()
   upsert_token(d.store, &rec, raw) catch { return .{ status: 500, error: "cannot store the token" } }
   record_audit(d.store, actor_name(p), "token_create", rec.id, "ok", strings.format("subject={} role={} stacks={} pool={} expires_at={}", subject, role, st, pl, exp)) catch {}
