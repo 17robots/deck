@@ -168,7 +168,7 @@ fn build_stack_json_from_form(req: *const http.Request, is_create: bool) StackBo
 }
 
 fn ui_stack_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.stack_create", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -214,7 +214,7 @@ fn ui_stack_create(res: *http.Response, req: *const http.Request, st: *ServerSta
 }
 
 fn ui_stack_edit(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.stack_edit", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -256,7 +256,7 @@ fn ui_stack_edit(res: *http.Response, req: *const http.Request, st: *ServerState
 }
 
 fn ui_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.stack_delete", limit: 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -365,7 +365,7 @@ fn render_tokens_page_data(res: *http.Response, req: *const http.Request, st: *S
 }
 
 fn ui_tokens(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.tokens", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, login_redirect_url(req), [])
@@ -390,7 +390,7 @@ fn ui_tokens(res: *http.Response, req: *const http.Request, st: *ServerState) !i
 }
 
 fn ui_token_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.token_create", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -446,7 +446,7 @@ fn ui_token_create(res: *http.Response, req: *const http.Request, st: *ServerSta
 }
 
 fn ui_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.token_revoke", limit: 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -477,7 +477,7 @@ fn ui_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerSta
 // --- Users & Identities (admin) ---
 
 fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.users", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, login_redirect_url(req), [])
@@ -566,7 +566,7 @@ fn ui_users(res: *http.Response, req: *const http.Request, st: *ServerState) !io
 }
 
 fn ui_identity_map(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.identity_map", limit: 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -601,7 +601,7 @@ fn ui_identity_map(res: *http.Response, req: *const http.Request, st: *ServerSta
 }
 
 fn ui_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.identity_unmap", limit: 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -635,7 +635,7 @@ fn ui_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerS
 }
 
 fn ui_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.user_grant", limit: 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -671,7 +671,7 @@ fn ui_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState
 }
 
 fn ui_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.user_revoke", limit: 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -707,7 +707,7 @@ fn ui_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerStat
 // --- Notifications (admin) ---
 
 fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.notifications", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, login_redirect_url(req), [])
@@ -824,7 +824,7 @@ fn ui_notifications(res: *http.Response, req: *const http.Request, st: *ServerSt
 }
 
 fn ui_channel_save(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.channel_save", limit: 2 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -881,7 +881,7 @@ fn ui_channel_save(res: *http.Response, req: *const http.Request, st: *ServerSta
 }
 
 fn ui_channel_test(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.channel_test", limit: 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -910,7 +910,7 @@ fn ui_channel_test(res: *http.Response, req: *const http.Request, st: *ServerSta
 }
 
 fn ui_channel_delete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.channel_delete", limit: 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -955,7 +955,7 @@ struct UiAuditJob {
 }
 
 fn ui_audit_work(job: *UiAuditJob) {
-  region work {
+  region work(label: "deck.job.ui_audit", limit: 8 * 1024 * 1024) {
     v := if job.full_verify { verify_audit_in_steps(job.st.deck) } else { verify_audit_cached(job.st.deck) }
     job.ok = v.ok
     job.checked = v.checked
@@ -1010,7 +1010,7 @@ fn render_ui_audit_page(res: *http.Response, req: *const http.Request, st: *Serv
 }
 
 fn ui_audit_finish(res: *http.Response, req: *const http.Request, job: *UiAuditJob) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.ui.audit_finish", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     st := job.st
     raw_sid := session_cookie_raw(req, st)
     lock_deck(st.deck)
@@ -1044,7 +1044,7 @@ fn ui_audit_finish(res: *http.Response, req: *const http.Request, job: *UiAuditJ
 }
 
 fn ui_audit(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.audit", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, login_redirect_url(req), [])

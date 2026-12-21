@@ -74,7 +74,7 @@ fn ha_warn(d: *Deck, what: str) {
   if !quiet { h.warned_at = now }
   sync.unlock(&h.lock)
   if !quiet {
-    region scratch {
+    region scratch(label: "deck.ha.warn", limit: 64 * 1024) {
       console.eprintln("deck: {}: {}", what, db.last_error(d.store.db))
     }
   }
@@ -114,7 +114,7 @@ pub const AuditUnavailable: str = "the database did not answer; try again"
 /// outside it), using one chunk region per step.
 fn run_audit_walk(d: *Deck, w: *AuditWalk) AuditVerifyResult in region {
   for !w.done {
-    region chunk {
+    region chunk(label: "deck.audit.walk_chunk", limit: 8 * 1024 * 1024) {
       lock_deck(d)
       rows := audit_walk_rows(d.store, w)
       if !unlock_deck(d) {
@@ -200,7 +200,7 @@ pub fn leader_holds(d: *Deck) bool {
   if !found { return false }
   now_epoch := db.integer(&q.statement, 0)
   if now_epoch == epoch { return true }
-  region scratch {
+  region scratch(label: "deck.ha.fence", limit: 64 * 1024) {
     holder := db.text(&q.statement, 1)
     sync.lock(&h.lock)
     h.leader = false
@@ -274,8 +274,8 @@ fn take_lead(conn: db.Database, state_lock: i64, name: str) i64 {
 /// ends leadership; ending the session lets the lock go.
 pub fn ha_loop(d: *Deck) {
   h := d.ha
-  region outer {
-    conn_mem: region
+  region outer(label: "deck.ha.loop", limit: 1024 * 1024) {
+    conn_mem := region(label: "deck.ha.conn", limit: 4 * 1024 * 1024)
     conn: db.Database = nil
     app := strings.format("deck leader {}", h.name)
     for !ha_stopping(h) {
@@ -308,7 +308,7 @@ pub fn ha_loop(d: *Deck) {
         }
       }
       if conn != nil {
-        region step {
+        region step(label: "deck.ha.step", limit: 1024 * 1024) {
           if leading {
             alive := true
             db.execute(conn, "SELECT 1") catch { alive = false }

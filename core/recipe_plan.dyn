@@ -595,9 +595,7 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep in region
 pub fn dam_plan_path(d: *const DamDef) str in region {
   target := if d.stack.len > 0 { d.stack } else { d.project }
   clean := sanitize_path_name(target)
-  if clean == target {
-    return strings.format(".deck/plans/{}.plan", clean)
-  }
+  if clean == target { return strings.format(".deck/plans/{}.plan", clean) }
   return strings.format(".deck/plans/{}-{}.plan", clean, sha256_str(target)[..8])
 }
 

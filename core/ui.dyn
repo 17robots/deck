@@ -486,7 +486,13 @@ fn form_check_status(fc: *const FormCheck) u16 {
 }
 
 fn read_form_value(fc: *FormCheck, req: *const http.Request, name: str, max: usize) str in region {
-  buf := #alloc([]u8, max)
+  buf := #try_alloc([]u8, max) catch {
+    if fc.error.len == 0 {
+      fc.too_large = true
+      fc.error = strings.format("form field '{}' exceeds maximum allowed size", name)
+    }
+    return ""
+  }
   return http.form_or(req, name, buf, "") catch err {
     if fc.error.len == 0 {
       case err {
@@ -504,7 +510,7 @@ fn read_form_value(fc: *FormCheck, req: *const http.Request, name: str, max: usi
 }
 
 fn form_value(req: *const http.Request, name: str, max: usize) str in region {
-  buf := #alloc([]u8, max)
+  buf := #try_alloc([]u8, max) catch { return "" }
   return http.form_or(req, name, buf, "") catch ""
 }
 
@@ -582,13 +588,13 @@ fn login_form(res: *http.Response, req: *const http.Request, st: *ServerState, c
 }
 
 fn ui_login_page(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.login_page", limit: 256 * 1024, block: 64 * 1024) {
     try login_form(res, req, st, 200, "")
   }
 }
 
 fn ui_login(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.login", limit: 256 * 1024, block: 64 * 1024) {
     fc := FormCheck{}
     want := http.cookie(req, cookie_name(st, LoginCsrfCookie)) catch ""
     got := read_form_value(&fc, req, "csrf", 128)
@@ -659,7 +665,7 @@ struct OidcStartJob {
 }
 
 fn oidc_start_work(job: *OidcStartJob) {
-  region work {
+  region work(label: "deck.job.oidc_start", limit: 2 * 1024 * 1024) {
     ep := oidc_endpoints(job.st.deck.oidc, &job.st.deck.outbound)
     job.ok = ep.ok
     if ep.ok {
@@ -688,7 +694,7 @@ fn oidc_start_respond(res: *http.Response, req: *const http.Request, st: *Server
 }
 
 fn oidc_start_finish(res: *http.Response, req: *const http.Request, job: *OidcStartJob) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.ui.oidc_start_finish", limit: 256 * 1024, block: 64 * 1024) {
     try oidc_start_respond(res, req, job.st, job.ok,
       #cast(str, job.auth_ep[..job.auth_len]),
       #cast(str, job.err_buf[..job.err_len]),
@@ -700,7 +706,7 @@ fn oidc_start_finish(res: *http.Response, req: *const http.Request, job: *OidcSt
 /// Starts a sign-in: a fresh state, nonce and PKCE verifier, sealed into a cookie for ten
 /// minutes (nothing is stored on the server); the browser goes to the provider.
 fn ui_oidc_start(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.oidc_start", limit: 2 * 1024 * 1024, block: 64 * 1024) {
     o := st.deck.oidc
     if o == nil {
       try login_form(res, req, st, 404, "Single sign-on is not set up on this server.")
@@ -736,7 +742,8 @@ pub struct RefusalWindow {
 pub fn flush_refusals_for(store: *const Store, w: *RefusalWindow, now: i64, actor: str, action: str, target: str, label: str) {
   if now - w.started < 60 { return }
   if w.dropped > 0 {
-    region {
+    buf: [1024]u8
+    region scratch(buf[..], label: "deck.audit.refusal") {
       record_audit(store, actor, action, target, "denied", strings.format("{} more {} in the minute from {} (counted, not audited one by one)", w.dropped, label, w.started)) catch {}
     }
   }
@@ -751,9 +758,7 @@ pub fn audit_refusal_for(store: *const Store, w: *RefusalWindow, now: i64, actor
     return
   }
   w.audited += 1
-  region {
-    record_audit(store, actor, action, target, "denied", clip(detail, 400)) catch {}
-  }
+  record_audit(store, actor, action, target, "denied", clip(detail, 400)) catch {}
 }
 
 /// Under the lock: closes a minute's window, auditing how many refusals were only counted.
@@ -797,7 +802,7 @@ struct OidcCallbackJob {
 }
 
 fn oidc_callback_work(job: *OidcCallbackJob) {
-  region work {
+  region work(label: "deck.job.oidc_callback", limit: 4 * 1024 * 1024) {
     o := job.st.deck.oidc
     ep := oidc_endpoints(o, &job.st.deck.outbound)
     if !ep.ok {
@@ -872,7 +877,7 @@ fn oidc_callback_complete(res: *http.Response, req: *const http.Request, st: *Se
 }
 
 fn oidc_callback_finish(res: *http.Response, req: *const http.Request, job: *OidcCallbackJob) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.ui.oidc_callback_finish", limit: 512 * 1024, block: 64 * 1024) {
     if !job.ok {
       try oidc_refused(res, req, job.st, job.status,
         #cast(str, job.audit_err[..job.audit_err_len]),
@@ -890,7 +895,7 @@ fn oidc_callback_finish(res: *http.Response, req: *const http.Request, job: *Oid
 /// under way (used once), the code is traded for an ID token, the token verified, and the
 /// person's subject must be mapped and granted a role.
 fn ui_oidc_callback(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.oidc_callback", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     o := st.deck.oidc
     if o == nil {
       try login_form(res, req, st, 404, "Single sign-on is not set up on this server.")
@@ -954,7 +959,7 @@ fn bool_text_outcome(ok: bool) str {
 }
 
 fn ui_logout(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.logout", limit: 256 * 1024, block: 64 * 1024) {
     raw := session_cookie_raw(req, st)
     if raw.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -973,7 +978,7 @@ fn ui_logout(res: *http.Response, req: *const http.Request, st: *ServerState) !i
 }
 
 fn ui_mode_set(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.mode_set", limit: 256 * 1024, block: 64 * 1024) {
     p := try ui_post_principal(res, req, st)
     if !p.ok { return }
     mode := trim_ascii(form_value(req, "mode", 16))
@@ -1110,7 +1115,7 @@ fn error_page(res: *http.Response, req: *const http.Request, st: *const ServerSt
 // --- Overview ---
 
 fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.stacks", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, login_redirect_url(req), [])

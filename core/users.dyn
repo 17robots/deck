@@ -107,7 +107,7 @@ pub fn grant_user(d: *Deck, p: *const Principal, subject_in: str, role: str, sta
   if role != RoleAdmin && role != RoleWriter && role != RoleReader { return outcome_err(400, "role must be admin, writer or reader") }
   st := if role == RoleWriter { trim_ascii(stacks) } else { "" }
   if role == RoleWriter && !valid_stacks_csv(st) { return outcome_err(400, "a writer needs valid stacks: comma-separated pipeline names or '*' globs") }
-  region scratch {
+  region scratch(label: "deck.users.grant", limit: 64 * 1024) {
     actor := actor_name(p)
     g := GrantRecord{ subject: subject, role: role, stacks: st, created_by: actor }
     put_grant(d.store, &g) catch { return outcome_err(500, "cannot save the grant") }
@@ -122,7 +122,8 @@ pub fn revoke_user(d: *Deck, p: *const Principal, subject_in: str) Outcome {
   subject := trim_ascii(subject_in)
   found := delete_grant(d.store, subject) catch { return outcome_err(500, "cannot remove the grant") }
   if !found { return outcome_err(404, "no grant for that subject") }
-  region scratch {
+  abuf: [256]u8
+  region scratch(abuf[..], label: "deck.users.revoke_audit") {
     record_audit(d.store, actor_name(p), "user_revoke", subject, "ok", "") catch {}
   }
   return outcome_ok(subject)
@@ -165,7 +166,7 @@ pub fn rescope_oidc_identities(d: *Deck) i64!io.IoErr {
   if d.oidc == nil { return 0 }
   // One transaction (a savepoint inside a PostgreSQL section): all of it or none. The audit
   // rows follow (the audit chain has a transaction of its own).
-  region scratch {
+  region scratch(label: "deck.users.rescope", limit: 2 * 1024 * 1024) {
     moved: [..]str
     ended: i64 = 0
     {

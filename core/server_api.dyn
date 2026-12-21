@@ -42,7 +42,7 @@ fn clamp_limit(raw: str, fallback: i64, max: i64) i64 {
 }
 
 fn h_stacks_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.stacks_list", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -77,7 +77,7 @@ fn h_stacks_list(res: *http.Response, req: *const http.Request, st: *ServerState
 }
 
 fn h_stack_get(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.stack_get", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -109,7 +109,7 @@ fn h_stack_get(res: *http.Response, req: *const http.Request, st: *ServerState) 
 }
 
 fn h_stack_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.stack_create", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -144,7 +144,7 @@ fn h_stack_create(res: *http.Response, req: *const http.Request, st: *ServerStat
 }
 
 fn h_stack_update(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.stack_update", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -178,7 +178,7 @@ fn h_stack_update(res: *http.Response, req: *const http.Request, st: *ServerStat
 }
 
 fn h_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.stack_delete", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -199,7 +199,7 @@ fn h_stack_delete(res: *http.Response, req: *const http.Request, st: *ServerStat
 }
 
 fn h_run_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.run_trigger", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -225,7 +225,7 @@ fn h_run_trigger(res: *http.Response, req: *const http.Request, st: *ServerState
 }
 
 fn h_runs_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.runs_list", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -258,7 +258,7 @@ fn h_runs_list(res: *http.Response, req: *const http.Request, st: *ServerState) 
 }
 
 fn h_run_get(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.run_get", limit: 48 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -284,7 +284,7 @@ fn h_run_get(res: *http.Response, req: *const http.Request, st: *ServerState) !i
 }
 
 fn h_run_logs(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.run_logs", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -315,7 +315,7 @@ fn h_run_logs(res: *http.Response, req: *const http.Request, st: *ServerState) !
 }
 
 fn h_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.run_plan", limit: 48 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -367,7 +367,7 @@ fn h_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) !
 }
 
 fn run_action(res: *http.Response, req: *const http.Request, st: *ServerState, action: str) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.run_action", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -426,7 +426,7 @@ fn h_run_discard(res: *http.Response, req: *const http.Request, st: *ServerState
 }
 
 fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.tokens_list", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -451,7 +451,7 @@ fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *ServerState
 }
 
 fn h_token_create(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.token_create", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -503,7 +503,7 @@ fn h_token_create(res: *http.Response, req: *const http.Request, st: *ServerStat
 }
 
 fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.token_revoke", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -524,7 +524,7 @@ fn h_token_revoke(res: *http.Response, req: *const http.Request, st: *ServerStat
 }
 
 fn h_identities_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.identities_list", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -544,7 +544,7 @@ fn h_identities_list(res: *http.Response, req: *const http.Request, st: *ServerS
 }
 
 fn h_identity_map(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.identity_map", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -581,7 +581,7 @@ fn h_identity_map(res: *http.Response, req: *const http.Request, st: *ServerStat
 }
 
 fn h_users_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.users_list", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -601,7 +601,7 @@ fn h_users_list(res: *http.Response, req: *const http.Request, st: *ServerState)
 }
 
 fn h_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.user_grant", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -640,7 +640,7 @@ fn h_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState)
 }
 
 fn h_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.user_revoke", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -673,7 +673,7 @@ fn h_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerState
 }
 
 fn h_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.identity_unmap", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -706,7 +706,7 @@ fn h_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerSt
 }
 
 fn h_audit_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.audit_list", limit: 32 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -734,7 +734,7 @@ fn h_audit_list(res: *http.Response, req: *const http.Request, st: *ServerState)
 }
 
 fn h_channels_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.channels_list", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -756,7 +756,7 @@ fn h_channels_list(res: *http.Response, req: *const http.Request, st: *ServerSta
 }
 
 fn h_channel_save(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.channel_save", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -781,7 +781,7 @@ fn h_channel_save(res: *http.Response, req: *const http.Request, st: *ServerStat
 }
 
 fn h_channel_delete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.channel_delete", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -802,7 +802,7 @@ fn h_channel_delete(res: *http.Response, req: *const http.Request, st: *ServerSt
 }
 
 fn h_channel_test(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.channel_test", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -823,7 +823,7 @@ fn h_channel_test(res: *http.Response, req: *const http.Request, st: *ServerStat
 }
 
 fn h_deliveries_list(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.deliveries_list", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -866,7 +866,7 @@ struct AuditVerifyJob {
 }
 
 fn audit_verify_work(job: *AuditVerifyJob) {
-  region work {
+  region work(label: "deck.job.audit_verify", limit: 8 * 1024 * 1024) {
     r := verify_audit_in_steps(job.st.deck)
     job.ok = r.ok
     job.checked = r.checked
@@ -878,7 +878,7 @@ fn audit_verify_work(job: *AuditVerifyJob) {
 }
 
 fn audit_verify_finish(res: *http.Response, _req: *const http.Request, job: *AuditVerifyJob) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.audit_verify_finish", limit: 256 * 1024, block: 64 * 1024) {
     r := AuditVerifyResult{
       ok: job.ok,
       checked: job.checked,
@@ -893,7 +893,7 @@ fn audit_verify_finish(res: *http.Response, _req: *const http.Request, job: *Aud
 }
 
 fn h_audit_verify(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.audit_verify", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -921,7 +921,7 @@ fn h_audit_verify(res: *http.Response, req: *const http.Request, st: *ServerStat
 }
 
 fn h_github_webhook(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.github_webhook", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     if st.github_secret.len == 0 {
       try send_err(res, st, 404, "GitHub webhooks are off: start the server with --github-secret-file (or DECK_GITHUB_WEBHOOK_SECRET)")
       return
@@ -944,7 +944,7 @@ fn h_github_webhook(res: *http.Response, req: *const http.Request, st: *ServerSt
 }
 
 fn h_generic_webhook(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.generic_webhook", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     if st.webhook_secret.len == 0 {
       try send_err(res, st, 404, "generic webhooks are off: start the server with --webhook-secret-file (or DECK_WEBHOOK_SECRET)")
       return
@@ -1002,7 +1002,7 @@ fn copy_into(dst: []u8, src: str) usize {
 }
 
 fn h_worker_poll(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.worker_poll", limit: 2 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "a worker token is required")
@@ -1059,7 +1059,7 @@ fn poll_work(job: *PollJob) {
     gen := d.work_gen
     sync.unlock(&d.work_lock)
     stopping := false
-    region attempt {
+    region attempt(label: "deck.job.worker_poll", limit: 4 * 1024 * 1024) {
       lock_deck(d)
       // If acquiring the lock stalled well past the poll's wait window (e.g. a long DB lock wait),
       // the worker's HTTP request may already have timed out: return 204 instead of claiming a run
@@ -1092,7 +1092,7 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
     try http.respond_str(res, "", .{ status: 204, headers: api_headers(job.st) })
     return
   }
-  region req_mem {
+  region req_mem(label: "deck.api.worker_poll_finish", limit: 48 * 1024 * 1024, block: 64 * 1024) {
     st := job.st
     run_id := #cast(str, job.run_id[..job.run_len])
     lock_deck(st.deck)
@@ -1137,7 +1137,7 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
 }
 
 fn h_worker_progress(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.worker_progress", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "a worker token is required")
@@ -1173,7 +1173,7 @@ fn h_worker_progress(res: *http.Response, req: *const http.Request, st: *ServerS
 }
 
 fn h_worker_complete(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.api.worker_complete", limit: 48 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "a worker token is required")

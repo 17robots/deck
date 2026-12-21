@@ -190,7 +190,7 @@ const Enosys: isize = -38
 /// they lead. `ps` is unused on Linux.
 pub fn kill_process_tree(root: isize, ps: str) {
   for round in 0..2 {
-    region scratch {
+    region scratch(label: "deck.proc.kill_tree", limit: 4 * 1024 * 1024) {
       tree := descendants(snapshot(), root)
       for *d in tree { kill_verified(d) }
     }
@@ -247,7 +247,7 @@ pub fn sweep_descendants(ps: str) usize {
   killed: usize = 0
   for round in 0..100 {
     live: usize = 0
-    region scratch {
+    region scratch(label: "deck.proc.sweep", limit: 4 * 1024 * 1024) {
       tree := descendants(snapshot(), me)
       for *d in tree {
         if d.state == 'Z' || d.state == 'X' { continue }
@@ -273,13 +273,13 @@ pub struct JobCgroup {
 
 /// The worker's own cgroup directory, when it can create cgroups under it ("" otherwise).
 pub fn cgroup_base() str in region out {
-  region file_mem {
+  region file_mem(label: "deck.proc.cgroup_base", limit: 128 * 1024) {
     data := fs.read_text("/proc/self/cgroup") catch { return "" }
     data_lines := strings.lines(data)
     for strings.next_line(&data_lines) {
       line := data_lines.item
       if !strings.starts_with(line, "0::/") { continue }
-      region scratch {
+      region scratch(from: &file_mem) {
         rel := line[3..]
         if rel == "/" { return "" }
         base := strings.format("/sys/fs/cgroup{}", rel)
@@ -308,18 +308,18 @@ pub fn job_cgroup_open(base: str, name: str) JobCgroup in region {
 pub fn job_cgroup_add(cg: *const JobCgroup, pid: isize) bool {
   if !cg.ok { return false }
   buf: [1024]u8
-  region scratch(buf[..]) {
+  region scratch(buf[..], label: "deck.proc.cgroup_add") {
     procs := strings.format("{}/cgroup.procs", cg.path)
     fs.write_text(procs, strings.format("{}\n", pid)) catch { return false }
   }
   // If the child already forked between execve and writing cgroup.procs, move any existing
   // descendants into the job's cgroup too so none escape the cgroup boundary.
-  region tree_mem {
+  region tree_mem(label: "deck.proc.cgroup_tree", limit: 4 * 1024 * 1024) {
     procs := strings.format("{}/cgroup.procs", cg.path)
     tree := descendants(snapshot(), pid)
     for *d in tree {
       pbuf: [64]u8
-      region one(pbuf[..]) {
+      region one(pbuf[..], label: "deck.proc.cgroup_pid") {
         fs.write_text(procs, strings.format("{}\n", d.pid)) catch {}
       }
     }
@@ -331,7 +331,7 @@ pub fn job_cgroup_add(cg: *const JobCgroup, pid: isize) bool {
 /// until `cgroup.events` reports `populated 0`.
 pub fn job_cgroup_kill(cg: *const JobCgroup) usize {
   if !cg.ok { return 0 }
-  region scratch {
+  region scratch(label: "deck.proc.cgroup_kill", limit: 2 * 1024 * 1024) {
     ev0 := fs.read_all(strings.format("{}/cgroup.events", cg.path), 4096) catch no_bytes()
     if ev0.len > 0 && bytes.contains(ev0, "populated 0") { return 0 }
     found := count_lines(fs.read_all(strings.format("{}/cgroup.procs", cg.path), 1024 * 1024) catch no_bytes())
@@ -342,7 +342,7 @@ pub fn job_cgroup_kill(cg: *const JobCgroup) usize {
     killed := true
     fs.write_text(strings.format("{}/cgroup.kill", cg.path), "1\n") catch { killed = false }
     for i in 0..100 {
-      region step {
+      region step(from: &scratch) {
         if !killed {
           kill_cgroup_procs_recursive(cg.path)
         }
@@ -357,7 +357,7 @@ pub fn job_cgroup_kill(cg: *const JobCgroup) usize {
 }
 
 fn kill_cgroup_procs_recursive(dir: str) {
-  region scratch {
+  region scratch(label: "deck.proc.cgroup_walk", limit: 2 * 1024 * 1024) {
     procs := fs.read_all(strings.format("{}/cgroup.procs", dir), 1024 * 1024) catch no_bytes()
     start: usize = 0
     for j in 0..procs.len + 1 {
@@ -371,7 +371,7 @@ fn kill_cgroup_procs_recursive(dir: str) {
     entries := fs.list(dir) catch { return }
     for *e in entries {
       if e.name == "." || e.name == ".." { continue }
-      region one {
+      region one(from: &scratch) {
         sub := strings.format("{}/{}", dir, e.name)
         info := fs.link_metadata(sub) catch { continue }
         if fs.is_directory(info) && !fs.is_symbolic_link(info) {
@@ -383,11 +383,11 @@ fn kill_cgroup_procs_recursive(dir: str) {
 }
 
 fn remove_cgroup_tree(dir: str) bool {
-  region scratch {
+  region scratch(label: "deck.proc.cgroup_rm", limit: 256 * 1024) {
     entries := fs.list(dir) catch { return false }
     for *e in entries {
       if e.name == "." || e.name == ".." { continue }
-      region one {
+      region one(from: &scratch) {
         sub := strings.format("{}/{}", dir, e.name)
         info := fs.link_metadata(sub) catch { continue }
         if fs.is_directory(info) && !fs.is_symbolic_link(info) {
@@ -404,7 +404,7 @@ fn remove_cgroup_tree(dir: str) bool {
 /// cannot clean up after itself). Returns how many it removed.
 pub fn sweep_stale_cgroups(base: str) usize {
   if base.len == 0 { return 0 }
-  region scratch {
+  region scratch(label: "deck.proc.cgroup_stale", limit: 512 * 1024) {
     entries := fs.list(base) catch { return 0 }
     removed: usize = 0
     prefix := "deck-job-"
@@ -412,7 +412,7 @@ pub fn sweep_stale_cgroups(base: str) usize {
       if !strings.starts_with(e.name, prefix) { continue }
       n := leading_number(e.name, prefix.len)
       if !n.ok { continue }
-      region entry_mem {
+      region entry_mem(from: &scratch) {
         if fs.exists(strings.format("/proc/{}", n.value)) { continue }
         cg := JobCgroup{ ok: true, path: strings.format("{}/{}", base, e.name) }
         _ = job_cgroup_kill(&cg)
@@ -480,7 +480,7 @@ pub fn scrub_own_environment(names: []const str) bool {
   }
   // What the kernel shows: read before the process is made non-dumpable, which makes
   // /proc/self/environ root's.
-  region scratch {
+  region scratch(label: "deck.proc.environ_check", limit: 64 * 1024 * 1024) {
     after := fs.read_all("/proc/self/environ", 64 * MiB) catch { return false }
     return !env_block_holds(after, names)
   }

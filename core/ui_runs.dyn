@@ -37,7 +37,7 @@ fn run_rows(pg: *Page, runs: []const RunRecord, with_stack: bool, can_cta: bool)
 }
 
 fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.stack", limit: 8 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, login_redirect_url(req), [])
@@ -224,7 +224,7 @@ fn posted_args(fc: *FormCheck, req: *const http.Request, s: *const StackRecord) 
 }
 
 fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.trigger", limit: 4 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])
@@ -317,7 +317,7 @@ fn render_policy_card(pg: *Page, raw: str, denies: i64, warns: i64) in region {
 }
 
 fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.run", limit: 48 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, login_redirect_url(req), [])
@@ -511,7 +511,7 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
 }
 
 fn ui_run_plan(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.run_plan", limit: 48 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, login_redirect_url(req), [])
@@ -593,7 +593,7 @@ fn policy_text(raw: str) str in region {
 }
 
 fn ui_run_action(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region {
+  region req_mem(label: "deck.ui.run_action", limit: 2 * 1024 * 1024, block: 64 * 1024) {
     raw_sid := session_cookie_raw(req, st)
     if raw_sid.len == 0 {
       try ui_redirect(res, st, "/ui/login", [])

@@ -30,7 +30,7 @@ pub fn parse_master_key(text: str) [32]u8!io.IoErr {
 /// directories or writes a new key file.
 pub fn read_master_key(data_dir: str, env_key: str) [32]u8!io.IoErr {
   if trim_ascii(env_key).len > 0 { return try parse_master_key(env_key) }
-  region scratch {
+  region scratch(label: "deck.crypto.read_key", limit: 16 * 1024, zero_on_exit: true) {
     path := strings.format("{}/master.key", data_dir)
     info := try fs.link_metadata(path)
     if (info.mode & 0o077) != 0 {
@@ -46,11 +46,9 @@ pub fn read_master_key(data_dir: str, env_key: str) [32]u8!io.IoErr {
 pub fn ensure_master_key(data_dir: str, env_key: str) [32]u8!io.IoErr {
   if trim_ascii(env_key).len > 0 { return try parse_master_key(env_key) }
   try fs.make_directory_all(data_dir)
-  region scratch {
+  region scratch(label: "deck.crypto.ensure_key", limit: 16 * 1024, zero_on_exit: true) {
     path := strings.format("{}/master.key", data_dir)
-    if fs.exists(path) {
-      return try read_master_key(data_dir, "")
-    }
+    if fs.exists(path) { return try read_master_key(data_dir, "") }
     key: [32]u8
     random.fill(key[..]) catch { fail .InvalidInput }
     tmp := strings.format("{}/master.key.tmp.{}", data_dir, random_hex(8))
@@ -108,7 +106,7 @@ pub fn seal_with(key: *const [32]u8, aad: str, plaintext: str) str!io.IoErr in r
     cipher_buf: [1024]u8
     cipher := cipher_buf[..plaintext.len]
     aead.seal(cipher, tag[..], plaintext, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
-    res := #alloc([]u8, total_len)
+    res := #try_alloc([]u8, total_len) catch { fail .Capacity }
     res[0] = 'v'
     res[1] = '1'
     res[2] = ':'
@@ -119,11 +117,11 @@ pub fn seal_with(key: *const [32]u8, aad: str, plaintext: str) str!io.IoErr in r
     _ = hex_encode_into(res[61..], cipher)
     return #cast(str, res)
   }
-  region scratch {
-    cipher := #alloc([]u8, plaintext.len)
+  region scratch(label: "deck.crypto.seal", limit: 256 * 1024, zero_on_exit: true) {
+    cipher := #try_alloc([]u8, plaintext.len) catch { fail .Capacity }
     aead.seal(cipher, tag[..], plaintext, aad, key.*[..], nonce[..]) catch { fail .InvalidInput }
     in out {
-      res := #alloc([]u8, total_len)
+      res := #try_alloc([]u8, total_len) catch { fail .Capacity }
       res[0] = 'v'
       res[1] = '1'
       res[2] = ':'
@@ -160,14 +158,14 @@ pub fn open_with(key: *const [32]u8, aad: str, sealed: str) str!io.IoErr in regi
   if clen <= 1024 {
     cipher_buf: [1024]u8
     _ = try hex_decode_into(cipher_buf[..clen], p2.after)
-    plain := #alloc([]u8, clen)
+    plain := #try_alloc([]u8, clen) catch { fail .Capacity }
     aead.open(plain, cipher_buf[..clen], tag[..], aad, key.*[..], nonce[..]) catch { fail .PermissionDenied }
     return #cast(str, plain)
   }
-  region scratch {
+  region scratch(label: "deck.crypto.open", limit: 256 * 1024, zero_on_exit: true) {
     cipher := try hex_decode(p2.after)
     in out {
-      plain := #alloc([]u8, cipher.len)
+      plain := #try_alloc([]u8, cipher.len) catch { fail .Capacity }
       aead.open(plain, cipher, tag[..], aad, key.*[..], nonce[..]) catch { fail .PermissionDenied }
       return #cast(str, plain)
     }

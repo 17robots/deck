@@ -288,12 +288,12 @@ pub fn record_audit(store: *const Store, subject_in: str, action_in: str, target
   raw_len := subject_in.len + action_in.len + target_in.len + outcome_in.len + detail_in.len
   if raw_len <= 1024 && store.audit_anchor.len <= 512 {
     buf: [12 * KiB]u8
-    region scratch(buf[..]) {
+    region scratch(buf[..], label: "deck.audit.record") {
       try record_audit_in(store, subject_in, action_in, target_in, outcome_in, detail_in)
     }
     return
   }
-  region scratch {
+  region scratch(label: "deck.audit.record", limit: 2 * 1024 * 1024) {
     try record_audit_in(store, subject_in, action_in, target_in, outcome_in, detail_in)
   }
 }
@@ -324,7 +324,18 @@ pub fn discard_pending_anchor(store: *Store) {
 
 /// Writes `line` atomically to `anchor_path` using a unique temp file; warns on stderr on failure.
 fn write_anchor_line(anchor_path: str, line: str) {
-  region scratch {
+  if anchor_path.len <= 512 {
+    buf: [1024]u8
+    region scratch(buf[..], label: "deck.audit.anchor") {
+      tmp := strings.format("{}.tmp.{}", anchor_path, random_hex(6))
+      fs.write_atomic_text(anchor_path, tmp, line) catch err {
+        fs.remove(tmp) catch {}
+        console.eprintln("deck: warning: failed to update --audit-anchor '{}': {}", anchor_path, err)
+      }
+    }
+    return
+  }
+  region scratch(label: "deck.audit.anchor", limit: 64 * 1024) {
     tmp := strings.format("{}.tmp.{}", anchor_path, random_hex(6))
     fs.write_atomic_text(anchor_path, tmp, line) catch err {
       fs.remove(tmp) catch {}
@@ -341,7 +352,7 @@ fn write_anchor_with(store: *const Store, key: *const [32]u8, ck: *const AuditCh
 /// Verifies the HMAC of a single audit row by `id` (used by verify_audit_cached to catch
 /// in-place tampering of the tip row's payload).
 pub fn verify_audit_row_mac(store: *const Store, id: i64) bool {
-  region scratch {
+  region scratch(label: "deck.audit.verify_row", limit: 512 * 1024) {
     q := db.prepare(store.db, "SELECT id, subject, action, target, outcome, detail, created_at, prev_hash, entry_hash FROM audit_log WHERE id = ?") catch { return false }
     defer db.finalize(&q.statement)
     found := db.first(&q.statement, id) catch { return false }
@@ -515,7 +526,7 @@ pub fn audit_walk_check(store: *const Store, w: *AuditWalk, rows: []const AuditR
   if rows.len == 0 || w.done { return }
   key := audit_key(store)
   want_buf: [64]u8
-  region scratch {
+  region scratch(label: "deck.audit.walk_check", limit: 1024 * 1024) {
     pre := strings.make_builder(512)
     for *r in rows {
       if w.done { return }
@@ -589,7 +600,7 @@ pub fn verify_audit_chain(store: *const Store) AuditVerifyResult in region {
   w := AuditWalk{}
   _ = audit_walk_start(store, &w)
   for !w.done {
-    region chunk {
+    region chunk(label: "deck.audit.verify_chunk", limit: 8 * 1024 * 1024) {
       rows := audit_walk_rows(store, &w)
       audit_walk_check(store, &w, rows)
     }

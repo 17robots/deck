@@ -514,7 +514,7 @@ fn finish_run_detail(d: *Deck, raw: *const RunDetailRaw) RunDetail in region out
   if raw.run.id.len == 0 { return .{} }
   actions := raw.actions
   if !raw.actions_cached && raw.plan_data.len > 0 {
-    region scratch {
+    region scratch(label: "deck.plan.detail", limit: 48 * 1024 * 1024) {
       facts := plan_facts(raw.plan_data)
       if facts.ok && facts.actions.len > 0 {
         in out {
@@ -569,7 +569,7 @@ fn h_root(res: *http.Response, _req: *const http.Request, st: *ServerState) !io.
 
 fn h_health(res: *http.Response, _req: *const http.Request, st: *ServerState) !io.IoErr {
   buf: [4 * KiB]u8
-  region req_mem(buf[..]) {
+  region req_mem(buf[..], label: "deck.http.health") {
     store := if st.deck.ha != nil { "postgres" } else { "sqlite" }
     healthy := ha_healthy(st.deck.ha)
     code: u16 = if healthy { 200 } else { 503 }
@@ -579,7 +579,7 @@ fn h_health(res: *http.Response, _req: *const http.Request, st: *ServerState) !i
 }
 
 fn h_whoami(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem {
+  region req_mem(label: "deck.http.whoami", limit: 2 * 1024 * 1024, block: 64 * 1024) {
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
@@ -695,7 +695,7 @@ fn ticker_loop(t: *Ticker) {
     if is_ha && !ha_leading(d.ha) {
       now_local := now_unix_secs()
       if now_local - last_standby_flush >= StandbyRefusalFlushSecs {
-        region tick {
+        region tick(label: "deck.bg.ticker_standby", limit: 256 * 1024) {
           lock_deck(d)
           now := now_unix_secs()
           flush_refusals(d.store, &t.st.refusals, now)
@@ -710,7 +710,7 @@ fn ticker_loop(t: *Ticker) {
       continue
     }
     wait_secs: i64 = 1
-    region tick {
+    region tick(label: "deck.bg.ticker", limit: 8 * 1024 * 1024) {
       lock_deck(d)
       // Read after lock_deck, which may have just measured the database's clock.
       now := now_unix_secs()
@@ -814,7 +814,7 @@ fn dispatcher_loop(t: *Dispatcher) {
     did_work := false
     next_at: i64 = 0
     now: i64 = 0
-    region batch {
+    region batch(label: "deck.bg.outbox_batch", limit: 8 * 1024 * 1024) {
       empty_preps: []Prepared
       preps := empty_preps
       empty_rows: []OutboxRecord
@@ -844,7 +844,7 @@ fn dispatcher_loop(t: *Dispatcher) {
       sent: usize = 0
       for *p in preps {
         if dispatcher_stopping(t) || now_unix_secs() - now >= OutboxStartWithinSecs { break }
-        region item {
+        region item(label: "deck.bg.outbox_item", limit: 4 * 1024 * 1024) {
           lock_deck(d)
           go := may_deliver(d, p)
           if !unlock_deck(d) { go = false }
@@ -890,7 +890,7 @@ fn wait_for_stop(signals: *signal.Watch) {
 }
 
 pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
-  region srv {
+  region srv(label: "deck.server.app") {
     bind := parse_listen_addr(cfg.addr) catch {
       console.eprintln("deck: --addr '{}' must be HOST:PORT with an IP address or localhost", cfg.addr)
       fail .InvalidInput
@@ -1010,25 +1010,31 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
 
     console.println("deck server {} listening on {}://{}:{} (ui at /ui)", deck_version(), scheme, host, port)
     if cfg.dev_mode {
-      base := strings.format("{}://{}:{}", scheme, host, port)
-      console.println("")
-      console.println("  deck --dev mode (LOCAL DEVELOPMENT ONLY - do not use in production)")
-      console.println("  Data dir:     {}", cfg.data_dir)
-      console.println("  Web UI:       {}/ui", base)
-      console.println("  Admin token:  {}", cfg.dev_admin_token)
-      console.println("  CLI setup:    export DECK_SERVER={} DECK_TOKEN={}", base, cfg.dev_admin_token)
-      console.println("  Worker setup: deck token create --subject local --role worker  (then: DECK_WORKER_TOKEN=<token> deck worker --server {})", base)
-      console.println("")
+      b_buf: [256]u8
+      region dev_banner(b_buf[..], label: "deck.server.banner") {
+        base := strings.format("{}://{}:{}", scheme, host, port)
+        console.println("")
+        console.println("  deck --dev mode (LOCAL DEVELOPMENT ONLY - do not use in production)")
+        console.println("  Data dir:     {}", cfg.data_dir)
+        console.println("  Web UI:       {}/ui", base)
+        console.println("  Admin token:  {}", cfg.dev_admin_token)
+        console.println("  CLI setup:    export DECK_SERVER={} DECK_TOKEN={}", base, cfg.dev_admin_token)
+        console.println("  Worker setup: deck token create --subject local --role worker  (then: DECK_WORKER_TOKEN=<token> deck worker --server {})", base)
+        console.println("")
+      }
     }
-    region warn_scratch {
+    region warn_scratch(label: "deck.server.startup_warn", limit: 1024 * 1024) {
       lock_deck(st.deck)
       warns := shared_pool_warnings(st.deck)
       _ = unlock_deck(st.deck)
       for w in warns { console.eprintln("deck: warning: {}", w) }
     }
     if cfg.port_file.len > 0 {
-      fs.write_text(cfg.port_file, strings.format("{}\n", port)) catch {
-        console.eprintln("deck: cannot write --port-file '{}'", cfg.port_file)
+      p_buf: [64]u8
+      region port_scratch(p_buf[..], label: "deck.server.port_file") {
+        fs.write_text(cfg.port_file, strings.format("{}\n", port)) catch {
+          console.eprintln("deck: cannot write --port-file '{}'", cfg.port_file)
+        }
       }
     }
     wait_for_stop(&signals)

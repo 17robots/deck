@@ -44,7 +44,7 @@ fn resolve_recipe_tree(src: str, err_out: *str) *const dcf.Value in region {
   sync.unlock(&recipe_schema_lock)
   problem: dcf.Problem
   if !ready {
-    built: RecipeSchemaCache
+    built := RecipeSchemaCache{ mem: region(label: "deck.recipe.schema", limit: 2 * 1024 * 1024) }
     ensure_recipe_schema(&built, &problem) catch {
       err_out.* = strings.format("deck's own schema is broken: {}", dcf.describe(&problem))
       return nil
@@ -511,7 +511,7 @@ fn first_word(s: str) str {
 }
 
 /// Parses and checks a recipe file. `dir` is the directory it was read from.
-pub fn parse_recipe_file(src: str, dir: str) RecipeLoad in region {
+pub fn parse_recipe_file(src: str, dir: str) RecipeLoad in region out {
   err_msg: str = ""
   root := resolve_recipe_tree(src, &err_msg)
   if root == nil { return load_err(err_msg) }
@@ -659,33 +659,44 @@ pub fn parse_recipe_file(src: str, dir: str) RecipeLoad in region {
   }
   f.recipes = recipes[..]
   // Names, aliases and deps.
-  for *r in f.recipes {
-    for al in r.aliases {
-      if count_named(&f, al) > 1 { return load_err(strings.format("alias '{}' of recipe '{}' is already a recipe or an alias", al, r.name)) }
+  region check_scratch(from: &out) {
+    total_names: usize = f.recipes.len
+    for *r in f.recipes { total_names += r.aliases.len }
+    counts: map[str]usize
+    #reserve(&counts, total_names)
+    for *r in f.recipes {
+      counts[r.name] = (counts[r.name] catch 0) + 1
+      for al in r.aliases {
+        counts[al] = (counts[al] catch 0) + 1
+      }
     }
-    if count_named(&f, r.name) > 1 { return load_err(strings.format("recipe '{}' is defined twice", r.name)) }
-  }
-  for *r in f.recipes {
-    for dep in r.deps {
-      w := first_word(dep)
-      if w.len == 0 { return load_err(strings.format("recipe '{}': an empty dep", r.name)) }
-      if find_recipe(&f, w) == nil { return load_err(strings.format("recipe '{}': dep '{}' is not a recipe", r.name, w)) }
+    for *r in f.recipes {
+      for al in r.aliases {
+        if (counts[al] catch 0) > 1 {
+          in out { return load_err(strings.format("alias '{}' of recipe '{}' is already a recipe or an alias", al, r.name)) }
+        }
+      }
+      if (counts[r.name] catch 0) > 1 {
+        in out { return load_err(strings.format("recipe '{}' is defined twice", r.name)) }
+      }
+    }
+    for *r in f.recipes {
+      for dep in r.deps {
+        w := first_word(dep)
+        if w.len == 0 {
+          in out { return load_err(strings.format("recipe '{}': an empty dep", r.name)) }
+        }
+        if (counts[w] catch 0) == 0 {
+          in out { return load_err(strings.format("recipe '{}': dep '{}' is not a recipe", r.name, w)) }
+        }
+      }
+    }
+    if f.default_recipe.len > 0 && (counts[f.default_recipe] catch 0) == 0 {
+      in out { return load_err(strings.format("default '{}' is not a recipe", f.default_recipe)) }
     }
   }
-  if f.default_recipe.len > 0 && find_recipe(&f, f.default_recipe) == nil { return load_err(strings.format("default '{}' is not a recipe", f.default_recipe)) }
   f.settings_digest = settings_digest(&f)
   return .{ ok: true, file: f }
-}
-
-fn count_named(f: *const RecipeFile, n: str) usize {
-  k: usize = 0
-  for *r in f.recipes {
-    if r.name == n { k += 1 }
-    for al in r.aliases {
-      if al == n { k += 1 }
-    }
-  }
-  return k
 }
 
 /// The recipe named (or aliased) `n`, or nil.
@@ -763,7 +774,7 @@ fn canon_kv(b: *strings.Builder, key: str, values: []const KV) in region {
 }
 
 fn settings_digest(f: *const RecipeFile) str in region out {
-  region scratch {
+  region scratch(from: &out) {
     b := strings.make_builder(512)
     canon_list(&b, "shell", f.shell)
     canon_push(&b, "dotenv", f.dotenv)
@@ -801,7 +812,7 @@ pub fn step_canon(f: *const RecipeFile, r: *const RecipeDef, s: *const StepDef, 
   canon_push(&b, "interpolate_args", bool_text(r.interpolate_args))
   strings.push(&b, "arg_specs=[")
   if r.args.len > 0 {
-    region scratch {
+    region scratch(from: &out) {
       tmp := strings.make_builder(128)
       for i in 0..r.args.len {
         a := &r.args[i]

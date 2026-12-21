@@ -40,14 +40,14 @@ pub struct Jwk {
 }
 
 nocopy struct DiscoveryCache {
-  mem: region,
+  mem: region = region(label: "deck.oidc.discovery", limit: 256 * 1024),
   authorization_endpoint: str,
   token_endpoint: str,
   jwks_uri: str,
 }
 
 nocopy struct KeysCache {
-  mem: region,
+  mem: region = region(label: "deck.oidc.jwks", limit: 2 * 1024 * 1024),
   keys: []Jwk,
 }
 
@@ -112,7 +112,7 @@ fn oidc_login_aad(cfg: *const OidcConfig) str in region {
 /// The cookie value for `l`.
 pub fn seal_oidc_login(master: *const [32]u8, cfg: *const OidcConfig, l: *const OidcLogin) str!io.IoErr in region out {
   key := purpose_key(master, "deck-oidc-login-key-v1")
-  region scratch {
+  region scratch(label: "deck.oidc.seal_login", limit: 16 * 1024, zero_on_exit: true) {
     plain := json.marshal<OidcLogin>(l.*) catch { fail .InvalidInput }
     aad := oidc_login_aad(cfg)
     in out {
@@ -123,14 +123,24 @@ pub fn seal_oidc_login(master: *const [32]u8, cfg: *const OidcConfig, l: *const 
 
 /// The sign-in in a cookie value; empty (no verifier) when the value was not sealed by this
 /// server for this issuer and client, was changed, or expired at `now`.
-pub fn open_oidc_login(master: *const [32]u8, cfg: *const OidcConfig, sealed: str, now: i64) OidcLogin in region {
+pub fn open_oidc_login(master: *const [32]u8, cfg: *const OidcConfig, sealed: str, now: i64) OidcLogin in region out {
   if sealed.len == 0 || sealed.len > 2048 { return .{} }
   key := purpose_key(master, "deck-oidc-login-key-v1")
-  plain := open_with(&key, oidc_login_aad(cfg), sealed) catch ""
-  if plain.len == 0 { return .{} }
-  l := json.unmarshal<OidcLogin>(plain) catch .{}
-  if l.state.len == 0 || l.nonce.len == 0 || l.verifier.len == 0 || now >= l.expires_at || l.expires_at > now + OidcLoginTtlSecs + OidcSkewSecs { return .{} }
-  return l
+  region scratch(label: "deck.oidc.open_login", limit: 16 * 1024, zero_on_exit: true) {
+    plain := open_with(&key, oidc_login_aad(cfg), sealed) catch ""
+    if plain.len == 0 { return .{} }
+    l := json.unmarshal<OidcLogin>(plain) catch .{}
+    if l.state.len == 0 || l.nonce.len == 0 || l.verifier.len == 0 || now >= l.expires_at || l.expires_at > now + OidcLoginTtlSecs + OidcSkewSecs { return .{} }
+    in out {
+      return .{
+        state: #clone(l.state),
+        nonce: #clone(l.nonce),
+        verifier: #clone(l.verifier),
+        expires_at: l.expires_at,
+        next: #clone(l.next),
+      }
+    }
+  }
 }
 
 pub fn new_oidc(cfg: OidcConfig) *Oidc in region {
@@ -142,16 +152,20 @@ pub fn new_oidc(cfg: OidcConfig) *Oidc in region {
 }
 
 pub fn close_oidc(o: *Oidc) {
+  old_disc: DiscoveryCache
+  old_keys: KeysCache
   sync.lock(&o.lock)
   o.updating = true
   for o.readers > 0 || o.fetching {
     sync.condition_wait(&o.fetched, &o.lock)
   }
-  o.disc = .{}
-  o.keys_cache = .{}
+  old_disc = #take(&o.disc)
+  old_keys = #take(&o.keys_cache)
   o.updating = false
   sync.condition_broadcast(&o.fetched)
   sync.unlock(&o.lock)
+  #clear(&old_disc.mem)
+  #clear(&old_keys.mem)
 }
 
 /// http(s) URL deck will talk to for OpenID Connect: https, or http to a loopback address.
@@ -186,7 +200,7 @@ pub fn b64url_decode(s: str) []u8!io.IoErr in region out {
     for i in 0..pad { buf[s.len + i] = '=' }
     return base64.decode(buf[..total]) catch { fail .InvalidInput }
   }
-  region scratch {
+  region scratch(from: &out) {
     b := strings.make_builder(total)
     for c in s {
       if bytes.ascii_is_alpha(c) || bytes.ascii_is_digit(c) {
@@ -421,85 +435,95 @@ fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool, kid_hi
     sync.unlock(&o.lock)
 
     // The network, without the lock.
-    new_disc: DiscoveryCache
-    new_keys: KeysCache
-    fetch_keys := false
-    why_buf: [240]u8
-    why_len: usize = 0
-    region scratch {
-      disc := &o.disc
-      jwks_uri := #clone(disc.jwks_uri)
-      sync.lock(&o.lock)
-      o.readers -= 1
-      if o.readers == 0 && o.updating { sync.condition_broadcast(&o.fetched) }
-      sync.unlock(&o.lock)
+    {
+      new_disc: DiscoveryCache
+      new_keys: KeysCache
+      old_disc: DiscoveryCache
+      old_keys: KeysCache
+      fetch_keys := false
+      why_buf: [240]u8
+      why_len: usize = 0
+      region scratch(label: "deck.oidc.fetch", limit: 2 * 1024 * 1024) {
+        disc := &o.disc
+        jwks_uri := #clone(disc.jwks_uri)
+        sync.lock(&o.lock)
+        o.readers -= 1
+        if o.readers == 0 && o.updating { sync.condition_broadcast(&o.fetched) }
+        sync.unlock(&o.lock)
 
-      disc_jwks_uri := jwks_uri
-      why: str = ""
-      if need_disc {
-        in new_disc.mem {
-          d := fetch_discovery(ob, o.cfg.issuer)
-          if !d.ok {
-            in scratch { why = #clone(d.error) }
-          } else {
-            new_disc.authorization_endpoint = d.authorization
-            new_disc.token_endpoint = d.token
-            new_disc.jwks_uri = d.jwks_uri
-            in scratch { disc_jwks_uri = #clone(d.jwks_uri) }
-          }
-        }
-      }
-      fetch_keys = why.len == 0 && (need_keys || (need_disc && disc_jwks_uri != jwks_uri))
-      if fetch_keys {
-        in new_keys.mem {
-          f := fetch_json(ob, disc_jwks_uri)
-          if !f.ok {
-            in scratch { why = strings.format("keys: {}", f.error) }
-          } else {
-            keys := parse_jwks(f.body)
-            if keys.len == 0 {
-              why = "keys: the provider published no usable key"
+        disc_jwks_uri := jwks_uri
+        why: str = ""
+        if need_disc {
+          in new_disc.mem {
+            d := fetch_discovery(ob, o.cfg.issuer)
+            if !d.ok {
+              in scratch { why = #clone(d.error) }
             } else {
-              new_keys.keys = keys
+              new_disc.authorization_endpoint = d.authorization
+              new_disc.token_endpoint = d.token
+              new_disc.jwks_uri = d.jwks_uri
+              in scratch { disc_jwks_uri = #clone(d.jwks_uri) }
             }
           }
         }
+        fetch_keys = why.len == 0 && (need_keys || (need_disc && disc_jwks_uri != jwks_uri))
+        if fetch_keys {
+          in new_keys.mem {
+            f := fetch_json(ob, disc_jwks_uri)
+            if !f.ok {
+              in scratch { why = strings.format("keys: {}", f.error) }
+            } else {
+              keys := parse_jwks(f.body)
+              if keys.len == 0 {
+                why = "keys: the provider published no usable key"
+              } else {
+                new_keys.keys = keys
+              }
+            }
+          }
+        }
+        why_len = why.len
+        if why_len > why_buf.len { why_len = why_buf.len }
+        for i in 0..why_len { why_buf[i] = why[i] }
       }
-      why_len = why.len
-      if why_len > why_buf.len { why_len = why_buf.len }
-      for i in 0..why_len { why_buf[i] = why[i] }
-    }
 
-    sync.lock(&o.lock)
-    if why_len == 0 && (need_disc || fetch_keys) {
-      o.updating = true
-      for o.readers > 0 {
-        sync.condition_wait(&o.fetched, &o.lock)
+      sync.lock(&o.lock)
+      if why_len == 0 && (need_disc || fetch_keys) {
+        o.updating = true
+        for o.readers > 0 {
+          sync.condition_wait(&o.fetched, &o.lock)
+        }
       }
-    }
-    done := now_unix_secs()
-    if why_len > 0 {
-      o.failed_at = done
-      for i in 0..why_len { o.failed_why[i] = why_buf[i] }
-      o.failed_len = why_len
+      done := now_unix_secs()
+      if why_len > 0 {
+        o.failed_at = done
+        for i in 0..why_len { o.failed_why[i] = why_buf[i] }
+        o.failed_len = why_len
+        o.updating = false
+        o.fetching = false
+        sync.condition_broadcast(&o.fetched)
+        sync.unlock(&o.lock)
+        return .{ error: #clone(#cast(str, why_buf[..why_len])) }
+      }
+      o.failed_at = 0
+      if need_disc {
+        old_disc = #take(&o.disc)
+        o.disc = #take(&new_disc)
+        o.discovered_at = done
+      }
+      if fetch_keys {
+        old_keys = #take(&o.keys_cache)
+        o.keys_cache = #take(&new_keys)
+        o.keys_at = done
+      }
       o.updating = false
       o.fetching = false
       sync.condition_broadcast(&o.fetched)
       sync.unlock(&o.lock)
-      return .{ error: #clone(#cast(str, why_buf[..why_len])) }
+      #clear(&old_disc.mem)
+      #clear(&old_keys.mem)
     }
-    o.failed_at = 0
-    if need_disc {
-      o.disc = #take(&new_disc)
-      o.discovered_at = done
-    }
-    if fetch_keys {
-      o.keys_cache = #take(&new_keys)
-      o.keys_at = done
-    }
-    o.updating = false
-    o.fetching = false
-    sync.condition_broadcast(&o.fetched)
+    sync.lock(&o.lock)
   }
   return .{}
 }
@@ -595,7 +619,7 @@ pub fn verify_id_token(cfg: *const OidcConfig, keys: []const Jwk, token: str, no
   d2 := strings.find(rest, ".") catch { return bad("the ID token is not a JWS") }
   sig_b64 := rest[d2 + 1..]
   if strings.contains(sig_b64, ".") { return bad("the ID token is encrypted or malformed") }
-  region scratch {
+  region scratch(label: "deck.oidc.verify_jwt", limit: 256 * 1024, zero_on_exit: true) {
     hdr_raw := b64url_decode(token[..d1]) catch {
       in out { return bad("the ID token's header is not base64url") }
     }
@@ -705,7 +729,7 @@ pub fn verify_id_token(cfg: *const OidcConfig, keys: []const Jwk, token: str, no
 fn jwt_kid_hint(token: str) str in region out {
   if token.len == 0 || token.len > MaxTokenBytes { return "" }
   d1 := strings.find(token, ".") catch { return "" }
-  region scratch {
+  region scratch(label: "deck.oidc.kid_hint", limit: 64 * 1024) {
     raw := b64url_decode(token[..d1]) catch { return "" }
     hdr := json.parse_borrowed_bytes(raw) catch { return "" }
     if json.kind(hdr) != .Object { return "" }
@@ -739,21 +763,27 @@ pub struct CodeAnswer {
 }
 
 /// Trades the authorization code for tokens (client_secret_basic, with the PKCE verifier).
-pub fn exchange_code(o: *const Oidc, ob: *const Outbound, endpoint: str, code: str, redirect_uri: str, verifier: str) CodeAnswer in region {
-  basic := base64.encode_str(strings.format("{}:{}", form_part(o.cfg.client_id), form_part(o.cfg.client_secret)))
-  body := strings.format("grant_type=authorization_code&code={}&redirect_uri={}&code_verifier={}", form_part(code), form_part(redirect_uri), form_part(verifier))
-  r := out_request(ob, "POST", endpoint, [
-    .{ name: "Content-Type", value: "application/x-www-form-urlencoded" },
-    .{ name: "Accept", value: "application/json" },
-    .{ name: "Authorization", value: strings.format("Basic {}", basic) },
-    .{ name: "User-Agent", value: strings.format("deck/{}", deck_version()) },
-  ], body)
-  if !r.ok { return .{ error: r.error } }
-  doc := json.parse_borrowed_bytes(r.body) catch { return .{ error: strings.format("the token endpoint answered {} without JSON", r.status) } }
-  if r.status != 200 {
-    return .{ error: strings.format("the token endpoint refused the code ({}: {})", r.status, clip(reply_excerpt(json_text(doc, "error")), 60)) }
+pub fn exchange_code(o: *const Oidc, ob: *const Outbound, endpoint: str, code: str, redirect_uri: str, verifier: str) CodeAnswer in region out {
+  region scratch(label: "deck.oidc.exchange", limit: 512 * 1024, zero_on_exit: true) {
+    basic := base64.encode_str(strings.format("{}:{}", form_part(o.cfg.client_id), form_part(o.cfg.client_secret)))
+    body := strings.format("grant_type=authorization_code&code={}&redirect_uri={}&code_verifier={}", form_part(code), form_part(redirect_uri), form_part(verifier))
+    r := out_request(ob, "POST", endpoint, [
+      .{ name: "Content-Type", value: "application/x-www-form-urlencoded" },
+      .{ name: "Accept", value: "application/json" },
+      .{ name: "Authorization", value: strings.format("Basic {}", basic) },
+      .{ name: "User-Agent", value: strings.format("deck/{}", deck_version()) },
+    ], body)
+    if !r.ok {
+      in out { return .{ error: #clone(r.error) } }
+    }
+    doc := json.parse_borrowed_bytes(r.body) catch {
+      in out { return .{ error: strings.format("the token endpoint answered {} without JSON", r.status) } }
+    }
+    if r.status != 200 {
+      in out { return .{ error: strings.format("the token endpoint refused the code ({}: {})", r.status, clip(reply_excerpt(json_text(doc, "error")), 60)) } }
+    }
+    idt := json_text(doc, "id_token")
+    if idt.len == 0 { return .{ error: "the token endpoint sent no ID token (is 'openid' among the scopes?)" } }
+    in out { return .{ ok: true, id_token: #clone(idt) } }
   }
-  idt := json_text(doc, "id_token")
-  if idt.len == 0 { return .{ error: "the token endpoint sent no ID token (is 'openid' among the scopes?)" } }
-  return .{ ok: true, id_token: idt }
 }

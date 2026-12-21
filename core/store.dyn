@@ -408,7 +408,8 @@ pub fn migrate(store: *const Store) !io.IoErr {
 /// Every server sharing a database must hold the same master key (it seals secrets and keys
 /// the audit chain): the first one records a MAC of a fixed text, the others must match it.
 fn check_master_key(store: *const Store) !io.IoErr {
-  region scratch {
+  buf: [1024]u8
+  region scratch(buf[..], label: "deck.store.master_check", zero_on_exit: true) {
     want := audit_entry_mac(store, "deck: master key check v1")
     q := try db.prepare(store.db, "SELECT value FROM meta WHERE key = 'master_key_check'")
     defer db.finalize(&q.statement)
@@ -962,7 +963,7 @@ pub fn get_artifact(store: *const Store, run_id: str) ArtifactRecord!io.IoErr in
     // On PostgreSQL db.blob already allocated into the active region.
     return .{ sha256: db.text(&q.statement, 0), data: raw }
   }
-  copy := #alloc([]u8, raw.len)
+  copy := #try_alloc([]u8, raw.len) catch { fail .Capacity }
   _ = slice.copy(copy, raw)
   return .{ sha256: db.text(&q.statement, 0), data: copy }
 }
@@ -1155,7 +1156,7 @@ pub fn token_value_revoked(store: *const Store, id: str, raw: str) bool!io.IoErr
   if db.integer(&q.statement, 1) == 0 { return false }
   hbuf: [64]u8
   tbuf: [256]u8
-  region scratch(tbuf[..]) {
+  region scratch(tbuf[..], label: "deck.store.token_revoked", zero_on_exit: true) {
     return db.text(&q.statement, 0) == sha256_hex_buf(hbuf[..], raw)
   }
 }

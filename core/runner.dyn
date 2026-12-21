@@ -81,7 +81,7 @@ fn open_file(opts: *const LocalOptions) RecipeLoad in region {
 
 /// `deck list`: the public recipes, grouped, with their arguments and docs.
 pub fn list_recipes(opts: *const LocalOptions) i32 {
-  region {
+  region work(label: "deck.cli.list", limit: 16 * 1024 * 1024) {
     l := open_file(opts)
     if !l.ok {
       console.eprintln("deck: {}", l.error)
@@ -103,7 +103,7 @@ pub fn list_recipes(opts: *const LocalOptions) i32 {
       if g.len > 0 { console.println("  [{}]", g) }
       for *r in f.recipes {
         if r.private || r.group != g { continue }
-        region scratch {
+        region scratch(from: &work) {
           head := r.name
           if r.args.len > 0 { head = strings.format("{} {}", r.name, usage_of(r)) }
           if r.aliases.len > 0 { head = strings.format("{} (alias: {})", head, strings.join(r.aliases, ", ")) }
@@ -128,7 +128,7 @@ fn pad_to(used: usize, width: usize) str in region {
 
 /// `deck show NAME`: a recipe as written, and the steps a run of it takes.
 pub fn show_recipe(opts: *const LocalOptions) i32 {
-  region {
+  region work(label: "deck.cli.show", limit: 16 * 1024 * 1024) {
     l := open_file(opts)
     if !l.ok {
       console.eprintln("deck: {}", l.error)
@@ -161,7 +161,7 @@ pub fn show_recipe(opts: *const LocalOptions) i32 {
     for s in r.secrets { #push(&secrets, s) }
     if secrets.len > 0 { console.println("  secrets (values never shown): {}", strings.join(secrets[..], ", ")) }
     for *s in r.steps {
-      region scratch {
+      region scratch(from: &work) {
         console.println("  step {}: {}", s.name, describe_step(s))
         if s.doc.len > 0 { console.println("    doc: {}", s.doc) }
         if s.dir.len > 0 { console.println("    dir: {}", s.dir) }
@@ -235,13 +235,36 @@ fn shell_runner(user: rawptr, argv: []const str, dir: str) ShellOut in region {
 }
 
 /// NAME=value entries: `base`, then `extra` (later entries win; each name once).
-fn env_entries(base: []const KV, extra: []const KV) []str in region {
-  merged: [..]KV
-  for *kv in base { set_kv(&merged, kv.name, kv.value) }
-  for *kv in extra { set_kv(&merged, kv.name, kv.value) }
+fn env_entries(base: []const KV, extra: []const KV) []str in region out_mem {
   out: [..]str
-  #reserve(&out, merged.len)
-  for *kv in merged { #push(&out, strings.format("{}={}", kv.name, kv.value)) }
+  region scratch(from: &out_mem) {
+    merged: [..]KV
+    #reserve(&merged, base.len + extra.len)
+    idx_map: map[str]usize
+    #reserve(&idx_map, base.len + extra.len)
+    for *kv in base {
+      idx := idx_map[kv.name] catch merged.len
+      if idx < merged.len {
+        merged[idx].value = kv.value
+      } else {
+        idx_map[kv.name] = merged.len
+        #push(&merged, kv.*)
+      }
+    }
+    for *kv in extra {
+      idx := idx_map[kv.name] catch merged.len
+      if idx < merged.len {
+        merged[idx].value = kv.value
+      } else {
+        idx_map[kv.name] = merged.len
+        #push(&merged, kv.*)
+      }
+    }
+    in out_mem {
+      #reserve(&out, merged.len)
+      for *kv in merged { #push(&out, strings.format("{}={}", kv.name, kv.value)) }
+    }
+  }
   return out[..]
 }
 
@@ -360,14 +383,14 @@ pub fn shell_quote(s: str) str in region {
 
 fn say(lr: *LocalRun, text: str) {
   if lr.opts.quiet && !lr.opts.dry_run { return }
-  region scratch {
+  region scratch(label: "deck.runner.say", limit: 256 * 1024) {
     console.eprintln("{}", redact_all(lr.patterns, text))
   }
 }
 
 /// `deck run`: runs a recipe and its deps. Returns the exit status for deck.
 pub fn run_local(opts: *const LocalOptions) i32 {
-  region {
+  region work(label: "deck.cli.run_local", limit: 64 * 1024 * 1024) {
     l := open_file(opts)
     if !l.ok {
       console.eprintln("deck: {}", l.error)

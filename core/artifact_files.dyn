@@ -18,7 +18,7 @@ fn under(root: str, name: str) str in region {
 fn check_parents(root: str, name: str, what: str) str in region out {
   for i in 0..name.len {
     if name[i] != '/' { continue }
-    region scratch {
+    region scratch(from: &out) {
       info := fs.link_metadata(under(root, name[..i])) catch {
         in out { return strings.format("{}: '{}' is missing", what, name[..i]) }
       }
@@ -76,7 +76,7 @@ pub fn collect_artifact(root: str, rel_dir: str, rel: str, files: *[..]ArtifactF
   opened := fs.file_metadata(&file) catch { return strings.format("cannot read {}", what) }
   if !fs.is_file(opened) || !fs.same_file(opened, info) { return strings.format("{} changed while it was read", what) }
   rem := if total.* < limit { limit - total.* } else { 0 }
-  region scratch {
+  region scratch(label: "deck.artifact.read", limit: 16 * 1024 * 1024) {
     data := fs.read_contents(&file, rem) catch {
       in out { return strings.format("the run's artifacts are larger than {} bytes (reading {})", limit, what) }
     }
@@ -101,7 +101,7 @@ pub fn restore_artifact(root: str, rel_dir: str, rel: str, content: []const u8) 
   name := name_of(rel_dir, rel)
   for i in 0..name.len {
     if name[i] != '/' { continue }
-    region scratch {
+    region scratch(from: &out) {
       dir := under(root, name[..i])
       info := fs.link_metadata(dir) catch {
         fs.make_directory(dir) catch {

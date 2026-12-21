@@ -20,7 +20,7 @@ pub struct Reply {
 
 /// A client for the server at `base` (http:// or https://). `ca_file` is a PEM bundle that
 /// replaces the system roots, for a server whose certificate a private CA signed.
-pub fn new_client(base: str, token: str, ca_file: str, timeout_secs: i64) *Client!io.IoErr in region {
+pub fn new_client(base: str, token: str, ca_file: str, timeout_secs: i64) *Client!io.IoErr in region out {
   b := trim_ascii(base)
   for b.len > 0 && b[b.len - 1] == '/' { b = b[..b.len - 1] }
   if !strings.starts_with(b, "http://") && !strings.starts_with(b, "https://") { fail .InvalidInput }
@@ -29,10 +29,13 @@ pub fn new_client(base: str, token: str, ca_file: str, timeout_secs: i64) *Clien
   c.auth = strings.format("Bearer {}", token)
   c.pool.timeout_ns = timeout_secs * time.Second
   if ca_file.len > 0 {
-    pem := try fs.read_all(ca_file, 4 * MiB)
-    roots := try tls13.load_pem_roots(pem)
-    if roots.len == 0 { fail .InvalidInput }
-    c.pool.tls_anchors = roots
+    region scratch(label: "deck.client.ca", limit: 8 * 1024 * 1024) {
+      pem := try fs.read_all(ca_file, 4 * MiB)
+      roots: []const []const u8
+      in out { roots = try tls13.load_pem_roots(pem) }
+      if roots.len == 0 { fail .InvalidInput }
+      c.pool.tls_anchors = roots
+    }
   }
   return c
 }

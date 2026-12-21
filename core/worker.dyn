@@ -78,7 +78,7 @@ fn stop_requested(w: *Worker) bool {
 
 /// Polls for and runs jobs until stopped (or after one job with `once`).
 pub fn run_worker(cfg: *const WorkerConfig) i32 {
-  region {
+  region app(label: "deck.worker.root") {
     // The token was read at start; no copy stays in the environment the kernel shows.
     if !scrub_own_environment(CredentialEnvNames[..]) {
       console.eprintln("deck worker: cannot remove the token from this process's environment")
@@ -131,7 +131,7 @@ pub fn run_worker(cfg: *const WorkerConfig) i32 {
     console.println("deck worker {} polling {} as '{}' (dam: {}, git: {})", deck_version(), client.base, cfg.name, cfg.dam, cfg.git)
     backoff: i64 = 1
     for !stop_requested(&w) {
-      region poll {
+      region poll(label: "deck.worker.job", limit: 128 * 1024 * 1024) {
         body := strings.format("{{\"name\":{},\"wait_secs\":{}}}", json_str(cfg.name), cfg.poll_wait_secs)
         poll_err: str = ""
         rep := call(client, "POST", "/v1/worker/poll", body) catch err {
@@ -247,7 +247,7 @@ fn drop_pending_prefix(job: *Job, cut: usize) in region job_mem {
     strings.clear(&job.pending)
     strings.push_bytes(&job.pending, tmp[..rem])
   } else {
-    region scratch {
+    region scratch(label: "deck.worker.log_trim", limit: 8 * 1024 * 1024) {
       tail := #clone(data[cut..])
       strings.clear(&job.pending)
       in job_mem {
@@ -279,7 +279,7 @@ fn heartbeat(job: *Job, state: str, force: bool) in region out {
   now := time.monotonic_ns()
   if !force && now - job.last_beat < job.spec.heartbeat_secs * time.Second && strings.len(&job.pending) < 64 * 1024 { return }
   job.last_beat = now
-  region beat {
+  region beat(label: "deck.worker.heartbeat", limit: 4 * 1024 * 1024) {
     data := strings.text(&job.pending)
     cut := log_cut_len(data, false)
     if cut > 256 * 1024 { cut = 256 * 1024 }
@@ -293,7 +293,9 @@ fn heartbeat(job: *Job, state: str, force: bool) in region out {
       return
     }
     if rep.status == 200 {
-      if cut > 0 { in out { drop_pending_prefix(job, cut) } }
+      if cut > 0 {
+        in out { drop_pending_prefix(job, cut) }
+      }
       doc := json.parse_borrowed_bytes(rep.body) catch &json.Nil
       if (json.get<bool>(doc, "cancel") catch false) && job.abort.len == 0 { job.abort = "canceled" }
       return
@@ -558,7 +560,7 @@ fn bundle_dir(dir: str) str!io.IoErr in region out {
       if !strings.ends_with(e.name, ".json") { continue }
       if files.len >= MaxArtifactFiles { fail .InvalidInput }
       rem := if total < MaxArtifactBytes { MaxArtifactBytes - total } else { 0 }
-      region scratch {
+      region scratch(label: "deck.worker.bundle_file", limit: 16 * 1024 * 1024) {
         // Never through a link: one a job made could point at the worker's own environment.
         rd := read_no_follow(strings.format("{}/{}", dir, e.name), rem)
         if !rd.ok { fail .InvalidInput }
@@ -583,13 +585,13 @@ fn safe_bundle_name(n: str) bool {
 }
 
 fn unbundle(data: []const u8, dir: str) bool {
-  region scratch {
+  region scratch(label: "deck.worker.unbundle", limit: 24 * 1024 * 1024) {
     b := json.unmarshal_bytes<Bundle>(data) catch { return false }
     if b.format != BundleFormat || b.files.len == 0 { return false }
     fs.make_directory_mode(dir, 448) catch { return false }
     for *f in b.files {
       if !safe_bundle_name(f.name) { return false }
-      region file_scratch {
+      region file_scratch(from: &scratch) {
         content := base64.decode_str(f.data_b64) catch { return false }
         fs.write_all(strings.format("{}/{}", dir, f.name), content) catch { return false }
       }
@@ -699,7 +701,7 @@ fn run_job(w: *Worker, spec: *const JobSpec) str in region {
     break json.marshal<CompleteIn>(fallback) catch ""
   }
   for attempt in 0..10 {
-    region scratch {
+    region scratch(label: "deck.worker.complete_retry", limit: 2 * 1024 * 1024) {
       rep := call(w.client, "POST", strings.format("/v1/worker/runs/{}/complete", spec.run_id), body) catch .{}
       if rep.status == 200 { return out.outcome }
       if rep.status != 0 && rep.status < 500 {
@@ -724,7 +726,7 @@ fn collect_outputs(job: *Job, path: str) in region out {
   p := parse_outputs(rd.data)
   for w in p.warnings { log_line(job, strings.format("deck: {}", w)) }
   for *v in p.vars {
-    region scratch {
+    region scratch(from: &out) {
       clean := redact_all(job.patterns, v.value)
       if clean != v.value {
         msg := strings.format("deck: output {} holds a secret; it is passed on redacted", v.name)
@@ -745,7 +747,7 @@ fn collect_dam_outputs(job: *Job, raw: []const u8) in region out {
   p := parse_dam_outputs(raw)
   for w in p.warnings { log_line(job, strings.format("deck: {}", w)) }
   for *v in p.vars {
-    region scratch {
+    region scratch(from: &out) {
       clean := redact_all(job.patterns, v.value)
       if clean != v.value {
         msg := strings.format("deck: output {} holds a secret; it is passed on redacted", v.name)
@@ -812,7 +814,9 @@ fn checkout(job: *Job, ws: str, src: str) str in region {
     cache_key := sha256_str(strings.format("{}\u{00}{}", spec.stack, spec.repo_url))
     cache_dir := strings.format("{}/{}", cache_root, cache_key)
     cache_ok := true
-    if !fs.exists(cache_root) { fs.make_directory_mode(cache_root, 448) catch { cache_ok = false } }
+    if !fs.exists(cache_root) {
+      fs.make_directory_mode(cache_root, 448) catch { cache_ok = false }
+    }
     if cache_ok && !fs.exists(cache_dir) {
       fs.make_directory_mode(cache_dir, 448) catch { cache_ok = false }
       if cache_ok {

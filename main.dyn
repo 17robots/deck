@@ -4,7 +4,7 @@ use "std/process"
 use cli "./cli"
 
 fn main() i32 {
-  region {
+  region argv_mem(label: "deck.argv", limit: 256 * 1024) {
     args := process.arguments() catch { return 1 }
     return cli.run(args)
   }

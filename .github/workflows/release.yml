@@ -27,7 +27,7 @@ jobs:
       RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
     with:
       tool: deck
-      dyn_version: 0.1.0-preview.88
+      dyn_version: 0.1.0-preview.89
       apt_packages: libsqlite3-dev
       smoke: scripts/smoke_basic.sh
       files: LICENSE README.md SECURITY.md

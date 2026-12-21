@@ -49,12 +49,18 @@ fn fields2(line: []const u8) Two {
 pub fn kill_process_tree(root: isize, ps: str) {
   if ps.len == 0 { return }
   for round in 0..2 {
-    region scratch {
+    region scratch(label: "deck.proc.kill_tree", limit: 4 * 1024 * 1024) {
       cap := process.capture(ps, [ps, "-A", "-o", "pid=,ppid="], .{}, .{ timeout: 5 * time.Second }) catch .{}
       pids: [..]isize
       parents: [..]isize
-      line_start: usize = 0
       out := cap.output
+      lines: usize = 1
+      for b in out {
+        if b == '\n' { lines += 1 }
+      }
+      #reserve(&pids, lines)
+      #reserve(&parents, lines)
+      line_start: usize = 0
       for i in 0..out.len + 1 {
         if i < out.len && out[i] != '\n' { continue }
         f := fields2(out[line_start..i])
@@ -98,7 +104,7 @@ pub fn become_subreaper() bool {
 pub fn sweep_descendants(ps: str) usize {
   if ps.len == 0 { return 0 }
   me := process.process_id()
-  region scratch {
+  region scratch(label: "deck.proc.sweep", limit: 4 * 1024 * 1024) {
     cap := process.capture(ps, [ps, "-A", "-o", "pid=,ppid=,comm="], .{}, .{ timeout: 5 * time.Second }) catch .{}
     pids: [..]isize
     parents: [..]isize

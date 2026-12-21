@@ -164,7 +164,7 @@ fn parse_dam_json_doc(raw: []const u8) *const json.Value in region {
 pub fn parse_dam_outputs(raw: []const u8) ParsedOutputs in region out {
   vars: [..]JobVar
   warns: [..]str
-  region scratch {
+  region scratch(from: &out) {
     doc := parse_dam_json_doc(raw)
     if json.kind(doc) != .Object { return .{} }
     items := json.object_get(doc, "items")
@@ -276,7 +276,7 @@ pub fn run_inputs(r: *const RunRecord) RunInputs in region {
 /// Adds `more` to the run's outputs (a gated recipe reports some before its gate and the
 /// rest after approval; later values win).
 pub fn record_outputs(d: *Deck, r: *const RunRecord, more: []const JobVar) {
-  region scratch {
+  region scratch(label: "deck.pipeline.outputs", limit: 512 * 1024) {
     clean := clean_outputs(more)
     if clean.len == 0 { return }
     all: [..]JobVar
@@ -314,38 +314,21 @@ pub fn upstream_list(csv: str) []str in region {
   return out[..]
 }
 
-fn has_name(list: []const str, n: str) bool {
-  for x in list {
-    if x == n { return true }
-  }
-  return false
-}
-
-struct Node {
-  name: str,
-  ups: []const str,
-}
-
-fn node_ups(nodes: []const Node, name: str) []const str {
-  for *n in nodes {
-    if n.name == name { return n.ups }
-  }
-  return []
-}
-
 /// Follows upstream edges from `at`; true (with `path` holding the way) when it reaches
 /// `target`.
-fn reaches(nodes: []const Node, at: str, target: str, path: *[..]str, seen: *[..]str, depth: usize) bool in region {
-  if depth > nodes.len + 1 { return false }
-  for u in node_ups(nodes, at) {
+fn reaches(nodes: *const map[str][]const str, max_depth: usize, at: str, target: str, path: *[..]str, seen: *map[str]bool, depth: usize) bool in region {
+  if depth > max_depth { return false }
+  empty_ups: []const str
+  ups := nodes.*[at] catch empty_ups
+  for u in ups {
     if u == target {
       #push(path, u)
       return true
     }
-    if has_name(seen[..], u) { continue }
-    #push(seen, u)
+    if seen.*[u] catch false { continue }
+    seen.*[u] = true
     #push(path, u)
-    if reaches(nodes, u, target, path, seen, depth + 1) { return true }
+    if reaches(nodes, max_depth, u, target, path, seen, depth + 1) { return true }
     _ = #pop(path) catch ""
   }
   return false
@@ -356,32 +339,34 @@ fn reaches(nodes: []const Node, at: str, target: str, path: *[..]str, seen: *[..
 pub fn check_upstreams(d: *Deck, name: str, ups: []const str) str in region {
   if ups.len > MaxUpstreams { return strings.format("after: at most {} pipelines", MaxUpstreams) }
   all := list_stacks(d.store) catch { return "cannot read the pipelines" }
-  nodes: [..]Node
+  nodes: map[str][]const str
   #reserve(&nodes, all.len + 1)
+  all_set: map[str]bool
+  #reserve(&all_set, all.len)
   for *s in all {
+    all_set[s.name] = true
     if s.name == name { continue }
-    #push(&nodes, .{ name: s.name, ups: upstream_list(s.upstreams) })
+    nodes[s.name] = upstream_list(s.upstreams)
   }
-  for i in 0..ups.len {
-    u := ups[i]
+  ups_seen: map[str]bool
+  #reserve(&ups_seen, ups.len)
+  for u in ups {
     if u == name { return "after: a pipeline cannot run after itself" }
-    if has_name(ups[..i], u) { return strings.format("after: '{}' is listed twice", clip(u, 80)) }
-    found := false
-    for *s in all {
-      if s.name == u { found = true }
-    }
-    if !found { return strings.format("after: no pipeline '{}'", clip(u, 80)) }
+    if ups_seen[u] catch false { return strings.format("after: '{}' is listed twice", clip(u, 80)) }
+    ups_seen[u] = true
+    if !(all_set[u] catch false) { return strings.format("after: no pipeline '{}'", clip(u, 80)) }
   }
-  #push(&nodes, .{ name: name, ups: ups })
+  nodes[name] = ups
   path: [..]str
-  seen: [..]str
+  seen: map[str]bool
+  #reserve(&seen, all.len + 1)
   #push(&path, name)
-  found_cycle := reaches(nodes[..], name, name, &path, &seen, 0)
-  _ = seen
+  found_cycle := reaches(&nodes, all.len + 2, name, name, &path, &seen, 0)
   if found_cycle {
     // path runs name, its upstream, that one's upstream ... back to name; show it in the
     // order runs would go.
     rev: [..]str
+    #reserve(&rev, path.len)
     k := path.len
     for k > 0 {
       k -= 1
@@ -415,7 +400,7 @@ pub fn downstream_of(d: *Deck, name: str) []str in region {
 /// change, with its outputs. Runs under the caller's critical section; a run that cannot
 /// be queued is recorded in the audit log.
 pub fn trigger_downstream(d: *Deck, run_id: str) {
-  region scratch {
+  region scratch(label: "deck.pipeline.downstream", limit: 4 * 1024 * 1024) {
     r := get_run(d.store, run_id) catch { return }
     if r.run_type != TypeTracked { return }
     downs := downstream_of(d, r.stack)
@@ -423,23 +408,24 @@ pub fn trigger_downstream(d: *Deck, run_id: str) {
     // Collect upstream commit authors, committers, pushers, and chained upstream authors so
     // nobody who authored or pushed the upstream change can self-approve downstream pipelines.
     up_authors: [..]str
+    seen_authors: map[str]bool
     up_unmapped := false
-    if !system_author(r.author) { add_unique(&up_authors, r.author) }
+    if !system_author(r.author) { add_unique_set(&up_authors, &seen_authors, r.author) }
     prev_in := run_inputs(&r)
-    for a in prev_in.authors { add_unique(&up_authors, a) }
+    for a in prev_in.authors { add_unique_set(&up_authors, &seen_authors, a) }
     if prev_in.unmapped_authors { up_unmapped = true }
     up_stack := get_stack(d.store, r.stack) catch .{}
     rng := get_run_range(d.store, r.id) catch .{}
     if rng.reported {
       if rng.truncated { up_unmapped = true }
       for *c in rng.commits {
-        if c.author.len > 0 { add_unique(&up_authors, strings.format("email:{}", c.author)) } else { up_unmapped = true }
-        if c.committer.len > 0 { add_unique(&up_authors, strings.format("email:{}", c.committer)) } else { up_unmapped = true }
+        if c.author.len > 0 { add_unique_set(&up_authors, &seen_authors, strings.format("email:{}", c.author)) } else { up_unmapped = true }
+        if c.committer.len > 0 { add_unique_set(&up_authors, &seen_authors, strings.format("email:{}", c.committer)) } else { up_unmapped = true }
       }
       if up_stack.repo_url.len > 0 {
         repo := normalize_repo_url(up_stack.repo_url)
         ps := pushers_for_run(d.store, repo, r.id) catch []
-        for x in ps { add_unique(&up_authors, x) }
+        for x in ps { add_unique_set(&up_authors, &seen_authors, x) }
       }
     }
     inp := RunInputs{ upstream: r.stack, run: r.id, commit_sha: r.commit_sha, outputs: run_outputs(&r), authors: up_authors[..], unmapped_authors: up_unmapped }
@@ -447,7 +433,7 @@ pub fn trigger_downstream(d: *Deck, run_id: str) {
     sha := r.commit_sha
     if sha.len > 12 { sha = sha[..12] }
     for name in downs {
-      region iter {
+      region iter(from: &scratch) {
         req := RunRequest{
           stack: name,
           run_type: TypeTracked,

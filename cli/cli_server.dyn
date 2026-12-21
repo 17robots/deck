@@ -49,218 +49,284 @@ fn check_cmd_flags(cmd_name: str, args: []const str, bool_flags: []const str, va
 
 // --- server ---
 
-fn cmd_server(args: []const str) i32 in region {
-  chk := check_cmd_flags("deck server", args, ServerBoolFlags[..], ServerValFlags[..])
-  if chk >= 0 { return chk }
-  dev := flag_present(args, "--dev", ServerValFlags[..])
-  addr := flag_value(args, "--addr", ServerValFlags[..], env_or("DECK_ADDR", "127.0.0.1:9300"))
-  pg_in := read_secret_input(args, "--pg-url", "DECK_PG_URL", ServerValFlags[..])
-  if !pg_in.ok {
-    console.eprintln("deck server: {}", pg_in.error)
-    return 2
-  }
-  pg_raw := pg_in.value
-  if dev {
-    if pg_raw.len > 0 {
-      console.eprintln("deck: --dev is for local development only and cannot be used with --pg-url / DECK_PG_URL")
+fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, oidc_out: **core.Oidc, d: *core.Deck, cfg: *core.ServerConfig) i32 in region app {
+  // T0 boot region: CLI flag parsing, startup probes, and bootstrap secrets exit
+  // before long-lived serving begins.
+  region boot(label: "deck.boot", limit: 4 * 1024 * 1024) {
+    chk := check_cmd_flags("deck server", args, ServerBoolFlags[..], ServerValFlags[..])
+    if chk >= 0 { return chk }
+    dev := flag_present(args, "--dev", ServerValFlags[..])
+    addr := flag_value(args, "--addr", ServerValFlags[..], env_or("DECK_ADDR", "127.0.0.1:9300"))
+    pg_in := read_secret_input(args, "--pg-url", "DECK_PG_URL", ServerValFlags[..])
+    if !pg_in.ok {
+      console.eprintln("deck server: {}", pg_in.error)
       return 2
     }
-    bind := core.parse_listen_addr(addr) catch {
-      console.eprintln("deck: --addr '{}' must be HOST:PORT with an IP address or localhost", addr)
-      return 2
-    }
-    if !core.bind_is_loopback(&bind) {
-      console.eprintln("deck: --dev only binds loopback addresses (127.0.0.1, localhost, [::1]); refusing '{}'", addr)
-      return 2
-    }
-  }
-  default_data_dir := if dev { ".deck-dev" } else { "deck-data" }
-  data_dir := flag_value(args, "--data-dir", ServerValFlags[..], env_or("DECK_DATA_DIR", default_data_dir))
-  fs.make_directory_all(data_dir) catch {
-    console.eprintln("deck: cannot create --data-dir '{}'", data_dir)
-    return 1
-  }
-  key := core.ensure_master_key(data_dir, env_or("DECK_MASTER_KEY", "")) catch {
-    console.eprintln("deck: DECK_MASTER_KEY must be 64 hex digits, or {}/master.key must be readable and valid", data_dir)
-    return 1
-  }
-  store := #alloc(core.Store)
-  ha: *core.Ha = nil
-  if pg_raw.len > 0 {
-    url := db.parse_pg_url(pg_raw)
-    if !url.ok {
-      console.eprintln("deck: --pg-url: {}", url.error)
-      return 2
-    }
-    pg_ca := flag_value(args, "--pg-ca", ServerValFlags[..], env_or("DECK_PG_CA", ""))
-    if pg_ca.len > 0 {
-      ca_check := core.new_outbound(pg_ca, 15) catch {
-        console.eprintln("deck: --pg-ca must be a readable PEM bundle of CA certificates")
+    pg_raw := pg_in.value
+    if dev {
+      if pg_raw.len > 0 {
+        console.eprintln("deck: --dev is for local development only and cannot be used with --pg-url / DECK_PG_URL")
         return 2
       }
-      core.close_outbound(&ca_check)
-    }
-    name := flag_value(args, "--server-name", ServerValFlags[..], env_or("DECK_SERVER_NAME", strings.format("deck-{}", core.random_hex(3))))
-    if !core.valid_name(name) {
-      console.eprintln("deck: --server-name must be a lowercase name (letters, digits, '-', '_', '.')")
-      return 2
-    }
-    store.* = core.open_pg_store(url, pg_ca, key, strings.format("deck {}", name), "") catch err {
-      console.eprintln("deck: cannot use the PostgreSQL database at {}:{}/{}: {}", url.host, url.port, url.database, core.pg_open_error(url, pg_ca, err))
-      return 1
-    }
-    ha = core.new_ha(url, pg_ca, name)
-    console.println("deck: sharing the PostgreSQL database at {}:{}/{} as {}", url.host, url.port, url.database, name)
-  } else {
-    db_path := strings.format("{}/deck.db", data_dir)
-    store.* = core.open_store(db_path, key) catch {
-      console.eprintln("deck: cannot open the database {} (written by a newer deck?)", db_path)
-      return 1
-    }
-  }
-  defer core.close_store(store)
-  anchor := flag_value(args, "--audit-anchor", ServerValFlags[..], env_or("DECK_AUDIT_ANCHOR", ""))
-  if anchor.len > 0 {
-    if fs.exists(anchor) {
-      why := core.check_audit_anchor(store, anchor)
-      if why.len > 0 {
-        console.eprintln("deck: audit log check against {} failed: {}", anchor, why)
-        console.eprintln("deck: refusing to start; investigate, then move the anchor away to accept the log as it is")
-        return 1
+      bind := core.parse_listen_addr(addr) catch {
+        console.eprintln("deck: --addr '{}' must be HOST:PORT with an IP address or localhost", addr)
+        return 2
+      }
+      if !core.bind_is_loopback(&bind) {
+        console.eprintln("deck: --dev only binds loopback addresses (127.0.0.1, localhost, [::1]); refusing '{}'", addr)
+        return 2
       }
     }
-    store.audit_anchor = anchor
-  }
-  lease := parse.value<i64>(flag_value(args, "--lease-secs", ServerValFlags[..], "60")) catch 0
-  wait := parse.value<i64>(flag_value(args, "--poll-wait-secs", ServerValFlags[..], "25")) catch -1
-  if lease < 5 || lease > 3600 || wait < 0 || wait > 120 {
-    console.eprintln("deck: --lease-secs must be 5-3600 and --poll-wait-secs 0-120")
-    return 2
-  }
-  d := #alloc(core.Deck)
-  public_url := flag_value(args, "--public-url", ServerValFlags[..], env_or("DECK_PUBLIC_URL", ""))
-  for public_url.len > 0 && public_url[public_url.len - 1] == '/' { public_url = public_url[..public_url.len - 1] }
-  if public_url.len > 0 && (!core.valid_out_url(public_url) || strings.contains(public_url, "?") || strings.contains(public_url, "#")) {
-    console.eprintln("deck: --public-url must be the http(s) URL people open deck at, without credentials, query or fragment")
-    return 2
-  }
-  outbound := core.new_outbound(flag_value(args, "--outbound-ca", ServerValFlags[..], env_or("DECK_OUTBOUND_CA", "")), 15) catch {
-    console.eprintln("deck: --outbound-ca must be a readable PEM bundle of CA certificates")
-    return 2
-  }
-  defer core.close_outbound(&outbound)
-  gh := core.GitHub{
-    api: flag_value(args, "--github-api", ServerValFlags[..], env_or("DECK_GITHUB_API", core.GitHubApi)),
-    token_file: flag_value(args, "--github-token-file", ServerValFlags[..], env_or("DECK_GITHUB_TOKEN_FILE", "")),
-    token: env_or("DECK_GITHUB_TOKEN", ""),
-    status_details: flag_present(args, "--github-status-details", ServerValFlags[..]) || env_or("DECK_GITHUB_STATUS_DETAILS", "") == "1",
-  }
-  for gh.api.len > 0 && gh.api[gh.api.len - 1] == '/' { gh.api = gh.api[..gh.api.len - 1] }
-  if !core.valid_out_url(gh.api) || (!strings.starts_with(gh.api, "https://") && !core.is_loopback_host(core.url_host(gh.api))) {
-    console.eprintln("deck: --github-api must be an https:// URL (http:// only to a loopback address)")
-    return 2
-  }
-  if gh.token_file.len > 0 {
-    gh.token = ""
-    first := fs.read_text_bounded(gh.token_file, 64 * 1024) catch ""
-    if strings.trim(first).len == 0 {
-      console.eprintln("deck: --github-token-file {} is empty or unreadable", gh.token_file)
-      return 2
-    }
-  }
-  oidc: *core.Oidc = nil
-  issuer := flag_value(args, "--oidc-issuer", ServerValFlags[..], env_or("DECK_OIDC_ISSUER", ""))
-  if issuer.len > 0 {
-    oidc_sec := read_secret_input(args, "--oidc-client-secret", "DECK_OIDC_CLIENT_SECRET", ServerValFlags[..])
-    if !oidc_sec.ok {
-      console.eprintln("deck server: {}", oidc_sec.error)
-      return 2
-    }
-    ocfg := core.OidcConfig{
-      issuer: issuer,
-      client_id: flag_value(args, "--oidc-client-id", ServerValFlags[..], env_or("DECK_OIDC_CLIENT_ID", "")),
-      client_secret: oidc_sec.value,
-      scopes: flag_value(args, "--oidc-scopes", ServerValFlags[..], "openid email profile"),
-      label: flag_value(args, "--oidc-label", ServerValFlags[..], "single sign-on"),
-      api_tokens: flag_present(args, "--oidc-api-tokens", ServerValFlags[..]),
-    }
-    if !core.oidc_url_ok(issuer) {
-      console.eprintln("deck: --oidc-issuer must be an https:// URL (http:// only to a loopback address)")
-      return 2
-    }
-    if ocfg.client_id.len == 0 || ocfg.client_secret.len == 0 {
-      console.eprintln("deck: OpenID Connect needs --oidc-client-id and --oidc-client-secret-file (or DECK_OIDC_CLIENT_ID and DECK_OIDC_CLIENT_SECRET)")
-      return 2
-    }
-    if public_url.len == 0 {
-      console.eprintln("deck: OpenID Connect needs --public-url: the provider sends people back to <public-url>/ui/oidc/callback")
-      return 2
-    }
-    if !core.scopes_include(ocfg.scopes, "openid") {
-      console.eprintln("deck: --oidc-scopes must include openid")
-      return 2
-    }
-    oidc = core.new_oidc(ocfg)
-  }
-  d.* = .{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: public_url, outbound: outbound, github: gh, oidc: oidc, ha: ha }
-  if oidc != nil {
-    // Old oidc:<sub> mappings move to the issuer before anyone can sign in; a server that
-    // cannot do that does not start (they would otherwise stay unscoped).
-    core.lock_deck(d)
-    failed := false
-    moved := core.rescope_oidc_identities(d) catch {
-      failed = true
-      break 0
-    }
-    why := db.last_error(d.store.db)
-    if !core.unlock_deck(d) || failed {
-      console.eprintln("deck: cannot move the oidc:<sub> identity mappings to the issuer {} ({}); not starting", oidc.cfg.issuer, why)
+    default_data_dir := if dev { ".deck-dev" } else { "deck-data" }
+    data_dir := flag_value(args, "--data-dir", ServerValFlags[..], env_or("DECK_DATA_DIR", default_data_dir))
+    fs.make_directory_all(data_dir) catch {
+      console.eprintln("deck: cannot create --data-dir '{}'", data_dir)
       return 1
     }
-    if moved > 0 { console.eprintln("deck: {} oidc:<sub> identity mappings now name the issuer {}", moved, oidc.cfg.issuer) }
-  }
-  admin_in := read_secret_input(args, "--admin-token", "DECK_ADMIN_TOKEN", ServerValFlags[..])
-  if !admin_in.ok {
-    console.eprintln("deck server: {}", admin_in.error)
-    return 2
-  }
-  admin := admin_in.value
-  if dev && admin.len == 0 {
-    admin = DevAdminToken
-  }
-  if admin.len > 0 {
-    if admin.len < 24 {
-      console.eprintln("deck: the admin token must be at least 24 characters")
+    key := core.ensure_master_key(data_dir, env_or("DECK_MASTER_KEY", "")) catch {
+      console.eprintln("deck: DECK_MASTER_KEY must be 64 hex digits, or {}/master.key must be readable and valid", data_dir)
+      return 1
+    }
+    ha: *core.Ha = nil
+    if pg_raw.len > 0 {
+      url := db.parse_pg_url(pg_raw)
+      if !url.ok {
+        console.eprintln("deck: --pg-url: {}", url.error)
+        return 2
+      }
+      pg_ca := flag_value(args, "--pg-ca", ServerValFlags[..], env_or("DECK_PG_CA", ""))
+      if pg_ca.len > 0 {
+        ca_check := core.new_outbound(pg_ca, 15) catch {
+          console.eprintln("deck: --pg-ca must be a readable PEM bundle of CA certificates")
+          return 2
+        }
+        core.close_outbound(&ca_check)
+      }
+      name := flag_value(args, "--server-name", ServerValFlags[..], env_or("DECK_SERVER_NAME", strings.format("deck-{}", core.random_hex(3))))
+      if !core.valid_name(name) {
+        console.eprintln("deck: --server-name must be a lowercase name (letters, digits, '-', '_', '.')")
+        return 2
+      }
+      in app {
+        app_url := db.PgUrl{
+          ok: true,
+          user: #clone(url.user),
+          password: #clone(url.password),
+          host: #clone(url.host),
+          port: url.port,
+          database: #clone(url.database),
+          tls: url.tls,
+        }
+        app_pg_ca := #clone(pg_ca)
+        app_name := #clone(name)
+        store.* = core.open_pg_store(app_url, app_pg_ca, key, strings.format("deck {}", app_name), "") catch err {
+          in boot {
+            console.eprintln("deck: cannot use the PostgreSQL database at {}:{}/{}: {}", url.host, url.port, url.database, core.pg_open_error(url, pg_ca, err))
+          }
+          return 1
+        }
+        ha = core.new_ha(app_url, app_pg_ca, app_name)
+      }
+      console.println("deck: sharing the PostgreSQL database at {}:{}/{} as {}", url.host, url.port, url.database, name)
+    } else {
+      db_path := strings.format("{}/deck.db", data_dir)
+      in app {
+        store.* = core.open_store(db_path, key) catch {
+          console.eprintln("deck: cannot open the database {} (written by a newer deck?)", db_path)
+          return 1
+        }
+      }
+    }
+    anchor := flag_value(args, "--audit-anchor", ServerValFlags[..], env_or("DECK_AUDIT_ANCHOR", ""))
+    if anchor.len > 0 {
+      if fs.exists(anchor) {
+        why := core.check_audit_anchor(store, anchor)
+        if why.len > 0 {
+          console.eprintln("deck: audit log check against {} failed: {}", anchor, why)
+          console.eprintln("deck: refusing to start; investigate, then move the anchor away to accept the log as it is")
+          return 1
+        }
+      }
+      in app { store.audit_anchor = #clone(anchor) }
+    }
+    lease := parse.value<i64>(flag_value(args, "--lease-secs", ServerValFlags[..], "60")) catch 0
+    wait := parse.value<i64>(flag_value(args, "--poll-wait-secs", ServerValFlags[..], "25")) catch -1
+    if lease < 5 || lease > 3600 || wait < 0 || wait > 120 {
+      console.eprintln("deck: --lease-secs must be 5-3600 and --poll-wait-secs 0-120")
       return 2
     }
-    installed := core.install_admin_token(d, admin) catch false
-    if !installed { console.eprintln("deck: the bootstrap admin token was revoked; it stays revoked (pass a new value to rotate it)") }
+    public_url := flag_value(args, "--public-url", ServerValFlags[..], env_or("DECK_PUBLIC_URL", ""))
+    for public_url.len > 0 && public_url[public_url.len - 1] == '/' { public_url = public_url[..public_url.len - 1] }
+    if public_url.len > 0 && (!core.valid_out_url(public_url) || strings.contains(public_url, "?") || strings.contains(public_url, "#")) {
+      console.eprintln("deck: --public-url must be the http(s) URL people open deck at, without credentials, query or fragment")
+      return 2
+    }
+    out_ca := flag_value(args, "--outbound-ca", ServerValFlags[..], env_or("DECK_OUTBOUND_CA", ""))
+    in app {
+      outbound.* = core.new_outbound(out_ca, 15) catch {
+        console.eprintln("deck: --outbound-ca must be a readable PEM bundle of CA certificates")
+        return 2
+      }
+    }
+    gh_api := flag_value(args, "--github-api", ServerValFlags[..], env_or("DECK_GITHUB_API", core.GitHubApi))
+    gh_token_file := flag_value(args, "--github-token-file", ServerValFlags[..], env_or("DECK_GITHUB_TOKEN_FILE", ""))
+    gh_token := env_or("DECK_GITHUB_TOKEN", "")
+    gh_status_details := flag_present(args, "--github-status-details", ServerValFlags[..]) || env_or("DECK_GITHUB_STATUS_DETAILS", "") == "1"
+    for gh_api.len > 0 && gh_api[gh_api.len - 1] == '/' { gh_api = gh_api[..gh_api.len - 1] }
+    if !core.valid_out_url(gh_api) || (!strings.starts_with(gh_api, "https://") && !core.is_loopback_host(core.url_host(gh_api))) {
+      console.eprintln("deck: --github-api must be an https:// URL (http:// only to a loopback address)")
+      return 2
+    }
+    if gh_token_file.len > 0 {
+      gh_token = ""
+      region probe_sec(label: "deck.boot.gh_token", limit: 128 * 1024, zero_on_exit: true) {
+        first := fs.read_text_bounded(gh_token_file, 64 * 1024) catch ""
+        if strings.trim(first).len == 0 {
+          console.eprintln("deck: --github-token-file {} is empty or unreadable", gh_token_file)
+          return 2
+        }
+      }
+    }
+    gh := core.GitHub{}
+    in app {
+      gh = .{
+        api: #clone(gh_api),
+        token_file: #clone(gh_token_file),
+        token: #clone(gh_token),
+        status_details: gh_status_details,
+      }
+    }
+    oidc: *core.Oidc = nil
+    issuer := flag_value(args, "--oidc-issuer", ServerValFlags[..], env_or("DECK_OIDC_ISSUER", ""))
+    if issuer.len > 0 {
+      oidc_sec := read_secret_input(args, "--oidc-client-secret", "DECK_OIDC_CLIENT_SECRET", ServerValFlags[..])
+      if !oidc_sec.ok {
+        console.eprintln("deck server: {}", oidc_sec.error)
+        return 2
+      }
+      client_id := flag_value(args, "--oidc-client-id", ServerValFlags[..], env_or("DECK_OIDC_CLIENT_ID", ""))
+      scopes := flag_value(args, "--oidc-scopes", ServerValFlags[..], "openid email profile")
+      label := flag_value(args, "--oidc-label", ServerValFlags[..], "single sign-on")
+      api_tokens := flag_present(args, "--oidc-api-tokens", ServerValFlags[..])
+      if !core.oidc_url_ok(issuer) {
+        console.eprintln("deck: --oidc-issuer must be an https:// URL (http:// only to a loopback address)")
+        return 2
+      }
+      if client_id.len == 0 || oidc_sec.value.len == 0 {
+        console.eprintln("deck: OpenID Connect needs --oidc-client-id and --oidc-client-secret-file (or DECK_OIDC_CLIENT_ID and DECK_OIDC_CLIENT_SECRET)")
+        return 2
+      }
+      if public_url.len == 0 {
+        console.eprintln("deck: OpenID Connect needs --public-url: the provider sends people back to <public-url>/ui/oidc/callback")
+        return 2
+      }
+      if !core.scopes_include(scopes, "openid") {
+        console.eprintln("deck: --oidc-scopes must include openid")
+        return 2
+      }
+      in app {
+        ocfg := core.OidcConfig{
+          issuer: #clone(issuer),
+          client_id: #clone(client_id),
+          client_secret: #clone(oidc_sec.value),
+          scopes: #clone(scopes),
+          label: #clone(label),
+          api_tokens: api_tokens,
+        }
+        oidc = core.new_oidc(ocfg)
+      }
+      oidc_out.* = oidc
+    }
+    in app {
+      d.* = .{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: #clone(public_url), outbound: outbound.*, github: gh, oidc: oidc, ha: ha }
+    }
+    if oidc != nil {
+      // Old oidc:<sub> mappings move to the issuer before anyone can sign in; a server that
+      // cannot do that does not start (they would otherwise stay unscoped).
+      core.lock_deck(d)
+      failed := false
+      moved := core.rescope_oidc_identities(d) catch {
+        failed = true
+        break 0
+      }
+      why := db.last_error(d.store.db)
+      if !core.unlock_deck(d) || failed {
+        console.eprintln("deck: cannot move the oidc:<sub> identity mappings to the issuer {} ({}); not starting", oidc.cfg.issuer, why)
+        return 1
+      }
+      if moved > 0 { console.eprintln("deck: {} oidc:<sub> identity mappings now name the issuer {}", moved, oidc.cfg.issuer) }
+    }
+    dev_admin_token: str = ""
+    region admin_sec(label: "deck.boot.admin_token", limit: 128 * 1024, zero_on_exit: true) {
+      admin_in := read_secret_input(args, "--admin-token", "DECK_ADMIN_TOKEN", ServerValFlags[..])
+      if !admin_in.ok {
+        console.eprintln("deck server: {}", admin_in.error)
+        return 2
+      }
+      admin := admin_in.value
+      if dev && admin.len == 0 {
+        admin = DevAdminToken
+      }
+      if admin.len > 0 {
+        if admin.len < 24 {
+          console.eprintln("deck: the admin token must be at least 24 characters")
+          return 2
+        }
+        installed := core.install_admin_token(d, admin) catch false
+        if !installed { console.eprintln("deck: the bootstrap admin token was revoked; it stays revoked (pass a new value to rotate it)") }
+        if dev {
+          in app { dev_admin_token = #clone(admin) }
+        }
+      }
+    }
+    gh_sec := read_secret_input(args, "--github-secret", "DECK_GITHUB_WEBHOOK_SECRET", ServerValFlags[..])
+    if !gh_sec.ok {
+      console.eprintln("deck server: {}", gh_sec.error)
+      return 2
+    }
+    wh_sec := read_secret_input(args, "--webhook-secret", "DECK_WEBHOOK_SECRET", ServerValFlags[..])
+    if !wh_sec.ok {
+      console.eprintln("deck server: {}", wh_sec.error)
+      return 2
+    }
+    tls_cert := flag_value(args, "--tls-cert", ServerValFlags[..], "")
+    tls_key := flag_value(args, "--tls-key", ServerValFlags[..], "")
+    secure_cookies := flag_present(args, "--secure-cookies", ServerValFlags[..])
+    port_file := flag_value(args, "--port-file", ServerValFlags[..], "")
+    in app {
+      cfg.* = .{
+        addr: #clone(addr),
+        data_dir: #clone(data_dir),
+        tls_cert: #clone(tls_cert),
+        tls_key: #clone(tls_key),
+        github_secret: #clone(gh_sec.value),
+        webhook_secret: #clone(wh_sec.value),
+        poll_wait_secs: wait,
+        secure_cookies: secure_cookies,
+        port_file: #clone(port_file),
+        dev_mode: dev,
+        dev_admin_token: dev_admin_token,
+      }
+    }
+    return -1
   }
-  gh_sec := read_secret_input(args, "--github-secret", "DECK_GITHUB_WEBHOOK_SECRET", ServerValFlags[..])
-  if !gh_sec.ok {
-    console.eprintln("deck server: {}", gh_sec.error)
-    return 2
+}
+
+fn cmd_server(args: []const str) i32 {
+  region app(label: "deck.app") {
+    store := #alloc(core.Store)
+    outbound := core.Outbound{}
+    oidc: *core.Oidc = nil
+    d := #alloc(core.Deck)
+    cfg := core.ServerConfig{}
+    code := boot_server(args, store, &outbound, &oidc, d, &cfg)
+    defer core.close_store(store)
+    defer core.close_outbound(&outbound)
+    defer if oidc != nil { core.close_oidc(oidc) }
+    if code >= 0 { return code }
+    core.serve(d, &cfg) catch { return 1 }
+    return 0
   }
-  wh_sec := read_secret_input(args, "--webhook-secret", "DECK_WEBHOOK_SECRET", ServerValFlags[..])
-  if !wh_sec.ok {
-    console.eprintln("deck server: {}", wh_sec.error)
-    return 2
-  }
-  cfg := core.ServerConfig{
-    addr: addr,
-    data_dir: data_dir,
-    tls_cert: flag_value(args, "--tls-cert", ServerValFlags[..], ""),
-    tls_key: flag_value(args, "--tls-key", ServerValFlags[..], ""),
-    github_secret: gh_sec.value,
-    webhook_secret: wh_sec.value,
-    poll_wait_secs: wait,
-    secure_cookies: flag_present(args, "--secure-cookies", ServerValFlags[..]),
-    port_file: flag_value(args, "--port-file", ServerValFlags[..], ""),
-    dev_mode: dev,
-    dev_admin_token: admin,
-  }
-  core.serve(d, &cfg) catch { return 1 }
-  return 0
 }
 
 // --- worker ---
@@ -273,53 +339,67 @@ fn default_worker_dir() str in region {
   return strings.format("{}/deck-worker", env_or("TMPDIR", "/tmp"))
 }
 
-fn cmd_worker(args: []const str) i32 in region {
-  chk := check_cmd_flags("deck worker", args, WorkerBoolFlags[..], WorkerValFlags[..])
-  if chk >= 0 { return chk }
-  server := flag_value(args, "--server", WorkerValFlags[..], env_or("DECK_SERVER", ""))
-  if flag_present(args, "--token", WorkerValFlags[..]) {
-    console.eprintln("deck worker: --token puts the token in the process list, where jobs can read it; use --token-file or DECK_WORKER_TOKEN")
-    return 2
+fn cmd_worker(args: []const str) i32 {
+  region app(label: "deck.worker.app") {
+    cfg := core.WorkerConfig{}
+    region boot(label: "deck.worker.boot", limit: 2 * 1024 * 1024) {
+      chk := check_cmd_flags("deck worker", args, WorkerBoolFlags[..], WorkerValFlags[..])
+      if chk >= 0 { return chk }
+      server := flag_value(args, "--server", WorkerValFlags[..], env_or("DECK_SERVER", ""))
+      if flag_present(args, "--token", WorkerValFlags[..]) {
+        console.eprintln("deck worker: --token puts the token in the process list, where jobs can read it; use --token-file or DECK_WORKER_TOKEN")
+        return 2
+      }
+      tok_in := read_secret_input(args, "--token", "DECK_WORKER_TOKEN", WorkerValFlags[..])
+      if !tok_in.ok {
+        console.eprintln("deck worker: {}", tok_in.error)
+        return 2
+      }
+      token := tok_in.value
+      if server.len == 0 || token.len == 0 {
+        console.eprintln("deck worker: --server (DECK_SERVER) and --token-file (DECK_WORKER_TOKEN) are required")
+        return 2
+      }
+      host := env_or("HOSTNAME", "worker")
+      dam := flag_value(args, "--dam", WorkerValFlags[..], "")
+      if dam.len == 0 { dam = process.find_executable("dam") catch "" }
+      git := flag_value(args, "--git", WorkerValFlags[..], "")
+      if git.len == 0 { git = process.find_executable("git") catch "" }
+      if dam.len == 0 || git.len == 0 {
+        console.eprintln("deck worker: cannot find dam and git on PATH (pass --dam and --git)")
+        return 2
+      }
+      wait := parse.value<i64>(flag_value(args, "--poll-wait-secs", WorkerValFlags[..], "25")) catch -1
+      if wait < 1 || wait > 120 {
+        console.eprintln("deck worker: --poll-wait-secs must be 1-120")
+        return 2
+      }
+      name := flag_value(args, "--name", WorkerValFlags[..], env_or("DECK_WORKER_NAME", host))
+      work_dir := flag_value(args, "--work-dir", WorkerValFlags[..], default_worker_dir())
+      ca_file := flag_value(args, "--ca", WorkerValFlags[..], env_or("DECK_CA", ""))
+      inherit_env := flag_value(args, "--inherit-env", WorkerValFlags[..], "")
+      once := flag_present(args, "--once", WorkerValFlags[..])
+      keep_workspaces := flag_present(args, "--keep-workspaces", WorkerValFlags[..])
+      no_cgroup := flag_present(args, "--no-cgroup", WorkerValFlags[..])
+      in app {
+        cfg = .{
+          server: #clone(server),
+          token: #clone(token),
+          name: #clone(name),
+          work_dir: #clone(work_dir),
+          dam: #clone(dam),
+          git: #clone(git),
+          ca_file: #clone(ca_file),
+          inherit_env: #clone(inherit_env),
+          once: once,
+          poll_wait_secs: wait,
+          keep_workspaces: keep_workspaces,
+          no_cgroup: no_cgroup,
+        }
+      }
+    }
+    return core.run_worker(&cfg)
   }
-  tok_in := read_secret_input(args, "--token", "DECK_WORKER_TOKEN", WorkerValFlags[..])
-  if !tok_in.ok {
-    console.eprintln("deck worker: {}", tok_in.error)
-    return 2
-  }
-  token := tok_in.value
-  if server.len == 0 || token.len == 0 {
-    console.eprintln("deck worker: --server (DECK_SERVER) and --token-file (DECK_WORKER_TOKEN) are required")
-    return 2
-  }
-  host := env_or("HOSTNAME", "worker")
-  dam := flag_value(args, "--dam", WorkerValFlags[..], "")
-  if dam.len == 0 { dam = process.find_executable("dam") catch "" }
-  git := flag_value(args, "--git", WorkerValFlags[..], "")
-  if git.len == 0 { git = process.find_executable("git") catch "" }
-  if dam.len == 0 || git.len == 0 {
-    console.eprintln("deck worker: cannot find dam and git on PATH (pass --dam and --git)")
-    return 2
-  }
-  wait := parse.value<i64>(flag_value(args, "--poll-wait-secs", WorkerValFlags[..], "25")) catch -1
-  if wait < 1 || wait > 120 {
-    console.eprintln("deck worker: --poll-wait-secs must be 1-120")
-    return 2
-  }
-  cfg := core.WorkerConfig{
-    server: server,
-    token: token,
-    name: flag_value(args, "--name", WorkerValFlags[..], env_or("DECK_WORKER_NAME", host)),
-    work_dir: flag_value(args, "--work-dir", WorkerValFlags[..], default_worker_dir()),
-    dam: dam,
-    git: git,
-    ca_file: flag_value(args, "--ca", WorkerValFlags[..], env_or("DECK_CA", "")),
-    inherit_env: flag_value(args, "--inherit-env", WorkerValFlags[..], ""),
-    once: flag_present(args, "--once", WorkerValFlags[..]),
-    poll_wait_secs: wait,
-    keep_workspaces: flag_present(args, "--keep-workspaces", WorkerValFlags[..]),
-    no_cgroup: flag_present(args, "--no-cgroup", WorkerValFlags[..]),
-  }
-  return core.run_worker(&cfg)
 }
 
 // --- client plumbing ---
@@ -973,7 +1053,7 @@ fn run_logs(c: *core.Client, path: str, follow: bool, as_json: bool) i32 {
   for {
     finished := false
     more := false
-    region page {
+    region page(label: "deck.cli.logs_page", limit: 16 * 1024 * 1024) {
       r := request(c, "GET", strings.format("{}/logs?after={}", path, after), "")
       if !ok_reply(&r) { return exit_for(&r) }
       if as_json {
@@ -1257,6 +1337,7 @@ fn cmd_audit(args: []const str) i32 in region {
       console.eprintln("deck: cannot open {}", db_path)
       return 1
     }
+    defer core.close_store(&store)
     res := core.verify_audit_chain(&store)
     anchor := flag_value(args, "--anchor", AuditValFlags[..], "")
     if res.ok && anchor.len > 0 {
@@ -1266,7 +1347,6 @@ fn cmd_audit(args: []const str) i32 in region {
         res.error = strings.format("anchor {}: {}", anchor, why)
       }
     }
-    core.close_store(&store)
     if as_json {
       console.println("{}", json.marshal<core.AuditVerifyResult>(res) catch "{\"ok\":false}")
       return if res.ok { 0 } else { 1 }
@@ -1310,7 +1390,7 @@ fn cmd_audit(args: []const str) i32 in region {
     return 0
   }
   for *e in l.audit {
-    region scratch {
+    region scratch(label: "deck.cli.audit_row", limit: 64 * 1024) {
       console.println("#{} {} {} {} {} {} {}", e.id, format_ts(e.created_at), e.subject, e.action, e.target, e.outcome, e.detail)
     }
   }
@@ -1369,7 +1449,7 @@ fn cmd_notify(args: []const str) i32 in region {
     }
     console.println("{:<20} {:<8} {:<40} {:<40} {}", "NAME", "KIND", "TARGET", "EVENTS", "PIPELINES")
     for *x in l.channels {
-      region scratch {
+      region scratch(label: "deck.cli.notify_row", limit: 64 * 1024) {
         console.println("{:<20} {:<8} {:<40} {:<40} {}", x.name, x.kind, x.target, strings.join(x.events, ","), x.stacks)
       }
     }

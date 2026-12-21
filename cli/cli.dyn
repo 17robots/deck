@@ -34,17 +34,13 @@ fn scan_flags(args: []const str, bool_flags: []const str, val_flags: []const str
   for i < args.len {
     a := args[i]
     if a == "--" { break }
-    if a == "-h" || a == "--help" {
-      return .{ ok: true, help: true }
-    }
+    if a == "-h" || a == "--help" { return .{ ok: true, help: true } }
     if strings.starts_with(a, "-") && a.len > 1 {
       eq := core.find_byte(a, '=')
       name := if eq < a.len { a[..eq] } else { a }
       has_eq := eq < a.len
       if str_in(name, bool_flags) {
-        if has_eq {
-          return .{ error: strings.format("flag '{}' does not take a value", name) }
-        }
+        if has_eq { return .{ error: strings.format("flag '{}' does not take a value", name) } }
         i += 1
         continue
       }
@@ -189,16 +185,12 @@ fn read_secret_input(args: []const str, flag: str, env_name: str, val_flags: []c
   file_flag := strings.format("{}-file", flag)
   if flag_present(args, file_flag, val_flags) {
     file := flag_value(args, file_flag, val_flags, "")
-    if file.len == 0 {
-      return .{ error: strings.format("{} requires a file path", file_flag) }
-    }
+    if file.len == 0 { return .{ error: strings.format("{} requires a file path", file_flag) } }
     data := fs.read_text_bounded(file, 64 * 1024) catch {
       return .{ error: strings.format("cannot read {} '{}'", file_flag, file) }
     }
     trimmed := strings.trim(data)
-    if trimmed.len == 0 {
-      return .{ error: strings.format("{} '{}' is empty", file_flag, file) }
-    }
+    if trimmed.len == 0 { return .{ error: strings.format("{} '{}' is empty", file_flag, file) } }
     return .{ ok: true, value: trimmed }
   }
   if env_name.len > 0 { return .{ ok: true, value: env_or(env_name, "") } }
@@ -213,7 +205,11 @@ pub fn run(args: []const str) i32 {
   cmd := args[1]
   rest := args[2..]
   core.ignore_sigpipe()
-  region cli_mem {
+  // Long-running server and worker manage their own T0 boot + T1 app regions so
+  // startup/CLI scratch exits before serving or polling begins.
+  if cmd == "server" { return cmd_server(rest) }
+  if cmd == "worker" { return cmd_worker(rest) }
+  region cli_mem(label: "deck.cli", limit: 64 * 1024 * 1024) {
     // The local runner first: a recipe's own arguments may look like deck's flags.
     if cmd == "run" { return cmd_run_any(rest) }
     if cmd == "r" { return cmd_run_local(rest) }
@@ -234,8 +230,6 @@ pub fn run(args: []const str) i32 {
     }
     if cmd == "completions" { return cmd_completions(rest) }
     if is_server_cmd(cmd) {
-      if cmd == "server" { return cmd_server(rest) }
-      if cmd == "worker" { return cmd_worker(rest) }
       if cmd == "whoami" { return cmd_whoami(rest) }
       if cmd == "stack" { return cmd_stack(rest) }
       if cmd == "runs" { return cmd_run(rest) }
@@ -460,7 +454,7 @@ fn cmd_run_any(args: []const str) i32 in region {
   if args.len > 0 {
     for sub in RemoteRunSubs {
       if args[0] != sub { continue }
-      region scratch {
+      region scratch(label: "deck.cli.probe_recipe", limit: 8 * 1024 * 1024) {
         cwd := core.working_dir()
         path := core.find_recipe_path(cwd, "")
         if path.len == 0 { return cmd_run(args) }

@@ -79,7 +79,7 @@ fn collect_repo_urls(repo: *const json.Value) RepoUrls in region {
 /// Whether a stack's repository URL matches one of the normalized URLs of a GitHub payload.
 fn repo_urls_match(urls: *const RepoUrls, stack_url: str) bool {
   if urls.len == 0 { return false }
-  region scratch {
+  region scratch(label: "deck.webhook.repo_match", limit: 64 * 1024) {
     want := normalize_repo_url(stack_url)
     for i in 0..urls.len {
       if urls.urls[i] == want { return true }

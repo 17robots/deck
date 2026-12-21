@@ -395,21 +395,23 @@ pub fn save_stack(d: *Deck, p: *const Principal, name: str, obj: *const json.Val
   }
   // Compute exact final variable count so create cannot exceed MaxVarsPerStack, updates at
   // the limit succeed, and nonexistent names in `unset` cannot inflate the limit.
-  final_names: [..]str
+  final_names: map[str]bool
+  existing: []StackVar
   if !create {
-    existing := list_stack_vars(d.store, name) catch []
+    existing = list_stack_vars(d.store, name) catch []
+  }
+  #reserve(&final_names, existing.len + ch.set.len)
+  if !create && existing.len > 0 {
+    unset_set: map[str]bool
+    if ch.unset.len > 0 {
+      #reserve(&unset_set, ch.unset.len)
+      for u in ch.unset { unset_set[u] = true }
+    }
     for *ev in existing {
-      removed := false
-      for u in ch.unset {
-        if u == ev.name {
-          removed = true
-          break
-        }
-      }
-      if !removed { add_unique(&final_names, ev.name) }
+      if !(unset_set[ev.name] catch false) { final_names[ev.name] = true }
     }
   }
-  for *v in ch.set { add_unique(&final_names, v.name) }
+  for *v in ch.set { final_names[v.name] = true }
   if final_names.len > MaxVarsPerStack {
     return outcome_err(400, strings.format("a stack holds at most {} variables", MaxVarsPerStack))
   }
@@ -619,13 +621,6 @@ pub struct Claim {
   applying: bool,
 }
 
-fn contains_name(names: []const str, n: str) bool {
-  for x in names {
-    if x == n { return true }
-  }
-  return false
-}
-
 /// Hands the oldest runnable job of `pool` to a worker. A queued tracked or destroy run waits
 /// while another such run of its stack is past queued, and behind older ones of its stack;
 /// proposed and drift runs never wait. A confirmed run whose stack changed since it was
@@ -633,7 +628,7 @@ fn contains_name(names: []const str, n: str) bool {
 pub fn claim_next(d: *Deck, pool: str, worker: str, now: i64) Claim in region out {
   candidates := list_claimable_runs(d.store, pool) catch []
   if candidates.len == 0 { return .{} }
-  held: [..]str
+  held: map[str]bool
   needs_held := false
   for *c in candidates {
     if c.state != StateConfirmed && type_applies(c.run_type) {
@@ -644,7 +639,7 @@ pub fn claim_next(d: *Deck, pool: str, worker: str, now: i64) Claim in region ou
   if needs_held {
     hs := list_held_stacks(d.store) catch { return .{} }
     #reserve(&held, hs.len + candidates.len)
-    for sname in hs { #push(&held, sname) }
+    for sname in hs { held[sname] = true }
   }
   for *c in candidates {
     r := RunRecord{ id: c.id, stack: c.stack, run_type: c.run_type, state: c.state, commit_sha: c.commit_sha }
@@ -656,12 +651,13 @@ pub fn claim_next(d: *Deck, pool: str, worker: str, now: i64) Claim in region ou
       }
       to = StateApplying
     } else if type_applies(c.run_type) {
-      if contains_name(held[..], c.stack) { continue }
-      #push(&held, c.stack)
+      if held[c.stack] catch false { continue }
+      held[c.stack] = true
     }
-    region scratch {
+    region scratch(label: "deck.service.claim", limit: 64 * 1024) {
       lease := random_hex(24)
-      won := claim_run(d.store, &r, to, clip(worker, 100), pool, sha256_str(lease), now + d.lease_secs) catch false
+      hbuf: [64]u8
+      won := claim_run(d.store, &r, to, clip(worker, 100), pool, sha256_hex_buf(hbuf[..], lease), now + d.lease_secs) catch false
       if !won { continue }
       notify_ticker(d)
       applying := to == StateApplying
@@ -818,7 +814,8 @@ fn leased_run(d: *Deck, run_id: str, lease: str, pool: str) LeasedRun in region 
   r := get_run(d.store, run_id) catch { return .{ outcome: outcome_err(404, "run not found") } }
   if r.pool != pool { return .{ outcome: outcome_err(403, "this run belongs to another worker pool") } }
   if !worker_state(r.state) || r.lease_hash.len == 0 { return .{ outcome: outcome_err(409, strings.format("run is {}; this worker no longer holds it", r.state)) } }
-  if !ct_equal(sha256_str(lease), r.lease_hash) { return .{ outcome: outcome_err(403, "lease does not match: another worker holds this run") } }
+  hbuf: [64]u8
+  if !ct_equal(sha256_hex_buf(hbuf[..], lease), r.lease_hash) { return .{ outcome: outcome_err(403, "lease does not match: another worker holds this run") } }
   return .{ ok: true, run: r }
 }
 
@@ -911,7 +908,7 @@ fn persist_worker_meta(d: *Deck, r: *const RunRecord, inp: *const CompleteIn, re
   if inp.recipe_params.len > 0 && r.run_type == TypeTracked {
     // Only the apply pool's tracked runs, which run commits of the tracked branch, say what
     // the UI's form offers; a pull request's recipe does not.
-    region scratch {
+    region scratch(label: "deck.service.recipe_params", limit: 256 * 1024) {
       clean := clean_recipe_params(inp.recipe_params)
       if clean.len > 0 {
         set_stack_params(d.store, r.stack, clean) catch {}
@@ -1067,7 +1064,7 @@ fn plan_complete(d: *Deck, run: *const RunRecord, inp: *const CompleteIn) Outcom
 /// Whether a manifest's arguments are the run's (stored as a JSON array, or empty for none).
 fn manifest_args_match(stored: str, got: []const str) bool {
   if stored.len == 0 { return got.len == 0 }
-  region {
+  region scratch(label: "deck.service.manifest_args", limit: 256 * 1024) {
     want := json.unmarshal<[]str>(stored) catch { return false }
     if want.len != got.len { return false }
     for i in 0..want.len {
@@ -1162,7 +1159,7 @@ fn recipe_apply_gate(d: *Deck, run: *const RunRecord, inp: *const CompleteIn) Ou
   if m.recipe != s.target { return outcome_err(400, "the artifact is for another recipe") }
   if !manifest_args_match(r.args, m.args) { return outcome_err(400, "the artifact was made with other arguments than the run's") }
   if !manifest_waits(m) { return outcome_err(400, "the artifact does not wait at a gate") }
-  region prev {
+  region prev(label: "deck.service.prev_gate", limit: 32 * 1024 * 1024) {
     prev_art := get_artifact(d.store, r.id) catch { return outcome_err(409, "previous gate artifact not found") }
     prev_br := read_artifact_bundle(prev_art.data)
     if !prev_br.ok { return outcome_err(409, "previous gate artifact is unreadable") }
@@ -1291,10 +1288,12 @@ fn clean_email(e: str) str in region {
 /// authors.
 pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, approver: str) str in region out {
   externals: [..]str
+  ext_seen: map[str]bool
   unmapped: [..]str
+  unmapped_seen: map[str]bool
   if !system_author(r.author) {
     if strings.starts_with(r.author, "github:") || strings.starts_with(r.author, "email:") || strings.starts_with(r.author, "oidc:") {
-      add_unique(&externals, r.author)
+      add_unique_set(&externals, &ext_seen, r.author)
     } else if r.author == approver {
       return "you triggered this run; another person must approve it (the stack does not allow self-approval)"
     }
@@ -1303,7 +1302,7 @@ pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, a
   up_in := run_inputs(r)
   for a in up_in.authors {
     if strings.starts_with(a, "github:") || strings.starts_with(a, "email:") || strings.starts_with(a, "oidc:") {
-      add_unique(&externals, a)
+      add_unique_set(&externals, &ext_seen, a)
     } else if !system_author(a) && a == approver {
       return "you triggered the upstream run behind this change; another person must approve it (the stack does not allow self-approval)"
     }
@@ -1316,21 +1315,21 @@ pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, a
     if !rng.reported { return "the run has no commit range report, so its authors are unknown; trigger a new run" }
     for *c in rng.commits {
       if c.author.len > 0 {
-        add_unique(&externals, strings.format("email:{}", c.author))
+        add_unique_set(&externals, &ext_seen, strings.format("email:{}", c.author))
       } else {
         sha_short := if c.sha.len > 12 { c.sha[..12] } else { c.sha }
-        add_unique(&unmapped, strings.format("email:<empty> (commit {})", sha_short))
+        add_unique_set(&unmapped, &unmapped_seen, strings.format("email:<empty> (commit {})", sha_short))
       }
       if c.committer.len > 0 {
-        add_unique(&externals, strings.format("email:{}", c.committer))
+        add_unique_set(&externals, &ext_seen, strings.format("email:{}", c.committer))
       } else {
         sha_short := if c.sha.len > 12 { c.sha[..12] } else { c.sha }
-        add_unique(&unmapped, strings.format("email:<empty> (committer {})", sha_short))
+        add_unique_set(&unmapped, &unmapped_seen, strings.format("email:<empty> (committer {})", sha_short))
       }
     }
     repo := normalize_repo_url(s.repo_url)
     pushers := pushers_for_run(d.store, repo, r.id) catch { return "cannot read the run's commit pushers" }
-    for x in pushers { add_unique(&externals, x) }
+    for x in pushers { add_unique_set(&externals, &ext_seen, x) }
     if rng.truncated && !s.allow_unmapped_authors {
       return strings.format("the run spans more than {} commits, so not all of their authors are known; apply it in smaller steps, or an admin sets allow_unmapped_authors on the stack", MaxRangeCommits)
     }
@@ -1338,16 +1337,13 @@ pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, a
   if externals.len > 0 {
     // Load the identity map once instead of issuing up to 2,000+ N+1 queries inside the lock.
     id_map := list_identities(d.store) catch { return "cannot read the identity map" }
+    id_lookup: map[str]str
+    #reserve(&id_lookup, id_map.len)
+    for *rec in id_map { id_lookup[rec.external] = rec.subject }
     for x in externals[..] {
-      who: str = ""
-      for *rec in id_map {
-        if rec.external == x {
-          who = rec.subject
-          break
-        }
-      }
+      who := id_lookup[x] catch ""
       if who.len == 0 {
-        add_unique(&unmapped, x)
+        add_unique_set(&unmapped, &unmapped_seen, x)
         continue
       }
       if who == approver {
@@ -1361,10 +1357,9 @@ pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, a
   return ""
 }
 
-fn add_unique(list: *[..]str, x: str) in region {
-  for y in list.*[..] {
-    if y == x { return }
-  }
+fn add_unique_set(list: *[..]str, seen: *map[str]bool, x: str) in region {
+  if seen.*[x] catch false { return }
+  seen.*[x] = true
   #push(list, x)
 }
 
@@ -1431,23 +1426,29 @@ pub fn unmap_identity(d: *Deck, p: *const Principal, raw: str) Outcome in region
 pub fn shared_pool_warnings(d: *Deck) []str in region {
   stacks := list_stacks(d.store) catch []
   out: [..]str
+  if stacks.len == 0 { return out[..] }
+  norm_repos := #alloc([]str, stacks.len)
   pools: [..]str
-  for *s in stacks {
-    add_unique(&pools, s.worker_pool)
-    add_unique(&pools, s.proposed_pool)
+  seen_pools: map[str]bool
+  #reserve(&seen_pools, stacks.len * 2)
+  for *s, i in stacks {
+    norm_repos[i] = normalize_repo_url(s.repo_url)
+    add_unique_set(&pools, &seen_pools, s.worker_pool)
+    add_unique_set(&pools, &seen_pools, s.proposed_pool)
   }
   for pool in pools[..] {
-    repos: [..]str
+    seen_repos: map[str]bool
     names: [..]str
-    for *s in stacks {
+    for *s, i in stacks {
       if s.worker_pool != pool && s.proposed_pool != pool { continue }
-      n := normalize_repo_url(s.repo_url)
-      before := repos.len
-      add_unique(&repos, n)
-      if repos.len > before { #push(&names, s.name) }
+      n := norm_repos[i]
+      if !(seen_repos[n] catch false) {
+        seen_repos[n] = true
+        #push(&names, s.name)
+      }
     }
-    if repos.len > 1 {
-      #push(&out, strings.format("worker pool '{}' runs stacks of {} repositories (stacks {}): anyone who can change one repository's code can reach jobs of the others on those workers; give each repository (trust boundary) its own pools", pool, repos.len, strings.join(names[..], ", ")))
+    if seen_repos.len > 1 {
+      #push(&out, strings.format("worker pool '{}' runs stacks of {} repositories (stacks {}): anyone who can change one repository's code can reach jobs of the others on those workers; give each repository (trust boundary) its own pools", pool, seen_repos.len, strings.join(names[..], ", ")))
     }
   }
   return out[..]
@@ -1467,9 +1468,10 @@ fn unclaimed_state(r: *const RunRecord) str {
 /// not commit): the run is queued again (an approved apply stays approved). False when the
 /// run moved on, or its job was handed out.
 pub fn release_unhanded_claim(d: *Deck, run_id: str, lease: str, why: str) bool {
-  region {
+  region scratch(label: "deck.service.release_claim", limit: 128 * 1024) {
     r := get_run(d.store, run_id) catch { return false }
-    if r.handed_at != 0 || !ct_equal(r.lease_hash, sha256_str(lease)) { return false }
+    hbuf: [64]u8
+    if r.handed_at != 0 || !ct_equal(r.lease_hash, sha256_hex_buf(hbuf[..], lease)) { return false }
     return requeue_claimed(d, &r, why)
   }
 }
@@ -1491,7 +1493,7 @@ fn requeue_claimed(d: *Deck, r: *const RunRecord, why: str) bool in region {
 /// (handed_at 0) is not a lost worker: that run is queued again, approvals kept. Returns how
 /// many it ended or requeued.
 pub fn reap_expired_leases(d: *Deck, now: i64) i64 {
-  region {
+  region work(label: "deck.service.reap", limit: 4 * 1024 * 1024) {
     runs := list_expired_leased_runs(d.store, now) catch []
     n: i64 = 0
     for *r in runs {
@@ -1510,7 +1512,8 @@ pub fn reap_expired_leases(d: *Deck, now: i64) i64 {
       if move_run(d, r, StateFailed, msg) catch false {
         n += 1
         if r.state == StateApplying {
-          region scratch {
+          abuf: [512]u8
+          region scratch(abuf[..], label: "deck.service.reap_audit") {
             record_audit(d.store, "deck", "run_apply", r.stack, "failed", strings.format("run={} worker lost", r.id)) catch {}
           }
         }
@@ -1525,7 +1528,7 @@ pub fn reap_expired_leases(d: *Deck, now: i64) i64 {
 /// already has a drift run, or a tracked or destroy run that has not ended, is skipped
 /// for that minute (that run plans the stack anyway).
 pub fn drift_tick(d: *Deck, now: i64) i64 {
-  region {
+  region work(label: "deck.service.drift", limit: 4 * 1024 * 1024) {
     stacks := list_stacks(d.store) catch []
     n: i64 = 0
     minute_now := now - (now % 60)
@@ -1544,7 +1547,7 @@ pub fn drift_tick(d: *Deck, now: i64) i64 {
         continue
       }
       set_stack_drift_checked(d.store, s.name, due) catch { continue }
-      region scratch {
+      region scratch(label: "deck.service.drift_item", limit: 256 * 1024) {
         if stack_busy_for_drift(d, s.name) { continue }
         req := RunRequest{ stack: s.name, run_type: TypeDrift, trigger: "drift", actor: "deck:scheduler", author: "deck:scheduler", branch: s.branch, message: "scheduled drift detection" }
         o := create_run(d, &req)
@@ -1600,7 +1603,8 @@ pub fn revoke_token_by(d: *Deck, p: *const Principal, id: str) Outcome {
   if !is_admin(p) { return outcome_err(403, "admin role required") }
   found := revoke_token(d.store, id) catch { return outcome_err(500, "cannot revoke the token") }
   if !found { return outcome_err(404, "token not found") }
-  region {
+  abuf: [256]u8
+  region scratch(abuf[..], label: "deck.service.revoke_audit") {
     record_audit(d.store, actor_name(p), "token_revoke", id, "ok", "") catch {}
   }
   return outcome_ok(id)
@@ -1610,12 +1614,10 @@ pub fn revoke_token_by(d: *Deck, p: *const Principal, id: str) Outcome {
 /// "admin". False, changing nothing, when that exact value was revoked: a revocation survives
 /// restarts. A different value is a rotation.
 pub fn install_admin_token(d: *Deck, raw: str) bool!io.IoErr {
-  region {
-    if try token_value_revoked(d.store, "admin", raw) { return false }
-    rec := TokenRecord{ id: "admin", subject: "admin", role: RoleAdmin, stacks: "*" }
-    try upsert_token(d.store, &rec, raw)
-    return true
-  }
+  if try token_value_revoked(d.store, "admin", raw) { return false }
+  rec := TokenRecord{ id: "admin", subject: "admin", role: RoleAdmin, stacks: "*" }
+  try upsert_token(d.store, &rec, raw)
+  return true
 }
 
 /// The principal behind a raw API token (not ok for an unknown, revoked or expired one).

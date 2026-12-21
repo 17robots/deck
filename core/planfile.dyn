@@ -81,42 +81,51 @@ fn add_count(dst: *i64, n: i64) bool {
   return true
 }
 
-fn add_plan(data: []const u8, f: *PlanFacts, actions: *[..]PlanAction) AddPlanResult in region {
-  p := json.unmarshal_bytes<SavedPlan>(data) catch { return .{ error: "a plan file is not JSON" } }
-  if p.format != DamPlanFormat { return .{ error: strings.format("a plan file has format '{}', not {}", clip(p.format, 40), DamPlanFormat) } }
-  c := &f.counts
-  if !add_count(&c.creates, p.summary.creates) || !add_count(&c.updates, p.summary.updates) || !add_count(&c.moves, p.summary.moves) || !add_count(&c.drifts, p.summary.drifts) || !add_count(&c.destroys, p.summary.destroys) || !add_count(&c.unchanged, p.summary.unchanged) {
-    return .{ error: "a plan file has invalid counts" }
+fn add_plan(data: []const u8, f: *PlanFacts, actions: *[..]PlanAction) AddPlanResult in region out {
+  region scratch(from: &out) {
+    p := json.unmarshal_bytes<SavedPlan>(data) catch { return .{ error: "a plan file is not JSON" } }
+    if p.format != DamPlanFormat {
+      in out { return .{ error: strings.format("a plan file has format '{}', not {}", clip(p.format, 40), DamPlanFormat) } }
+    }
+    c := &f.counts
+    if !add_count(&c.creates, p.summary.creates) || !add_count(&c.updates, p.summary.updates) || !add_count(&c.moves, p.summary.moves) || !add_count(&c.drifts, p.summary.drifts) || !add_count(&c.destroys, p.summary.destroys) || !add_count(&c.unchanged, p.summary.unchanged) {
+      return .{ error: "a plan file has invalid counts" }
+    }
+    in out {
+      stack_name := #clone(p.stack_name)
+      #reserve(actions, actions.len + p.actions.len)
+      for *a in p.actions {
+        #push(actions, .{ stack: stack_name, address: #clone(a.address), action: #clone(a.action), kind: #clone(a.kind), summary: #clone(a.summary) })
+        if a.action != "noop" && a.action != "unchanged" { f.has_changes = true }
+      }
+    }
+    return .{ ok: true }
   }
-  #reserve(actions, actions.len + p.actions.len)
-  for *a in p.actions {
-    #push(actions, .{ stack: p.stack_name, address: a.address, action: a.action, kind: a.kind, summary: a.summary })
-    if a.action != "noop" && a.action != "unchanged" { f.has_changes = true }
-  }
-  return .{ ok: true }
 }
 
 /// What a stored plan artifact (one dam plan, or a bundle of a project's plans) would do.
-pub fn plan_facts(data: []const u8) PlanFacts in region {
+pub fn plan_facts(data: []const u8) PlanFacts in region out {
   f := PlanFacts{}
   actions: [..]PlanAction
-  is_bundle := false
-  region scratch {
+  region scratch(label: "deck.plan.parse", limit: 48 * 1024 * 1024) {
     probe := json.parse_borrowed_bytes(data) catch &json.Nil
     if json.kind(probe) == .Missing { return .{ error: "the plan artifact is not JSON" } }
     format := json.get<str>(probe, "format") catch ""
-    is_bundle = format == BundleFormat
-  }
-  if is_bundle {
-    b := json.unmarshal_bytes<Bundle>(data) catch { return .{ error: "the plan bundle is malformed" } }
-    for *file in b.files {
-      raw := base64.decode_str(file.data_b64) catch { return .{ error: "a bundled plan is not base64" } }
-      res := add_plan(raw, &f, &actions)
+    if format == BundleFormat {
+      b := json.unmarshal_bytes<Bundle>(data) catch { return .{ error: "the plan bundle is malformed" } }
+      for *file in b.files {
+        region file_scratch(from: &scratch) {
+          raw := base64.decode_str(file.data_b64) catch { return .{ error: "a bundled plan is not base64" } }
+          res := AddPlanResult{}
+          in out { res = add_plan(raw, &f, &actions) }
+          if !res.ok { return .{ error: res.error } }
+        }
+      }
+    } else {
+      res := AddPlanResult{}
+      in out { res = add_plan(data, &f, &actions) }
       if !res.ok { return .{ error: res.error } }
     }
-  } else {
-    res := add_plan(data, &f, &actions)
-    if !res.ok { return .{ error: res.error } }
   }
   c := &f.counts
   if c.creates > 0 || c.updates > 0 || c.moves > 0 || c.drifts > 0 || c.destroys > 0 { f.has_changes = true }
@@ -136,7 +145,7 @@ pub struct PolicyCounts {
 /// merge of a project's reports): the larger of the report's own totals and its violations by
 /// severity, so a report cannot under-count what it lists.
 pub fn policy_counts(raw: str) PolicyCounts {
-  region scratch {
+  region scratch(label: "deck.policy.counts", limit: 2 * 1024 * 1024) {
     v := json.parse_borrowed(raw) catch { return .{} }
     if json.kind(v) != .Object { return .{} }
     r := PolicyCounts{ ok: true }
@@ -170,7 +179,7 @@ nocopy struct PlanCacheEntry {
   last_used: u64,
   sha_len: usize,
   sha: [64]u8,
-  mem: region,
+  mem: region = region(label: "deck.plan_cache.entry", limit: 4 * 1024 * 1024),
   encoded: []const u8,
 }
 
@@ -198,14 +207,18 @@ pub fn new_plan_cache() *PlanCache in region {
 
 pub fn plan_cache_close(c: *PlanCache) {
   if c == nil { return }
+  old: [PlanCacheSlots]region
   sync.lock(&c.lock)
   for i in 0..PlanCacheSlots {
     c.entries[i].encoded = []
     c.entries[i].used = false
     c.entries[i].sha_len = 0
-    #clear(&c.entries[i].mem)
+    old[i] = #take(&c.entries[i].mem)
   }
   sync.unlock(&c.lock)
+  for i in 0..PlanCacheSlots {
+    #clear(&old[i])
+  }
 }
 
 fn clone_plan_actions(src: []const PlanAction) []PlanAction in region {
@@ -267,7 +280,10 @@ fn pack_plan_actions(src: []const PlanAction) []u8 in region {
   for *a in src {
     total += 20 + a.stack.len + a.address.len + a.action.len + a.kind.len + a.summary.len
   }
-  buf := #alloc([]u8, total)
+  buf := #try_alloc([]u8, total) catch {
+    empty: []u8
+    return empty
+  }
   pos: usize = 0
   put_u32_le(buf, &pos, #cast(u32, src.len))
   for *a in src {
@@ -331,7 +347,7 @@ pub fn plan_cache_get(c: *PlanCache, digest: str) PlanCacheHit in region {
     empty: []PlanAction
     return .{ found: true, actions: empty }
   }
-  copy := #alloc([]u8, need)
+  copy := #try_alloc([]u8, need) catch { return .{} }
   copied := false
   sync.lock(&c.lock)
   e := &c.entries[slot]
@@ -351,11 +367,15 @@ pub fn plan_cache_get(c: *PlanCache, digest: str) PlanCacheHit in region {
 
 pub fn plan_cache_put(c: *PlanCache, digest: str, actions: []const PlanAction) {
   if c == nil || digest.len == 0 || digest.len > 64 || actions.len > MaxCachedPlanActions { return }
-  new_mem: region
+  new_mem := region(label: "deck.plan_cache.entry", limit: 4 * 1024 * 1024)
   encoded: []const u8
   if actions.len > 0 {
     in new_mem {
       encoded = pack_plan_actions(actions)
+    }
+    if encoded.len == 0 {
+      #clear(&new_mem)
+      return
     }
   }
   old_mem: region

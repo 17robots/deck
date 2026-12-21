@@ -43,7 +43,7 @@ nocopy struct PgSession {
   connected: bool,
   conn: net.Connection,
   tls: *kitpg.TlsSession,
-  tls_mem: region,
+  tls_mem: region = region(label: "deck.db.pg_tls", limit: 2 * 1024 * 1024),
   client: pgdb.Client,
 }
 
@@ -51,7 +51,7 @@ const StmtCacheMax: usize = 512
 const StmtHashSize: usize = 1024
 
 nocopy struct LiteStmtCache {
-  mem: region,
+  mem: region = region(label: "deck.db.lite_stmt_cache", limit: 4 * 1024 * 1024),
   keys: [StmtCacheMax]str,
   stmts: [StmtCacheMax]sq.Statement,
   in_use: [StmtCacheMax]bool,
@@ -62,7 +62,7 @@ nocopy struct LiteStmtCache {
 }
 
 pub nocopy struct PgSqlCache {
-  mem: region,
+  mem: region = region(label: "deck.db.pg_sql_cache", limit: 4 * 1024 * 1024),
   keys: [StmtCacheMax]str,
   vals: [StmtCacheMax]str,
   buckets: [StmtHashSize]u16,
@@ -72,7 +72,7 @@ pub nocopy struct PgSqlCache {
 }
 
 nocopy struct ErrBuf {
-  mem: region,
+  mem: region = region(label: "deck.db.err", limit: 64 * 1024),
   msg: str,
 }
 
@@ -116,8 +116,8 @@ pub struct Blob {
 }
 
 nocopy struct PgStmtMem {
-  mem: region,
-  rows_mem: region,
+  mem: region = region(label: "deck.db.pg_stmt", limit: 256 * 1024),
+  rows_mem: region = region(label: "deck.db.pg_rows", limit: 64 * 1024 * 1024),
   sql: str,
   rows: []pgdb.Row,
 }
@@ -396,7 +396,7 @@ fn pg_connect_timeout(family: usize, address: []const u8, timeout_ns: i64) net.C
 fn pg_dial(c: *Conn) bool {
   pg_drop(c)
   c.last_dial = time.monotonic_ns()
-  region scratch {
+  region scratch(label: "deck.db.pg_dial", limit: 1024 * 1024) {
     dialed := false
     if strings.contains(c.url.host, ":") {
       v6 := dns.parse_ipv6_literal(c.url.host) catch {
@@ -491,7 +491,7 @@ fn pg_ready(c: *Conn) bool {
 /// Runs simple-protocol SQL (no parameters); false on any failure (recorded).
 fn pg_simple(c: *Conn, sql: str) bool {
   if !c.pg.connected || c.broken { return false }
-  region scratch {
+  region scratch(label: "deck.db.pg_simple", limit: 2 * 1024 * 1024) {
     r := pgdb.query(&c.pg.client, sql) catch {
       set_error(c, "the database connection failed")
       c.broken = true
@@ -658,8 +658,8 @@ pub fn clean_text(s: str) str in region {
 
 const HexDigits: str = "0123456789abcdef"
 
-fn bytea_text(b: []const u8) str in region {
-  out := #alloc([]u8, 2 + b.len * 2)
+fn bytea_text(b: []const u8) str!io.IoErr in region {
+  out := #try_alloc([]u8, 2 + b.len * 2) catch { fail .Capacity }
   out[0] = '\\'
   out[1] = 'x'
   for i in 0..b.len {
@@ -689,7 +689,7 @@ fn bytea_value(v: []const u8) []const u8 in region {
 }
 
 fn pg_values(values: []const any) []str!io.IoErr in region {
-  out := #alloc([]str, values.len)
+  out := #try_alloc([]str, values.len) catch { fail .Capacity }
   for i in 0..values.len {
     case values[i] {
       i64(v) => { out[i] = strings.format("{}", v) }
@@ -712,7 +712,7 @@ fn pg_values(values: []const any) []str!io.IoErr in region {
       str(v) => { out[i] = clean_text(v) }
       []const u8(v) => { out[i] = clean_text(#cast(str, v)) }
       []u8(v) => { out[i] = clean_text(#cast(str, v)) }
-      Blob(v) => { out[i] = bytea_text(v.bytes) }
+      Blob(v) => { out[i] = try bytea_text(v.bytes) }
       _ => { fail .InvalidInput }
     }
   }
@@ -912,7 +912,7 @@ fn pg_exec(s: *Statement, values: []const any, guarded: bool, keep_rows: bool) !
     set_error(c, "no database connection")
     fail .Library(PgErrorCode)
   }
-  region scratch {
+  region scratch(label: "deck.db.pg_exec", limit: 64 * 1024 * 1024) {
     params := try pg_values(values)
     guard := guarded && c.in_tx
     if guard && !pg_simple(c, "SAVEPOINT deck_w") {
@@ -1085,7 +1085,7 @@ pub fn execute(d: Database, sql: str) !io.IoErr {
     return
   }
   if d.section_failed { fail .Library(PgErrorCode) }
-  region scratch {
+  region scratch(label: "deck.db.execute", limit: 4 * 1024 * 1024) {
     if !pg_simple(d, pg_schema(sql)) {
       // Unprotected by a savepoint: a failure inside a section aborts its transaction.
       d.section_failed = d.in_tx
@@ -1105,7 +1105,8 @@ pub fn in_transaction(d: Database) bool {
 pub fn begin(d: Database) !io.IoErr {
   if d.kind == .Sqlite {
     if d.in_tx {
-      region scratch {
+      buf: [256]u8
+      region scratch(buf[..], label: "deck.db.savepoint") {
         d.depth += 1
         sq.execute(d.lite, strings.format("SAVEPOINT deck_t{}", d.depth)) catch err {
           d.depth -= 1
@@ -1121,7 +1122,8 @@ pub fn begin(d: Database) !io.IoErr {
   }
   if d.section_failed { fail .Library(PgErrorCode) }
   if d.in_tx {
-    region scratch {
+    buf: [256]u8
+    region scratch(buf[..], label: "deck.db.savepoint") {
       d.depth += 1
       if !pg_simple(d, strings.format("SAVEPOINT deck_t{}", d.depth)) {
         d.depth -= 1
@@ -1138,7 +1140,8 @@ pub fn begin(d: Database) !io.IoErr {
 pub fn commit(d: Database) !io.IoErr {
   if d.kind == .Sqlite {
     if d.depth > 0 {
-      region scratch {
+      buf: [256]u8
+      region scratch(buf[..], label: "deck.db.savepoint") {
         sq.execute(d.lite, strings.format("RELEASE SAVEPOINT deck_t{}", d.depth)) catch err {
           d.depth -= 1
           fail err
@@ -1152,7 +1155,8 @@ pub fn commit(d: Database) !io.IoErr {
     return
   }
   if d.depth > 0 {
-    region scratch {
+    buf: [256]u8
+    region scratch(buf[..], label: "deck.db.savepoint") {
       ok := pg_simple(d, strings.format("RELEASE SAVEPOINT deck_t{}", d.depth))
       d.depth -= 1
       if !ok {
@@ -1169,7 +1173,8 @@ pub fn commit(d: Database) !io.IoErr {
 pub fn rollback(d: Database) !io.IoErr {
   if d.kind == .Sqlite {
     if d.depth > 0 {
-      region scratch {
+      buf: [256]u8
+      region scratch(buf[..], label: "deck.db.savepoint") {
         sq.execute(d.lite, strings.format("ROLLBACK TO SAVEPOINT deck_t{}; RELEASE SAVEPOINT deck_t{}", d.depth, d.depth)) catch err {
           d.depth -= 1
           fail err
@@ -1183,7 +1188,8 @@ pub fn rollback(d: Database) !io.IoErr {
     return
   }
   if d.depth > 0 {
-    region scratch {
+    buf: [256]u8
+    region scratch(buf[..], label: "deck.db.savepoint") {
       ok := pg_simple(d, strings.format("ROLLBACK TO SAVEPOINT deck_t{}; RELEASE SAVEPOINT deck_t{}", d.depth, d.depth))
       d.depth -= 1
       if !ok {
@@ -1201,7 +1207,7 @@ fn pg_commit(d: *Conn) bool {
   d.in_tx = false
   d.depth = 0
   if !d.pg.connected || d.broken { return false }
-  region scratch {
+  region scratch(label: "deck.db.pg_commit", limit: 256 * 1024) {
     r := pgdb.query(&d.pg.client, "COMMIT") catch {
       set_error(d, "the database connection failed at COMMIT: the transaction's outcome is unknown")
       d.broken = true
@@ -1247,7 +1253,8 @@ pub fn lock_begin(d: Database, lock_id: i64) bool {
     d.section_failed = true
     return false
   }
-  region scratch {
+  buf: [256]u8
+  region scratch(buf[..], label: "deck.db.lock_begin") {
     lock_sql := strings.format("BEGIN; SELECT pg_advisory_xact_lock({})", lock_id)
     if !pg_simple(d, lock_sql) {
       // An idle session dropped by a database restart fails on the first write before any
@@ -1283,7 +1290,7 @@ const ClockCheckNs: i64 = 30 * time.Second
 fn pg_measure_clock(c: *Conn) bool {
   mono := time.monotonic_ns()
   if c.clock_at != 0 && mono - c.clock_at < ClockCheckNs { return true }
-  region scratch {
+  region scratch(label: "deck.db.pg_clock", limit: 256 * 1024) {
     before := time.monotonic_ns()
     r := pgdb.query(&c.pg.client, "SELECT floor(extract(epoch from clock_timestamp()) * 1000000)::bigint") catch {
       set_error(c, "the database connection failed")

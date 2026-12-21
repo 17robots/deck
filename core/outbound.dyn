@@ -40,13 +40,16 @@ pub struct Outbound {
   pool: *OutboundPool,
 }
 
-pub fn new_outbound(ca_file: str, timeout_secs: i64) Outbound!io.IoErr in region {
+pub fn new_outbound(ca_file: str, timeout_secs: i64) Outbound!io.IoErr in region out {
   ob := Outbound{ timeout_secs: timeout_secs }
   if ca_file.len > 0 {
-    pem := try fs.read_all(ca_file, 4 * MiB)
-    roots := try tls13.load_pem_roots(pem)
-    if roots.len == 0 { fail .InvalidInput }
-    ob.anchors = roots
+    region scratch(label: "deck.outbound.ca", limit: 8 * 1024 * 1024) {
+      pem := try fs.read_all(ca_file, 4 * MiB)
+      roots: []const []const u8
+      in out { roots = try tls13.load_pem_roots(pem) }
+      if roots.len == 0 { fail .InvalidInput }
+      ob.anchors = roots
+    }
   } else {
     // Load and cache system CA roots once rather than re-reading the bundle on every request.
     roots := tls13.load_system_roots() catch []
@@ -415,7 +418,7 @@ fn connect_with_timeout(family: usize, address: []const u8, timeout_ns: i64) net
 }
 
 fn tcp_connect(host: str, port: u16, timeout_secs: i64) net.Connection!io.IoErr {
-  region scratch {
+  region scratch(label: "deck.outbound.dns", limit: 128 * 1024) {
     if host.len >= 2 && host[0] == '[' && host[host.len - 1] == ']' {
       v6 := dns.parse_ipv6_literal(host[1..host.len - 1]) catch { fail .InvalidInput }
       addr6 := socket.ipv6(v6.bytes, port, 0)
@@ -479,7 +482,7 @@ fn header_text(s: str) str in region {
 /// Sends one mail; returns empty `error` on success, or an error with `permanent` true for
 /// invalid configuration or SMTP 5xx rejections (never the password).
 pub fn smtp_send_result(ob: *const Outbound, url: str, password: str, from: str, to: []const str, subject: str, body: str) SmtpResult in region out {
-  region scratch {
+  region scratch(label: "deck.outbound.smtp", limit: 2 * 1024 * 1024) {
     u := parse_smtp_url(url)
     if !u.ok {
       in out { return .{ error: #clone(u.error), permanent: true } }
@@ -527,9 +530,11 @@ pub fn smtp_send_result(ob: *const Outbound, url: str, password: str, from: str,
       }
     }
     if u.user.len > 0 {
-      plain := strings.format("\x00{}\x00{}", u.user, password)
-      if !smtp_cmd(s, strings.format("AUTH PLAIN {}\r\n", base64.encode_str(plain)), 235, 0, "AUTH", &err, nil) {
-        in out { return .{ error: #clone(err) } }
+      region auth_sec(label: "deck.outbound.smtp_auth", limit: 16 * 1024, zero_on_exit: true) {
+        plain := strings.format("\x00{}\x00{}", u.user, password)
+        if !smtp_cmd(s, strings.format("AUTH PLAIN {}\r\n", base64.encode_str(plain)), 235, 0, "AUTH", &err, nil) {
+          in out { return .{ error: #clone(err) } }
+        }
       }
     }
     if !smtp_cmd(s, strings.format("MAIL FROM:<{}>\r\n", from), 250, 0, "MAIL FROM", &err, &perm) {

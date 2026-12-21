@@ -136,7 +136,7 @@ fn flat_line(s: str, max: usize) str in region {
 /// report to GitHub, once the run's commit is known). Under the caller's critical section.
 pub fn github_run_status(d: *Deck, run_id: str) {
   if !github_enabled(d) { return }
-  region scratch {
+  region scratch(label: "deck.github.status", limit: 1024 * 1024) {
     r := get_run(d.store, run_id) catch { return }
     if r.run_type != TypeProposed && r.run_type != TypeTracked { return }
     if !valid_commit_sha(r.commit_sha) { return }

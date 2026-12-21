@@ -85,11 +85,11 @@ pub struct BundleRead {
 }
 
 /// Parses and checks a recipe run's artifact.
-pub fn read_artifact_bundle(data: []const u8) BundleRead in region {
+pub fn read_artifact_bundle(data: []const u8) BundleRead in region out {
   b := json.unmarshal_bytes<ArtifactBundle>(data) catch { return .{ error: "not a deck artifact bundle" } }
   if b.format != ArtifactFormat { return .{ error: strings.format("artifact format '{}' is not {}", clip(b.format, 40), ArtifactFormat) } }
   has_wait := false
-  region scratch {
+  region scratch(label: "deck.bundle.probe", limit: 24 * 1024 * 1024) {
     doc := json.parse_borrowed_bytes(data) catch &json.Nil
     has_wait = json.kind(json.object_get(json.object_get(doc, "manifest"), "wait")) == .Bool
   }
@@ -101,13 +101,17 @@ pub fn read_artifact_bundle(data: []const u8) BundleRead in region {
   if m.approvals < 0 || m.approvals > 10 { return .{ error: "the manifest asks for an impossible number of approvals" } }
   if manifest_waits(m) && m.approvals < 1 { return .{ error: "the manifest has a gate without approvals" } }
   if b.files.len > MaxArtifactFiles { return .{ error: strings.format("the artifact bundle holds more than {} files", MaxArtifactFiles) } }
-  for i in 0..b.files.len {
-    f := &b.files[i]
-    if !safe_artifact_path(f.path) { return .{ error: strings.format("artifact path '{}' is not a relative path inside the recipe's directory", clip(f.path, 80)) } }
-    for j in 0..i {
-      if b.files[j].path == f.path {
-        return .{ error: strings.format("artifact path '{}' appears more than once in the bundle", clip(f.path, 80)) }
+  region dup_scratch(from: &out) {
+    seen_paths: map[str]bool
+    #reserve(&seen_paths, b.files.len)
+    for *f in b.files {
+      if !safe_artifact_path(f.path) {
+        in out { return .{ error: strings.format("artifact path '{}' is not a relative path inside the recipe's directory", clip(f.path, 80)) } }
       }
+      if seen_paths[f.path] catch false {
+        in out { return .{ error: strings.format("artifact path '{}' appears more than once in the bundle", clip(f.path, 80)) } }
+      }
+      seen_paths[f.path] = true
     }
   }
   return .{ ok: true, bundle: b }
@@ -163,7 +167,7 @@ pub fn manifest_summary(b: *const ArtifactBundle) str in region out_mem {
     is_stack_plan := strings.starts_with(f.path, ".deck/plans/") && strings.ends_with(f.path, ".plan")
     is_proj_plan := strings.starts_with(f.path, ".deck/plans/") && strings.contains(f.path, ".plan/") && strings.ends_with(f.path, ".json")
     if !is_stack_plan && !is_proj_plan { continue }
-    region scratch {
+    region scratch(label: "deck.bundle.plan_summary", limit: 16 * 1024 * 1024) {
       data := base64.decode_str(f.data_b64) catch { continue }
       facts := plan_facts(data)
       if facts.ok {

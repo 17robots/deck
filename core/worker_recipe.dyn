@@ -23,22 +23,30 @@ fn env_kvs(env: []const str) []KV in region {
 
 /// Environment KVs excluding all pipeline secret names (used before gate placement and for
 /// gate questions so untrusted commits cannot read secrets before approval).
-fn env_kvs_without_secrets(env: []const str, secrets: []const JobVar) []KV in region {
+fn env_kvs_without_secrets(env: []const str, secrets: []const JobVar) []KV in region out_mem {
   out: [..]KV
   #reserve(&out, env.len)
-  for e in env {
-    eq := find_byte(e, '=')
-    if eq == 0 || eq >= e.len { continue }
-    name := e[..eq]
-    is_sec := false
-    for *s in secrets {
-      if s.name == name {
-        is_sec = true
-        break
+  if secrets.len == 0 {
+    for e in env {
+      eq := find_byte(e, '=')
+      if eq == 0 || eq >= e.len { continue }
+      #push(&out, .{ name: e[..eq], value: e[eq + 1..] })
+    }
+    return out[..]
+  }
+  region scratch(from: &out_mem) {
+    sec_set: map[str]bool
+    #reserve(&sec_set, secrets.len)
+    for *s in secrets { sec_set[s.name] = true }
+    in out_mem {
+      for e in env {
+        eq := find_byte(e, '=')
+        if eq == 0 || eq >= e.len { continue }
+        name := e[..eq]
+        if sec_set[name] catch false { continue }
+        #push(&out, .{ name: name, value: e[eq + 1..] })
       }
     }
-    if is_sec { continue }
-    #push(&out, .{ name: name, value: e[eq + 1..] })
   }
   return out[..]
 }
@@ -476,17 +484,15 @@ fn recipe_apply(job: *Job, ws: str, src: str, dir: str, safe_env: []KV, env: []K
   // Carry forward earlier artifacts that this phase did not overwrite.
   merged: [..]ArtifactFile
   #reserve(&merged, br.bundle.files.len + files.len)
+  new_paths: map[str]bool
+  if files.len > 0 {
+    #reserve(&new_paths, files.len)
+    for *nf in files { new_paths[nf.path] = true }
+  }
   total_size := size
   for *old in br.bundle.files {
-    replaced := false
-    for *nf in files {
-      if old.path == nf.path {
-        replaced = true
-        break
-      }
-    }
-    if replaced { continue }
-    region scratch {
+    if new_paths[old.path] catch false { continue }
+    region scratch(label: "deck.worker.merge_artifact", limit: 16 * 1024 * 1024) {
       raw_old := base64.decode_str(old.data_b64) catch { return job_failed(job, "the reviewed artifact is damaged") }
       if total_size + raw_old.len > MaxArtifactBytes { return job_failed(job, "the run's artifacts exceed the 8 MiB encoded bundle limit (~6 MiB raw)") }
       total_size += raw_old.len

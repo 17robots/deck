@@ -23,22 +23,24 @@ pub const MinSecretLen: usize = 3
 const MinEncodedLen: usize = 6
 
 /// Every pattern to remove for `secrets`, longest first, without duplicates.
-pub fn redaction_patterns(secrets: []const str) []str in region {
+pub fn redaction_patterns(secrets: []const str) []str in region out {
   list: [..]str
   #reserve(&list, secrets.len * 12)
+  seen: map[str]bool
+  #reserve(&seen, secrets.len * 12)
   for s in secrets {
     if s.len < MinSecretLen { continue }
-    add_pattern(&list, s, MinSecretLen)
-    add_pattern(&list, json_escaped(s, false), MinSecretLen)
-    add_pattern(&list, json_escaped(s, true), MinSecretLen)
-    add_pattern(&list, url_encoded(s, true, false), MinSecretLen)
-    add_pattern(&list, url_encoded(s, false, false), MinSecretLen)
-    add_pattern(&list, url_encoded(s, true, true), MinSecretLen)
-    add_pattern(&list, url_encoded(s, false, true), MinSecretLen)
+    add_pattern(&list, &seen, s, MinSecretLen)
+    add_pattern(&list, &seen, json_escaped(s, false), MinSecretLen)
+    add_pattern(&list, &seen, json_escaped(s, true), MinSecretLen)
+    add_pattern(&list, &seen, url_encoded(s, true, false), MinSecretLen)
+    add_pattern(&list, &seen, url_encoded(s, false, false), MinSecretLen)
+    add_pattern(&list, &seen, url_encoded(s, true, true), MinSecretLen)
+    add_pattern(&list, &seen, url_encoded(s, false, true), MinSecretLen)
     for k in 0..3 {
       b := base64_core(s, k)
-      add_pattern(&list, b, MinEncodedLen)
-      add_pattern(&list, url_alphabet(b), MinEncodedLen)
+      add_pattern(&list, &seen, b, MinEncodedLen)
+      add_pattern(&list, &seen, url_alphabet(b), MinEncodedLen)
     }
   }
   // Longest first, so a value is replaced whole even when a shorter pattern is its prefix.
@@ -55,11 +57,10 @@ pub fn redaction_patterns(secrets: []const str) []str in region {
   return items
 }
 
-fn add_pattern(list: *[..]str, p: str, min: usize) in region {
+fn add_pattern(list: *[..]str, seen: *map[str]bool, p: str, min: usize) in region {
   if p.len < min { return }
-  for q in list.*[..] {
-    if q == p { return }
-  }
+  if seen.*[p] catch false { return }
+  seen.*[p] = true
   #push(list, p)
 }
 
@@ -253,7 +254,7 @@ pub fn redact_into(patterns: []const str, text: str, out: *strings.Builder) in r
     strings.push(out, text)
     return
   }
-  region scratch {
+  region scratch(from: &out_mem) {
     idx := build_index(patterns)
     in out_mem {
       _ = scan_idx(patterns, &idx, text, 0, out)
@@ -264,7 +265,7 @@ pub fn redact_into(patterns: []const str, text: str, out: *strings.Builder) in r
 /// `text` with every pattern replaced.
 pub fn redact_all(patterns: []const str, text: str) str in region out_mem {
   if patterns.len == 0 || text.len == 0 { return text }
-  region scratch {
+  region scratch(from: &out_mem) {
     idx := build_index(patterns)
     data := #cast([]const u8, text)
     first: usize = 0
@@ -342,7 +343,7 @@ pub fn redact_feed(r: *Redactor, chunk: []const u8, out: *strings.Builder) in re
   } else if r.carry_off >= 4096 && r.carry_off * 2 >= all.len {
     // Compact remaining tail in-place using a temporary copy only when half the buffer is consumed.
     rem := all.len - r.carry_off
-    region scratch {
+    region scratch(from: &out_mem) {
       tail := #clone(all[r.carry_off..])
       strings.clear(&r.carry)
       r.carry_off = 0

@@ -192,7 +192,8 @@ pub fn remove_channel(d: *Deck, p: *const Principal, name: str) Outcome {
   if !is_admin(p) { return outcome_err(403, "only an admin can remove notifications") }
   found := delete_channel(d.store, name) catch { return outcome_err(500, "cannot delete the channel") }
   if !found { return outcome_err(404, "no such channel") }
-  region scratch {
+  abuf: [256]u8
+  region scratch(abuf[..], label: "deck.notify.remove_audit") {
     record_audit(d.store, actor_name(p), "channel_delete", name, "ok", "") catch {}
   }
   return outcome_ok(name)
@@ -201,7 +202,7 @@ pub fn remove_channel(d: *Deck, p: *const Principal, name: str) Outcome {
 /// Queues a test notification on one channel.
 pub fn queue_test_notification(d: *Deck, p: *const Principal, name: str) Outcome {
   if !is_admin(p) { return outcome_err(403, "only an admin can test notifications") }
-  region scratch {
+  region scratch(label: "deck.notify.test", limit: 256 * 1024) {
     c := get_channel(d.store, name) catch { return outcome_err(404, "no such channel") }
     doc := EventDoc{ event: EventTest, pipeline: "", at: now_unix_secs(), text: strings.format("deck: a test notification for channel {}, sent by {}", c.name, actor_name(p)) }
     payload := json.marshal<EventDoc>(doc) catch { return outcome_err(500, "cannot encode the event") }
@@ -311,7 +312,7 @@ fn wants(c: *const ChannelRecord, ev: str, stack: str) bool {
 /// caller's critical section; a failure to queue is logged in the audit chain, not raised.
 pub fn notify_run(d: *Deck, ev: str, run_id: str) {
   if !has_channels(d.store) { return }
-  region scratch {
+  region scratch(label: "deck.notify.queue", limit: 1024 * 1024) {
     chans := list_channels(d.store) catch []
     if chans.len == 0 { return }
     r := get_run(d.store, run_id) catch { return }
@@ -461,7 +462,7 @@ pub fn deliver_notification(ob: *const Outbound, p: *const Prepared) Delivered i
 
 /// Records the end of an attempt (under the lock): delivered, retried later, or given up.
 pub fn record_delivery_result(d: *Deck, row: *const OutboxRecord, res: *const Delivered, now: i64) {
-  region scratch {
+  region scratch(label: "deck.notify.result", limit: 256 * 1024) {
     attempts := row.attempts + 1
     what := strings.format("id={} kind={} event={} run={} attempts={}", row.id, row.kind, row.event, row.run_id, attempts)
     if res.ok {
