@@ -11,8 +11,8 @@
 // webhook secret. The timestamp must be within five minutes, and each signature is accepted once.
 
 use "core/parse"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 
 pub const GenericMaxSkewSecs: i64 = 300
 
@@ -157,7 +157,8 @@ fn github_push(d: *Deck, v: *const json.Value, repo: *const json.Value) HookResu
       #push(&errs, strings.format("{}: commit {} was already planned or applied", s.name, sha))
       continue
     }
-    author := if pusher.len > 0 { pusher } else { "github:unknown" }
+    author := "github:unknown"
+    if pusher.len > 0 { author = pusher }
     req := RunRequest{ stack: s.name, run_type: TypeTracked, trigger: "github_push", actor: author, author: author, branch: branch, commit_sha: sha, message: message }
     o := create_run(d, &req)
     if o.ok { #push(&ids, o.id) } else { #push(&errs, strings.format("{}: {}", s.name, o.error)) }
@@ -212,7 +213,8 @@ fn github_pull_request(d: *Deck, v: *const json.Value, repo: *const json.Value) 
   title := first_line(obj_str(pr, "title"))
   user := obj_str(json.object_get(pr, "user"), "login")
   norm_author := normalize_identity(strings.format("github:{}", user))
-  author := if norm_author.len > 0 { norm_author } else { "github:unknown" }
+  author := "github:unknown"
+  if norm_author.len > 0 { author = norm_author }
   repo_urls := collect_repo_urls(repo)
   stacks := list_stacks(d.store) catch []
   ids: [..]str

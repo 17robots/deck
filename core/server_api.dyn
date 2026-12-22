@@ -2,8 +2,8 @@
 
 use "core/io"
 use "core/parse"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/sync"
@@ -309,7 +309,8 @@ fn h_run_logs(res: *http.Response, req: *const http.Request, st: *ServerState) !
       try send_err(res, st, 404, "run not found")
       return
     }
-    next := if logs.len > 0 { logs[logs.len - 1].id } else { after }
+    next := after
+    if logs.len > 0 { next = logs[logs.len - 1].id }
     try send_json(res, st, 200, strings.format("{{\"entries\":{},\"next\":{},\"state\":{},\"done\":{}}}", marshal_or<[]LogEntry>(logs), next, json_str(r.state), bool_text(terminal_state(r.state) && logs.len == 0)))
   }
 }
@@ -404,7 +405,8 @@ fn run_action(res: *http.Response, req: *const http.Request, st: *ServerState, a
       try send_err(res, st, o.status, o.error)
       return
     }
-    note_part := if o.note.len > 0 { strings.format(",\"note\":{}", json_str(o.note)) } else { "" }
+    note_part: str = ""
+    if o.note.len > 0 { note_part = strings.format(",\"note\":{}", json_str(o.note)) }
     try send_json(res, st, 200, strings.format("{{\"id\":{},\"state\":{}{}}}", json_str(id), json_str(r.state), note_part))
   }
 }
@@ -887,7 +889,12 @@ fn audit_verify_finish(res: *http.Response, _req: *const http.Request, job: *Aud
       head_hash: #cast(str, job.head_hash[..job.head_len]),
       error: #cast(str, job.error_buf[..job.error_len]),
     }
-    status: u16 = if r.error == AuditUnavailable { 503 } else if !r.ok { 409 } else { 200 }
+    status: u16 = 200
+    if r.error == AuditUnavailable {
+      status = 503
+    } else if !r.ok {
+      status = 409
+    }
     try send_json(res, job.st, status, marshal_or<AuditVerifyResult>(r))
   }
 }
@@ -915,7 +922,12 @@ fn h_audit_verify(res: *http.Response, req: *const http.Request, st: *ServerStat
       return
     }
     r := verify_audit_in_steps(st.deck)
-    status: u16 = if r.error == AuditUnavailable { 503 } else if !r.ok { 409 } else { 200 }
+    status: u16 = 200
+    if r.error == AuditUnavailable {
+      status = 503
+    } else if !r.ok {
+      status = 409
+    }
     try send_json(res, st, status, marshal_or<AuditVerifyResult>(r))
   }
 }
@@ -963,7 +975,8 @@ fn h_generic_webhook(res: *http.Response, req: *const http.Request, st: *ServerS
     }
     signed := generic_signed_text(ts, stack, req.body)
     if !verify_hmac_signature(st.webhook_secret, signed, sig) {
-      target := if valid_name(stack) { stack } else { clip(stack, 63) }
+      target := clip(stack, 63)
+      if valid_name(stack) { target = stack }
       lock_deck(st.deck)
       audit_refusal_for(st.deck.store, &st.webhook_refusals, now_unix_secs(), "webhook", "webhook_rejected", target, "bad or missing X-Deck-Signature", "refused webhooks")
       if !(try end_section(res, st)) { return }
@@ -1053,7 +1066,8 @@ fn h_worker_poll(res: *http.Response, req: *const http.Request, st: *ServerState
 fn poll_work(job: *PollJob) {
   deadline := job.deadline_ns
   d := job.st.deck
-  max_wait: i64 = if d.ha != nil { time.Second } else { 5 * time.Second }
+  max_wait: i64 = 5 * time.Second
+  if d.ha != nil { max_wait = time.Second }
   for {
     sync.lock(&d.work_lock)
     gen := d.work_gen
@@ -1065,7 +1079,8 @@ fn poll_work(job: *PollJob) {
       // the worker's HTTP request may already have timed out: return 204 instead of claiming a run
       // that could never reach the worker.
       stopping = job.st.stopping || time.monotonic_ns() > deadline + 5 * time.Second
-      c := if !stopping { claim_next(d, #cast(str, job.pool[..job.pool_len]), #cast(str, job.worker[..job.worker_len]), now_unix_secs()) } else { Claim{} }
+      c := Claim{}
+      if !stopping { c = claim_next(d, #cast(str, job.pool[..job.pool_len]), #cast(str, job.worker[..job.worker_len]), now_unix_secs()) }
       // A claim whose transaction did not commit was not won: the run is still queued.
       if !unlock_deck(d) { c = .{} }
       if c.ok {
@@ -1078,10 +1093,11 @@ fn poll_work(job: *PollJob) {
     if stopping { return }
     now := time.monotonic_ns()
     if now >= deadline { return }
-    wait_ns := if deadline - now > max_wait { max_wait } else { deadline - now }
+    wait_ns := deadline - now
+    if wait_ns > max_wait { wait_ns = max_wait }
     sync.lock(&d.work_lock)
     if d.work_gen == gen {
-      _ = sync.condition_wait_timeout(&d.work_cond, &d.work_lock, wait_ns) catch sync.Wait.TimedOut
+      _ = sync.condition_wait_timeout(&d.work_cond, &d.work_lock, wait_ns) catch .TimedOut
     }
     sync.unlock(&d.work_lock)
   }
@@ -1098,9 +1114,12 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
     lock_deck(st.deck)
     failed := false
     lease := #cast(str, job.lease[..job.lease_len])
-    spec := job_spec(st.deck, run_id, lease) catch {
-      failed = true
-      break .{}
+    spec := JobSpec{}
+    for _ in 0..1 {
+      spec = job_spec(st.deck, run_id, lease) catch {
+        failed = true
+        break
+      }
     }
     if failed {
       r := get_run(st.deck.store, run_id) catch .{}
@@ -1144,9 +1163,12 @@ fn h_worker_progress(res: *http.Response, req: *const http.Request, st: *ServerS
       return
     }
     body_ok := true
-    inp := json.unmarshal_bytes<ProgressIn>(req.body) catch {
-      body_ok = false
-      break .{}
+    inp := ProgressIn{}
+    for _ in 0..1 {
+      inp = json.unmarshal_bytes<ProgressIn>(req.body) catch {
+        body_ok = false
+        break
+      }
     }
     id := http.param(req, "id") catch ""
     lock_deck(st.deck)
@@ -1180,9 +1202,12 @@ fn h_worker_complete(res: *http.Response, req: *const http.Request, st: *ServerS
       return
     }
     body_ok := true
-    inp := json.unmarshal_bytes<CompleteIn>(req.body) catch {
-      body_ok = false
-      break .{}
+    inp := CompleteIn{}
+    for _ in 0..1 {
+      inp = json.unmarshal_bytes<CompleteIn>(req.body) catch {
+        body_ok = false
+        break
+      }
     }
     id := http.param(req, "id") catch ""
     lock_deck(st.deck)

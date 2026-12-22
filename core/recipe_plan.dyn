@@ -6,7 +6,7 @@
 // filled in by `resolve_step` right before it runs, so nothing a later step needs (a var
 // computed by a shell command, say) runs before a gate in front of it is passed.
 
-use "heap/strings"
+use "core/strings"
 
 /// Runs a var's `sh` command: argv is the file's shell and the command; returns its output.
 pub struct VarShell {
@@ -285,10 +285,10 @@ pub fn arity_error(r: *const RecipeDef, got: usize) str in region {
 }
 
 pub fn variadic_mark(v: u8) str {
-  return case v {
-    '+' => "+"
-    '*' => "*"
-    _ => ""
+  case v {
+    '+' => { return "+" }
+    '*' => { return "*" }
+    _ => { return "" }
   }
 }
 
@@ -593,7 +593,8 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep in region
 /// Where a dam plan step saves its plan, relative to the recipe file's directory: a later
 /// apply of the same stack applies it, and on the server it is one of the run's artifacts.
 pub fn dam_plan_path(d: *const DamDef) str in region {
-  target := if d.stack.len > 0 { d.stack } else { d.project }
+  target := d.project
+  if d.stack.len > 0 { target = d.stack }
   clean := sanitize_path_name(target)
   if clean == target { return strings.format(".deck/plans/{}.plan", clean) }
   return strings.format(".deck/plans/{}-{}.plan", clean, sha256_str(target)[..8])
@@ -602,7 +603,9 @@ pub fn dam_plan_path(d: *const DamDef) str in region {
 fn sanitize_path_name(s: str) str in region {
   out := strings.make_builder(s.len)
   for c in s {
-    strings.push_byte(&out, if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' { c } else { '_' })
+    ch := c
+    if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') { ch = '_' }
+    strings.push_byte(&out, ch)
   }
   return strings.text(&out)
 }
@@ -686,7 +689,8 @@ pub fn protected_match_step(protected: []const str, key: str, aliases: []const s
   if protected_match(protected, key) { return true }
   if aliases.len == 0 { return false }
   slash := find_byte(key, '/')
-  step_part := if slash < key.len { key[slash + 1..] } else { "" }
+  step_part: str = ""
+  if slash < key.len { step_part = key[slash + 1..] }
   for al in aliases {
     for p in protected {
       if p == al { return true }
@@ -755,7 +759,8 @@ pub fn merge_gate_from(commit: *const GateSource, trusted: []const GateSource, p
       }
       sg := src.gate
       for i in 0..sg {
-        als: []const str = if i < src.aliases.len { src.aliases[i] } else { [] }
+        als: []const str
+        if i < src.aliases.len { als = src.aliases[i] }
         if protected_match_step(protected, src.keys[i], als) {
           sg = i
           break
@@ -814,7 +819,8 @@ pub fn merge_gate_from(commit: *const GateSource, trusted: []const GateSource, p
   if gate_index == 0 {
     for i in 0..n {
       if i >= g { break }
-      als: []const str = if i < commit.aliases.len { commit.aliases[i] } else { [] }
+      als: []const str
+      if i < commit.aliases.len { als = commit.aliases[i] }
       if protected_match_step(protected, commit.keys[i], als) {
         g = i
         wait = true

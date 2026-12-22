@@ -1,6 +1,6 @@
 // Dependencies between pipelines: the cycle check, downstream runs, and outputs.
 
-use "heap/strings"
+use "core/strings"
 use "std/testing"
 
 fn after_body(list: str) str in region {

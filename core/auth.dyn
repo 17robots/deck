@@ -7,7 +7,7 @@
 //   reader - read stacks (never secret values), runs, logs and plans.
 //   worker - only the worker endpoints, and only for jobs of its own pool.
 
-use "heap/strings"
+use "core/strings"
 
 pub const RoleAdmin: str = "admin"
 pub const RoleWriter: str = "writer"

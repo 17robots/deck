@@ -13,8 +13,8 @@
 // protects against hostile code.
 
 use "core/bytes"
-use base64 "heap/encoding/base64"
-use "heap/strings"
+use base64 "core/encoding/base64"
+use "core/strings"
 
 pub const Redacted: str = "[redacted]"
 /// Values shorter than this are not redacted: they would hide ordinary text.
@@ -126,7 +126,8 @@ pub fn url_encoded(s: str, upper: bool, form: bool) str in region {
     }
   }
   if !changed { return s }
-  hex := if upper { HexUpper } else { HexLower }
+  hex := HexLower
+  if upper { hex = HexUpper }
   b := strings.make_builder(out_len)
   for c in s {
     if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' {
@@ -177,11 +178,13 @@ fn url_alphabet(b: str) str in region {
   if !needs { return b }
   out := strings.make_builder(b.len)
   for c in b {
-    strings.push_byte(&out, case c {
-      '+' => '-'
-      '/' => '_'
-      _ => c
-    })
+    ch := c
+    case c {
+      '+' => { ch = '-' }
+      '/' => { ch = '_' }
+      _ => {}
+    }
+    strings.push_byte(&out, ch)
   }
   return strings.text(&out)
 }
@@ -227,7 +230,8 @@ fn match_at_idx(patterns: []const str, idx: *const PatternIndex, data: []const u
 /// Copies `data` into `out` with every pattern replaced, stopping before the last `keep` bytes
 /// (unless a match runs into them). Returns where it stopped.
 fn scan_idx(patterns: []const str, idx: *const PatternIndex, data: []const u8, keep: usize, out: *strings.Builder) usize in region {
-  stop := if data.len > keep { data.len - keep } else { 0 }
+  stop: usize = 0
+  if data.len > keep { stop = data.len - keep }
   i: usize = 0
   lit: usize = 0
   for i < stop {

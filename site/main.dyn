@@ -1,7 +1,7 @@
 // Pure-Dyn static documentation site generator for deck, built on kit/site.
 // Usage: deck-site ROOT OUTPUT
 
-use "heap/strings"
+use "core/strings"
 use kitsite "../deps/kit/site"
 
 const Tagline: str = "Recipes in typed DCF that run like just on your machine and become gated pipelines on a server: approve steps a commit cannot remove, artifacts bound to the approval, dial-out workers and a tamper-evident audit log."

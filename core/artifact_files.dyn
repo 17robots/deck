@@ -4,8 +4,8 @@
 // read, and that would land in a bundle any reader of the run can download; on restore it
 // could point a write outside the checkout.
 
-use base64 "heap/encoding/base64"
-use "heap/strings"
+use base64 "core/encoding/base64"
+use "core/strings"
 use "std/fs"
 
 /// `name` (a path relative to `root`, the checkout) joined to `root`.
@@ -75,7 +75,8 @@ pub fn collect_artifact(root: str, rel_dir: str, rel: str, files: *[..]ArtifactF
   defer fs.close(&file)
   opened := fs.file_metadata(&file) catch { return strings.format("cannot read {}", what) }
   if !fs.is_file(opened) || !fs.same_file(opened, info) { return strings.format("{} changed while it was read", what) }
-  rem := if total.* < limit { limit - total.* } else { 0 }
+  rem: usize = 0
+  if total.* < limit { rem = limit - total.* }
   region scratch(label: "deck.artifact.read", limit: 16 * 1024 * 1024) {
     data := fs.read_contents(&file, rem) catch {
       in out { return strings.format("the run's artifacts are larger than {} bytes (reading {})", limit, what) }

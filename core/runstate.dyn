@@ -98,5 +98,7 @@ pub fn state_after_plan(t: str, o: PlanOutcome, autodeploy: bool) str {
 
 /// Whether enough distinct people approved: `approvals` approvals of `required` (at least 1).
 pub fn approvals_met(approvals: i64, required: i64) bool {
-  return approvals >= if required < 1 { 1 } else { required }
+  need := required
+  if need < 1 { need = 1 }
+  return approvals >= need
 }

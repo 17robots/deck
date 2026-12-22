@@ -5,7 +5,7 @@
 // approve step asks at the terminal (or --yes answers it; without a terminal it fails).
 
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/process"
@@ -50,7 +50,8 @@ fn last_slash(s: str) usize {
 }
 
 fn dir_of(path: str, cwd: str) str in region {
-  abs := if strings.starts_with(path, "/") { path } else { join_dir(cwd, path) }
+  abs := path
+  if !strings.starts_with(path, "/") { abs = join_dir(cwd, path) }
   slash := last_slash(abs)
   if slash >= abs.len { return cwd }
   if slash == 0 { return "/" }
@@ -175,14 +176,15 @@ pub fn show_recipe(opts: *const LocalOptions) i32 {
 
 /// One line about a step as written.
 pub fn describe_step(s: *const StepDef) str in region {
-  return case s.kind {
-    .Cmd => strings.format("cmd {}", strings.join(s.cmd, " "))
-    .Sh => strings.format("sh {}", one_line(s.sh))
+  case s.kind {
+    .Cmd => { return strings.format("cmd {}", strings.join(s.cmd, " ")) }
+    .Sh => { return strings.format("sh {}", one_line(s.sh)) }
     .Dam => {
-      target := if s.dam.stack.len > 0 { s.dam.stack } else { strings.format("project {}", s.dam.project) }
-      break strings.format("dam {} {}", s.dam.action, target)
+      target := s.dam.stack
+      if target.len == 0 { target = strings.format("project {}", s.dam.project) }
+      return strings.format("dam {} {}", s.dam.action, target)
     }
-    .Approve => strings.format("approve \"{}\" ({} approval(s) on the server)", s.approve, s.approvals)
+    .Approve => { return strings.format("approve \"{}\" ({} approval(s) on the server)", s.approve, s.approvals) }
   }
 }
 
@@ -282,7 +284,8 @@ fn set_kv(list: *[..]KV, name: str, value: str) in region {
 fn program_path(name: str, env: []const KV) str in region {
   if find_byte(name, '/') < name.len { return name }
   p := env_lookup(env, "PATH")
-  search := if p.ok { p.value } else { "/usr/local/bin:/usr/bin:/bin" }
+  search := "/usr/local/bin:/usr/bin:/bin"
+  if p.ok { search = p.value }
   found := process.find_executable_in(name, search) catch { return name }
   return found
 }
@@ -618,7 +621,8 @@ fn dam_local_argv(lr: *LocalRun, rs: *const ResolvedStep) DamArgv in region {
     }
   }
   argv := dam_argv(lr.dam, d, abs, saved, d.policy)
-  code: i64 = if d.action == "plan" || d.action == "drift" { 2 } else { 0 }
+  code: i64 = 0
+  if d.action == "plan" || d.action == "drift" { code = 2 }
   return .{ argv: argv, changes_code: code }
 }
 
@@ -703,12 +707,12 @@ fn spawn_local(lr: *LocalRun, argv: []const str, dir: str, env: []const KV) Loca
     }
   }
   outp := process.open_pipe(.{ nonblocking_input: true }) catch { return .{} }
-  defer process.close_pipe(outp.input)
+  defer close_pipe_input(&outp)
   errp := process.open_pipe(.{ nonblocking_input: true }) catch {
     process.close_pipe(outp.output)
     return .{}
   }
-  defer process.close_pipe(errp.input)
+  defer close_pipe_input(&errp)
   lift_watch(lr)
   if lr.stopped_by != 0 {
     restore_watch(lr)
@@ -735,8 +739,12 @@ fn spawn_local(lr: *LocalRun, argv: []const str, dir: str, env: []const KV) Loca
   for {
     got := false
     for idx in 0..2 {
-      h := if idx == 1 { errp.input } else { outp.input }
-      n := process.read_pipe(h, buf[..]) catch 0
+      n: usize = 0
+      if idx == 1 {
+        n = process.read_pipe(errp.input, buf[..]) catch 0
+      } else {
+        n = process.read_pipe(outp.input, buf[..]) catch 0
+      }
       if n > 0 {
         got = true
         emit(&emit_out, &reds[idx], idx, buf[..n], false)
@@ -745,9 +753,13 @@ fn spawn_local(lr: *LocalRun, argv: []const str, dir: str, env: []const KV) Loca
     ex := process.wait(child, true) catch .{ finished: true, code: 255 }
     if ex.finished {
       for idx in 0..2 {
-        h := if idx == 1 { errp.input } else { outp.input }
         for k in 0..64 {
-          n := process.read_pipe(h, buf[..]) catch 0
+          n: usize = 0
+          if idx == 1 {
+            n = process.read_pipe(errp.input, buf[..]) catch 0
+          } else {
+            n = process.read_pipe(outp.input, buf[..]) catch 0
+          }
           if n == 0 { break }
           emit(&emit_out, &reds[idx], idx, buf[..n], false)
         }
@@ -760,6 +772,10 @@ fn spawn_local(lr: *LocalRun, argv: []const str, dir: str, env: []const KV) Loca
   }
 }
 
+fn close_pipe_input(p: *process.Pipe) {
+  process.close_pipe(p.input)
+}
+
 fn emit(out: *strings.Builder, r: *Redactor, idx: usize, data: []const u8, flush: bool) in region {
   strings.clear(out)
   if flush {
@@ -769,7 +785,11 @@ fn emit(out: *strings.Builder, r: *Redactor, idx: usize, data: []const u8, flush
   }
   text := strings.text(out)
   if text.len == 0 { return }
-  io.write_str(if idx == 0 { console.stdout() } else { console.stderr() }, text) catch {}
+  if idx == 0 {
+    io.write_str(console.stdout(), text) catch {}
+  } else {
+    io.write_str(console.stderr(), text) catch {}
+  }
 }
 
 /// On macOS a signal watch leaves SIGINT and SIGTERM ignored, and a child inherits ignored
@@ -792,7 +812,7 @@ fn lift_watch(lr: *LocalRun) {
 fn restore_watch(lr: *LocalRun) {
   if !WatchIgnoresSignals { return }
   w := signal.watch(.{ interrupt: true, terminate: true }) catch { return }
-  lr.signals.* = w
+  lr.signals.* = #take(&w)
 }
 
 /// Passes SIGINT and SIGTERM deck received on to the running step.

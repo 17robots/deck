@@ -14,7 +14,7 @@ use "core/bytes"
 use "core/hash"
 use "core/io"
 use "core/parse"
-use "heap/strings"
+use "core/strings"
 use pgdb "std/db/postgres"
 use "std/net"
 use dns "std/net/dns"
@@ -151,7 +151,7 @@ pub fn open_sqlite(path: str) Database!io.IoErr in region {
   c.kind = .Sqlite
   c.lite = lite
   c.lite_cache = cache
-  _ = sq.busy_timeout(lite, 5000) catch {}
+  sq.busy_timeout(lite, 5000) catch {}
   return c
 }
 
@@ -461,12 +461,7 @@ fn pg_dial(c: *Conn) bool {
       pg_drop(c)
       return false
     }
-    queried := true
     r := pgdb.query(&c.pg.client, pg_session_sql(c)) catch {
-      queried = false
-      break pgdb.QueryResult{}
-    }
-    if !queried {
       set_error(c, "the database closed the session")
       pg_drop(c)
       return false
@@ -707,7 +702,7 @@ fn pg_values(values: []const any) []str!io.IoErr in region {
       }
       isize(v) => { out[i] = strings.format("{}", v) }
       bool(v) => {
-        out[i] = if v { "1" } else { "0" }
+        if v { out[i] = "1" } else { out[i] = "0" }
       }
       str(v) => { out[i] = clean_text(v) }
       []const u8(v) => { out[i] = clean_text(#cast(str, v)) }
@@ -738,7 +733,9 @@ fn lite_bind(s: *sq.Statement, values: []const any) !io.IoErr {
       }
       isize(v) => { try sq.bind_i64(s, index, v) }
       bool(v) => {
-        try sq.bind_i64(s, index, if v { 1 } else { 0 })
+        val: i64 = 0
+        if v { val = 1 }
+        try sq.bind_i64(s, index, val)
       }
       str(v) => { try sq.bind_str(s, index, v) }
       []const u8(v) => { try sq.bind_text(s, index, v) }
@@ -877,8 +874,8 @@ pub fn finalize(s: *Statement) {
   if s.conn.kind == .Sqlite {
     if s.cached {
       if s.lite_cached != nil {
-        _ = sq.reset(s.lite_cached) catch {}
-        _ = sq.clear_bindings(s.lite_cached) catch {}
+        sq.reset(s.lite_cached) catch {}
+        sq.clear_bindings(s.lite_cached) catch {}
       }
       if s.conn.lite_cache != nil && s.cache_slot >= 0 && #cast(usize, s.cache_slot) < StmtCacheMax {
         s.conn.lite_cache.in_use[#cast(usize, s.cache_slot)] = false
@@ -922,7 +919,12 @@ fn pg_exec(s: *Statement, values: []const any, guarded: bool, keep_rows: bool) !
     has_error := false
     err_msg: str = ""
     cmd_tag: str = ""
-    sql_text := if s.cache_slot >= 0 && c.pg_cache != nil { c.pg_cache.vals[#cast(usize, s.cache_slot)] } else { s.pg.sql }
+    sql_text: str = ""
+    if s.cache_slot >= 0 && c.pg_cache != nil {
+      sql_text = #clone(c.pg_cache.vals[#cast(usize, s.cache_slot)])
+    } else {
+      sql_text = #clone(s.pg.sql)
+    }
     if keep_rows {
       in s.pg.rows_mem {
         r := pgdb.query_params(&c.pg.client, sql_text, params) catch {
@@ -1071,9 +1073,9 @@ pub fn last_insert_rowid(d: Database) i64!io.IoErr {
 }
 
 pub fn constraint(err: io.IoErr) bool {
-  return case err {
-    .Library(code) => (code & 255) == ConstraintCode
-    _ => false
+  case err {
+    .Library(code) => { return (code & 255) == ConstraintCode }
+    _ => { return false }
   }
 }
 
@@ -1115,7 +1117,7 @@ pub fn begin(d: Database) !io.IoErr {
         return
       }
     }
-    try sq.begin(d.lite, sq.TransactionMode.Immediate)
+    try sq.begin(d.lite, .Immediate)
     d.in_tx = true
     d.depth = 0
     return
@@ -1236,7 +1238,7 @@ pub fn lock_begin(d: Database, lock_id: i64) bool {
       d.in_tx = false
       d.depth = 0
     }
-    sq.begin(d.lite, sq.TransactionMode.Deferred) catch { return false }
+    sq.begin(d.lite, .Deferred) catch { return false }
     d.in_tx = true
     d.depth = 0
     return true

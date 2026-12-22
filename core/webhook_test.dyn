@@ -1,6 +1,6 @@
 // Webhook triggers: signatures, replays, push and pull request routing, forks, generic hooks.
 
-use "heap/strings"
+use "core/strings"
 use "std/testing"
 
 const HookSecret: str = "gh-secret"

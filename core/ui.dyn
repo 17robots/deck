@@ -9,7 +9,7 @@ use "core/bytes"
 use fmt "core/fmt"
 use "core/io"
 use html "core/html"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/net/http"
 use "std/net/http/evented"
@@ -39,22 +39,22 @@ fn ui_cookie(st: *const ServerState, name: str, value: str, path: str, max_age: 
 /// The name a UI cookie goes by on this server (see ui_cookie).
 fn cookie_name(st: *const ServerState, name: str) str {
   if !st.secure_cookies { return name }
-  return case name {
-    SessionCookie => "__Host-deck_session"
-    LoginCsrfCookie => "__Host-deck_login_csrf"
-    UiModeCookie => "__Host-deck_ui_mode"
-    ThemeCookie => "__Host-deck_theme"
-    _ => "__Host-deck_oidc"
+  case name {
+    SessionCookie => { return "__Host-deck_session" }
+    LoginCsrfCookie => { return "__Host-deck_login_csrf" }
+    UiModeCookie => { return "__Host-deck_ui_mode" }
+    ThemeCookie => { return "__Host-deck_theme" }
+    _ => { return "__Host-deck_oidc" }
   }
 }
 
 /// Validates a UI theme preference (`dark`, `light`, or `warm`); empty string otherwise.
 pub fn valid_ui_theme(raw: str) str {
-  return case raw {
-    "dark" => "dark"
-    "light" => "light"
-    "warm" => "warm"
-    _ => ""
+  case raw {
+    "dark" => { return "dark" }
+    "light" => { return "light" }
+    "warm" => { return "warm" }
+    _ => { return "" }
   }
 }
 
@@ -72,7 +72,8 @@ fn ui_theme(req: *const http.Request, st: *const ServerState) str {
 }
 
 fn theme_link_cls(active_theme: str, name: str) str {
-  return if active_theme == name { "active" } else { "" }
+  if active_theme == name { return "active" }
+  return ""
 }
 
 /// True when the user selected Full UI mode (defaults to Simple when unset).
@@ -260,7 +261,8 @@ fn send_page(res: *http.Response, st: *const ServerState, code: u16, pg: *const 
 }
 
 fn nav_cls(active: str, name: str) str {
-  return if active == name { "nav-item active" } else { "nav-item" }
+  if active == name { return "nav-item active" }
+  return "nav-item"
 }
 
 fn pending_gates_locked(store: *const Store) i64 {
@@ -296,8 +298,12 @@ fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i
     suite_html := kit.suite_links_html("deck", &suite)
     if suite_html.len > 0 { pg_print(pg, "{}", html.trusted(suite_html)) }
     if is_admin(p) {
-      simple_cls := if full_mode { "" } else { "active" }
-      full_cls := if full_mode { "active" } else { "" }
+      simple_cls := "active"
+      full_cls := ""
+      if full_mode {
+        simple_cls = ""
+        full_cls = "active"
+      }
       pg_print(pg, "<form class=\"theme-row\" method=\"post\" action=\"/ui/mode\" role=\"group\" aria-label=\"View mode\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"next\" value=\"{}\"><button type=\"submit\" name=\"mode\" value=\"simple\" class=\"{}\">Simple</button><button type=\"submit\" name=\"mode\" value=\"full\" class=\"{}\">Full</button></form>", p.csrf, next_path, simple_cls, full_cls)
     }
     pg_print(pg, "<div class=\"theme-row\" role=\"group\" aria-label=\"Theme\"><a href=\"/ui/theme?t=dark&amp;next={}\" class=\"{}\">Dark</a><a href=\"/ui/theme?t=light&amp;next={}\" class=\"{}\">Light</a><a href=\"/ui/theme?t=warm&amp;next={}\" class=\"{}\">Warm</a></div>", next_path, theme_link_cls(theme, "dark"), next_path, theme_link_cls(theme, "light"), next_path, theme_link_cls(theme, "warm"))
@@ -329,53 +335,53 @@ fn page_end(pg: *Page) in region {
 }
 
 fn state_badge_class(state: str) str {
-  return case state {
-    StateFinished => "badge st-finished"
-    StateUnconfirmed => "badge st-unconfirmed"
-    StateFailed => "badge st-failed"
-    StateCanceled => "badge st-canceled"
-    StateDiscarded => "badge st-discarded"
-    StateConfirmed, StateApplying => "badge accent"
-    StatePlanning, StatePreparing => "badge info"
-    _ => "badge"
+  case state {
+    StateFinished => { return "badge st-finished" }
+    StateUnconfirmed => { return "badge st-unconfirmed" }
+    StateFailed => { return "badge st-failed" }
+    StateCanceled => { return "badge st-canceled" }
+    StateDiscarded => { return "badge st-discarded" }
+    StateConfirmed, StateApplying => { return "badge accent" }
+    StatePlanning, StatePreparing => { return "badge info" }
+    _ => { return "badge" }
   }
 }
 
 fn role_badge_class(role: str) str {
-  return case role {
-    RoleAdmin => "badge accent"
-    RoleWriter => "badge info"
-    RoleWorker => "badge warn"
-    _ => "badge"
+  case role {
+    RoleAdmin => { return "badge accent" }
+    RoleWriter => { return "badge info" }
+    RoleWorker => { return "badge warn" }
+    _ => { return "badge" }
   }
 }
 
 fn plan_action_badge_class(action: str) str {
-  return case action {
-    "create" => "badge ok"
-    "update" => "badge info"
-    "replace" => "badge warn"
-    "destroy", "delete" => "badge bad"
-    "move", "drift" => "badge accent"
-    _ => "badge"
+  case action {
+    "create" => { return "badge ok" }
+    "update" => { return "badge info" }
+    "replace" => { return "badge warn" }
+    "destroy", "delete" => { return "badge bad" }
+    "move", "drift" => { return "badge accent" }
+    _ => { return "badge" }
   }
 }
 
 fn delivery_state_badge_class(state: str) str {
-  return case state {
-    "delivered" => "badge ok"
-    "failed" => "badge bad"
-    "pending" => "badge warn"
-    _ => "badge"
+  case state {
+    "delivered" => { return "badge ok" }
+    "failed" => { return "badge bad" }
+    "pending" => { return "badge warn" }
+    _ => { return "badge" }
   }
 }
 
 fn audit_outcome_badge_class(outcome: str) str {
-  return case outcome {
-    "ok" => "badge ok"
-    "denied", "failed", "error" => "badge bad"
-    "retry", "late" => "badge warn"
-    _ => "badge"
+  case outcome {
+    "ok" => { return "badge ok" }
+    "denied", "failed", "error" => { return "badge bad" }
+    "retry", "late" => { return "badge warn" }
+    _ => { return "badge" }
   }
 }
 
@@ -482,7 +488,8 @@ struct FormCheck {
 }
 
 fn form_check_status(fc: *const FormCheck) u16 {
-  return if fc.too_large { 413 } else { 400 }
+  if fc.too_large { return 413 }
+  return 400
 }
 
 fn read_form_value(fc: *FormCheck, req: *const http.Request, name: str, max: usize) str in region {
@@ -505,7 +512,7 @@ fn read_form_value(fc: *FormCheck, req: *const http.Request, name: str, max: usi
         }
       }
     }
-    break ""
+    return ""
   }
 }
 
@@ -573,7 +580,8 @@ fn login_form_with_next(res: *http.Response, req: *const http.Request, st: *Serv
     pg_print(pg, "<div class=\"banner bad\"><p class=\"error\">{}</p></div>", message)
   }
   if st.deck.oidc != nil {
-    oidc_href := if next != "/ui" { strings.format("/ui/oidc/start?next={}", ui_url_encode(next)) } else { "/ui/oidc/start" }
+    oidc_href := "/ui/oidc/start"
+    if next != "/ui" { oidc_href = strings.format("/ui/oidc/start?next={}", ui_url_encode(next)) }
     pg_print(pg, "<p><a class=\"btn primary\" href=\"{}\">Sign in with {}</a></p><p class=\"muted\">Or sign in with a deck API token (admin, writer, or reader) to manage stacks, review plans, and approve runs.</p>", oidc_href, st.deck.oidc.cfg.label)
   } else {
     pg_print(pg, "<p class=\"muted\">Sign in with a deck API token (admin, writer, or reader) to manage stacks, review plans, and approve runs.</p>")
@@ -851,10 +859,11 @@ fn oidc_callback_complete(res: *http.Response, req: *const http.Request, st: *Se
   }
   if !(try ui_end_section(res, req, st)) { return }
   if !ok {
-    msg := if acc.subject.len > 0 {
-      strings.format("You signed in as {}, who has no role in deck. An admin can grant one with: deck user grant {} --role reader", acc.subject, acc.subject)
+    msg: str = ""
+    if acc.subject.len > 0 {
+      msg = strings.format("You signed in as {}, who has no role in deck. An admin can grant one with: deck user grant {} --role reader", acc.subject, acc.subject)
     } else {
-      strings.format("You signed in as oidc:{} ({}), but {}. An admin can map and grant you with: deck identity map oidc:{} SUBJECT; deck user grant SUBJECT --role reader", sub, email, acc.why, sub)
+      msg = strings.format("You signed in as oidc:{} ({}), but {}. An admin can map and grant you with: deck identity map oidc:{} SUBJECT; deck user grant SUBJECT --role reader", sub, email, acc.why, sub)
     }
     try login_form(res, req, st, 403, msg)
     return
@@ -955,7 +964,8 @@ fn ui_oidc_callback(res: *http.Response, req: *const http.Request, st: *ServerSt
 }
 
 fn bool_text_outcome(ok: bool) str {
-  return if ok { "ok" } else { "error" }
+  if ok { return "ok" }
+  return "error"
 }
 
 fn ui_logout(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -1181,11 +1191,20 @@ fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !i
     } else {
       pg_print(pg, "<div class=\"table-wrap\"><table><thead><tr><th scope=\"col\">Name</th><th scope=\"col\">Repository</th><th scope=\"col\">Branch</th><th scope=\"col\">Target</th><th scope=\"col\">Autodeploy</th><th scope=\"col\">Drift</th><th scope=\"col\">Last applied</th><th scope=\"col\" class=\"actions-th\">Actions</th></tr></thead><tbody>")
       for *s in stacks {
-        auto_cls := if s.autodeploy { "badge ok" } else { "badge" }
-        auto_lbl := if s.autodeploy { "on" } else { "off" }
-        drift_cls := if s.drifted { "badge drifted" } else { "badge ok" }
-        drift_lbl := if s.drifted { "drifted" } else { "in sync" }
-        tgt := if s.path.len > 0 { strings.format("{}/{}", s.path, s.target) } else { s.target }
+        auto_cls := "badge"
+        auto_lbl := "off"
+        if s.autodeploy {
+          auto_cls = "badge ok"
+          auto_lbl = "on"
+        }
+        drift_cls := "badge ok"
+        drift_lbl := "in sync"
+        if s.drifted {
+          drift_cls = "badge drifted"
+          drift_lbl = "drifted"
+        }
+        tgt := s.target
+        if s.path.len > 0 { tgt = strings.format("{}/{}", s.path, s.target) }
         pg_print(pg, "<tr><td><a href=\"/ui/stacks/{}\">{}</a></td><td class=\"wrap\">{}</td><td><code>{}</code></td><td><span class=\"badge\">{}</span> <code>{}</code></td><td><span class=\"{}\">{}</span></td><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td class=\"actions-td\"><div class=\"actions-cell\"><a class=\"btn xs ghost\" href=\"/ui/stacks/{}\">Open</a></div></td></tr>",
           s.name, s.name, display_url(s.repo_url), s.branch, s.target_kind, tgt, auto_cls, auto_lbl, drift_cls, drift_lbl, short_sha(s.last_applied_sha), s.name)
       }

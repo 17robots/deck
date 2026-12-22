@@ -4,9 +4,9 @@
 
 use "core/bytes"
 use "core/io"
-use "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 use "std/sync"
 use db "../db"
 
@@ -438,13 +438,19 @@ pub fn save_stack(d: *Deck, p: *const Principal, name: str, obj: *const json.Val
       stored.value = seal_secret(&d.store.master_key, name, v.name, v.value) catch { return outcome_err(500, "cannot seal the secret") }
     }
     set_stack_var(d.store, name, &stored) catch { return outcome_err(500, "cannot save a variable") }
-    kind := if v.plan_safe { "secret(plan_safe)" } else if v.secret { "secret" } else { "env" }
+    kind := "env"
+    if v.plan_safe {
+      kind = "secret(plan_safe)"
+    } else if v.secret {
+      kind = "secret"
+    }
     #push(&names, strings.format("{}:{}", kind, v.name))
   }
   for u in ch.unset {
     if unset_stack_var(d.store, name, u) catch false { #push(&names, strings.format("unset:{}", u)) }
   }
-  action := if create { "stack_create" } else { "stack_update" }
+  action := "stack_update"
+  if create { action = "stack_create" }
   detail := strings.format("repo={} branch={} path={} {}={} policy_file={} policy_sha256={} autodeploy={} approvals={} self_approval={} unmapped_authors={} drift='{}' remediate={} pool={} proposed_pool={} timeout={} after=[{}] github={} comments={} vars=[{}]", display_url(s.repo_url), s.branch, s.path, s.target_kind, s.target, s.policy_file, policy_digest(s.policy), s.autodeploy, s.required_approvals, s.allow_self_approval, s.allow_unmapped_authors, s.drift_schedule, s.drift_remediate, s.worker_pool, s.proposed_pool, s.timeout_secs, s.upstreams, s.github_repo, s.github_comments, strings.join(names[..], ","))
   record_audit(d.store, actor_name(p), action, name, "ok", detail) catch {}
   return outcome_ok(name)
@@ -761,7 +767,8 @@ pub fn job_spec(d: *Deck, run_id: str, lease: str) JobSpec!io.IoErr in region {
   }
   base: str = ""
   if r.run_type == TypeTracked { base = s.last_applied_sha }
-  hb := if d.lease_secs / 4 < 1 { 1 } else { d.lease_secs / 4 }
+  hb := d.lease_secs / 4
+  if hb < 1 { hb = 1 }
   spec := JobSpec{
     run_id: r.id,
     lease: lease,
@@ -838,7 +845,8 @@ fn append_run_log(d: *Deck, r: *RunRecord, text: str) in region {
   if text.len == 0 { return }
   size := r.log_bytes
   if size >= MaxRunLogBytes { return }
-  phase := if r.state == StateApplying { "apply" } else { "plan" }
+  phase := "plan"
+  if r.state == StateApplying { phase = "apply" }
   t := text
   if size + #cast(i64, t.len) > MaxRunLogBytes {
     t = strings.format("{}\n[deck: log limit reached; later output dropped]\n", t[..#cast(usize, MaxRunLogBytes - size)])
@@ -986,7 +994,7 @@ fn plan_complete(d: *Deck, run: *const RunRecord, inp: *const CompleteIn) Outcom
       c := &inp.commits[i]
       if !valid_commit_sha(c.sha) { return outcome_err(400, "the range report has an invalid commit id") }
       if c.sha == r.commit_sha { head_seen = true }
-      clean[i] = RunCommit{ sha: c.sha, author: clean_email(c.author), committer: clean_email(c.committer) }
+      clean[i] = .{ sha: c.sha, author: clean_email(c.author), committer: clean_email(c.committer) }
     }
     if !head_seen { return outcome_err(400, "the range report does not include the planned commit") }
     set_run_range(d.store, r.id, clean, inp.commits_truncated) catch { return outcome_err(500, "cannot store the commit range") }
@@ -1028,7 +1036,8 @@ fn plan_complete(d: *Deck, run: *const RunRecord, inp: *const CompleteIn) Outcom
     r.state = StatePlanning
   }
   next := state_after_plan(r.run_type, .{ has_changes: has_changes, policy_denies: denies, policy_warns: warns }, s.autodeploy)
-  err_text := if denies > 0 { strings.format("policy denied the plan ({} deny, {} warn)", denies, warns) } else { "" }
+  err_text: str = ""
+  if denies > 0 { err_text = strings.format("policy denied the plan ({} deny, {} warn)", denies, warns) }
   if !(move_run(d, &r, next, err_text) catch false) { return outcome_err(409, "run changed state") }
   if denies > 0 {
     record_audit(d.store, "deck", "run_policy_deny", r.stack, "denied", strings.format("run={} denies={} warns={}", r.id, denies, warns)) catch {}
@@ -1104,7 +1113,8 @@ fn recipe_plan_complete(d: *Deck, run: *const RunRecord, s: *const StackRecord, 
   summary := manifest_summary(&br.bundle)
   f := PlanFields{ has_changes: has_changes, plan_summary: clip(summary, 2000) }
   set_run_plan(d.store, r.id, &f) catch { return outcome_err(500, "cannot store the plan result") }
-  approvals := if m.approvals < s.required_approvals { s.required_approvals } else { m.approvals }
+  approvals := m.approvals
+  if approvals < s.required_approvals { approvals = s.required_approvals }
   if waiting {
     set_run_gate(d.store, r.id, approvals, m.gate_index, clip(m.gate_question, 300)) catch { return outcome_err(500, "cannot store the gate") }
   }
@@ -1208,7 +1218,8 @@ pub fn decide_run(d: *Deck, p: *const Principal, run_id: str, action: str, note:
       why := approval_conflict(d, &r, &s, p.subject)
       if why.len > 0 { return outcome_err(403, why) }
     }
-    decision := if action == "reject" { "reject" } else { "approve" }
+    decision := "approve"
+    if action == "reject" { decision = "reject" }
     added := add_approval(d.store, r.id, r.gate_index, p.subject, decision, n) catch { return outcome_err(500, "cannot record the decision") }
     if !added { return outcome_err(409, strings.format("{} already decided on this run; approvals must come from distinct people", p.subject)) }
     if decision == "reject" {
@@ -1317,13 +1328,15 @@ pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, a
       if c.author.len > 0 {
         add_unique_set(&externals, &ext_seen, strings.format("email:{}", c.author))
       } else {
-        sha_short := if c.sha.len > 12 { c.sha[..12] } else { c.sha }
+        sha_short := c.sha
+        if sha_short.len > 12 { sha_short = c.sha[..12] }
         add_unique_set(&unmapped, &unmapped_seen, strings.format("email:<empty> (commit {})", sha_short))
       }
       if c.committer.len > 0 {
         add_unique_set(&externals, &ext_seen, strings.format("email:{}", c.committer))
       } else {
-        sha_short := if c.sha.len > 12 { c.sha[..12] } else { c.sha }
+        sha_short := c.sha
+        if sha_short.len > 12 { sha_short = c.sha[..12] }
         add_unique_set(&unmapped, &unmapped_seen, strings.format("email:<empty> (committer {})", sha_short))
       }
     }
@@ -1591,7 +1604,8 @@ pub fn create_token(d: *Deck, p: *const Principal, subject: str, role: str, stac
     pl = ""
   }
   now := now_unix_secs()
-  exp: i64 = if ttl_secs > 0 { now + ttl_secs } else { 0 }
+  exp: i64 = 0
+  if ttl_secs > 0 { exp = now + ttl_secs }
   rec := TokenRecord{ id: strings.format("tok-{}", random_hex(6)), subject: subject, role: role, stacks: st, pool: pl, expires_at: exp, created_at: now }
   raw := new_token()
   upsert_token(d.store, &rec, raw) catch { return .{ status: 500, error: "cannot store the token" } }

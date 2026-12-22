@@ -2,7 +2,7 @@
 // migrations, and the audit chain.
 
 use "core/bytes"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/testing"
@@ -110,7 +110,7 @@ fn test_secret_sealing() {
     flipped := #alloc([]u8, sealed.len)
     for i in 0..sealed.len { flipped[i] = sealed[i] }
     last := flipped.len - 1
-    flipped[last] = if flipped[last] == '0' { '1' } else { '0' }
+    if flipped[last] == '0' { flipped[last] = '1' } else { flipped[last] = '0' }
     tamper_ok := opens(&k, "app", "TOKEN", #cast(str, flipped))
     testing.expect(!tamper_ok, "tampered ciphertext fails")
   }
@@ -227,7 +227,7 @@ fn test_migrations_are_idempotent() {
     // A database from a newer deck is refused.
     exec_sql(&s2, "INSERT INTO schema_migrations (version, applied_at) VALUES (9999, 0)") catch {}
     newer_ok := true
-    _ = migrate(&s2) catch { newer_ok = false }
+    migrate(&s2) catch { newer_ok = false }
     testing.expect(!newer_ok, "a newer schema is refused")
   }
 }

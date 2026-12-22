@@ -4,9 +4,9 @@
 // bytes back, checks the hash, puts the files back in place and checks the recipe still
 // resolves to the steps that were approved.
 
-use base64 "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use base64 "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 
 /// v2: the manifest's `wait` is required, so a bundle that does not say whether the run
 /// waits for approval is refused rather than read as "no".

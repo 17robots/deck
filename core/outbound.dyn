@@ -5,8 +5,8 @@
 use "core/bytes"
 use "core/io"
 use "core/parse"
-use "heap/encoding/base64"
-use "heap/strings"
+use "core/encoding/base64"
+use "core/strings"
 use "std/fs"
 use "std/net"
 use dns "std/net/dns"
@@ -102,7 +102,8 @@ pub fn url_display(url: str) str in region {
   host := rest[..end]
   at := strings.find_last_byte(host, '@') catch host.len
   if at < host.len { host = host[at + 1..] }
-  suffix := if end < rest.len { "/..." } else { "" }
+  suffix := ""
+  if end < rest.len { suffix = "/..." }
   return strings.format("{}://{}{}", url[..i], host, suffix)
 }
 
@@ -343,10 +344,11 @@ fn smtp_write(s: *Smtp, data: []const u8) !io.IoErr {
 fn smtp_read_some(s: *Smtp) !io.IoErr {
   try smtp_check_deadline(s)
   if s.have >= s.buf.len { fail .Capacity }
-  n := if s.tls != nil {
-    try tls13.read(s.tls, s.buf[s.have..])
+  n: usize = 0
+  if s.tls != nil {
+    n = try tls13.read(s.tls, s.buf[s.have..])
   } else {
-    try net.connection_read(&s.conn, s.buf[s.have..])
+    n = try net.connection_read(&s.conn, s.buf[s.have..])
   }
   if n == 0 { fail .InvalidInput }
   s.have += n
@@ -435,17 +437,19 @@ fn tcp_connect(host: str, port: u16, timeout_secs: i64) net.Connection!io.IoErr 
         last = err
         continue
       }
-      return c
+      return #take(&c)
     }
     fail last
   }
 }
 
 fn start_tls(s: *Smtp, ob: *const Outbound, host: str) !io.IoErr in region {
+  anchors := ob.anchors
+  if anchors.len == 0 { anchors = try tls13.load_system_roots() }
   cfg: tls13.ClientConfig = .{
     hostname: host,
     now_unix: now_unix_secs(),
-    anchors: if ob.anchors.len > 0 { ob.anchors } else { try tls13.load_system_roots() },
+    anchors: anchors,
   }
   s.tls = try tls13.client_handshake(net.connection_reader(&s.conn), net.connection_writer(&s.conn), cfg)
 }
@@ -474,7 +478,9 @@ pub fn mail_text(from: str, to: []const str, subject: str, body: str) str in reg
 fn header_text(s: str) str in region {
   out := strings.make_builder(s.len)
   for c in s {
-    strings.push_byte(&out, if c < ' ' || c == 0x7f { ' ' } else { c })
+    ch := c
+    if c < ' ' || c == 0x7f { ch = ' ' }
+    strings.push_byte(&out, ch)
   }
   return clip(strings.text(&out), 200)
 }
@@ -499,7 +505,8 @@ pub fn smtp_send_result(ob: *const Outbound, url: str, password: str, from: str,
     }
     defer net.connection_close(&s.conn)
     smtp_check_deadline(s) catch { return .{ error: "SMTP connection timed out" } }
-    tls_host := if u.host.len >= 2 && u.host[0] == '[' { u.host[1..u.host.len - 1] } else { u.host }
+    tls_host := u.host
+    if u.host.len >= 2 && u.host[0] == '[' { tls_host = u.host[1..u.host.len - 1] }
     if u.implicit_tls {
       start_tls(s, ob, tls_host) catch err {
         in out { return .{ error: strings.format("TLS with {}: {}", u.host, err) } }

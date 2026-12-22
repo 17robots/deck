@@ -1,6 +1,6 @@
 // Regression tests for security, correctness, performance, and usability fixes.
 
-use "heap/strings"
+use "core/strings"
 use "std/testing"
 
 fn test_path_and_repo_url_hardening() {

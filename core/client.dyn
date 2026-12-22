@@ -1,7 +1,7 @@
 // The HTTP client the CLI and `deck worker` use to talk to a deck server.
 
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/net/http"
 use "std/net/tls13"
@@ -47,9 +47,9 @@ pub fn close_client(c: *Client) {
 /// One request; `body` goes out as JSON when not empty. Redirects are not followed.
 pub fn call(c: *Client, method: str, path: str, body: []const u8) Reply!io.IoErr in region {
   hdrs: [..]http.Header
-  #push(&hdrs, http.Header{ name: "Authorization", value: c.auth })
-  #push(&hdrs, http.Header{ name: "Accept", value: "application/json" })
-  if body.len > 0 || method == "POST" { #push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" }) }
+  #push(&hdrs, .{ name: "Authorization", value: c.auth })
+  #push(&hdrs, .{ name: "Accept", value: "application/json" })
+  if body.len > 0 || method == "POST" { #push(&hdrs, .{ name: "Content-Type", value: "application/json" }) }
   url := strings.format("{}{}", c.base, path)
   r := try http.client_fetch(&c.pool, url, #clone(method), hdrs[..], body, 0)
   return .{ status: r.status, body: r.body }

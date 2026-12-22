@@ -4,8 +4,8 @@
 
 
 use "core/io"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/net"
@@ -62,17 +62,22 @@ pub struct ServerSizing {
 /// Resolves evented HTTP worker and thread-pool sizing from `cfg`, applying compact defaults
 /// while honoring explicit overrides.
 pub fn server_sizing(cfg: *const ServerConfig) ServerSizing {
-  poll_threads: usize = if cfg != nil && cfg.poll_threads > 0 { cfg.poll_threads } else { 16 }
+  poll_threads: usize = 16
+  if cfg != nil && cfg.poll_threads > 0 { poll_threads = cfg.poll_threads }
   if poll_threads > 256 { poll_threads = 256 }
   poll_queue := poll_threads * 8
   if poll_queue < 128 { poll_queue = 128 }
-  http_workers: usize = if cfg != nil && cfg.http_workers > 0 { cfg.http_workers } else { 2 }
+  http_workers: usize = 2
+  if cfg != nil && cfg.http_workers > 0 { http_workers = cfg.http_workers }
   if http_workers > MaxHttpWorkers { http_workers = MaxHttpWorkers }
-  conns: usize = if cfg != nil && cfg.connections_per_worker > 0 { cfg.connections_per_worker } else { 32 }
+  conns: usize = 32
+  if cfg != nil && cfg.connections_per_worker > 0 { conns = cfg.connections_per_worker }
   if conns < 4 { conns = 4 }
   if conns > 256 { conns = 256 }
-  overflow_count: usize = if cfg != nil && cfg.overflow_send_count > 0 { cfg.overflow_send_count } else { 1 }
-  upload_count: usize = if cfg != nil && cfg.upload_count > 0 { cfg.upload_count } else { 2 }
+  overflow_count: usize = 1
+  if cfg != nil && cfg.overflow_send_count > 0 { overflow_count = cfg.overflow_send_count }
+  upload_count: usize = 2
+  if cfg != nil && cfg.upload_count > 0 { upload_count = cfg.upload_count }
   return .{
     poll_threads: poll_threads,
     poll_queue: poll_queue,
@@ -221,7 +226,8 @@ fn send_outcome(res: *http.Response, st: *const ServerState, o: *const Outcome, 
     try send_err(res, st, o.status, o.error)
     return
   }
-  note := if o.note.len > 0 { strings.format(",\"note\":{}", json_str(o.note)) } else { "" }
+  note: str = ""
+  if o.note.len > 0 { note = strings.format(",\"note\":{}", json_str(o.note)) }
   try send_json(res, st, 200, strings.format("{{\"{}\":{}{}}}", key, json_str(o.id), note))
 }
 
@@ -279,7 +285,8 @@ struct ParsedObject {
 }
 
 fn try_parse_object(req: *const http.Request) ParsedObject in region {
-  text: []const u8 = if req.body.len == 0 { "{}" } else { req.body }
+  text: []const u8 = "{}"
+  if req.body.len > 0 { text = req.body }
   v := json.parse_borrowed_bytes(text) catch {
     return .{ error: "the body is not JSON" }
   }
@@ -376,7 +383,8 @@ pub fn stack_view(s: *const StackRecord, vars: []const StackVar) StackView in re
       ei += 1
     }
   }
-  policy_sha := if s.policy.len > 0 { sha256_str(s.policy) } else { "" }
+  policy_sha: str = ""
+  if s.policy.len > 0 { policy_sha = sha256_str(s.policy) }
   return .{
     name: s.name, repo: display_url(s.repo_url), branch: s.branch, path: s.path, target_kind: s.target_kind, target: s.target,
     policy_file: s.policy_file, policy_sha256: policy_sha, autodeploy: s.autodeploy, required_approvals: s.required_approvals,
@@ -477,7 +485,8 @@ struct RunDetailRaw {
 fn run_detail_locked(d: *Deck, id: str) RunDetailRaw in region {
   r := get_run(d.store, id) catch { return .{} }
   s := get_stack(d.store, r.stack) catch .{ required_approvals: 1 }
-  required := if r.gate_approvals > s.required_approvals { r.gate_approvals } else { s.required_approvals }
+  required := s.required_approvals
+  if r.gate_approvals > required { required = r.gate_approvals }
   apps := list_approvals(d.store, r.id) catch []
   plan_sha := get_artifact_sha256(d.store, r.id) catch ""
   plan_data: []const u8
@@ -570,10 +579,15 @@ fn h_root(res: *http.Response, _req: *const http.Request, st: *ServerState) !io.
 fn h_health(res: *http.Response, _req: *const http.Request, st: *ServerState) !io.IoErr {
   buf: [4 * KiB]u8
   region req_mem(buf[..], label: "deck.http.health") {
-    store := if st.deck.ha != nil { "postgres" } else { "sqlite" }
+    store := "sqlite"
+    if st.deck.ha != nil { store = "postgres" }
     healthy := ha_healthy(st.deck.ha)
-    code: u16 = if healthy { 200 } else { 503 }
-    status_str := if healthy { "ok" } else { "degraded" }
+    code: u16 = 503
+    status_str := "degraded"
+    if healthy {
+      code = 200
+      status_str = "ok"
+    }
     try send_json(res, st, code, strings.format("{{\"status\":\"{}\",\"version\":{},\"tls\":{},\"store\":\"{}\",\"leader\":{}}}", status_str, json_str(deck_version()), bool_text(st.tls_on), store, bool_text(ha_leading(st.deck.ha))))
   }
 }
@@ -621,7 +635,8 @@ pub fn next_idle_backoff(cur_secs: i64, max_secs: i64) i64 {
 }
 
 pub fn dispatcher_wait_secs(is_ha: bool, next_at: i64, now: i64, idle_secs: i64) i64 {
-  max_secs := if is_ha { IdleDispatcherMaxHaSecs } else { IdleDispatcherMaxSqliteSecs }
+  max_secs := IdleDispatcherMaxSqliteSecs
+  if is_ha { max_secs = IdleDispatcherMaxHaSecs }
   if next_at > 0 {
     delta := next_at - now
     if delta < 1 { return 1 }
@@ -634,7 +649,8 @@ pub fn dispatcher_wait_secs(is_ha: bool, next_at: i64, now: i64, idle_secs: i64)
 }
 
 pub fn ticker_wait_secs(is_ha: bool, next_lease: i64, has_drift: bool, has_refusal_drops: bool, last_drift: i64, now: i64, idle_secs: i64) i64 {
-  max_secs := if is_ha { IdleTickerMaxHaSecs } else { IdleTickerMaxSqliteSecs }
+  max_secs := IdleTickerMaxSqliteSecs
+  if is_ha { max_secs = IdleTickerMaxHaSecs }
   wait := idle_secs
   if wait < 1 { wait = 1 }
   if wait > max_secs { wait = max_secs }
@@ -674,7 +690,7 @@ fn ticker_wait(t: *Ticker, gen: u64, wait_secs: i64) bool {
   defer sync.unlock(&d.ticker_lock)
   if t.stop { return false }
   if d.ticker_gen == gen {
-    _ = sync.condition_wait_timeout(&d.ticker_cond, &d.ticker_lock, wait_secs * time.Second) catch sync.Wait.TimedOut
+    _ = sync.condition_wait_timeout(&d.ticker_cond, &d.ticker_lock, wait_secs * time.Second) catch .TimedOut
   }
   return !t.stop
 }
@@ -682,7 +698,8 @@ fn ticker_wait(t: *Ticker, gen: u64, wait_secs: i64) bool {
 fn ticker_loop(t: *Ticker) {
   d := t.st.deck
   is_ha := d.ha != nil
-  max_idle := if is_ha { IdleTickerMaxHaSecs } else { IdleTickerMaxSqliteSecs }
+  max_idle := IdleTickerMaxSqliteSecs
+  if is_ha { max_idle = IdleTickerMaxHaSecs }
   last_drift: i64 = 0
   last_standby_flush: i64 = 0
   idle_secs: i64 = 1
@@ -773,7 +790,7 @@ fn dispatcher_wait(t: *Dispatcher, gen: u64, wait_secs: i64) bool {
   defer sync.unlock(&d.outbox_lock)
   if t.stop { return false }
   if d.outbox_gen == gen {
-    _ = sync.condition_wait_timeout(&d.outbox_cond, &d.outbox_lock, wait_secs * time.Second) catch sync.Wait.TimedOut
+    _ = sync.condition_wait_timeout(&d.outbox_cond, &d.outbox_lock, wait_secs * time.Second) catch .TimedOut
   }
   return !t.stop
 }
@@ -796,7 +813,8 @@ fn may_deliver(d: *Deck, p: *const Prepared) bool {
 fn dispatcher_loop(t: *Dispatcher) {
   d := t.st.deck
   is_ha := d.ha != nil
-  max_idle := if is_ha { IdleDispatcherMaxHaSecs } else { IdleDispatcherMaxSqliteSecs }
+  max_idle := IdleDispatcherMaxSqliteSecs
+  if is_ha { max_idle = IdleDispatcherMaxHaSecs }
   last_prune: i64 = 0
   idle_secs: i64 = 1
   for {

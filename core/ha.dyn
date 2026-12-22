@@ -13,7 +13,7 @@
 // there (its session died and another server took over, even if it has not noticed yet)
 // does nothing, steps down and lets go of the leader lock.
 
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/sync"
 use "std/time"
@@ -86,7 +86,8 @@ fn ha_warn(d: *Deck, what: str) {
 /// false. It never runs without the lock.
 pub fn lock_deck(d: *Deck) {
   sync.lock(&d.lock)
-  lid := if d.store.state_lock == 0 { StateLockId } else { d.store.state_lock }
+  lid := d.store.state_lock
+  if lid == 0 { lid = StateLockId }
   if !db.lock_begin(d.store.db, lid) {
     ha_warn(d, "a critical section did not get the database lock (unreachable, or held too long elsewhere)")
     return
@@ -227,7 +228,7 @@ pub fn ha_stop(h: *Ha) {
 fn ha_sleep(h: *Ha, ns: i64) {
   sync.lock(&h.lock)
   if !h.stop {
-    _ = sync.condition_wait_timeout(&h.wake, &h.lock, ns) catch sync.Wait.TimedOut
+    _ = sync.condition_wait_timeout(&h.wake, &h.lock, ns) catch .TimedOut
   }
   sync.unlock(&h.lock)
 }
@@ -243,7 +244,8 @@ fn set_leader(h: *Ha, leading: bool, epoch: i64) {
 /// Takes leadership on `conn`, whose session now holds LeaderLockId: bumps the epoch. The
 /// new epoch, or 0 when it could not be recorded.
 fn take_lead(conn: db.Database, state_lock: i64, name: str) i64 {
-  lid := if state_lock == 0 { StateLockId } else { state_lock }
+  lid := state_lock
+  if lid == 0 { lid = StateLockId }
   if !db.lock_begin(conn, lid) { return 0 }
   up := db.prepare(conn, "UPDATE deck_leader SET epoch = epoch + 1, holder = ?, since = ? WHERE id = 1") catch {
     db.rollback(conn) catch {}
