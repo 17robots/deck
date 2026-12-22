@@ -13,9 +13,9 @@
 
 use "core/bytes"
 use "core/io"
-use base64 "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use base64 "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/process"
@@ -60,7 +60,7 @@ fn lift_worker_watch(w: *Worker) {
 fn restore_worker_watch(w: *Worker) {
   if !WatchIgnoresSignals { return }
   nw := signal.watch(.{ interrupt: true, terminate: true }) catch { return }
-  w.signals.* = nw
+  w.signals.* = #take(&nw)
 }
 
 fn stop_requested(w: *Worker) bool {
@@ -134,9 +134,12 @@ pub fn run_worker(cfg: *const WorkerConfig) i32 {
       region poll(label: "deck.worker.job", limit: 128 * 1024 * 1024) {
         body := strings.format("{{\"name\":{},\"wait_secs\":{}}}", json_str(cfg.name), cfg.poll_wait_secs)
         poll_err: str = ""
-        rep := call(client, "POST", "/v1/worker/poll", body) catch err {
-          poll_err = strings.format("{}", err)
-          break .{}
+        rep := Reply{}
+        for _ in 0..1 {
+          rep = call(client, "POST", "/v1/worker/poll", body) catch err {
+            poll_err = strings.format("{}", err)
+            break
+          }
         }
         if rep.status == 0 || rep.status >= 500 {
           if rep.status == 0 {
@@ -261,7 +264,9 @@ fn log_cut_len(data: str, all: bool) usize {
   if data.len == 0 { return 0 }
   if all { return data.len }
   nl := strings.find_last_byte(data, '\n') catch data.len
-  return if nl < data.len { nl + 1 } else if data.len >= MaxHeldLog { data.len } else { 0 }
+  if nl < data.len { return nl + 1 }
+  if data.len >= MaxHeldLog { return data.len }
+  return 0
 }
 
 fn take_log_in(job: *Job, all: bool, job_mem: *region) str in region {
@@ -283,7 +288,8 @@ fn heartbeat(job: *Job, state: str, force: bool) in region out {
     data := strings.text(&job.pending)
     cut := log_cut_len(data, false)
     if cut > 256 * 1024 { cut = 256 * 1024 }
-    chunk := if cut > 0 { #clone(data[..cut]) } else { "" }
+    chunk: str = ""
+    if cut > 0 { chunk = #clone(data[..cut]) }
     body := json.marshal<ProgressIn>(.{ lease: job.spec.lease, state: state, commit_sha: job.commit_sha, log: chunk }) catch ""
     rep := call(job.w.beat_client, "POST", strings.format("/v1/worker/runs/{}/progress", job.spec.run_id), body) catch {
       // The server is unreachable: keep unsent logs (up to MaxPendingLog) for the next heartbeat.
@@ -359,13 +365,13 @@ fn run_step_raw(job: *Job, argv: []const str, dir: str, env: []const str, mode: 
     log_line(job, "deck: cannot open a pipe")
     return .{}
   }
-  defer process.close_pipe(outp.input)
+  defer close_pipe_input(&outp)
   errp := process.open_pipe(.{ nonblocking_input: true }) catch {
     process.close_pipe(outp.output)
     log_line(job, "deck: cannot open a pipe")
     return .{}
   }
-  defer process.close_pipe(errp.input)
+  defer close_pipe_input(&errp)
   devnull := fs.open("/dev/null") catch {
     process.close_pipe(outp.output)
     process.close_pipe(errp.output)
@@ -404,8 +410,12 @@ fn run_step_raw(job: *Job, argv: []const str, dir: str, env: []const str, mode: 
   for {
     got := false
     for idx in 0..2 {
-      h := if idx == 1 { errp.input } else { outp.input }
-      n := process.read_pipe(h, buf[..]) catch 0
+      n: usize = 0
+      if idx == 1 {
+        n = process.read_pipe(errp.input, buf[..]) catch 0
+      } else {
+        n = process.read_pipe(outp.input, buf[..]) catch 0
+      }
       if n > 0 {
         got = true
         step_output(job, &redactors[idx], &captured, &res.truncated, idx == 0, mode, buf[..n])
@@ -416,9 +426,13 @@ fn run_step_raw(job: *Job, argv: []const str, dir: str, env: []const str, mode: 
       // Drain what is left without waiting for end of stream: a grandchild that holds the
       // pipe open must not hold the job.
       for idx in 0..2 {
-        h := if idx == 1 { errp.input } else { outp.input }
         for k in 0..64 {
-          n := process.read_pipe(h, buf[..]) catch 0
+          n: usize = 0
+          if idx == 1 {
+            n = process.read_pipe(errp.input, buf[..]) catch 0
+          } else {
+            n = process.read_pipe(outp.input, buf[..]) catch 0
+          }
           if n == 0 { break }
           step_output(job, &redactors[idx], &captured, &res.truncated, idx == 0, mode, buf[..n])
         }
@@ -519,7 +533,8 @@ fn git_env(w: *Worker, spec: *const JobSpec, ws: str, askpass: str) []str in reg
   kvs: [..]KV
   base_env_kvs(w, spec, ws, &kvs)
   if askpass.len > 0 {
-    user := if spec.git_username.len > 0 { spec.git_username } else { "x-access-token" }
+    user := "x-access-token"
+    if spec.git_username.len > 0 { user = spec.git_username }
     set_kv(&kvs, "GIT_ASKPASS", askpass)
     set_kv(&kvs, "DECK_GIT_USERNAME", user)
     set_kv(&kvs, "DECK_GIT_TOKEN", spec.git_token)
@@ -554,12 +569,12 @@ fn bundle_dir(dir: str) str!io.IoErr in region out {
     directory := try fs.open_directory(dir, storage[..])
     defer fs.close_directory(&directory)
     total: usize = 0
-    for {
-      e := try fs.next_entry(&directory)
-      if directory.ended { break }
+    for try fs.next_entry(&directory) {
+      e := directory.item
       if !strings.ends_with(e.name, ".json") { continue }
       if files.len >= MaxArtifactFiles { fail .InvalidInput }
-      rem := if total < MaxArtifactBytes { MaxArtifactBytes - total } else { 0 }
+      rem: usize = 0
+      if total < MaxArtifactBytes { rem = MaxArtifactBytes - total }
       region scratch(label: "deck.worker.bundle_file", limit: 16 * 1024 * 1024) {
         // Never through a link: one a job made could point at the worker's own environment.
         rd := read_no_follow(strings.format("{}/{}", dir, e.name), rem)
@@ -680,7 +695,8 @@ fn run_job(w: *Worker, spec: *const JobSpec) str in region {
     // Another worker or the reaper owns the run now: report nothing.
     return job.abort
   }
-  sha := if out.plan.len > 0 { sha256_hex(out.plan) } else { "" }
+  sha: str = ""
+  if out.plan.len > 0 { sha = sha256_hex(out.plan) }
   inp := CompleteIn{
     lease: spec.lease,
     outcome: out.outcome,
@@ -696,9 +712,17 @@ fn run_job(w: *Worker, spec: *const JobSpec) str in region {
     recipe_params: job.recipe_params,
     outputs: job.outputs,
   }
-  body := json.marshal<CompleteIn>(inp) catch {
+  body_ok := true
+  body: str = ""
+  for _ in 0..1 {
+    body = json.marshal<CompleteIn>(inp) catch {
+      body_ok = false
+      break
+    }
+  }
+  if !body_ok {
     fallback := CompleteIn{ lease: spec.lease, outcome: "failed", error: "worker failed to encode job completion payload" }
-    break json.marshal<CompleteIn>(fallback) catch ""
+    body = json.marshal<CompleteIn>(fallback) catch ""
   }
   for attempt in 0..10 {
     region scratch(label: "deck.worker.complete_retry", limit: 2 * 1024 * 1024) {
@@ -977,7 +1001,8 @@ fn policy_paths(job: *Job, ws: str, src: str, out: *[..]str) str in region {
   }
   if spec.policy_file.len > 0 {
     if !valid_rel_path(spec.policy_file) { return "the stack's policy_file is not a relative path" }
-    ref := if spec.branch != spec.stack_branch { StackBranchRef } else { RunBranchRef }
+    ref := RunBranchRef
+    if spec.branch != spec.stack_branch { ref = StackBranchRef }
     r := git_ok(job, src, ws, ["show", strings.format("{}:{}", ref, spec.policy_file)], .Capture)
     if !exited_ok(&r) {
       if job.abort.len > 0 { return "" }
@@ -1000,7 +1025,8 @@ fn job_steps(job: *Job, ws: str) JobOutcome in region {
   policies: [..]str
   why = policy_paths(job, ws, src, &policies)
   if why.len > 0 || job.abort.len > 0 { return job_failed(job, why) }
-  state := if plan_phase { StatePlanning } else { "" }
+  state: str = ""
+  if plan_phase { state = StatePlanning }
   heartbeat(job, state, true)
   if job.abort.len > 0 { return job_failed(job, "") }
   dir := join_path(src, spec.path)
@@ -1026,10 +1052,11 @@ fn push_policies(args: *[..]str, policies: []const str) in region {
 /// run is approved.
 fn destroy_check(job: *Job, dir: str, project: bool) JobOutcome in region {
   cfg := job.w.cfg
-  r := if project {
-    run_step(job, [cfg.dam, "project", "validate", "--project", job.spec.target], dir, job.env, .Log, StatePlanning)
+  r := StepResult{}
+  if project {
+    r = run_step(job, [cfg.dam, "project", "validate", "--project", job.spec.target], dir, job.env, .Log, StatePlanning)
   } else {
-    run_step(job, [cfg.dam, "validate", job.spec.target], dir, job.env, .Log, StatePlanning)
+    r = run_step(job, [cfg.dam, "validate", job.spec.target], dir, job.env, .Log, StatePlanning)
   }
   if !exited_ok(&r) { return job_failed(job, strings.format("dam validate failed ({})", exit_text(r.exit))) }
   return .{ outcome: "ok" }

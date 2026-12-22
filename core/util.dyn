@@ -2,8 +2,8 @@
 
 use "core/crypto/sha256"
 use "core/io"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/time"
 use atomic "core/sync/atomic"
 use kit "../deps/kit"
@@ -39,7 +39,8 @@ fn wall_secs() i64 {
 
 /// Anchors deck's time to the database's (see clock_base); 0 goes back to the wall clock.
 pub fn set_clock_base(base_ns: i64) {
-  b := if base_ns < 0 { 0 } else { base_ns }
+  b := base_ns
+  if b < 0 { b = 0 }
   atomic.store_u64(&clock_base, #cast(u64, b), atomic.Relaxed)
 }
 
@@ -174,7 +175,8 @@ pub fn json_err(msg: str) str in region {
 }
 
 pub fn bool_text(b: bool) str {
-  return if b { "true" } else { "false" }
+  if b { return "true" }
+  return "false"
 }
 
 /// Names of stacks, tokens and worker pools: 1-63 of [a-z0-9._-], starting with a letter or
@@ -289,7 +291,8 @@ pub fn valid_repo_url(s: str) bool {
     }
     auth := rest[..end]
     at := strings.find_last_byte(auth, '@') catch auth.len
-    host := if at < auth.len { auth[at + 1..] } else { auth }
+    host := auth
+    if at < auth.len { host = auth[at + 1..] }
     return host.len > 0 && host[0] != '-'
   }
   if strings.starts_with(s, "file://") { return s.len > 7 }

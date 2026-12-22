@@ -3,7 +3,7 @@
 // fencing. With DECK_TEST_PG_URL set every store here (and in the other tests) is on
 // PostgreSQL; the fencing test needs it.
 
-use "heap/strings"
+use "core/strings"
 use "std/process"
 use "std/testing"
 use db "../db"
@@ -179,9 +179,11 @@ fn test_a_failed_read_fails_the_whole_section() {
     testing.expect(c.ok, "claimed inside the section")
     bad := db.prepare(d.store.db, "SELECT no_such_column FROM runs") catch { return }
     failed := false
-    _ = db.first(&bad.statement) catch {
-      failed = true
-      break false
+    for _ in 0..1 {
+      _ = db.first(&bad.statement) catch {
+        failed = true
+        break
+      }
     }
     db.finalize(&bad.statement)
     testing.expect(failed, "the read failed")

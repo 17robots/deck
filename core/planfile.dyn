@@ -3,9 +3,9 @@
 // itself, never from what a worker says about it.
 
 use "core/slice"
-use base64 "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use base64 "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 use "std/sync"
 
 /// The plan format dam applies (`dam plan --out`). dam's unrefreshed and snapshot plans are

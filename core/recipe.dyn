@@ -5,7 +5,7 @@
 // The same parse serves `deck run` on a laptop and the worker on the server; recipe_plan.dyn
 // turns a recipe and its arguments into the ordered steps to run.
 
-use "heap/strings"
+use "core/strings"
 use "std/sync"
 use dcf "../deps/dcf"
 use schemas "../schemas"
@@ -23,14 +23,15 @@ fn ensure_recipe_schema(cache: *RecipeSchemaCache, problem: *dcf.Problem) !dcf.E
   if cache.schema != nil { return }
   failed := false
   err_val: dcf.Err
-  no_schema: *const dcf.Schema = nil
   in cache.mem {
-    rules := dcf.schema(schemas.DeckSchemaSrc, problem) catch err {
-      failed = true
-      err_val = err
-      break no_schema
+    for _ in 0..1 {
+      rules := dcf.schema(schemas.DeckSchemaSrc, problem) catch err {
+        failed = true
+        err_val = err
+        break
+      }
+      cache.schema = rules
     }
-    if !failed { cache.schema = rules }
   }
   if failed {
     #clear(&cache.mem)
@@ -132,11 +133,13 @@ pub fn recipe_params(f: *const RecipeFile, name: str) []RecipeParam in region {
   out := #alloc([]RecipeParam, r.args.len)
   for i in 0..r.args.len {
     a := &r.args[i]
-    k := if a.kind.len == 0 { "string" } else { a.kind }
-    v := case a.variadic {
-      '+' => "+"
-      '*' => "*"
-      _ => ""
+    k := a.kind
+    if k.len == 0 { k = "string" }
+    v: str = ""
+    case a.variadic {
+      '+' => { v = "+" }
+      '*' => { v = "*" }
+      _ => {}
     }
     out[i] = .{ name: a.name, kind: k, doc: a.doc, has_default: a.has_default, default: a.default, variadic: v, choices: a.choices }
   }
@@ -851,11 +854,11 @@ pub fn step_canon(f: *const RecipeFile, r: *const RecipeDef, s: *const StepDef, 
 }
 
 pub fn step_kind_name(k: StepKind) str {
-  return case k {
-    .Cmd => "cmd"
-    .Sh => "sh"
-    .Dam => "dam"
-    .Approve => "approve"
+  case k {
+    .Cmd => { return "cmd" }
+    .Sh => { return "sh" }
+    .Dam => { return "dam" }
+    .Approve => { return "approve" }
   }
 }
 

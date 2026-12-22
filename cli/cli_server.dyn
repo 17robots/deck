@@ -3,8 +3,8 @@
 
 use "core/io"
 use "core/parse"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use "std/net/http"
@@ -77,7 +77,8 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
         return 2
       }
     }
-    default_data_dir := if dev { ".deck-dev" } else { "deck-data" }
+    default_data_dir := "deck-data"
+    if dev { default_data_dir = ".deck-dev" }
     data_dir := flag_value(args, "--data-dir", ServerValFlags[..], env_or("DECK_DATA_DIR", default_data_dir))
     fs.make_directory_all(data_dir) catch {
       console.eprintln("deck: cannot create --data-dir '{}'", data_dir)
@@ -244,13 +245,14 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
       // Old oidc:<sub> mappings move to the issuer before anyone can sign in; a server that
       // cannot do that does not start (they would otherwise stay unscoped).
       core.lock_deck(d)
-      failed := false
       moved := core.rescope_oidc_identities(d) catch {
-        failed = true
-        break 0
+        why := db.last_error(d.store.db)
+        _ = core.unlock_deck(d)
+        console.eprintln("deck: cannot move the oidc:<sub> identity mappings to the issuer {} ({}); not starting", oidc.cfg.issuer, why)
+        return 1
       }
       why := db.last_error(d.store.db)
-      if !core.unlock_deck(d) || failed {
+      if !core.unlock_deck(d) {
         console.eprintln("deck: cannot move the oidc:<sub> identity mappings to the issuer {} ({}); not starting", oidc.cfg.issuer, why)
         return 1
       }
@@ -423,7 +425,7 @@ fn client_for(args: []const str, val_flags: []const str) *core.Client in region 
 fn request(c: *core.Client, method: str, path: str, body: str) core.Reply in region {
   r := core.call(c, method, path, body) catch err {
     console.eprintln("deck: cannot reach {}: {}", c.base, err)
-    break .{}
+    return .{}
   }
   if r.status != 0 && (r.status < 200 || r.status >= 300) {
     msg := #cast(str, r.body)
@@ -543,7 +545,8 @@ fn cmd_stack(args: []const str) i32 in region {
     }
     console.println("{:<24} {:<8} {:<10} {:<9} {}", "NAME", "DRIFT", "BRANCH", "APPLIED", "REPO")
     for *s in l.stacks {
-      drift := if s.drifted { "DRIFTED" } else { "ok" }
+      drift := "ok"
+      if s.drifted { drift = "DRIFTED" }
       applied := s.last_applied_sha
       if applied.len > 8 { applied = applied[..8] }
       if applied.len == 0 { applied = "-" }
@@ -563,10 +566,11 @@ fn cmd_stack(args: []const str) i32 in region {
     if c == nil { return 2 }
     defer core.close_client(c)
     want_policy := flag_present(rest, "--policy", ClientValFlags[..])
-    path := if want_policy {
-      strings.format("/v1/stacks/{}?include_policy=1", url_part(name))
+    path: str = ""
+    if want_policy {
+      path = strings.format("/v1/stacks/{}?include_policy=1", url_part(name))
     } else {
-      strings.format("/v1/stacks/{}", url_part(name))
+      path = strings.format("/v1/stacks/{}", url_part(name))
     }
     r := request(c, "GET", path, "")
     if json_or_print(rest, ClientValFlags[..], &r) || !ok_reply(&r) { return exit_for(&r) }
@@ -603,7 +607,8 @@ fn cmd_stack(args: []const str) i32 in region {
     defer core.close_client(c)
     body := stack_body(rest, name, sub == "create")
     if body.len == 0 { return 2 }
-    target := if sub == "update" { strings.format("/v1/stacks/{}", url_part(name)) } else { "/v1/stacks" }
+    target := "/v1/stacks"
+    if sub == "update" { target = strings.format("/v1/stacks/{}", url_part(name)) }
     r := request(c, "POST", target, body)
     if json_or_print(rest, StackSaveValFlags[..], &r) || !ok_reply(&r) { return exit_for(&r) }
     console.println("{}d stack {}", sub, name)
@@ -623,7 +628,8 @@ fn print_stack(s: *const core.StackView, show_policy: bool) in region {
   if s.after.len > 0 { console.println("runs after:         {}", strings.join(s.after, ", ")) }
   if s.github_repo.len > 0 { console.println("github repo:        {} (comments: {})", s.github_repo, s.github_comments) }
   console.println("policy file:        {} (read from the head of {})", s.policy_file, s.branch)
-  pol := if s.policy_sha256.len > 0 { strings.format("set in deck, sha256 {}", s.policy_sha256) } else { "-" }
+  pol := "-"
+  if s.policy_sha256.len > 0 { pol = strings.format("set in deck, sha256 {}", s.policy_sha256) }
   console.println("policy (deck):      {}", pol)
   console.println("autodeploy:         {}", s.autodeploy)
   console.println("approvals needed:   {}", s.required_approvals)
@@ -769,7 +775,7 @@ fn stack_body(args: []const str, name: str, create: bool) str in region {
       console.eprintln("deck: cannot read secret file '{}'", kv.value)
       return ""
     }
-    #push(&safe, core.VarView{ name: kv.name, value: strings.trim(data) })
+    #push(&safe, .{ name: kv.name, value: strings.trim(data) })
   }
   for s in sec_file_flags {
     kv := split_kv(s)
@@ -778,7 +784,7 @@ fn stack_body(args: []const str, name: str, create: bool) str in region {
       console.eprintln("deck: cannot read secret file '{}'", kv.value)
       return ""
     }
-    #push(&secrets, core.VarView{ name: kv.name, value: strings.trim(data) })
+    #push(&secrets, .{ name: kv.name, value: strings.trim(data) })
   }
   for s in sec_env_flags {
     kv := split_kv(s)
@@ -787,7 +793,7 @@ fn stack_body(args: []const str, name: str, create: bool) str in region {
       console.eprintln("deck: environment variable '{}' is empty or unset", kv.value)
       return ""
     }
-    #push(&secrets, core.VarView{ name: kv.name, value: v })
+    #push(&secrets, .{ name: kv.name, value: v })
   }
   if secrets.len > 0 || safe.len > 0 {
     if !first { strings.push(&b, ",") }
@@ -863,10 +869,11 @@ fn cmd_run(args: []const str) i32 in region {
     state := flag_value(rest, "--state", RunListValFlags[..], "")
     limit := flag_value(rest, "--limit", RunListValFlags[..], "50")
     before := flag_value(rest, "--before", RunListValFlags[..], "")
-    q := if before.len > 0 {
-      strings.format("/v1/runs?stack={}&state={}&limit={}&before={}", url_part(stack), url_part(state), url_part(limit), url_part(before))
+    q: str = ""
+    if before.len > 0 {
+      q = strings.format("/v1/runs?stack={}&state={}&limit={}&before={}", url_part(stack), url_part(state), url_part(limit), url_part(before))
     } else {
-      strings.format("/v1/runs?stack={}&state={}&limit={}", url_part(stack), url_part(state), url_part(limit))
+      q = strings.format("/v1/runs?stack={}&state={}&limit={}", url_part(stack), url_part(state), url_part(limit))
     }
     r := request(c, "GET", q, "")
     if json_or_print(rest, RunListValFlags[..], &r) || !ok_reply(&r) { return exit_for(&r) }
@@ -896,7 +903,8 @@ fn cmd_run(args: []const str) i32 in region {
     if c == nil { return 2 }
     defer core.close_client(c)
     run_args := flag_values(rest, "--arg", RunTriggerValFlags[..])
-    args_json := if run_args.len > 0 { json.marshal<[]str>(run_args) catch "[]" } else { "[]" }
+    args_json := "[]"
+    if run_args.len > 0 { args_json = json.marshal<[]str>(run_args) catch "[]" }
     body := strings.format("{{\"rollback\":{},\"type\":{},\"branch\":{},\"commit_sha\":{},\"message\":{},\"args\":{}}}",
       core.bool_text(flag_present(rest, "--rollback", RunTriggerValFlags[..])),
       core.json_str(flag_value(rest, "--type", RunTriggerValFlags[..], "tracked")),
@@ -957,7 +965,7 @@ fn cmd_run(args: []const str) i32 in region {
     if !ok_reply(&r) { return exit_for(&r) }
     out := flag_value(rest, "--out", RunPlanValFlags[..], "")
     if out.len == 0 {
-      _ = io.write(console.stdout(), r.body) catch {
+      io.write(console.stdout(), r.body) catch {
         console.eprintln("deck: cannot write plan to stdout")
         return 1
       }
@@ -1027,10 +1035,12 @@ fn print_run(dt: *const core.RunDetail) {
   if r.worker.len > 0 { console.println("worker:       {}", r.worker) }
   if r.error.len > 0 { console.println("error:        {}", r.error) }
   if dt.commits.len > 0 {
-    more := if dt.commits_truncated { " (truncated)" } else { "" }
+    more := ""
+    if dt.commits_truncated { more = " (truncated)" }
     console.println("commits:      {} since the last applied commit{}", dt.commits.len, more)
     for *c in dt.commits {
-      sha := if c.sha.len > 12 { c.sha[..12] } else { c.sha }
+      sha := c.sha
+      if c.sha.len > 12 { sha = c.sha[..12] }
       if c.author.len > 0 && c.author == c.committer {
         console.println("  {} {}", sha, c.author)
       } else {
@@ -1134,12 +1144,11 @@ fn cmd_token(args: []const str) i32 in region {
     }
     console.println("{:<14} {:<24} {:<7} {:<16} {:<10} {}", "ID", "SUBJECT", "ROLE", "STACKS", "POOL", "STATUS")
     for *t in l.tokens {
-      status := if t.revoked {
-        "revoked"
+      status := "active"
+      if t.revoked {
+        status = "revoked"
       } else if t.expires_at > 0 && t.expires_at <= kit.now_unix_secs() {
-        "expired"
-      } else {
-        "active"
+        status = "expired"
       }
       console.println("{:<14} {:<24} {:<7} {:<16} {:<10} {}", t.id, t.subject, t.role, t.stacks, t.pool, status)
     }
@@ -1349,7 +1358,8 @@ fn cmd_audit(args: []const str) i32 in region {
     }
     if as_json {
       console.println("{}", json.marshal<core.AuditVerifyResult>(res) catch "{\"ok\":false}")
-      return if res.ok { 0 } else { 1 }
+      if res.ok { return 0 }
+      return 1
     }
     code := print_verify(&res)
     if code == 0 && anchor.len > 0 { console.println("audit anchor {} matches", anchor) }
@@ -1371,16 +1381,18 @@ fn cmd_audit(args: []const str) i32 in region {
     res := json.unmarshal_bytes<core.AuditVerifyResult>(r.body) catch .{}
     if as_json {
       console.println("{}", #cast(str, r.body))
-      return if res.ok { 0 } else { 1 }
+      if res.ok { return 0 }
+      return 1
     }
     return print_verify(&res)
   }
   limit := flag_value(args, "--limit", AuditValFlags[..], "100")
   before := flag_value(args, "--before", AuditValFlags[..], "")
-  q := if before.len > 0 {
-    strings.format("/v1/audit?limit={}&before={}", url_part(limit), url_part(before))
+  q: str = ""
+  if before.len > 0 {
+    q = strings.format("/v1/audit?limit={}&before={}", url_part(limit), url_part(before))
   } else {
-    strings.format("/v1/audit?limit={}", url_part(limit))
+    q = strings.format("/v1/audit?limit={}", url_part(limit))
   }
   r := request(c, "GET", q, "")
   if json_or_print(args, AuditValFlags[..], &r) || !ok_reply(&r) { return exit_for(&r) }
@@ -1464,10 +1476,11 @@ fn cmd_notify(args: []const str) i32 in region {
     limit := flag_value(rest, "--limit", NotifyDelivValFlags[..], "50")
     run_id := flag_value(rest, "--run", NotifyDelivValFlags[..], "")
     before := flag_value(rest, "--before", NotifyDelivValFlags[..], "")
-    q := if before.len > 0 {
-      strings.format("/v1/deliveries?limit={}&run={}&before={}", url_part(limit), url_part(run_id), url_part(before))
+    q: str = ""
+    if before.len > 0 {
+      q = strings.format("/v1/deliveries?limit={}&run={}&before={}", url_part(limit), url_part(run_id), url_part(before))
     } else {
-      strings.format("/v1/deliveries?limit={}&run={}", url_part(limit), url_part(run_id))
+      q = strings.format("/v1/deliveries?limit={}&run={}", url_part(limit), url_part(run_id))
     }
     r := request(c, "GET", q, "")
     if json_or_print(rest, NotifyDelivValFlags[..], &r) || !ok_reply(&r) { return exit_for(&r) }
@@ -1491,7 +1504,8 @@ fn cmd_notify(args: []const str) i32 in region {
     c := client_for(rest, ClientValFlags[..])
     if c == nil { return 2 }
     defer core.close_client(c)
-    path := if sub == "test" { "test" } else { "delete" }
+    path := "delete"
+    if sub == "test" { path = "test" }
     r := request(c, "POST", strings.format("/v1/channels/{}/{}", url_part(name), path), "{}")
     if json_or_print(rest, ClientValFlags[..], &r) || !ok_reply(&r) { return exit_for(&r) }
     if sub == "test" { console.println("queued a test notification on {} (deck notify deliveries shows how it went)", name) } else { console.println("deleted {}", name) }

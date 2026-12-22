@@ -1,7 +1,7 @@
 // Unit tests for the zero-JS web console: theme cookie route, open-redirect protection,
 // server-rendered data-theme attribute, sidebar footer order, topbar Refresh, and zero-JS guarantee.
 
-use "heap/strings"
+use "core/strings"
 use "std/net/http"
 use "std/testing"
 

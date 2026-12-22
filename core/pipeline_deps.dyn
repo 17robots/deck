@@ -3,8 +3,8 @@
 // pipeline downstream of it, handing on what the upstream's recipe wrote to DECK_OUTPUT.
 
 use "core/bytes"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 
 pub const MaxUpstreams: usize = 16
 /// Outputs a run may report, and their sizes.
@@ -108,7 +108,9 @@ pub fn normalize_dam_output_name(raw: str) str in region {
   if raw.len == 0 || raw.len > MaxOutputNameBytes { return "" }
   out := strings.make_builder(raw.len)
   for c in raw {
-    strings.push_byte(&out, if c == '-' || c == '/' || c == '.' { '_' } else { bytes.ascii_upper(c) })
+    ch := bytes.ascii_upper(c)
+    if c == '-' || c == '/' || c == '.' { ch = '_' }
+    strings.push_byte(&out, ch)
   }
   res := strings.text(&out)
   if !valid_output_name(res) { return "" }
@@ -116,11 +118,17 @@ pub fn normalize_dam_output_name(raw: str) str in region {
 }
 
 fn dam_scalar_value(v: *const json.Value) str {
-  return case json.kind(v) {
-    .String => if v.text.len == 0 || v.text == "<sensitive>" || v.text == "<redacted>" || v.text == "[redacted]" { "" } else { v.text }
-    .Number => v.text
-    .Bool => if v.boolean { "true" } else { "false" }
-    _ => ""
+  case json.kind(v) {
+    .String => {
+      if v.text.len == 0 || v.text == "<sensitive>" || v.text == "<redacted>" || v.text == "[redacted]" { return "" }
+      return v.text
+    }
+    .Number => { return v.text }
+    .Bool => {
+      if v.boolean { return "true" }
+      return "false"
+    }
+    _ => { return "" }
   }
 }
 
@@ -128,14 +136,13 @@ fn add_dam_output(raw_name: str, val_node: *const json.Value, vars: *[..]JobVar,
   val := dam_scalar_value(val_node)
   if val.len == 0 { return }
   name := normalize_dam_output_name(raw_name)
-  why := if name.len == 0 {
-    strings.format("'{}' is not a valid output name", clip(raw_name, 40))
+  why: str = ""
+  if name.len == 0 {
+    why = strings.format("'{}' is not a valid output name", clip(raw_name, 40))
   } else if !valid_output_value(val) {
-    strings.format("the value of {} is longer than {} bytes or holds a newline/NUL", name, MaxOutputValueBytes)
+    why = strings.format("the value of {} is longer than {} bytes or holds a newline/NUL", name, MaxOutputValueBytes)
   } else if !put_output(vars, name, #clone(val)) {
-    strings.format("more than {} outputs", MaxOutputs)
-  } else {
-    ""
+    why = strings.format("more than {} outputs", MaxOutputs)
   }
   if why.len > 0 && warns.len < 5 { #push(warns, strings.format("dam output {}: {}; skipped", clip(raw_name, 40), why)) }
 }
@@ -170,7 +177,8 @@ pub fn parse_dam_outputs(raw: []const u8) ParsedOutputs in region out {
     items := json.object_get(doc, "items")
     if json.kind(items) == .Array && items.first != nil {
       cnt := json.count(items)
-      cap := if cnt > MaxOutputs { MaxOutputs } else { cnt }
+      cap := cnt
+      if cap > MaxOutputs { cap = MaxOutputs }
       in out {
         #reserve(&vars, cap)
         #reserve(&warns, 5)
@@ -193,7 +201,8 @@ pub fn parse_dam_outputs(raw: []const u8) ParsedOutputs in region out {
     outs := json.object_get(doc, "outputs")
     if json.kind(outs) == .Object {
       cnt := json.count(outs)
-      cap := if cnt > MaxOutputs { MaxOutputs } else { cnt }
+      cap := cnt
+      if cap > MaxOutputs { cap = MaxOutputs }
       in out {
         #reserve(&vars, cap)
         #reserve(&warns, 5)
@@ -235,7 +244,8 @@ pub fn parse_dam_outputs(raw: []const u8) ParsedOutputs in region out {
             }
             e := so.first
             for e != nil {
-              key := if prefix.len > 0 { strings.format("{}_{}", prefix, e.key) } else { e.key }
+              key := e.key
+              if prefix.len > 0 { key = strings.format("{}_{}", prefix, e.key) }
               in out { add_dam_output(key, e, &vars, &warns) }
               e = e.next
             }
@@ -251,7 +261,8 @@ pub fn parse_dam_outputs(raw: []const u8) ParsedOutputs in region out {
 /// The outputs a worker reported, checked again on the server.
 pub fn clean_outputs(given: []const JobVar) []JobVar in region {
   out: [..]JobVar
-  cap := if given.len > MaxOutputs { MaxOutputs } else { given.len }
+  cap := given.len
+  if cap > MaxOutputs { cap = MaxOutputs }
   if cap > 0 { #reserve(&out, cap) }
   for *v in given {
     if !valid_output_name(v.name) || !valid_output_value(v.value) { continue }

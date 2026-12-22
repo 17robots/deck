@@ -3,8 +3,8 @@
 // notifications; the token is read when a request is sent and never logged or stored.
 
 use "core/bytes"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/net/http"
 
@@ -87,24 +87,28 @@ fn status_of(r: *const RunRecord, needed: i64, details: bool) StatusRequest in r
   st := StatusRequest{ state: "pending" }
   proposed := r.run_type == TypeProposed
   if r.state == StateQueued || r.state == StatePreparing || r.state == StatePlanning {
-    st.description = if r.state == StateQueued { "queued" } else { "planning" }
+    if r.state == StateQueued { st.description = "queued" } else { st.description = "planning" }
   } else if r.state == StateUnconfirmed {
     st.description = strings.format("waiting for {} approval(s): {}", needed, r.plan_summary)
   } else if r.state == StateConfirmed || r.state == StateApplying {
     st.description = "approved; applying"
   } else if r.state == StateFinished {
     st.state = "success"
-    st.description = if proposed {
-      strings.format("plan: {}", r.plan_summary)
+    if proposed {
+      st.description = strings.format("plan: {}", r.plan_summary)
     } else if r.has_changes {
-      strings.format("applied: {}", r.plan_summary)
+      st.description = strings.format("applied: {}", r.plan_summary)
     } else {
-      "nothing to apply"
+      st.description = "nothing to apply"
     }
     if r.policy_warns > 0 { st.description = strings.format("{} ({} policy warning(s))", st.description, r.policy_warns) }
   } else if r.state == StateFailed {
     st.state = "failure"
-    st.description = if details && r.error.len > 0 { strings.format("failed: {}", r.error) } else { FailedStatusText }
+    if details && r.error.len > 0 {
+      st.description = strings.format("failed: {}", r.error)
+    } else {
+      st.description = FailedStatusText
+    }
   } else {
     // discarded, canceled
     st.state = "error"
@@ -127,7 +131,9 @@ fn flat_line(s: str, max: usize) str in region {
   if !needs { return clipped }
   out := strings.make_builder(clipped.len)
   for c in clipped {
-    strings.push_byte(&out, if c < ' ' || c == 0x7f { ' ' } else { c })
+    ch := c
+    if c < ' ' || c == 0x7f { ch = ' ' }
+    strings.push_byte(&out, ch)
   }
   return strings.text(&out)
 }
@@ -143,7 +149,8 @@ pub fn github_run_status(d: *Deck, run_id: str) {
     s := get_stack(d.store, r.stack) catch { return }
     repo := pipeline_github_repo(&s)
     if repo.len == 0 { return }
-    needed := if r.gate_approvals == 0 { s.required_approvals } else { r.gate_approvals }
+    needed := r.gate_approvals
+    if needed == 0 { needed = s.required_approvals }
     st := status_of(&r, needed, d.github.status_details)
     st.repo = repo
     st.sha = r.commit_sha
@@ -194,17 +201,17 @@ pub fn comment_body(d: *const Deck, r: *const RunRecord, s: *const StackRecord) 
   sha := r.commit_sha
   if sha.len > 12 { sha = sha[..12] }
   strings.push_format(&b, "<!-- deck:{} -->\n", s.name)
-  run_ref := if d.public_url.len > 0 {
-    strings.format("[`{}`]({}/ui/runs/{})", r.id, d.public_url, r.id)
+  run_ref: str = ""
+  if d.public_url.len > 0 {
+    run_ref = strings.format("[`{}`]({}/ui/runs/{})", r.id, d.public_url, r.id)
   } else {
-    strings.format("`{}`", r.id)
+    run_ref = strings.format("`{}`", r.id)
   }
-  verdict := if r.state == StateFailed {
-    "failed"
+  verdict := "planned"
+  if r.state == StateFailed {
+    verdict = "failed"
   } else if r.state == StateCanceled || r.state == StateDiscarded {
-    r.state
-  } else {
-    "planned"
+    verdict = r.state
   }
   strings.push_format(&b, "**deck** pipeline `{}`: run {} {} commit `{}`\n\n", s.name, run_ref, verdict, sha)
   if r.plan_summary.len > 0 {
@@ -278,10 +285,11 @@ pub fn deliver_github(ob: *const Outbound, gh: *const GitHub, p: *const Prepared
   if p.kind == KindGitHubStatus {
     st := json.unmarshal<StatusRequest>(p.row.payload) catch .{}
     if !valid_github_repo(st.repo) || !valid_commit_sha(st.sha) { return .{ permanent: true, error: "a malformed status request" } }
-    body := if st.target_url.len == 0 {
-      strings.format("{{\"state\":{},\"description\":{},\"context\":{}}}", json_str(st.state), json_str(st.description), json_str(st.context))
+    body: str = ""
+    if st.target_url.len == 0 {
+      body = strings.format("{{\"state\":{},\"description\":{},\"context\":{}}}", json_str(st.state), json_str(st.description), json_str(st.context))
     } else {
-      strings.format("{{\"state\":{},\"description\":{},\"context\":{},\"target_url\":{}}}", json_str(st.state), json_str(st.description), json_str(st.context), json_str(st.target_url))
+      body = strings.format("{{\"state\":{},\"description\":{},\"context\":{},\"target_url\":{}}}", json_str(st.state), json_str(st.description), json_str(st.context), json_str(st.target_url))
     }
     r := out_request(ob, "POST", strings.format("{}/repos/{}/statuses/{}", gh.api, st.repo, st.sha), hdrs, body)
     return github_result(&r)

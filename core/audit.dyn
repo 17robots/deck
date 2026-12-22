@@ -12,7 +12,7 @@
 use "core/crypto/hmac"
 use "core/io"
 use "core/parse"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use db "../db"
@@ -64,7 +64,8 @@ fn fmt_i64_buf(buf: []u8, v: i64) str {
     return #cast(str, buf[..1])
   }
   neg := v < 0
-  u := if neg { #cast(u64, 0 - (v + 1)) + 1 } else { #cast(u64, v) }
+  u: u64 = 0
+  if neg { u = #cast(u64, 0 - (v + 1)) + 1 } else { u = #cast(u64, v) }
   tmp: [24]u8
   n: usize = 0
   for u > 0 {
@@ -415,7 +416,8 @@ pub fn list_audit_before(store: *const Store, before_id: i64, limit: i64) []Audi
   defer db.finalize(&q.statement)
   rows: [..]AuditRecord
   if limit > 0 {
-    cap := if limit > 32 { 32 } else { limit }
+    cap := limit
+    if cap > 32 { cap = 32 }
     #reserve(&rows, #cast(usize, cap))
   }
   for try db.next(&q.statement) {
@@ -558,32 +560,32 @@ pub fn audit_walk_check(store: *const Store, w: *AuditWalk, rows: []const AuditR
 pub fn audit_walk_result(w: *const AuditWalk) AuditVerifyResult in region {
   if w.has_failed {
     r := w.failed
-    r.error = case w.fail_kind {
-      .ReadCheckpoint => "cannot read the audit checkpoint"
-      .ReadLog => "cannot read the audit log"
-      .ReadRows => strings.format("cannot read the audit log after id {}", r.last_id)
-      .Broken => strings.format("chain broken at id {}: a row before it was removed or changed", r.broken_id)
-      .Tampered => strings.format("entry tampered at id {}", r.broken_id)
-      .None => r.error
+    case w.fail_kind {
+      .ReadCheckpoint => { r.error = "cannot read the audit checkpoint" }
+      .ReadLog => { r.error = "cannot read the audit log" }
+      .ReadRows => { r.error = strings.format("cannot read the audit log after id {}", r.last_id) }
+      .Broken => { r.error = strings.format("chain broken at id {}: a row before it was removed or changed", r.broken_id) }
+      .Tampered => { r.error = strings.format("entry tampered at id {}", r.broken_id) }
+      .None => {}
     }
     return r
   }
   checked := w.checked
   last_id := w.last_id
-  head := if checked > 0 { #clone(#cast(str, w.expected_prev[..w.prev_len])) } else { "" }
+  head: str = ""
+  if checked > 0 { head = #clone(#cast(str, w.expected_prev[..w.prev_len])) }
   ck := &w.ck
   if ck.forged {
     return .{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: head, error: "audit checkpoint forged: its MAC does not verify under this server's master key" }
   }
   if ck.present {
-    msg := if ck.last_id > last_id {
-      strings.format("audit log truncated: the checkpoint is at id {} but the log ends at id {}", ck.last_id, last_id)
+    msg: str = ""
+    if ck.last_id > last_id {
+      msg = strings.format("audit log truncated: the checkpoint is at id {} but the log ends at id {}", ck.last_id, last_id)
     } else if !w.ck_seen || !w.ck_matched {
-      strings.format("audit log rewritten: the checkpoint at id {} does not match", ck.last_id)
+      msg = strings.format("audit log rewritten: the checkpoint at id {} does not match", ck.last_id)
     } else if ck.last_id != last_id {
-      strings.format("audit checkpoint is stale: at id {}, log head at id {} (rows were added without it)", ck.last_id, last_id)
-    } else {
-      ""
+      msg = strings.format("audit checkpoint is stale: at id {}, log head at id {} (rows were added without it)", ck.last_id, last_id)
     }
     if msg.len > 0 {
       return .{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: head, error: msg }

@@ -1,8 +1,8 @@
 // Web UI pages for runs, approval gates, logs, plans, policy checks, and stack run triggers.
 
 use "core/io"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/net/http"
 
 fn run_rows(pg: *Page, runs: []const RunRecord, with_stack: bool, can_cta: bool) in region {
@@ -101,19 +101,24 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
     if s.policy.len > 0 { pg_print(pg, "set in deck (<code>sha256:{}</code>)<br>", short_sha(sha256_str(s.policy))) }
     if s.policy_file.len > 0 { pg_print(pg, "<code>{}</code> at the head of <code>{}</code>", s.policy_file, s.branch) }
     pg_print(pg, "</dd>")
-    sched := if s.drift_schedule.len > 0 { s.drift_schedule } else { "off" }
-    self_ok := if s.allow_self_approval {
-      "yes"
+    sched := "off"
+    if s.drift_schedule.len > 0 { sched = s.drift_schedule }
+    self_ok := "no: neither the run's author nor anyone who pushed or wrote its commits (unmapped identities block approval)"
+    if s.allow_self_approval {
+      self_ok = "yes"
     } else if s.allow_unmapped_authors {
-      "no (authors without a deck identity are not checked)"
-    } else {
-      "no: neither the run's author nor anyone who pushed or wrote its commits (unmapped identities block approval)"
+      self_ok = "no (authors without a deck identity are not checked)"
     }
     pg_print(pg, "<dt>Autodeploy</dt><dd>{}</dd><dt>Approvals needed</dt><dd>{}</dd><dt>Self-approval</dt><dd>{}</dd><dt>Drift schedule</dt><dd><code>{}</code> (remediate: {})</dd>", s.autodeploy, s.required_approvals, self_ok, sched, s.drift_remediate)
-    drift_cls := if s.drifted { "badge drifted" } else { "badge ok" }
-    drift := if s.drifted { "drifted" } else { "in sync" }
+    drift_cls := "badge ok"
+    drift := "in sync"
+    if s.drifted {
+      drift_cls = "badge drifted"
+      drift = "drifted"
+    }
     pg_print(pg, "<dt>Drift</dt><dd><span class=\"{}\">{}</span></dd><dt>Last applied</dt><dd><code>{}</code></dd><dt>Worker pools</dt><dd><code>{}</code> (proposed runs: <code>{}</code>)</dd><dt>Timeout</dt><dd>{}s</dd>", drift_cls, drift, short_sha(s.last_applied_sha), s.worker_pool, s.proposed_pool, s.timeout_secs)
-    gh_repo := if s.github_repo.len > 0 { s.github_repo } else { "(from repo URL)" }
+    gh_repo := "(from repo URL)"
+    if s.github_repo.len > 0 { gh_repo = s.github_repo }
     pg_print(pg, "<dt>GitHub</dt><dd>{} (PR comments: {})</dd>", gh_repo, s.github_comments)
     pg_print(pg, "<dt>Variables</dt><dd>")
     if vars.len == 0 { pg_print(pg, "-") }
@@ -216,7 +221,8 @@ fn posted_args(fc: *FormCheck, req: *const http.Request, s: *const StackRecord) 
   }
   values := #alloc([]str, params.len)
   for i in 0..params.len {
-    max := if params[i].variadic.len > 0 { MaxRunArgs * (MaxRunArgBytes + 2) } else { MaxRunArgBytes }
+    max := MaxRunArgBytes
+    if params[i].variadic.len > 0 { max = MaxRunArgs * (MaxRunArgBytes + 2) }
     values[i] = strings.replace(read_form_value(fc, req, strings.format("arg_{}", i), max), "\r", "")
     if fc.error.len > 0 { return .{ error: fc.error } }
   }
@@ -248,7 +254,7 @@ fn ui_trigger(res: *http.Response, req: *const http.Request, st: *ServerState) !
       if s.target_kind == TargetRecipe {
         fa := posted_args(&fc, req, &s)
         if !fa.ok {
-          o = outcome_err(if fc.too_large { 413 } else { 400 }, fa.error)
+          o = outcome_err(form_check_status(&fc), fa.error)
           args_ok = false
         } else {
           args_json = json.marshal<[]str>(fa.args) catch "[]"
@@ -304,7 +310,8 @@ fn render_policy_card(pg: *Page, raw: str, denies: i64, warns: i64) in region {
       rule := json.get<str>(e, "rule") catch ""
       msg := json.get<str>(e, "message") catch ""
       addr := json.get<str>(e, "address") catch ""
-      sev_cls := if sev == "deny" { "badge bad" } else { "badge warn" }
+      sev_cls := "badge warn"
+      if sev == "deny" { sev_cls = "badge bad" }
       pg_print(pg, "<div class=\"viol-card\"><div class=\"row\"><span class=\"{}\">{}</span><strong>{}</strong>", sev_cls, sev, rule)
       if addr.len > 0 { pg_print(pg, "<code>{}</code>", addr) }
       pg_print(pg, "</div><div class=\"muted\">{}</div></div>", msg)
@@ -350,7 +357,8 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     dt := finish_run_detail(st.deck, &raw)
     r := &dt.run
     active_run := !terminal_state(r.state) && r.state != StateUnconfirmed
-    refresh: i64 = if active_run && !norefresh { 3 } else { 0 }
+    refresh: i64 = 0
+    if active_run && !norefresh { refresh = 3 }
     approved := count_approved_for_gate(dt.approvals, r.gate_index)
     change_count: i64 = 0
     for *pa in dt.actions {
@@ -360,7 +368,12 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     full_mode := ui_is_full(req, st)
     theme := ui_theme(req, st)
     pg := new_page()
-    run_path := if norefresh { strings.format("/ui/runs/{}?norefresh=1", r.id) } else { strings.format("/ui/runs/{}", r.id) }
+    run_path: str = ""
+    if norefresh {
+      run_path = strings.format("/ui/runs/{}?norefresh=1", r.id)
+    } else {
+      run_path = strings.format("/ui/runs/{}", r.id)
+    }
     shell_head(pg, r.id, strings.format("Run {}", r.id), "stacks", pending, &p, refresh, full_mode, run_path, theme)
     pg_print(pg, "<span class=\"{}\">{}</span><span class=\"badge\">{}</span>", state_badge_class(r.state), r.state, r.run_type)
     topbar_actions(pg)
@@ -377,15 +390,15 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
 
     if can_operate(&p, r.stack) && !terminal_state(r.state) {
       if r.state == StateUnconfirmed {
-        gate_title := if r.gate_index > 0 {
-          strings.format("Approval gate {} ({} of {} approvals)", r.gate_index + 1, approved, dt.required_approvals)
+        gate_title: str = ""
+        if r.gate_index > 0 {
+          gate_title = strings.format("Approval gate {} ({} of {} approvals)", r.gate_index + 1, approved, dt.required_approvals)
         } else {
-          strings.format("Approval gate ({} of {} approvals)", approved, dt.required_approvals)
+          gate_title = strings.format("Approval gate ({} of {} approvals)", approved, dt.required_approvals)
         }
-        gate_sub := if r.gate_question.len > 0 {
-          strings.format("\"{}\" — review the planned changes and commits below, then approve, reject, or discard this run.", r.gate_question)
-        } else {
-          "Review the planned changes and commits below, then approve, reject, or discard this run."
+        gate_sub := "Review the planned changes and commits below, then approve, reject, or discard this run."
+        if r.gate_question.len > 0 {
+          gate_sub = strings.format("\"{}\" — review the planned changes and commits below, then approve, reject, or discard this run.", r.gate_question)
         }
         pg_print(pg, "<div class=\"banner\"><div><div class=\"banner-title\">{}</div><div class=\"banner-sub\">{}</div></div><div class=\"row\">", gate_title, gate_sub)
         action_form(pg, &p, r.id, "approve", "Approve", "primary", true)
@@ -393,12 +406,11 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
         confirmed_action_form(pg, &p, r.id, "discard", "Discard...", "Confirm discard", "ghost")
         pg_print(pg, "</div></div>")
       } else {
-        sub := if r.cancel_requested {
-          "Cancel requested — the worker will stop the job at its next heartbeat."
+        sub := "Run in progress. Auto-refreshing every 3 seconds."
+        if r.cancel_requested {
+          sub = "Cancel requested — the worker will stop the job at its next heartbeat."
         } else if norefresh {
-          "Run in progress. Auto-refresh is paused."
-        } else {
-          "Run in progress. Auto-refreshing every 3 seconds."
+          sub = "Run in progress. Auto-refresh is paused."
         }
         pg_print(pg, "<div class=\"banner info\"><div><div class=\"banner-title\">Run is {}</div><div class=\"banner-sub\">{}</div></div><div class=\"row\">", r.state, sub)
         confirmed_action_form(pg, &p, r.id, "cancel", "Cancel run...", "Confirm cancel", "danger")
@@ -434,7 +446,8 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     if r.cancel_requested && !terminal_state(r.state) { pg_print(pg, "<dt>Cancel</dt><dd><span class=\"badge warn\">requested</span></dd>") }
     pg_print(pg, "<dt>Approvals</dt><dd>{} of {}", approved, dt.required_approvals)
     for *a in dt.approvals {
-      dec_cls := if a.decision != "approve" { "badge bad" } else { "badge ok" }
+      dec_cls := "badge ok"
+      if a.decision != "approve" { dec_cls = "badge bad" }
       if r.gate_index > 0 || a.gate_index > 0 {
         pg_print(pg, "<br><span class=\"badge\">gate {}</span> <span class=\"{}\">{}</span> {} <span class=\"faint\">at {}</span>", a.gate_index + 1, dec_cls, a.decision, a.subject, when(a.created_at))
       } else {
@@ -487,7 +500,8 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
           break
         }
         shown += 1
-        addr := if pa.stack.len > 0 { strings.format("{}: {}", pa.stack, pa.address) } else { pa.address }
+        addr := pa.address
+        if pa.stack.len > 0 { addr = strings.format("{}: {}", pa.stack, pa.address) }
         pg_print(pg, "<tr><td><span class=\"{}\">{}</span></td><td><code>{}</code></td><td>{}</td><td class=\"wrap\">{}</td></tr>", plan_action_badge_class(pa.action), pa.action, addr, pa.kind, clip(pa.summary, 300))
       }
       pg_print(pg, "</tbody></table></div></section>")

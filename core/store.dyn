@@ -9,7 +9,7 @@
 
 use "core/io"
 use "core/slice"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use db "../db"
 
@@ -857,7 +857,8 @@ pub fn run_exists_for_commit(store: *const Store, stack: str, run_type: str, sha
 pub fn transition_run(store: *const Store, r: *const RunRecord, to: str, err_text: str) bool!io.IoErr {
   if !transition_allowed(r.run_type, r.state, to) { return false }
   now := now_unix_secs()
-  fin: i64 = if terminal_state(to) { now } else { 0 }
+  fin: i64 = 0
+  if terminal_state(to) { fin = now }
   p := try db.prepare(store.db, "UPDATE runs SET state = ?, updated_at = ?, finished_at = CASE WHEN ? > 0 THEN ? ELSE finished_at END, error = CASE WHEN ? != '' THEN ? ELSE error END, lease_hash = CASE WHEN ? > 0 THEN '' ELSE lease_hash END WHERE id = ? AND state = ?")
   defer db.finalize(&p.statement)
   try db.run(&p.statement, to, now, fin, fin, err_text, err_text, fin, r.id, r.state)

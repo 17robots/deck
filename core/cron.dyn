@@ -4,7 +4,7 @@
 // is saved instead of silently never firing.
 
 use "core/parse"
-use "heap/strings"
+use "core/strings"
 use "std/time"
 
 /// Parsed 5-field cron schedule as bitmasks so matching and lookback never re-parse text.
@@ -41,7 +41,8 @@ fn cron_parse_mask(expr: str) CronMask {
           2 => { m.dom |= (#cast(u32, 1) << v) }
           3 => { m.month |= (#cast(u16, 1) << v) }
           4 => {
-            bit: u32 = if v == 7 { 0 } else { v }
+            bit: u32 = v
+            if v == 7 { bit = 0 }
             m.dow |= (#cast(u8, 1) << bit)
           }
           _ => {}
@@ -105,7 +106,8 @@ pub fn cron_valid(expr: str) bool {
 pub fn latest_cron_minute(expr: str, since_unix: i64, now_unix: i64) i64 {
   mask := cron_parse_mask(expr)
   if !mask.ok { return -1 }
-  lo := if since_unix > 0 && (since_unix % 60) != 0 { since_unix + (60 - (since_unix % 60)) } else { since_unix }
+  lo := since_unix
+  if since_unix > 0 && (since_unix % 60) != 0 { lo = since_unix + (60 - (since_unix % 60)) }
   floor := now_unix - 7 * 86400
   if lo < floor { lo = floor }
   m := now_unix - (now_unix % 60)

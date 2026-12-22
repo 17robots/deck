@@ -1,8 +1,8 @@
 // GitHub: which runs report, what the statuses and the comment say, and how the outbox sends
 // and keeps the comment up to date.
 
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/testing"
 
 fn proposed_with_pr(d: *Deck, stack: str, pr: i64) str in region {

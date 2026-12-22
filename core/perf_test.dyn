@@ -7,7 +7,7 @@
 // - Compact evented server sizing defaults and config overrides
 
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/net"
 use "std/net/http"

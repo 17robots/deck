@@ -7,8 +7,8 @@
 // before recording), never zero times while attempts remain.
 
 use "core/bytes"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/net/http"
 
 pub const EventWaiting: str = "run.waiting"
@@ -404,11 +404,13 @@ pub fn prepare_delivery(d: *Deck, row: *const OutboxRecord) Prepared in region {
 
 /// Printable, short text of a receiver's answer for the outbox's last error.
 pub fn reply_excerpt(body: []const u8) str in region {
-  n: usize = if body.len > 200 { 200 } else { body.len }
+  n: usize = body.len
+  if n > 200 { n = 200 }
   out := strings.make_builder(n)
   for i in 0..n {
     c := body[i]
-    strings.push_byte(&out, if c < ' ' || c >= 0x7f { ' ' } else { c })
+    if c < ' ' || c >= 0x7f { c = ' ' }
+    strings.push_byte(&out, c)
   }
   return strings.text(&out)
 }
@@ -435,12 +437,12 @@ pub fn deliver_notification(ob: *const Outbound, p: *const Prepared) Delivered i
     ts := now_unix_secs()
     body := with_delivery_id(p.row.payload, p.row.id)
     hdrs: [..]http.Header
-    #push(&hdrs, http.Header{ name: "Content-Type", value: "application/json" })
-    #push(&hdrs, http.Header{ name: "User-Agent", value: agent })
-    #push(&hdrs, http.Header{ name: "X-Deck-Event", value: p.row.event })
-    #push(&hdrs, http.Header{ name: "X-Deck-Delivery", value: strings.format("{}", p.row.id) })
-    #push(&hdrs, http.Header{ name: "X-Deck-Timestamp", value: strings.format("{}", ts) })
-    if p.secret.len > 0 { #push(&hdrs, http.Header{ name: "X-Deck-Signature", value: webhook_signature(p.secret, ts, body) }) }
+    #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
+    #push(&hdrs, .{ name: "User-Agent", value: agent })
+    #push(&hdrs, .{ name: "X-Deck-Event", value: p.row.event })
+    #push(&hdrs, .{ name: "X-Deck-Delivery", value: strings.format("{}", p.row.id) })
+    #push(&hdrs, .{ name: "X-Deck-Timestamp", value: strings.format("{}", ts) })
+    if p.secret.len > 0 { #push(&hdrs, .{ name: "X-Deck-Signature", value: webhook_signature(p.secret, ts, body) }) }
     r := out_request(ob, "POST", p.url, hdrs[..], body)
     return http_result(&r)
   }

@@ -1,9 +1,9 @@
 // Unit tests of deck's operations: stacks and secrets, the run lifecycle with workers,
 // approvals, the per-stack apply slot, policy gates, leases, cancel and drift scheduling.
 
-use "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 use "std/sync"
 use "std/testing"
 use "std/time"
@@ -57,11 +57,10 @@ fn state_of(d: *Deck, id: str) str in region {
 
 /// A dam-plan/v2 artifact: one create, or nothing to change.
 fn plan_doc(changes: bool) str {
-  return if changes {
-    "{\"format\":\"dam-plan/v2\",\"stack_name\":\"app\",\"summary\":{\"creates\":1,\"updates\":0,\"moves\":0,\"drifts\":0,\"destroys\":0,\"unchanged\":0},\"actions\":[{\"action\":\"create\",\"address\":\"local.file.a\",\"kind\":\"local.file\",\"summary\":\"new file\"}]}"
-  } else {
-    "{\"format\":\"dam-plan/v2\",\"stack_name\":\"app\",\"summary\":{\"creates\":0,\"updates\":0,\"moves\":0,\"drifts\":0,\"destroys\":0,\"unchanged\":1},\"actions\":[{\"action\":\"noop\",\"address\":\"local.file.a\",\"kind\":\"local.file\",\"summary\":\"\"}]}"
+  if changes {
+    return "{\"format\":\"dam-plan/v2\",\"stack_name\":\"app\",\"summary\":{\"creates\":1,\"updates\":0,\"moves\":0,\"drifts\":0,\"destroys\":0,\"unchanged\":0},\"actions\":[{\"action\":\"create\",\"address\":\"local.file.a\",\"kind\":\"local.file\",\"summary\":\"new file\"}]}"
   }
+  return "{\"format\":\"dam-plan/v2\",\"stack_name\":\"app\",\"summary\":{\"creates\":0,\"updates\":0,\"moves\":0,\"drifts\":0,\"destroys\":0,\"unchanged\":1},\"actions\":[{\"action\":\"noop\",\"address\":\"local.file.a\",\"kind\":\"local.file\",\"summary\":\"\"}]}"
 }
 
 fn plan_in(lease: str, plan: str, policy: str) CompleteIn in region {
@@ -521,7 +520,8 @@ fn commits_by(sha: str, email: str) []RunCommit in region {
 /// Completes a run's plan with a range report of one commit by `email`.
 fn plan_by(d: *Deck, id: str, lease: str, email: str) Outcome in region {
   r := run_of(d, id)
-  sha := if r.commit_sha.len == 0 { ShaA } else { r.commit_sha }
+  sha := r.commit_sha
+  if sha.len == 0 { sha = ShaA }
   inp := plan_ok(lease, true, "")
   inp.commit_sha = sha
   inp.commits = commits_by(sha, email)
@@ -861,10 +861,12 @@ fn bundle_doc(args: str, gate: i64, approvals: i64, changes: bool) str in region
   steps := strings.make_builder(256)
   for i in 0..3 {
     if i > 0 { strings.push(&steps, ",") }
-    ran := if #cast(i64, i) < gate { "true" } else { "false" }
+    ran := "false"
+    if #cast(i64, i) < gate { ran = "true" }
     strings.push_format(&steps, "{{\"key\":\"{}\",\"kind\":\"{}\",\"canon_sha256\":\"{}\",\"ran\":{},\"changes\":false}}", keys[i], kinds[i], sha256_str(keys[i]), ran)
   }
-  ch := if changes { "true" } else { "false" }
+  ch := "false"
+  if changes { ch = "true" }
   return strings.format("{{\"format\":\"deck-artifacts/v2\",\"manifest\":{{\"recipe\":\"deploy\",\"args\":{},\"gate\":{},\"total\":3,\"wait\":false,\"approvals\":{},\"reason\":\"test\",\"changes\":{},\"steps\":[{}]}},\"files\":[{{\"path\":\"out/app.tar\",\"data_b64\":\"{}\"}}]}}", args, gate, approvals, ch, strings.text(&steps), base64.encode_str("built"))
 }
 
@@ -1077,8 +1079,10 @@ fn two_gate_bundle(gate: i64, gate_index: i64, question: str, approvals: i64, wi
   steps := strings.make_builder(512)
   for i in 0..5 {
     if i > 0 { strings.push(&steps, ",") }
-    ran := if #cast(i64, i) < gate { "true" } else { "false" }
-    canon_src := if tamper_step && i == 4 { "deploy/tampered" } else { keys[i] }
+    ran := "false"
+    if #cast(i64, i) < gate { ran = "true" }
+    canon_src := keys[i]
+    if tamper_step && i == 4 { canon_src = "deploy/tampered" }
     strings.push_format(&steps, "{{\"key\":\"{}\",\"kind\":\"{}\",\"canon_sha256\":\"{}\",\"ran\":{},\"changes\":false}}", keys[i], kinds[i], sha256_str(canon_src), ran)
   }
   files := strings.format("{{\"path\":\"stage.txt\",\"data_b64\":\"{}\"}}", base64.encode_str("staged-v1"))

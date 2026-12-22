@@ -3,8 +3,8 @@
 
 use "core/io"
 use "core/parse"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/net/http"
 use "std/net/http/evented"
 
@@ -116,7 +116,8 @@ fn build_stack_json_from_form(req: *const http.Request, is_create: bool) StackBo
   github_repo := trim_ascii(read_form_value(&fc, req, "github_repo", 300))
   after_raw := read_form_value(&fc, req, "after", 2048)
   protected_raw := read_form_value(&fc, req, "protected_steps", 4096)
-  unset_raw := if !is_create { read_form_value(&fc, req, "unset", 4096) } else { "" }
+  unset_raw: str = ""
+  if !is_create { unset_raw = read_form_value(&fc, req, "unset", 4096) }
   env_raw := read_form_value(&fc, req, "env_lines", 256 * 1024)
   sec_raw := read_form_value(&fc, req, "secret_lines", 256 * 1024)
   ps_raw := read_form_value(&fc, req, "plan_safe_secret_lines", 256 * 1024)
@@ -124,7 +125,8 @@ fn build_stack_json_from_form(req: *const http.Request, is_create: bool) StackBo
 
   after_json := csv_json_array(after_raw)
   protected_json := csv_json_array(protected_raw)
-  unset_json := if !is_create { csv_json_array(unset_raw) } else { "[]" }
+  unset_json := "[]"
+  if !is_create { unset_json = csv_json_array(unset_raw) }
 
   env_kv := kv_lines_entries(env_raw, false)
   if !env_kv.ok { return .{ status: 400, error: strings.format("env: {}", env_kv.error) } }
@@ -406,9 +408,11 @@ fn ui_token_create(res: *http.Response, req: *const http.Request, st: *ServerSta
     ttl: i64 = 0
     ttl_ok := true
     if ttl_raw.len > 0 {
-      ttl = parse.value<i64>(ttl_raw) catch {
-        ttl_ok = false
-        break 0
+      for _ in 0..1 {
+        ttl = parse.value<i64>(ttl_raw) catch {
+          ttl_ok = false
+          break
+        }
       }
     }
     lock_deck(st.deck)
@@ -956,7 +960,12 @@ struct UiAuditJob {
 
 fn ui_audit_work(job: *UiAuditJob) {
   region work(label: "deck.job.ui_audit", limit: 8 * 1024 * 1024) {
-    v := if job.full_verify { verify_audit_in_steps(job.st.deck) } else { verify_audit_cached(job.st.deck) }
+    v := AuditVerifyResult{}
+    if job.full_verify {
+      v = verify_audit_in_steps(job.st.deck)
+    } else {
+      v = verify_audit_cached(job.st.deck)
+    }
     job.ok = v.ok
     job.checked = v.checked
     job.last_id = v.last_id
@@ -1068,7 +1077,12 @@ fn ui_audit(res: *http.Response, req: *const http.Request, st: *ServerState) !io
       }
       return
     }
-    v := if full_verify { verify_audit_in_steps(st.deck) } else { verify_audit_cached(st.deck) }
+    v := AuditVerifyResult{}
+    if full_verify {
+      v = verify_audit_in_steps(st.deck)
+    } else {
+      v = verify_audit_cached(st.deck)
+    }
     lock_deck(st.deck)
     rows: []AuditRecord
     pending: i64 = 0

@@ -3,7 +3,7 @@
 
 use "std/fs"
 use "std/process"
-use "heap/strings"
+use "core/strings"
 use "std/time"
 use unix "std/os/unix"
 use "std/testing"

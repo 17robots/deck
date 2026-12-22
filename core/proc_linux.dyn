@@ -20,7 +20,7 @@
 // those is the boundary (SECURITY.md).
 
 use "core/bytes"
-use "heap/strings"
+use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/time"
@@ -153,8 +153,8 @@ fn snapshot() []ProcStat in region {
   defer fs.close_directory(&directory)
   #reserve(&out_list, 1024)
   for {
-    e := fs.next_entry(&directory) catch { break }
-    if directory.ended { break }
+    if !(fs.next_entry(&directory) catch false) { break }
+    e := directory.item
     if e.name.len == 0 || e.name[0] < '0' || e.name[0] > '9' { continue }
     n := leading_number(e.name, 0)
     if !n.ok { continue }

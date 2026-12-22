@@ -1,6 +1,6 @@
 // deck.dcf: the parser, argument binding, the dependency DAG, interpolation and the gate rule.
 
-use "heap/strings"
+use "core/strings"
 use "std/testing"
 
 const Sample: str = `shell = [bash, "-euo", pipefail, "-c"]

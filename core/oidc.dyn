@@ -7,9 +7,9 @@ use "core/bytes"
 use "core/crypto/p256"
 use "core/crypto/rsa"
 use "core/crypto/sha256"
-use "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 use "core/io"
 use "std/net/http"
 use "std/sync"
@@ -260,8 +260,10 @@ fn form_part(s: str) str in region {
 
 /// Where the browser goes to sign in.
 pub fn authorize_url(endpoint: str, cfg: *const OidcConfig, redirect_uri: str, state: str, nonce: str, challenge: str, login_hint: str) str in region {
-  sep := if strings.contains(endpoint, "?") { "&" } else { "?" }
-  scopes := if cfg.scopes.len == 0 { "openid email profile" } else { cfg.scopes }
+  sep := "?"
+  if strings.contains(endpoint, "?") { sep = "&" }
+  scopes := cfg.scopes
+  if scopes.len == 0 { scopes = "openid email profile" }
   u := strings.format("{}{}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&nonce={}&code_challenge={}&code_challenge_method=S256",
     endpoint, sep, form_part(cfg.client_id), form_part(redirect_uri), form_part(scopes), state, nonce, challenge)
   if login_hint.len > 0 { u = strings.format("{}&login_hint={}", u, form_part(login_hint)) }
@@ -421,7 +423,7 @@ fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool, kid_hi
     }
     if o.fetching {
       // Another request is fetching: wait for it, then look again.
-      w := sync.condition_wait_timeout(&o.fetched, &o.lock, FetchWaitNs) catch sync.Wait.TimedOut
+      w := sync.condition_wait_timeout(&o.fetched, &o.lock, FetchWaitNs) catch .TimedOut
       if w == .TimedOut && o.fetching {
         sync.unlock(&o.lock)
         return .{ error: "the identity provider is slow to answer" }
@@ -689,7 +691,8 @@ pub fn verify_id_token(cfg: *const OidcConfig, keys: []const Jwk, token: str, no
     }
     azp_val := json.object_get(pay, "azp")
     azp_present := json.kind(azp_val) != .Missing
-    azp := if json.kind(azp_val) == .String { azp_val.text } else { "" }
+    azp: str = ""
+    if json.kind(azp_val) == .String { azp = azp_val.text }
     if (aud_count > 1 || azp_present) && (json.kind(azp_val) != .String || azp != cfg.client_id) {
       in out { return bad("the ID token was issued to another party (azp)") }
     }

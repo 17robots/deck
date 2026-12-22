@@ -4,9 +4,9 @@
 // theirs), the steps before the gate run in the first phase and their artifacts bundled, and
 // after approval the steps after it, with exactly the artifacts that were reviewed.
 
-use base64 "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use base64 "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/process"
 
@@ -83,7 +83,8 @@ fn worker_var_shell(user: rawptr, argv: []const str, dir: str) ShellOut in regio
 fn job_program(job: *Job, name: str) str in region {
   if find_byte(name, '/') < name.len { return name }
   p := env_lookup(env_kvs(job.env), "PATH")
-  search := if p.ok { p.value } else { "/usr/local/bin:/usr/bin:/bin" }
+  search := "/usr/local/bin:/usr/bin:/bin"
+  if p.ok { search = p.value }
   found := process.find_executable_in(name, search) catch { return name }
   return found
 }
@@ -107,7 +108,8 @@ fn trusted_recipe(job: *Job, ws: str, src: str, rev: str, label: str, dir: str, 
     return closed
   }
   clean_dir := clean_git_rel_dir(spec.path)
-  rel := if clean_dir.len > 0 { strings.format("{}/{}", clean_dir, RecipeFileName) } else { RecipeFileName }
+  rel := RecipeFileName
+  if clean_dir.len > 0 { rel = strings.format("{}/{}", clean_dir, RecipeFileName) }
   // Use ls-tree so only a genuinely absent path returns found=false; any git error fails closed.
   ls := git_ok(job, src, ws, ["ls-tree", "-z", rev, "--", rel], .Capture)
   if !exited_ok(&ls) { return closed }
@@ -191,7 +193,8 @@ fn run_recipe_step(job: *Job, ctx: *RecipeCtx, st: *const FlatStep, src: str, pl
     }
     .Dam => {
       d := &rs.dam
-      target := if d.stack.len > 0 { d.stack } else { d.project }
+      target := d.project
+      if d.stack.len > 0 { target = d.stack }
       rel := dam_plan_path(d)
       abs := join_dir(ctx.file.dir, rel)
       saved: str = ""
@@ -272,7 +275,8 @@ fn load_trusted_recipes(job: *Job, ws: str, src: str, dir: str, env: []KV) []Gat
     t := trusted_recipe(job, ws, src, spec.applied_sha, "last applied commit", dir, env)
     if t.found { #push(&trusted, t.source) }
   }
-  head_ref := if spec.branch != spec.stack_branch { StackBranchRef } else { RunBranchRef }
+  head_ref := RunBranchRef
+  if spec.branch != spec.stack_branch { head_ref = StackBranchRef }
   head := rev_of(job, ws, src, head_ref)
   if head.len > 0 && head != job.commit_sha && head != spec.applied_sha {
     t := trusted_recipe(job, ws, src, head, strings.format("head of {}", spec.stack_branch), dir, env)
@@ -291,7 +295,8 @@ fn gate_question_at(job: *const Job, ctx: *RecipeCtx, plan: *const FlatPlan, gat
   ctx.shell = nil
   t := interpolate_in(ctx, st.step.approve, st.bound, st.recipe, true, 0)
   ctx.shell = shell
-  raw := if t.ok { t.value } else { st.step.approve }
+  raw := st.step.approve
+  if t.ok { raw = t.value }
   return redact_all(job.patterns, raw)
 }
 

@@ -6,7 +6,7 @@ use db "../db"
 use "core/crypto/p256"
 use "core/crypto/rsa"
 use "core/crypto/sha256"
-use "heap/strings"
+use "core/strings"
 use "std/sync"
 use "std/testing"
 
@@ -373,7 +373,13 @@ fn test_sign_ins_under_way_are_sealed_single_use_and_expire() {
       region scratch {
         t := #alloc([]u8, sealed.len)
         for j in 0..sealed.len { t[j] = sealed[j] }
-        t[i] = if t[i] == '0' { '1' } else if t[i] == ':' { ';' } else { '0' }
+        if t[i] == '0' {
+          t[i] = '1'
+        } else if t[i] == ':' {
+          t[i] = ';'
+        } else {
+          t[i] = '0'
+        }
         testing.expect(open_oidc_login(&d.store.master_key, &cfg, #cast(str, t), now).verifier.len == 0, "a changed cookie")
       }
     }
@@ -476,9 +482,11 @@ fn test_moving_old_identities_is_all_or_nothing() {
     db.execute(d.store.db, "DROP TABLE sessions") catch { testing.expect(false, "drop") }
     lock_deck(d)
     failed := false
-    _ = rescope_oidc_identities(d) catch {
-      failed = true
-      break 0
+    for _ in 0..1 {
+      _ = rescope_oidc_identities(d) catch {
+        failed = true
+        break
+      }
     }
     _ = unlock_deck(d)
     testing.expect(failed, "the move fails (and the server would not start)")

@@ -9,7 +9,7 @@
 use aead "core/crypto/chacha20poly1305"
 use "core/crypto/hmac"
 use "core/io"
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/crypto/random"
 use "std/fs"
@@ -196,7 +196,7 @@ pub fn verify_hmac_signature(secret: str, message: []const u8, header: str) bool
   lower_buf: [64]u8
   for i in 0..64 {
     c := given[i]
-    lower_buf[i] = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    if c >= 'A' && c <= 'Z' { lower_buf[i] = c + 32 } else { lower_buf[i] = c }
   }
   want_buf: [64]u8
   want := hmac_sha256_hex_buf(want_buf[..], secret, message)

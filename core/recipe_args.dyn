@@ -6,8 +6,8 @@
 // own commit and fails the run when they do not fit: the server's check only catches
 // mistakes before a run is queued.
 
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 
 /// The most parameters, and the longest doc and default, the server keeps for a recipe.
 const MaxParams: usize = 64
@@ -42,8 +42,14 @@ pub fn stack_params(s: *const StackRecord) []RecipeParam in region {
 }
 
 fn param_def(p: *const RecipeParam) ArgDef {
-  v: u8 = if p.variadic == "+" { '+' } else if p.variadic == "*" { '*' } else { 0 }
-  k := if p.kind == "string" { "" } else { p.kind }
+  v: u8 = 0
+  if p.variadic == "+" {
+    v = '+'
+  } else if p.variadic == "*" {
+    v = '*'
+  }
+  k := p.kind
+  if k == "string" { k = "" }
   return .{ name: p.name, has_default: p.has_default, default: p.default, variadic: v, kind: k, choices: p.choices, doc: p.doc }
 }
 
@@ -102,7 +108,8 @@ pub fn form_args(params: []const RecipeParam, values: []const str) FormArgs in r
   #reserve(&out, params.len)
   for i in 0..params.len {
     p := &params[i]
-    v := if i < values.len { values[i] } else { "" }
+    v: str = ""
+    if i < values.len { v = values[i] }
     if p.variadic.len > 0 {
       lines := strings.splitter(v, "\n")
       for strings.next(&lines) {

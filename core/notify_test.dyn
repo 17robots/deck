@@ -1,8 +1,8 @@
 // Notification channels, the events they get, and the outbox's retries.
 
 use db "../db"
-use json "heap/encoding/json"
-use "heap/strings"
+use json "core/encoding/json"
+use "core/strings"
 use "std/testing"
 
 fn channel(d: *Deck, text: str) Outcome in region {

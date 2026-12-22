@@ -1,6 +1,6 @@
 // deck CLI: dispatch, usage, shell completions, shared flag helpers, and local recipe commands.
 
-use "heap/strings"
+use "core/strings"
 use "std/console"
 use "std/fs"
 use core "../core"
@@ -37,7 +37,8 @@ fn scan_flags(args: []const str, bool_flags: []const str, val_flags: []const str
     if a == "-h" || a == "--help" { return .{ ok: true, help: true } }
     if strings.starts_with(a, "-") && a.len > 1 {
       eq := core.find_byte(a, '=')
-      name := if eq < a.len { a[..eq] } else { a }
+      name := a
+      if eq < a.len { name = a[..eq] }
       has_eq := eq < a.len
       if str_in(name, bool_flags) {
         if has_eq { return .{ error: strings.format("flag '{}' does not take a value", name) } }
@@ -71,7 +72,8 @@ fn flag_present(args: []const str, flag: str, val_flags: []const str) bool {
     if a == "--" { break }
     if strings.starts_with(a, "-") && a.len > 1 {
       eq := core.find_byte(a, '=')
-      name := if eq < a.len { a[..eq] } else { a }
+      name := a
+      if eq < a.len { name = a[..eq] }
       if name == flag { return true }
       if eq >= a.len && str_in(name, val_flags) { i += 1 }
     }
@@ -91,7 +93,8 @@ fn flag_value(args: []const str, flag: str, val_flags: []const str, fallback: st
     if a == "--" { break }
     if strings.starts_with(a, "-") && a.len > 1 {
       eq := core.find_byte(a, '=')
-      name := if eq < a.len { a[..eq] } else { a }
+      name := a
+      if eq < a.len { name = a[..eq] }
       if eq < a.len {
         if name == flag {
           val = a[eq + 1..]
@@ -120,7 +123,8 @@ fn flag_values(args: []const str, flag: str, val_flags: []const str) []str in re
     if a == "--" { break }
     if strings.starts_with(a, "-") && a.len > 1 {
       eq := core.find_byte(a, '=')
-      name := if eq < a.len { a[..eq] } else { a }
+      name := a
+      if eq < a.len { name = a[..eq] }
       if eq < a.len {
         if name == flag { #push(&out, a[eq + 1..]) }
       } else if str_in(name, val_flags) {
@@ -149,7 +153,8 @@ fn positional_args(args: []const str, val_flags: []const str) []str in region {
     }
     if !after_sep && strings.starts_with(a, "-") && a.len > 1 {
       eq := core.find_byte(a, '=')
-      name := if eq < a.len { a[..eq] } else { a }
+      name := a
+      if eq < a.len { name = a[..eq] }
       if eq >= a.len && str_in(name, val_flags) { i += 1 }
       i += 1
       continue
@@ -354,9 +359,11 @@ fn local_options(args: []const str, opts: *core.LocalOptions) LocalArgs in regio
     }
     if !strings.starts_with(a, "-") { break }
     eq := core.find_byte(a, '=')
-    flag_name := if eq < a.len { a[..eq] } else { a }
+    flag_name := a
+    if eq < a.len { flag_name = a[..eq] }
     has_eq := eq < a.len
-    inline_val := if has_eq { a[eq + 1..] } else { "" }
+    inline_val: str = ""
+    if has_eq { inline_val = a[eq + 1..] }
     case flag_name {
       "--dry-run", "-n" => {
         if has_eq {
@@ -420,7 +427,7 @@ fn local_options(args: []const str, opts: *core.LocalOptions) LocalArgs in regio
           console.eprintln("deck: --set takes NAME=VALUE")
           return .{ stop: true, code: 2 }
         }
-        #push(&sets, core.KV{ name: kv[..veq], value: kv[veq + 1..] })
+        #push(&sets, .{ name: kv[..veq], value: kv[veq + 1..] })
       }
       "--help", "-h" => {
         print_usage()
@@ -507,7 +514,8 @@ fn cmd_init(args: []const str) i32 in region {
     console.eprintln("usage: deck init [FILE]")
     return 2
   }
-  path := if pos.len == 1 { pos[0] } else { core.RecipeFileName }
+  path := core.RecipeFileName
+  if pos.len == 1 { path = pos[0] }
   if fs.exists(path) {
     console.eprintln("deck: {} already exists", path)
     return 1

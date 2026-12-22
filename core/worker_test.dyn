@@ -1,8 +1,8 @@
 // Worker helpers (log redaction, plan bundles, project policy reports) and the API's views.
 
-use base64 "heap/encoding/base64"
-use json "heap/encoding/json"
-use "heap/strings"
+use base64 "core/encoding/base64"
+use json "core/encoding/json"
+use "core/strings"
 use "std/fs"
 use "std/testing"
 
@@ -47,7 +47,13 @@ fn test_redact_encoded_forms() {
     urlsafe_buf := #alloc([]u8, std.len)
     for i in 0..std.len {
       c := std[i]
-      urlsafe_buf[i] = if c == '+' { '-' } else if c == '/' { '_' } else { c }
+      if c == '+' {
+        urlsafe_buf[i] = '-'
+      } else if c == '/' {
+        urlsafe_buf[i] = '_'
+      } else {
+        urlsafe_buf[i] = c
+      }
     }
     urlsafe := #cast(str, urlsafe_buf)
     testing.expect(hidden(s, strings.format("u={}", urlsafe), urlsafe[..8]), "URL-safe base64")
