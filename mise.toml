@@ -15,8 +15,8 @@ windows-x64 = { asset_pattern = "dyn-0.1.0-preview.91-windows-x86_64.zip", check
 version = "0.18.10"
 
 [tools."github:17robots/deck"]
-version = "0.3.15"
+version = "0.3.18"
 
 # The dam release the smoke suite runs against (CI pins the same one in .github/workflows/test.yml).
 [tools."github:17robots/dam"]
-version = "0.31.0"
+version = "0.33.3"

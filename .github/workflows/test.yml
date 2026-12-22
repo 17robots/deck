@@ -28,7 +28,7 @@ jobs:
     env:
       DYN_VERSION: 0.1.0-preview.91
       # The dam release deck is tested against; keep it in step with mise.toml and the README.
-      DAM_VERSION: 0.31.0
+      DAM_VERSION: 0.33.3
     steps:
       - uses: actions/checkout@v7
 
@@ -87,7 +87,7 @@ jobs:
     env:
       DYN_VERSION: 0.1.0-preview.91
       # The dam release deck is tested against; keep it in step with mise.toml and the README.
-      DAM_VERSION: 0.31.0
+      DAM_VERSION: 0.33.3
     steps:
       - uses: actions/checkout@v7
 
