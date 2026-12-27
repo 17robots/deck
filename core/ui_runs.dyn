@@ -331,7 +331,7 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
       return
     }
     id := http.param(req, "id") catch ""
-    norefresh := query_param(req, "norefresh") == "1"
+    refresh_off := query_param(req, "refresh") == "off" || query_param(req, "norefresh") == "1"
     lock_deck(st.deck)
     p := session_principal_locked(st, raw_sid)
     raw := RunDetailRaw{}
@@ -358,7 +358,7 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     r := &dt.run
     active_run := !terminal_state(r.state) && r.state != StateUnconfirmed
     refresh: i64 = 0
-    if active_run && !norefresh { refresh = 3 }
+    if active_run && !refresh_off { refresh = 3 }
     approved := count_approved_for_gate(dt.approvals, r.gate_index)
     change_count: i64 = 0
     for *pa in dt.actions {
@@ -369,8 +369,8 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     theme := ui_theme(req, st)
     pg := new_page()
     run_path: str = ""
-    if norefresh {
-      run_path = strings.format("/ui/runs/{}?norefresh=1", r.id)
+    if refresh_off {
+      run_path = strings.format("/ui/runs/{}?refresh=off", r.id)
     } else {
       run_path = strings.format("/ui/runs/{}", r.id)
     }
@@ -378,10 +378,10 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     pg_print(pg, "<span class=\"{}\">{}</span><span class=\"badge\">{}</span>", state_badge_class(r.state), r.state, r.run_type)
     topbar_actions(pg)
     if active_run {
-      if norefresh {
-        pg_print(pg, "<a class=\"btn sm\" href=\"/ui/runs/{}\">Resume auto-refresh</a>", r.id)
+      if refresh_off {
+        pg_print(pg, "<a class=\"btn sm\" href=\"/ui/runs/{}\">Resume auto-refresh (3s)</a>", r.id)
       } else {
-        pg_print(pg, "<a class=\"btn sm\" href=\"/ui/runs/{}?norefresh=1\">Pause auto-refresh</a>", r.id)
+        pg_print(pg, "<a class=\"btn sm\" href=\"/ui/runs/{}?refresh=off\">Pause auto-refresh</a>", r.id)
       }
     }
     if dt.plan_sha256.len > 0 { pg_print(pg, "<a class=\"btn sm\" href=\"/ui/runs/{}/plan\">Download plan</a>", r.id) }
@@ -409,7 +409,7 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
         sub := "Run in progress. Auto-refreshing every 3 seconds."
         if r.cancel_requested {
           sub = "Cancel requested — the worker will stop the job at its next heartbeat."
-        } else if norefresh {
+        } else if refresh_off {
           sub = "Run in progress. Auto-refresh is paused."
         }
         pg_print(pg, "<div class=\"banner info\"><div><div class=\"banner-title\">Run is {}</div><div class=\"banner-sub\">{}</div></div><div class=\"row\">", r.state, sub)
@@ -508,16 +508,21 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     }
 
     pg_print(pg, "<section class=\"card\"><div class=\"card-hd\"><h2>Log</h2><div class=\"row\">")
-    if refresh > 0 { pg_print(pg, "<span class=\"badge info\">auto-refresh {}s</span>", refresh) }
+    if refresh > 0 {
+      pg_print(pg, "<span class=\"badge info\">auto-refresh {}s</span>", refresh)
+    } else if active_run && refresh_off {
+      pg_print(pg, "<span class=\"badge warn\">auto-refresh paused</span>")
+    }
+    if size > 0 { pg_print(pg, "<a class=\"btn xs ghost\" href=\"#log-end\">Jump to bottom &darr;</a>") }
     pg_print(pg, "<span class=\"faint\">{} bytes</span></div></div><div class=\"card-bd\">", size)
     if size == 0 {
       pg_print(pg, "<div class=\"empty\">No output yet.</div>")
     } else {
       if tail.truncated { pg_print(pg, "<p class=\"muted\">Showing the last {} bytes; <code>deck runs logs {}</code> prints it all.</p>", tail.bytes, r.id) }
       pg_print(pg, "<pre class=\"terminal\">")
-      strings.reserve(&pg.b, strings.len(&pg.b) + tail.bytes + 64)
+      strings.reserve(&pg.b, strings.len(&pg.b) + tail.bytes + 96)
       for *e in tail.entries { pg_text(pg, e.data) }
-      pg_print(pg, "</pre>")
+      pg_print(pg, "<span id=\"log-end\"></span></pre>")
     }
     pg_print(pg, "</div></section>")
     page_end(pg)

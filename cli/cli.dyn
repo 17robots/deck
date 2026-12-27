@@ -204,6 +204,19 @@ fn read_secret_input(args: []const str, flag: str, env_name: str, val_flags: []c
 
 pub fn run(args: []const str) i32 {
   if args.len < 2 {
+    region bare_mem(label: "deck.cli.bare", limit: 16 * 1024 * 1024) {
+      cwd := core.working_dir()
+      path := core.find_recipe_path(cwd, "")
+      if path.len > 0 {
+        opts := core.LocalOptions{ file: path }
+        code := core.list_recipes(&opts)
+        if code == 0 {
+          console.println("")
+          console.println("Run 'deck <recipe>' to execute, or 'deck --help' for all commands.")
+        }
+        return code
+      }
+    }
     print_usage()
     return 0
   }
@@ -223,6 +236,19 @@ pub fn run(args: []const str) i32 {
     if cmd == "init" { return cmd_init(rest) }
     if cmd == "schemas" { return cmd_schemas(rest) }
     if cmd == "help" || cmd == "-h" || cmd == "--help" {
+      if cmd == "help" && rest.len > 0 {
+        topic := rest[0]
+        if rest.len >= 2 {
+          joined := strings.format("{} {}", rest[0], rest[1])
+          if print_subcommand_help(joined) { return 0 }
+        }
+        if print_subcommand_help(topic) { return 0 }
+        console.eprintln("error: unknown command '{}'", topic)
+        did := suggest_command(topic, [])
+        if did.len > 0 { console.eprintln("did you mean '{}'?", did) }
+        console.eprintln("Run 'deck --help' for usage.")
+        return 2
+      }
       print_usage()
       return 0
     }
@@ -231,6 +257,10 @@ pub fn run(args: []const str) i32 {
       return 0
     }
     if cmd == "self-update" {
+      if kit.has_flag(rest, "--help") || kit.has_flag(rest, "-h") {
+        _ = print_subcommand_help("self-update")
+        return 0
+      }
       return kit.run_self_update("17robots/deck", "deck", core.deck_version(), SelfUpdateMinSigned, rest, "Restart running deck servers and workers to pick up the new binary.")
     }
     if cmd == "completions" { return cmd_completions(rest) }
@@ -247,6 +277,7 @@ pub fn run(args: []const str) i32 {
     }
     // Shorthand `deck <recipe> [arg...]`: only when deck.dcf defines a matching recipe or alias,
     // so built-ins always win and typos still report an unknown command.
+    recipe_names: [..]str
     if !strings.starts_with(cmd, "-") {
       cwd := core.working_dir()
       path := core.find_recipe_path(cwd, "")
@@ -260,14 +291,25 @@ pub fn run(args: []const str) i32 {
           opts := core.LocalOptions{ recipe: cmd, args: rest }
           return core.run_local(&opts)
         }
+        #reserve(&recipe_names, l.file.recipes.len)
+        for *r in l.file.recipes {
+          if r.private { continue }
+          #push(&recipe_names, r.name)
+          for a in r.aliases { #push(&recipe_names, a) }
+        }
       }
     }
     if kit.has_flag(rest, "--help") || kit.has_flag(rest, "-h") {
+      if print_subcommand_help(cmd) { return 0 }
       print_usage()
       return 0
     }
-    console.eprintln("deck: unknown command '{}'", cmd)
-    print_usage()
+    console.eprintln("error: unknown command '{}'", cmd)
+    did := suggest_command(cmd, recipe_names[..])
+    if did.len > 0 {
+      console.eprintln("did you mean '{}'?", did)
+    }
+    console.eprintln("Run 'deck --help' for usage.")
     return 2
   }
 }
@@ -280,7 +322,7 @@ fn is_server_cmd(cmd: str) bool {
 }
 
 fn print_usage() {
-  console.println("deck {} - a recipe runner for your machine and a run service that gates and approves them", core.deck_version())
+  console.println("deck {} — a recipe runner for your machine and a run service that gates and approves them", core.deck_version())
   console.println("")
   console.println("Recipes (deck.dcf in this directory or a parent; no server needed):")
   console.println("  deck run | r [--file F] [--dry-run] [--yes] [--quiet] [--set VAR=VALUE]... [--dam PATH] [RECIPE [ARG...]]")
@@ -348,7 +390,7 @@ struct LocalArgs {
   code: i32,
 }
 
-fn local_options(args: []const str, opts: *core.LocalOptions) LocalArgs in region {
+fn local_options(args: []const str, opts: *core.LocalOptions, help_cmd: str) LocalArgs in region {
   sets: [..]core.KV
   i: usize = 0
   for i < args.len {
@@ -430,7 +472,7 @@ fn local_options(args: []const str, opts: *core.LocalOptions) LocalArgs in regio
         #push(&sets, .{ name: kv[..veq], value: kv[veq + 1..] })
       }
       "--help", "-h" => {
-        print_usage()
+        if !print_subcommand_help(help_cmd) { print_usage() }
         return .{ stop: true }
       }
       _ => {
@@ -446,7 +488,7 @@ fn local_options(args: []const str, opts: *core.LocalOptions) LocalArgs in regio
 
 fn cmd_run_local(args: []const str) i32 in region {
   opts := core.LocalOptions{}
-  la := local_options(args, &opts)
+  la := local_options(args, &opts, "run")
   if la.stop { return la.code }
   if la.next < args.len {
     opts.recipe = args[la.next]
@@ -480,14 +522,18 @@ fn cmd_run_any(args: []const str) i32 in region {
 
 fn cmd_list(args: []const str) i32 in region {
   opts := core.LocalOptions{}
-  la := local_options(args, &opts)
+  la := local_options(args, &opts, "list")
   if la.stop { return la.code }
   return core.list_recipes(&opts)
 }
 
 fn cmd_show(args: []const str) i32 in region {
+  if kit.has_flag(args, "--help") || kit.has_flag(args, "-h") {
+    _ = print_subcommand_help("show")
+    return 0
+  }
   opts := core.LocalOptions{}
-  la := local_options(args, &opts)
+  la := local_options(args, &opts, "show")
   if la.stop { return la.code }
   if la.next >= args.len {
     console.eprintln("usage: deck show RECIPE")
@@ -502,7 +548,7 @@ const StarterRecipes: str = "//@schema $deck/deck.schema.dcf\n// Recipes for `de
 fn cmd_init(args: []const str) i32 in region {
   sc := scan_flags(args, [], [])
   if sc.help {
-    print_usage()
+    _ = print_subcommand_help("init")
     return 0
   }
   if !sc.ok {
@@ -529,12 +575,20 @@ fn cmd_init(args: []const str) i32 in region {
 }
 
 fn cmd_schemas(args: []const str) i32 {
+  if kit.has_flag(args, "--help") || kit.has_flag(args, "-h") {
+    _ = print_subcommand_help("schemas")
+    return 0
+  }
   return kit.run_schemas_cmd("deck", core.deck_version(), "deck", "deck.schema.dcf", [
     .{ rel_path: "deck.schema.dcf", content: core.recipe_schema_source() },
   ], args)
 }
 
 fn cmd_completions(args: []const str) i32 {
+  if kit.has_flag(args, "--help") || kit.has_flag(args, "-h") {
+    _ = print_subcommand_help("completions")
+    return 0
+  }
   cmds: [21]kit.CompletionCmd = [
     .{ name: "run", desc: "Run a recipe from deck.dcf" },
     .{ name: "r", desc: "Short alias for run" },

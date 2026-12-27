@@ -1,0 +1,634 @@
+// Per-subcommand help text and Levenshtein "did you mean" command suggestion helpers.
+
+use "core/strings"
+use "std/console"
+use core "../core"
+
+const TopLevelCommands: [21]str = [
+  "run", "r", "list", "show", "init", "schemas",
+  "server", "worker", "whoami", "stack", "pipeline", "runs",
+  "token", "identity", "user", "users", "notify", "audit",
+  "self-update", "completions", "version",
+]
+
+const StackSubcommands: [5]str = ["list", "show", "create", "update", "delete"]
+const RunsSubcommands: [9]str = ["list", "show", "logs", "plan", "trigger", "approve", "reject", "cancel", "discard"]
+const TokenSubcommands: [3]str = ["create", "list", "revoke"]
+const IdentitySubcommands: [3]str = ["list", "map", "unmap"]
+const UserSubcommands: [3]str = ["list", "grant", "revoke"]
+const NotifySubcommands: [5]str = ["list", "set", "delete", "test", "deliveries"]
+
+/// Returns focused, multi-line help text for a deck command or subcommand, or `""` if unknown.
+pub fn subcommand_help(cmd: str) str {
+  case cmd {
+    "run", "r" => {
+      return `deck run — run a recipe from deck.dcf locally (alias: deck r)
+
+Usage:
+  deck run [OPTIONS] [RECIPE [ARG...]]
+  deck r [OPTIONS] [RECIPE [ARG...]]
+  deck RECIPE [ARG...]
+
+Without RECIPE, runs the file's default recipe (or the first public recipe).
+For compatibility, 'deck run list|show|logs|plan|trigger|approve|reject|cancel|discard'
+forwards to 'deck runs' when no local recipe has that name.
+
+Options:
+  -f, --file FILE         Use FILE instead of searching for deck.dcf
+  -n, --dry-run           Print the steps that would run without executing them
+  -y, --yes               Approve any approve steps without prompting
+  -q, --quiet             Suppress deck status lines (step output still prints)
+      --set VAR=VALUE     Override a variable defined in deck.dcf (repeatable)
+      --dam PATH          Path to the dam binary for dam steps (default: $DAM or PATH)
+  -h, --help              Show this help
+
+Examples:
+  deck run test
+  deck r -n release prod
+  deck run --yes --set tag=v1.2.3 deploy
+  deck run -f ci/deck.dcf build`
+    }
+    "list", "--list", "-l" => {
+      return `deck list — list public recipes in deck.dcf (aliases: --list, -l)
+
+Usage:
+  deck list [OPTIONS]
+
+Searches the current directory and its parents for deck.dcf and displays each
+public recipe grouped with its arguments, aliases, and documentation.
+
+Options:
+  -f, --file FILE         Use FILE instead of searching for deck.dcf
+  -h, --help              Show this help
+
+Examples:
+  deck list
+  deck list -f ci/deck.dcf`
+    }
+    "show" => {
+      return `deck show — inspect a recipe's arguments, dependencies, and steps
+
+Usage:
+  deck show [OPTIONS] RECIPE
+
+Options:
+  -f, --file FILE         Use FILE instead of searching for deck.dcf
+  -h, --help              Show this help
+
+Examples:
+  deck show release
+  deck show -f ci/deck.dcf deploy`
+    }
+    "init" => {
+      return `deck init — write a starter deck.dcf file
+
+Usage:
+  deck init [FILE]
+
+Writes a starter deck.dcf (or FILE) with sample build and test recipes.
+Fails if the target file already exists.
+
+Options:
+  -h, --help              Show this help
+
+Examples:
+  deck init
+  deck init ci.dcf`
+    }
+    "schemas" => {
+      return `deck schemas — install deck.schema.dcf for dcf lsp and dcf check
+
+Usage:
+  deck schemas [DIR]
+
+Writes embedded DCF schemas under $HOME/.deck/schemas (or DIR) and registers
+the $deck prefix in $XDG_CONFIG_HOME/dcf/prefixes.dcf for dcf lsp.
+Start recipe files with: //@schema $deck/deck.schema.dcf
+
+Options:
+  -h, --help              Show this help
+
+Examples:
+  deck schemas
+  deck schemas ./schemas`
+    }
+    "server" => {
+      return `deck server — run the deck pipeline server and zero-JS web console
+
+Usage:
+  deck server [OPTIONS]
+
+Development:
+  --dev                           Loopback-only SQLite mode in .deck-dev with a built-in dev token
+
+Core & TLS:
+  --addr HOST:PORT                Listen address (env: DECK_ADDR, default: 127.0.0.1:9300)
+  --data-dir DIR                  SQLite & master key directory (env: DECK_DATA_DIR, default: deck-data)
+  --admin-token-file FILE         Bootstrap admin token file (>= 24 chars; env: DECK_ADMIN_TOKEN)
+  --tls-cert FILE                 TLS certificate PEM (Linux; pair with --tls-key)
+  --tls-key FILE                  TLS private key PEM
+  --secure-cookies                Set Secure and __Host- prefixes on UI cookies (behind TLS proxy)
+  --port-file FILE                Write bound port number after listening
+  --public-url URL                External http(s) URL for OIDC callbacks and status links (env: DECK_PUBLIC_URL)
+  --lease-secs N                  Worker lease duration in seconds, 5-3600 (default: 60)
+  --poll-wait-secs N              Long-poll wait in seconds, 0-120 (default: 25)
+  --audit-anchor FILE             Audit log checkpoint anchor file (env: DECK_AUDIT_ANCHOR)
+  --outbound-ca FILE              Custom CA bundle PEM for outbound HTTPS (env: DECK_OUTBOUND_CA)
+
+Webhooks & GitHub:
+  --github-secret-file FILE       GitHub webhook HMAC secret (env: DECK_GITHUB_WEBHOOK_SECRET)
+  --webhook-secret-file FILE      Generic webhook HMAC secret (env: DECK_WEBHOOK_SECRET)
+  --github-token-file FILE        GitHub API token for commit statuses & PR comments (env: DECK_GITHUB_TOKEN)
+  --github-api URL                GitHub API base URL (env: DECK_GITHUB_API)
+  --github-status-details         Include plan details in GitHub commit status descriptions
+
+OpenID Connect SSO:
+  --oidc-issuer URL               OIDC issuer URL (env: DECK_OIDC_ISSUER)
+  --oidc-client-id ID             OIDC client ID (env: DECK_OIDC_CLIENT_ID)
+  --oidc-client-secret-file FILE  OIDC client secret file (env: DECK_OIDC_CLIENT_SECRET)
+  --oidc-scopes SCOPES            Requested OIDC scopes (default: "openid email profile")
+  --oidc-label TEXT               Sign-in button label (default: "single sign-on")
+  --oidc-api-tokens               Allow OIDC-signed-in users to mint personal API tokens
+
+PostgreSQL HA:
+  --pg-url-file FILE              PostgreSQL connection URL file (env: DECK_PG_URL)
+  --pg-ca FILE                    CA bundle PEM for PostgreSQL TLS (env: DECK_PG_CA)
+  --server-name NAME              Unique replica name for HA leader election (env: DECK_SERVER_NAME)
+
+Examples:
+  deck server --dev
+  deck server --addr 127.0.0.1:9300 --data-dir ./deck-data --admin-token-file admin.tok
+  deck server --addr 0.0.0.0:9300 --pg-url-file pg.url --public-url https://deck.example.com --secure-cookies`
+    }
+    "worker" => {
+      return `deck worker — poll a deck server and execute queued pipeline runs
+
+Usage:
+  deck worker --server URL [OPTIONS]
+
+Options:
+  --server URL            Deck server URL (env: DECK_SERVER)
+  --token-file FILE       Worker API token file (env: DECK_WORKER_TOKEN; --token is refused)
+  --name NAME             Worker name reported to the server (env: DECK_WORKER_NAME, default: hostname)
+  --work-dir DIR          Directory for checkouts and run workspaces
+  --dam PATH              Path to dam binary (default: dam on PATH)
+  --git PATH              Path to git binary (default: git on PATH)
+  --inherit-env A,B       Comma-separated extra host environment variables to pass to jobs
+  --ca FILE               Custom CA bundle PEM for server HTTPS (env: DECK_CA)
+  --poll-wait-secs N      Long-poll wait in seconds, 1-120 (default: 25)
+  --once                  Execute at most one job and exit
+  --keep-workspaces       Preserve workspace directories after runs finish (debugging)
+  --no-cgroup             Disable Linux cgroup isolation for job processes
+  -h, --help              Show this help
+
+Examples:
+  DECK_WORKER_TOKEN=deck_... deck worker --server http://127.0.0.1:9300
+  deck worker --server https://deck.example.com --token-file /run/secrets/worker.tok --name build-01`
+    }
+    "whoami" => {
+      return `deck whoami — show the authenticated principal for the current token
+
+Usage:
+  deck whoami [CLIENT OPTIONS]
+
+Client Options:
+  --server URL            Deck server URL (env: DECK_SERVER, default: http://127.0.0.1:9300)
+  --token TOKEN           API token (env: DECK_TOKEN)
+  --token-file FILE       Read API token from FILE
+  --ca FILE               Custom CA bundle PEM (env: DECK_CA)
+  --json                  Print raw JSON response
+  -h, --help              Show this help
+
+Examples:
+  deck whoami
+  deck whoami --server https://deck.example.com --token-file admin.tok --json`
+    }
+    "stack", "pipeline" => {
+      return `deck stack — manage stacks and pipelines (alias: deck pipeline)
+
+Usage:
+  deck stack list [CLIENT OPTIONS]
+  deck stack show NAME [--policy] [CLIENT OPTIONS]
+  deck stack create NAME --repo URL [OPTIONS]
+  deck stack update NAME [OPTIONS]
+  deck stack delete NAME [CLIENT OPTIONS]
+
+Create / Update Options:
+  --repo URL                          Git repository URL (no embedded credentials)
+  --branch BRANCH                     Tracked git branch (default: main)
+  --path DIR                          Subdirectory inside the repository
+  --stack-file FILE                   dam stack file target
+  --project-file FILE                 dam project file target
+  --recipe NAME                       deck.dcf recipe target
+  --protect STEP,...                  Recipe steps that always require approval ('*' for all)
+  --after PIPELINE,...                Queue a tracked run after these upstream pipelines apply ('' for none)
+  --autodeploy true|false             Apply tracked runs automatically without manual approval
+  --approvals N                       Required number of distinct approvals
+  --allow-self-approval true|false    Allow commit authors/pushers to approve their own runs
+  --allow-unmapped-authors true|false Allow approval when commit authors lack a deck identity
+  --drift-schedule CRON               Cron schedule for periodic drift checks
+  --drift-remediate true|false        Queue remediation runs when drift is detected
+  --pool NAME                         Worker pool for tracked/drift/destroy runs
+  --proposed-pool NAME                Worker pool for proposed (PR) runs
+  --timeout SECS                      Per-run timeout in seconds
+  --policy-file FILE                  Policy file path read from tracked branch head
+  --policy-local FILE                 Upload inline policy text from a local file
+  --clear-policy-local                Clear inline policy text
+  --github-repo OWNER/NAME            Override GitHub repo for statuses & PR comments
+  --github-comments true|false        Post plan summaries as pull request comments
+  --env K=V                           Set a non-secret environment variable (repeatable)
+  --unset K                           Remove an environment variable or secret (repeatable)
+  --secret K=V                        Set an encrypted secret (repeatable)
+  --secret-file K=PATH                Read an encrypted secret from PATH (repeatable)
+  --secret-env K=ENVVAR               Read an encrypted secret from ENVVAR (repeatable)
+  --plan-safe-secret K=V              Set a secret also available during proposed plans (repeatable)
+  --plan-safe-secret-file K=PATH      Read a plan-safe secret from PATH (repeatable)
+
+Client Options:
+  --server URL | --token TOKEN | --token-file FILE | --ca FILE | --json
+
+Examples:
+  deck stack list
+  deck stack create app --repo https://github.com/acme/app.git --recipe release --protect '*'
+  deck stack update app --approvals 2 --drift-schedule "0 */6 * * *"
+  deck stack show app --policy`
+    }
+    "stack list" => {
+      return `deck stack list — list all configured stacks and pipelines
+
+Usage:
+  deck stack list [--server URL] [--token-file FILE] [--ca FILE] [--json]
+
+Examples:
+  deck stack list
+  deck stack list --json`
+    }
+    "stack show" => {
+      return `deck stack show — show a stack's configuration and variables
+
+Usage:
+  deck stack show NAME [--policy] [CLIENT OPTIONS]
+
+Options:
+  --policy                Include inline policy text (requires admin role)
+  --json                  Print raw JSON response
+
+Examples:
+  deck stack show prod-infra
+  deck stack show prod-infra --policy`
+    }
+    "stack create", "stack update" => {
+      return `deck stack create|update — create or update a stack or pipeline
+
+Usage:
+  deck stack create NAME --repo URL [OPTIONS]
+  deck stack update NAME [OPTIONS]
+
+Run 'deck stack --help' to see all target, gate, policy, schedule, and secret flags.
+
+Examples:
+  deck stack create app --repo https://github.com/acme/app.git --recipe release --protect '*'
+  deck stack update app --autodeploy false --approvals 2 --secret-file API_KEY=./api.key`
+    }
+    "stack delete" => {
+      return `deck stack delete — remove a stack or pipeline configuration
+
+Usage:
+  deck stack delete NAME [CLIENT OPTIONS]
+
+Examples:
+  deck stack delete staging-app`
+    }
+    "runs" => {
+      return `deck runs — list, trigger, inspect, stream logs, and approve server runs
+
+Usage:
+  deck runs list [--stack S] [--state X] [--limit N] [--before ID]
+  deck runs show ID
+  deck runs logs ID [--follow]
+  deck runs plan ID [--out FILE]
+  deck runs trigger STACK [--type tracked|proposed|drift|destroy] [--branch B] [--commit SHA] [--message M] [--arg V]... [--rollback]
+  deck runs approve ID [--note TEXT]
+  deck runs reject ID [--note TEXT]
+  deck runs cancel ID [--note TEXT]
+  deck runs discard ID [--note TEXT]
+
+Client Options:
+  --server URL            Deck server URL (env: DECK_SERVER, default: http://127.0.0.1:9300)
+  --token TOKEN           API token (env: DECK_TOKEN)
+  --token-file FILE       Read API token from FILE
+  --ca FILE               Custom CA bundle PEM (env: DECK_CA)
+  --json                  Print raw JSON response
+
+Examples:
+  deck runs list --stack app --state unconfirmed
+  deck runs trigger app --arg prod
+  deck runs logs run-0123abcd --follow
+  deck runs approve run-0123abcd --note "reviewed plan"`
+    }
+    "runs list" => {
+      return `deck runs list — list server runs
+
+Usage:
+  deck runs list [OPTIONS]
+
+Options:
+  --stack NAME            Filter by stack/pipeline name (alias: --pipeline)
+  --state STATE           Filter by state (queued, planning, unconfirmed, applying, finished, failed, ...)
+  --limit N               Maximum runs to return (default: 50)
+  --before ID             Return runs older than run ID (pagination)
+  --json                  Print raw JSON response
+
+Examples:
+  deck runs list
+  deck runs list --stack app --state unconfirmed --limit 20`
+    }
+    "runs show" => {
+      return `deck runs show — show details, commits, approvals, and planned changes for a run
+
+Usage:
+  deck runs show ID [CLIENT OPTIONS]
+
+Examples:
+  deck runs show run-0123abcd
+  deck runs show run-0123abcd --json`
+    }
+    "runs logs" => {
+      return `deck runs logs — fetch or stream logs for a run
+
+Usage:
+  deck runs logs ID [--follow] [--json] [CLIENT OPTIONS]
+
+Options:
+  --follow                Stream log output until the run finishes
+  --json                  Print raw JSON log pages
+
+Examples:
+  deck runs logs run-0123abcd
+  deck runs logs run-0123abcd --follow`
+    }
+    "runs plan" => {
+      return `deck runs plan — download a run's stored plan artifact
+
+Usage:
+  deck runs plan ID [--out FILE] [CLIENT OPTIONS]
+
+Options:
+  --out FILE              Write plan bytes to FILE instead of stdout
+
+Examples:
+  deck runs plan run-0123abcd --out run.plan`
+    }
+    "runs trigger", "trigger" => {
+      return `deck runs trigger — queue a new run for a stack or pipeline
+
+Usage:
+  deck runs trigger STACK [OPTIONS]
+
+Options:
+  --type TYPE             Run type: tracked (default), proposed, drift, or destroy
+  --branch BRANCH         Git branch to run (defaults to stack's tracked branch)
+  --commit SHA            Pin a specific 40- or 64-hex commit SHA
+  --message TEXT          Optional human message recorded on the run
+  --arg VALUE             Positional argument for a recipe pipeline (repeatable)
+  --rollback              Admin only: allow a tracked run of an older --commit
+  --json                  Print raw JSON response
+
+Examples:
+  deck runs trigger app
+  deck runs trigger app --type proposed --branch feat/cache
+  deck runs trigger app --arg prod --message "weekly release"
+  deck runs trigger app --commit <40-hex-sha> --rollback`
+    }
+    "runs approve", "approve" => {
+      return `deck runs approve — approve a run waiting at an approval gate
+
+Usage:
+  deck runs approve ID [--note TEXT] [CLIENT OPTIONS]
+
+Options:
+  --note TEXT             Optional approval note recorded in the run and audit log
+  --json                  Print raw JSON response
+
+Examples:
+  deck runs approve run-0123abcd
+  deck runs approve run-0123abcd --note "plan looks good"`
+    }
+    "runs reject", "reject" => {
+      return `deck runs reject — reject a run waiting at an approval gate
+
+Usage:
+  deck runs reject ID [--note TEXT] [CLIENT OPTIONS]
+
+Options:
+  --note TEXT             Optional reason recorded in the run and audit log
+  --json                  Print raw JSON response
+
+Examples:
+  deck runs reject run-0123abcd --note "unexpected replacement"`
+    }
+    "runs cancel", "cancel" => {
+      return `deck runs cancel — request cancellation of an active or queued run
+
+Usage:
+  deck runs cancel ID [--note TEXT] [CLIENT OPTIONS]
+
+Options:
+  --note TEXT             Optional cancellation note
+  --json                  Print raw JSON response
+
+Examples:
+  deck runs cancel run-0123abcd --note "superseded"`
+    }
+    "runs discard", "discard" => {
+      return `deck runs discard — discard an unconfirmed run without rejecting it
+
+Usage:
+  deck runs discard ID [--note TEXT] [CLIENT OPTIONS]
+
+Options:
+  --note TEXT             Optional note
+  --json                  Print raw JSON response
+
+Examples:
+  deck runs discard run-0123abcd`
+    }
+    "token" => {
+      return `deck token — create, list, and revoke deck API tokens
+
+Usage:
+  deck token create --subject NAME --role admin|writer|reader|worker [--stacks GLOBS|'*'] [--pool P] [--ttl SECS]
+  deck token list
+  deck token revoke ID
+
+Options (create):
+  --subject NAME          Principal subject name (required)
+  --role ROLE             admin, writer, reader, or worker (default: reader)
+  --stacks GLOBS          Comma-separated stack globs (required for writer; '*' for all)
+  --pool NAME             Worker pool name (worker role)
+  --ttl SECS              Optional expiry in seconds (0 = no expiry)
+  --json                  Print raw JSON response
+
+Examples:
+  deck token create --subject worker-1 --role worker --json
+  deck token create --subject ci --role writer --stacks "app-*" --ttl 86400
+  deck token list
+  deck token revoke tok-0123abcd`
+    }
+    "identity" => {
+      return `deck identity — map external identities to deck subjects
+
+Usage:
+  deck identity list
+  deck identity map github:LOGIN|email:ADDRESS|oidc:SUB SUBJECT
+  deck identity unmap IDENTITY
+
+Mappings connect Git commit authors, GitHub pushers, and OIDC accounts to deck
+subjects for self-approval checks and OIDC sign-in.
+
+Examples:
+  deck identity list
+  deck identity map github:alice alice
+  deck identity map email:alice@example.com alice
+  deck identity unmap github:alice`
+    }
+    "user", "users" => {
+      return `deck user — manage OpenID Connect user role grants (alias: deck users)
+
+Usage:
+  deck user list
+  deck user grant SUBJECT --role admin|writer|reader [--stacks GLOBS]
+  deck user revoke SUBJECT
+
+Options (grant):
+  --role ROLE             admin, writer, or reader (required)
+  --stacks GLOBS          Comma-separated stack globs (required for writer)
+  --json                  Print raw JSON response
+
+Examples:
+  deck user list
+  deck user grant alice --role writer --stacks "app-*"
+  deck user revoke alice`
+    }
+    "notify" => {
+      return `deck notify — manage notification channels and inspect deliveries
+
+Usage:
+  deck notify list
+  deck notify set NAME --kind webhook|slack|email --url URL|--url-file F|--url-env VAR --events E,... [OPTIONS]
+  deck notify delete NAME
+  deck notify test NAME
+  deck notify deliveries [--run ID] [--limit N] [--before ID]
+
+Options (set):
+  --kind KIND             webhook, slack, or email
+  --url URL               Destination URL (or --url-file FILE / --url-env VAR)
+  --secret-file FILE      Signing/SMTP secret file (or --secret-env VAR; --secret is refused)
+  --events E,...          Comma-separated events (e.g. unconfirmed,finished,failed,drifted)
+  --stacks GLOBS          Stack filter globs (default: '*')
+  --from ADDRESS          Sender address (email kind)
+  --to ADDR,...           Comma-separated recipient addresses (email kind)
+
+Examples:
+  deck notify list
+  deck notify set ops-slack --kind slack --url-file slack.url --events unconfirmed,failed
+  deck notify test ops-slack
+  deck notify deliveries --limit 20`
+    }
+    "audit" => {
+      return `deck audit — inspect or verify the tamper-evident audit log
+
+Usage:
+  deck audit [--limit N] [--before ID] [--json]
+  deck audit --verify [--data-dir DIR [--anchor FILE]] [--json]
+
+Options:
+  --limit N               Maximum entries to list (default: 100)
+  --before ID             List entries before audit ID (pagination)
+  --verify                Verify the keyed hash chain (via API, or offline with --data-dir)
+  --data-dir DIR          Verify a local SQLite database offline without trusting a running server
+  --anchor FILE           Also check the database against an audit anchor file (with --data-dir)
+  --json                  Print raw JSON response
+
+Examples:
+  deck audit --limit 50
+  deck audit --verify
+  deck audit --verify --data-dir ./deck-data --anchor /var/lib/deck/audit.anchor`
+    }
+    "completions" => {
+      return `deck completions — print shell tab-completion scripts
+
+Usage:
+  deck completions <bash|zsh|fish>
+
+Examples:
+  eval "$(deck completions bash)"
+  eval "$(deck completions zsh)"
+  deck completions fish | source`
+    }
+    "self-update" => {
+      return `deck self-update — update deck to the latest signed GitHub release
+
+Usage:
+  deck self-update [VERSION | --version VERSION] [--check] [--force]
+
+Verifies SHA256SUMS.txt and its Ed25519 signature (SHA256SUMS.txt.minisig)
+against the 17robots release keys built into the binary before installing.
+
+Options:
+  --version VERSION       Install a specific release version (may be older)
+  --check                 Only check whether a newer release is available
+  --force                 Reinstall the same version or overwrite a package-managed binary
+  -h, --help              Show this help
+
+Examples:
+  deck self-update --check
+  deck self-update
+  deck self-update v0.3.20`
+    }
+    _ => { return "" }
+  }
+}
+
+fn print_subcommand_help(cmd_name: str) bool {
+  key := strings.strip_prefix(cmd_name, "deck ")
+  text := subcommand_help(key)
+  if text.len == 0 {
+    sp := core.find_byte(key, ' ')
+    if sp < key.len { text = subcommand_help(key[..sp]) }
+  }
+  if text.len == 0 { return false }
+  console.println("{}", text)
+  return true
+}
+
+/// Suggests the closest built-in command, remote `runs <subcmd>`, or local recipe/alias for `cmd`.
+pub fn suggest_command(cmd: str, extra_recipes: []const str) str in region {
+  // Exact match for common remote run subcommands typed at top level (e.g. `deck trigger`).
+  for sub in RunsSubcommands {
+    if cmd == sub {
+      return strings.format("runs {}", sub)
+    }
+  }
+  cands: [..]str
+  #reserve(&cands, TopLevelCommands.len + extra_recipes.len)
+  for c in TopLevelCommands { #push(&cands, c) }
+  for r in extra_recipes { #push(&cands, r) }
+  best := core.suggest_closest(cmd, cands[..])
+  if best.len > 0 { return best }
+  // Also check typos of remote run subcommands (e.g. `deck triger` -> `runs trigger`).
+  sub_best := core.suggest_closest(cmd, RunsSubcommands[..])
+  if sub_best.len > 0 {
+    return strings.format("runs {}", sub_best)
+  }
+  return ""
+}
+
+fn suggest_subcommand(group: str, bad: str, valid: []const str) {
+  console.eprintln("error: unknown {} command '{}'", group, bad)
+  did := core.suggest_closest(bad, valid)
+  if did.len > 0 {
+    console.eprintln("did you mean '{}'?", did)
+  }
+  console.eprintln("Run 'deck {} --help' for usage.", group)
+}

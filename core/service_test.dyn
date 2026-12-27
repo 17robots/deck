@@ -4,6 +4,7 @@
 use "core/encoding/base64"
 use json "core/encoding/json"
 use "core/strings"
+use "std/net/http"
 use "std/sync"
 use "std/testing"
 use "std/time"
@@ -394,6 +395,44 @@ fn test_a_claim_that_never_reached_its_worker_is_queued_again() {
     testing.expect(state_of(d, p2) == StateQueued, "queued again")
     audit := list_audit(d.store, 3) catch []
     testing.expect(audit.len > 0 && audit[0].action == "run_requeue", "audited")
+  }
+}
+
+fn test_stale_worker_poll_does_not_claim_or_hand_out_run() {
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    make_stack(d, "app", "")
+    st := ServerState{ deck: d, poll_wait_secs: 2 }
+
+    // A stale poll_work (deadline already past PollStaleGraceNs) must not claim queued work.
+    id1 := trigger(d, "app", TypeTracked, ShaA)
+    stale_deadline := time.monotonic_ns() - PollStaleGraceNs - time.Second
+    job1 := PollJob{ st: &st, deadline_ns: stale_deadline }
+    job1.pool_len = copy_into(job1.pool[..], "default")
+    job1.worker_len = copy_into(job1.worker[..], "w1")
+    poll_work(&job1)
+    testing.expect(job1.run_len == 0, "stale poll_work leaves run unclaimed")
+    testing.expect(state_of(d, id1) == StateQueued, "queued run remains queued")
+
+    // If a run was claimed before poll_finish stalled past the grace window, poll_finish must
+    // release the unhanded claim and return 204 instead of marking handed_at.
+    c := claim_next(d, "default", "w1", now_unix_secs())
+    testing.expect(c.ok && c.run_id == id1, "claimed")
+    job2 := PollJob{ st: &st, deadline_ns: stale_deadline }
+    job2.run_len = copy_into(job2.run_id[..], c.run_id)
+    job2.lease_len = copy_into(job2.lease[..], c.lease)
+    out := strings.make_builder(512)
+    res := http.Response{ output: strings.writer(&out) }
+    req := http.Request{}
+    poll_finish(&res, &req, &job2) catch { testing.expect(false, "poll_finish succeeded") }
+    testing.expect(strings.contains(strings.text(&out), "204"), "stale poll_finish returns 204")
+    r := run_of(d, id1)
+    testing.expect(r.state == StateQueued && r.handed_at == 0 && r.lease_hash.len == 0, "stale poll_finish requeues unhanded claim")
+
+    // A live worker can now claim it immediately.
+    c2 := claim_next(d, "default", "w2", now_unix_secs())
+    testing.expect(c2.ok && c2.run_id == id1, "next worker claims the requeued run")
   }
 }
 

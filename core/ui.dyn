@@ -291,9 +291,12 @@ fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i
   pg_print(pg, "<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
   if refresh_secs > 0 { pg_print(pg, "<meta http-equiv=\"refresh\" content=\"{}\">", refresh_secs) }
   pg_print(pg, "<title>{} - deck</title><link rel=\"stylesheet\" href=\"/ui/style.css\"></head><body>", title)
-  pg_print(pg, "<div class=\"shell\"><aside class=\"sidebar\"><div>")
-  pg_print(pg, "<div class=\"brand-row\"><div class=\"brand-left\"><span class=\"brand-mark\">dc</span><span>deck</span></div><span class=\"ver\">v{}</span></div>", deck_version())
-  pg_print(pg, "<nav class=\"nav-group\"><div class=\"nav-label\">Operations</div>")
+  pg_print(pg, "<div class=\"shell\"><aside class=\"sidebar\">")
+  pg_print(pg, "<input type=\"checkbox\" id=\"nav-toggle\" class=\"mobile-nav-toggle sidebar-toggle\">")
+  pg_print(pg, "<div class=\"brand-row\"><div class=\"brand-left\"><span class=\"brand-mark\">dc</span><span>deck</span></div><div class=\"brand-right\"><span class=\"ver\">v{}</span><label for=\"nav-toggle\" class=\"mobile-nav-btn\" aria-label=\"Toggle navigation menu\">Menu", deck_version())
+  if pending_gates > 0 { pg_print(pg, "<span class=\"nav-count alert\">{}</span>", pending_gates) }
+  pg_print(pg, "</label></div></div>")
+  pg_print(pg, "<div class=\"sidebar-drawer\"><nav class=\"nav-group\"><div class=\"nav-label\">Operations</div>")
   pg_print(pg, "<a class=\"{}\" href=\"/ui\"><span>Stacks &amp; Runs</span>", nav_cls(active, "stacks"))
   if pending_gates > 0 { pg_print(pg, "<span class=\"nav-count alert\">{}</span>", pending_gates) }
   pg_print(pg, "</a>")
@@ -304,7 +307,7 @@ fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i
     pg_print(pg, "<a class=\"{}\" href=\"/ui/notifications\"><span>Notifications</span></a>", nav_cls(active, "notifications"))
     pg_print(pg, "<a class=\"{}\" href=\"/ui/audit\"><span>Audit Log</span></a>", nav_cls(active, "audit"))
   }
-  pg_print(pg, "</nav></div>")
+  pg_print(pg, "</nav>")
   if p.ok {
     pg_print(pg, "<div class=\"sidebar-foot\">")
     suite := kit.suite_links_from_env()
@@ -323,7 +326,7 @@ fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i
     pg_print(pg, "<div class=\"user-box\"><span class=\"muted\">{} ({})</span><form method=\"post\" action=\"/ui/logout\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"btn sm\">Sign out</button></form></div>", p.subject, p.role, p.csrf)
     pg_print(pg, "</div>")
   }
-  pg_print(pg, "</aside><div class=\"content\"><header class=\"topbar\"><div class=\"topbar-title\"><h1>{}</h1>", heading)
+  pg_print(pg, "</div></aside><div class=\"content\"><header class=\"topbar\"><div class=\"topbar-title\"><h1>{}</h1>", heading)
 }
 
 fn topbar_actions(pg: *Page) in region {
@@ -559,26 +562,92 @@ fn ui_post_principal(res: *http.Response, req: *const http.Request, st: *ServerS
   return p
 }
 
+const DeckExtraCss: str = `
+/* Deck zero-JS responsive mobile sidebar drawer (<= 840px) */
+.sidebar { gap: 0; }
+.mobile-nav-toggle {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  margin: 0;
+  pointer-events: none;
+}
+.brand-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mobile-nav-btn { display: none; }
+.sidebar-drawer {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  flex: 1;
+  gap: 16px;
+  min-height: 0;
+}
+@media (max-width: 840px) {
+  .sidebar { padding: 10px 14px; gap: 0; }
+  .sidebar .brand-row { padding: 2px 0; border-bottom: none; margin-bottom: 0; }
+  .mobile-nav-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: var(--k-radius-sm);
+    border: 1px solid var(--k-line-strong);
+    background: var(--k-raised);
+    color: var(--k-fg);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    user-select: none;
+  }
+  .mobile-nav-btn:hover { background: var(--k-soft); }
+  .mobile-nav-btn::before { content: "\2630"; font-size: 12px; }
+  .mobile-nav-toggle:focus-visible ~ .brand-row .mobile-nav-btn {
+    outline: 2px solid var(--k-accent);
+    outline-offset: 1px;
+  }
+  .mobile-nav-toggle:checked ~ .brand-row {
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--k-line);
+    margin-bottom: 10px;
+  }
+  .mobile-nav-toggle:checked ~ .brand-row .mobile-nav-btn::before { content: "\2715"; }
+  .sidebar-drawer { display: none; gap: 12px; }
+  .mobile-nav-toggle:checked ~ .sidebar-drawer { display: flex; }
+}
+`
+
 fn ui_style(res: *http.Response, _req: *const http.Request, st: *ServerState) !io.IoErr {
-  if st != nil && st.tls_on {
-    try http.respond(res, kit.console_css(), .{
-      status: 200,
-      content_type: "text/css; charset=utf-8",
-      headers: [
-        .{ name: "X-Content-Type-Options", value: "nosniff" },
-        .{ name: "Cache-Control", value: "max-age=300" },
-        .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
-      ],
-    })
-  } else {
-    try http.respond(res, kit.console_css(), .{
-      status: 200,
-      content_type: "text/css; charset=utf-8",
-      headers: [
-        .{ name: "X-Content-Type-Options", value: "nosniff" },
-        .{ name: "Cache-Control", value: "max-age=300" },
-      ],
-    })
+  region css_mem(label: "deck.ui.style", limit: 128 * 1024) {
+    base := kit.console_css()
+    b := strings.make_builder(base.len + DeckExtraCss.len)
+    strings.push(&b, base)
+    strings.push(&b, DeckExtraCss)
+    body := strings.bytes(&b)
+    if st != nil && st.tls_on {
+      try http.respond(res, body, .{
+        status: 200,
+        content_type: "text/css; charset=utf-8",
+        headers: [
+          .{ name: "X-Content-Type-Options", value: "nosniff" },
+          .{ name: "Cache-Control", value: "max-age=300" },
+          .{ name: "Strict-Transport-Security", value: "max-age=31536000" },
+        ],
+      })
+    } else {
+      try http.respond(res, body, .{
+        status: 200,
+        content_type: "text/css; charset=utf-8",
+        headers: [
+          .{ name: "X-Content-Type-Options", value: "nosniff" },
+          .{ name: "Cache-Control", value: "max-age=300" },
+        ],
+      })
+    }
   }
 }
 

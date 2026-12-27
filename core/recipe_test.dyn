@@ -474,3 +474,72 @@ fn test_multiple_gates_advance_and_refuse_gate_removal() {
     testing.expect(d_both.wait && d_both.gate == 1 && d_both.approvals == 2, d_both.reason)
   }
 }
+
+fn test_levenshtein_and_did_you_mean() {
+  region {
+    testing.expect(levenshtein("", "") == 0, "empty")
+    testing.expect(levenshtein("run", "run") == 0, "equal")
+    testing.expect(levenshtein("buld", "build") == 1, "insertion")
+    testing.expect(levenshtein("serer", "server") == 1, "deletion")
+    testing.expect(levenshtein("kitten", "sitting") == 3, "classic")
+
+    cmds: [6]str = ["run", "list", "show", "server", "stack", "worker"]
+    testing.expect(suggest_closest("serer", cmds[..]) == "server", "server typo")
+    testing.expect(suggest_closest("stak", cmds[..]) == "stack", "stack typo")
+    testing.expect(suggest_closest("SHOW", cmds[..]) == "show", "case-insensitive")
+    testing.expect(suggest_closest("nope", cmds[..]).len == 0, "distant word returns empty")
+    testing.expect(suggest_closest("z", cmds[..]).len == 0, "short unrelated returns empty")
+
+    // Recipe suggestion skips private recipes.
+    l := load(Sample)
+    testing.expect(l.ok, l.error)
+    testing.expect(suggest_recipe(&l.file, "buld") == "build", "suggests public recipe")
+    testing.expect(suggest_recipe(&l.file, "deploi") == "deploy", "suggests deploy")
+    testing.expect(suggest_recipe(&l.file, "depz").len == 0 || suggest_recipe(&l.file, "depz") != "deps", "skips private recipe")
+  }
+}
+
+fn test_runner_duration_and_ansi_colors() {
+  region {
+    testing.expect(format_duration_ms(-5) == "0ms", "negative clamped")
+    testing.expect(format_duration_ms(0) == "0ms", "zero")
+    testing.expect(format_duration_ms(42) == "42ms", "sub-100ms")
+    testing.expect(format_duration_ms(99) == "99ms", "99ms")
+    testing.expect(format_duration_ms(100) == "0.1s", "100ms")
+    testing.expect(format_duration_ms(800) == "0.8s", "0.8s")
+    testing.expect(format_duration_ms(1400) == "1.4s", "1.4s")
+    testing.expect(format_duration_ms(59949) == "59.9s", "59.9s")
+    testing.expect(format_duration_ms(59950) == "1m0s", "rolls to 1m0s cleanly")
+    testing.expect(format_duration_ms(65000) == "1m5s", "1m5s")
+    testing.expect(format_duration_ms(125000) == "2m5s", "2m5s")
+
+    testing.expect(use_ansi_color(true, "", "xterm-256color"), "tty with color")
+    testing.expect(!use_ansi_color(false, "", "xterm-256color"), "non-tty disables color")
+    testing.expect(!use_ansi_color(true, "1", "xterm-256color"), "NO_COLOR disables color")
+    testing.expect(!use_ansi_color(true, "", "dumb"), "TERM=dumb disables color")
+
+    ok_plain := format_step_ok("test", "1.4s", false)
+    testing.expect(ok_plain == "✓ test (1.4s)", ok_plain)
+    testing.expect(!strings.contains(ok_plain, "\x1b"), "plain ok has no ANSI")
+
+    ok_color := format_step_ok("test", "1.4s", true)
+    testing.expect(strings.contains(ok_color, "\x1b[32m") && strings.contains(ok_color, "test") && strings.contains(ok_color, "1.4s"), ok_color)
+
+    fail_plain := format_step_fail("test", 7, "0.8s", false)
+    testing.expect(fail_plain == "✗ test failed (exit status 7) (0.8s)", fail_plain)
+    testing.expect(!strings.contains(fail_plain, "\x1b"), "plain fail has no ANSI")
+
+    fail_color := format_step_fail("test", 7, "0.8s", true)
+    testing.expect(strings.contains(fail_color, "\x1b[31m") && strings.contains(fail_color, "exit status 7") && strings.contains(fail_color, "0.8s"), fail_color)
+
+    start_plain := format_step_start("build/main", false)
+    testing.expect(start_plain == "deck: build/main", start_plain)
+    start_color := format_step_start("build/main", true)
+    testing.expect(strings.contains(start_color, "\x1b[") && strings.contains(start_color, "build/main"), start_color)
+
+    cmd_plain := format_step_cmd("$ go test ./...", false)
+    testing.expect(cmd_plain == "$ go test ./...", cmd_plain)
+    cmd_color := format_step_cmd("$ go test ./...", true)
+    testing.expect(strings.contains(cmd_color, "\x1b[2m") && strings.contains(cmd_color, "$ go test ./..."), cmd_color)
+  }
+}

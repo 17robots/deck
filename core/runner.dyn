@@ -80,6 +80,103 @@ fn open_file(opts: *const LocalOptions) RecipeLoad in region {
   return load_recipe_path(path, cwd)
 }
 
+const AnsiReset: str = "\x1b[0m"
+const AnsiBold: str = "\x1b[1m"
+const AnsiDim: str = "\x1b[2m"
+const AnsiRed: str = "\x1b[31m"
+const AnsiGreen: str = "\x1b[32m"
+const AnsiYellow: str = "\x1b[33m"
+const AnsiCyan: str = "\x1b[36m"
+const AnsiBoldCyan: str = "\x1b[1;36m"
+
+/// True when ANSI colors should be emitted: attached to a TTY, `NO_COLOR` is unset/empty,
+/// and `TERM` is not `"dumb"`.
+pub fn use_ansi_color(is_tty: bool, no_color: str, term: str) bool {
+  if !is_tty { return false }
+  if no_color.len > 0 { return false }
+  if term == "dumb" { return false }
+  return true
+}
+
+fn stderr_color(env: []const KV) bool {
+  return use_ansi_color(terminal.is_attached(2), env_lookup(env, "NO_COLOR").value, env_lookup(env, "TERM").value)
+}
+
+fn stdout_color() bool in region {
+  no_color := process.environment("NO_COLOR") catch ""
+  term := process.environment("TERM") catch ""
+  return use_ansi_color(terminal.is_attached(1), no_color, term)
+}
+
+/// Formats an elapsed step duration in milliseconds (`42ms`, `0.8s`, `1.4s`, `2m5s`).
+pub fn format_duration_ms(ms: i64) str in region {
+  d := ms
+  if d < 0 { d = 0 }
+  if d < 100 {
+    return strings.format("{}ms", d)
+  }
+  if d < 59950 {
+    tenths := (d + 50) / 100
+    return strings.format("{}.{}s", tenths / 10, tenths % 10)
+  }
+  secs := (d + 500) / 1000
+  return strings.format("{}m{}s", secs / 60, secs % 60)
+}
+
+pub fn format_step_start(key: str, color: bool) str in region {
+  if color {
+    return strings.format("{}▸{} {}{}{}", AnsiBoldCyan, AnsiReset, AnsiBold, key, AnsiReset)
+  }
+  return strings.format("deck: {}", key)
+}
+
+pub fn format_step_cmd(cmd: str, color: bool) str in region {
+  if color {
+    return strings.format("{}{}{}", AnsiDim, cmd, AnsiReset)
+  }
+  return cmd
+}
+
+pub fn format_step_ok(key: str, dur: str, color: bool) str in region {
+  if color {
+    return strings.format("{}✓{} {} {}({}){}", AnsiGreen, AnsiReset, key, AnsiDim, dur, AnsiReset)
+  }
+  return strings.format("✓ {} ({})", key, dur)
+}
+
+pub fn format_step_changes(key: str, code: u32, dur: str, color: bool) str in region {
+  if color {
+    return strings.format("{}!{} {}: changes found (exit status {}) {}({}){}", AnsiYellow, AnsiReset, key, code, AnsiDim, dur, AnsiReset)
+  }
+  return strings.format("deck: {}: changes found (exit status {}) ({})", key, code, dur)
+}
+
+pub fn format_step_fail(key: str, code: u32, dur: str, color: bool) str in region {
+  if color {
+    return strings.format("{}✗{} {} failed (exit status {}) {}({}){}", AnsiRed, AnsiReset, key, code, AnsiDim, dur, AnsiReset)
+  }
+  return strings.format("✗ {} failed (exit status {}) ({})", key, code, dur)
+}
+
+pub fn format_step_signal(key: str, sig: u32, dur: str, color: bool) str in region {
+  if color {
+    return strings.format("{}✗{} {} killed by signal {} {}({}){}", AnsiRed, AnsiReset, key, sig, AnsiDim, dur, AnsiReset)
+  }
+  return strings.format("✗ {} killed by signal {} ({})", key, sig, dur)
+}
+
+/// Suggests the closest public recipe name or alias in `f` for `input`, or `""`.
+pub fn suggest_recipe(f: *const RecipeFile, input: str) str in region {
+  cands: [..]str
+  #reserve(&cands, f.recipes.len)
+  for *r in f.recipes {
+    if r.private { continue }
+    #push(&cands, r.name)
+    for a in r.aliases { #push(&cands, a) }
+  }
+  return suggest_closest(input, cands[..])
+}
+
 /// `deck list`: the public recipes, grouped, with their arguments and docs.
 pub fn list_recipes(opts: *const LocalOptions) i32 {
   region work(label: "deck.cli.list", limit: 16 * 1024 * 1024) {
@@ -89,6 +186,7 @@ pub fn list_recipes(opts: *const LocalOptions) i32 {
       return 2
     }
     f := &l.file
+    color := stdout_color()
     groups: [..]str
     #push(&groups, "")
     for *r in f.recipes {
@@ -99,19 +197,40 @@ pub fn list_recipes(opts: *const LocalOptions) i32 {
       }
       if !known { #push(&groups, r.group) }
     }
-    console.println("Recipes:")
+    if color {
+      console.println("{}Recipes:{}", AnsiBold, AnsiReset)
+    } else {
+      console.println("Recipes:")
+    }
     for g in groups {
-      if g.len > 0 { console.println("  [{}]", g) }
+      if g.len > 0 {
+        if color {
+          console.println("  {}[{}]{}", AnsiYellow, g, AnsiReset)
+        } else {
+          console.println("  [{}]", g)
+        }
+      }
       for *r in f.recipes {
         if r.private || r.group != g { continue }
         region scratch(from: &work) {
           head := r.name
           if r.args.len > 0 { head = strings.format("{} {}", r.name, usage_of(r)) }
           if r.aliases.len > 0 { head = strings.format("{} (alias: {})", head, strings.join(r.aliases, ", ")) }
-          if r.doc.len > 0 {
-            console.println("    {} {}# {}", head, pad_to(head.len, 30), r.doc)
+          if color {
+            styled := strings.format("{}{}{}", AnsiCyan, r.name, AnsiReset)
+            if r.args.len > 0 { styled = strings.format("{} {}", styled, usage_of(r)) }
+            if r.aliases.len > 0 { styled = strings.format("{} {}(alias: {}){}", styled, AnsiDim, strings.join(r.aliases, ", "), AnsiReset) }
+            if r.doc.len > 0 {
+              console.println("    {} {}{}# {}{}", styled, pad_to(head.len, 30), AnsiDim, r.doc, AnsiReset)
+            } else {
+              console.println("    {}", styled)
+            }
           } else {
-            console.println("    {}", head)
+            if r.doc.len > 0 {
+              console.println("    {} {}# {}", head, pad_to(head.len, 30), r.doc)
+            } else {
+              console.println("    {}", head)
+            }
           }
         }
       }
@@ -139,6 +258,8 @@ pub fn show_recipe(opts: *const LocalOptions) i32 {
     r := find_recipe(f, opts.recipe)
     if r == nil {
       console.eprintln("deck: no recipe '{}' in {}", opts.recipe, RecipeFileName)
+      did := suggest_recipe(f, opts.recipe)
+      if did.len > 0 { console.eprintln("did you mean '{}'?", did) }
       return 2
     }
     console.println("recipe {}", r.name)
@@ -204,6 +325,7 @@ nocopy struct LocalRun {
   /// 128 + the signal deck was sent (SIGINT or SIGTERM), or 0.
   stopped_by: i32,
   dam: str,
+  color: bool,
   /// Plans saved by dam plan steps of this invocation: target -> (path, changed).
   plans: [..]LocalPlan,
 }
@@ -437,7 +559,7 @@ pub fn run_local(opts: *const LocalOptions) i32 {
       return 1
     }
     defer signal.close(&signals)
-    lr := LocalRun{ opts: opts, base_env: base[..], signals: &signals }
+    lr := LocalRun{ opts: opts, base_env: base[..], signals: &signals, color: stderr_color(proc_env) }
     shell := VarShell.Local(&lr)
     ctx := make_recipe_ctx(f, base[..], opts.overrides, working_dir(), &shell)
     lr.ctx = &ctx
@@ -450,6 +572,10 @@ pub fn run_local(opts: *const LocalOptions) i32 {
     plan := flatten(&ctx, name, opts.args)
     if !plan.ok {
       console.eprintln("deck: {}", plan.error)
+      if find_recipe(f, name) == nil {
+        did := suggest_recipe(f, name)
+        if did.len > 0 { console.eprintln("did you mean '{}'?", did) }
+      }
       return 2
     }
     // Secrets: read from the process environment only (never dotenv) and never reach the terminal.
@@ -514,8 +640,8 @@ fn run_one(lr: *LocalRun, st: *const FlatStep) i32 in region {
       strings.push(&shown, shell_quote(x))
     }
   }
-  say(lr, strings.format("deck: {}", st.key))
-  say(lr, strings.text(&shown))
+  say(lr, format_step_start(st.key, lr.color))
+  say(lr, format_step_cmd(strings.text(&shown), lr.color))
   if lr.opts.dry_run { return 0 }
   if rs.kind == .Dam {
     fs.make_directory_all(join_dir(lr.ctx.file.dir, ".deck/plans")) catch {}
@@ -530,22 +656,28 @@ fn run_one(lr: *LocalRun, st: *const FlatStep) i32 in region {
   #reserve(&env_list, lr.base_env.len + extra.len)
   for *kv in lr.base_env { #push(&env_list, kv.*) }
   for *kv in extra { #push(&env_list, kv.*) }
+  started_ns := time.monotonic_ns()
   ex := spawn_local(lr, argv[..], rs.dir, env_list[..])
+  elapsed_ms := (time.monotonic_ns() - started_ns) / 1000000
+  dur := format_duration_ms(elapsed_ms)
   if !ex.started {
     console.eprintln("deck: {}: cannot start {}", st.key, argv[0])
     return 127
   }
   if ex.signal != 0 {
-    console.eprintln("deck: {} was killed by signal {}", st.key, ex.signal)
+    console.eprintln("{}", format_step_signal(st.key, ex.signal, dur, lr.color))
     return 128 + #cast(i32, ex.signal)
   }
-  if ex.code == 0 { return 0 }
+  if ex.code == 0 {
+    say(lr, format_step_ok(st.key, dur, lr.color))
+    return 0
+  }
   if changes_code != 0 && ex.code == changes_code {
-    say(lr, strings.format("deck: {}: changes found (exit status {})", st.key, ex.code))
+    say(lr, format_step_changes(st.key, ex.code, dur, lr.color))
     mark_plan_changed(lr, &rs)
     return 0
   }
-  console.eprintln("deck: {} failed (exit status {})", st.key, ex.code)
+  console.eprintln("{}", format_step_fail(st.key, ex.code, dur, lr.color))
   return #cast(i32, ex.code)
 }
 

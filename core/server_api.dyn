@@ -1020,12 +1020,22 @@ struct PollJob {
   applying: bool,
 }
 
+const PollStaleGraceNs: i64 = 5 * time.Second
+
+fn poll_deadline_stale(deadline_ns: i64, now_ns: i64) bool {
+  return now_ns > deadline_ns + PollStaleGraceNs
+}
+
 fn copy_into(dst: []u8, src: str) usize {
   return slice.copy(dst, #cast([]const u8, src))
 }
 
 fn h_worker_poll(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
   region req_mem(label: "deck.api.worker_poll", limit: 2 * 1024 * 1024, block: 64 * 1024) {
+    // Anchor the poll's wait window before acquiring the database lock for token auth:
+    // if auth itself stalls behind a DB lock outage long enough for the worker's HTTP
+    // client to time out, we must not reset the deadline and claim a run for a dead peer.
+    req_start := time.monotonic_ns()
     pre := prepare_bearer(req, st)
     if !pre.present {
       try send_err(res, st, 401, "a worker token is required")
@@ -1052,6 +1062,11 @@ fn h_worker_poll(res: *http.Response, req: *const http.Request, st: *ServerState
     }
     if wait < 0 { wait = 0 }
     if wait > st.poll_wait_secs { wait = st.poll_wait_secs }
+    deadline_ns := req_start + wait * time.Second
+    if st.stopping || poll_deadline_stale(deadline_ns, time.monotonic_ns()) {
+      try http.respond_str(res, "", .{ status: 204, headers: api_headers(st) })
+      return
+    }
     job := evented.job<PollJob>(res)
     if job == nil {
       try send_err(res, st, 503, "busy")
@@ -1060,7 +1075,7 @@ fn h_worker_poll(res: *http.Response, req: *const http.Request, st: *ServerState
     job.st = st
     job.pool_len = copy_into(job.pool[..], p.pool)
     job.worker_len = copy_into(job.worker[..], strings.format("{}/{}", clip(p.subject, 40), clip(name, 50)))
-    job.deadline_ns = time.monotonic_ns() + wait * time.Second
+    job.deadline_ns = deadline_ns
     job.run_len = 0
     job.lease_len = 0
     job.applying = false
@@ -1086,7 +1101,7 @@ fn poll_work(job: *PollJob) {
       // If acquiring the lock stalled well past the poll's wait window (e.g. a long DB lock wait),
       // the worker's HTTP request may already have timed out: return 204 instead of claiming a run
       // that could never reach the worker.
-      stopping = job.st.stopping || time.monotonic_ns() > deadline + 5 * time.Second
+      stopping = job.st.stopping || poll_deadline_stale(deadline, time.monotonic_ns())
       c := Claim{}
       if !stopping { c = claim_next(d, #cast(str, job.pool[..job.pool_len]), #cast(str, job.worker[..job.worker_len]), now_unix_secs()) }
       // A claim whose transaction did not commit was not won: the run is still queued.
@@ -1119,9 +1134,18 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
   region req_mem(label: "deck.api.worker_poll_finish", limit: 48 * 1024 * 1024, block: 64 * 1024) {
     st := job.st
     run_id := #cast(str, job.run_id[..job.run_len])
-    lock_deck(st.deck)
-    failed := false
     lease := #cast(str, job.lease[..job.lease_len])
+    lock_deck(st.deck)
+    if st.stopping || poll_deadline_stale(job.deadline_ns, time.monotonic_ns()) {
+      // If handing out the job stalled past the poll's wait window (e.g. DB lock contention),
+      // give the unhanded claim back so a live worker can take it instead of marking handed_at
+      // for a worker whose HTTP request may already have timed out.
+      _ = release_unhanded_claim(st.deck, run_id, lease, "the worker poll timed out before the job could be handed out")
+      _ = unlock_deck(st.deck)
+      try http.respond_str(res, "", .{ status: 204, headers: api_headers(st) })
+      return
+    }
+    failed := false
     spec := JobSpec{}
     for _ in 0..1 {
       spec = job_spec(st.deck, run_id, lease) catch {

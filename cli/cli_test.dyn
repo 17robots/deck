@@ -1,0 +1,47 @@
+// Unit tests for CLI per-subcommand --help and Levenshtein "did you mean" suggestions.
+
+use "core/strings"
+use "std/testing"
+
+fn test_subcommand_help_is_rich_and_focused() {
+  subs: [29]str = [
+    "run", "r", "list", "show", "init", "schemas",
+    "server", "worker", "whoami",
+    "stack", "pipeline", "stack list", "stack show", "stack create", "stack update", "stack delete",
+    "runs", "runs list", "runs show", "runs logs", "runs plan",
+    "runs trigger", "trigger", "runs approve", "approve",
+    "runs reject", "runs cancel", "runs discard",
+    "token",
+  ]
+  for s in subs {
+    h := subcommand_help(s)
+    testing.expect(h.len > 60, s)
+    testing.expect(strings.contains(h, "Usage:"), s)
+    testing.expect(strings.contains(h, "Examples:"), s)
+    testing.expect(!strings.contains(h, "a recipe runner for your machine"), s)
+  }
+  more: [6]str = ["identity", "user", "users", "notify", "audit", "completions"]
+  for s in more {
+    h := subcommand_help(s)
+    testing.expect(h.len > 60 && strings.contains(h, "Usage:") && strings.contains(h, "Examples:"), s)
+  }
+  su := subcommand_help("self-update")
+  testing.expect(su.len > 60 && strings.contains(su, "--check") && strings.contains(su, "Examples:"), "self-update help")
+  testing.expect(subcommand_help("nonexistent").len == 0, "unknown returns empty")
+}
+
+fn test_suggest_command_builtins_and_recipes() {
+  region {
+    recipes: [3]str = ["build", "test", "release"]
+    testing.expect(suggest_command("serer", recipes[..]) == "server", "server typo")
+    testing.expect(suggest_command("stak", recipes[..]) == "stack", "stack typo")
+    testing.expect(suggest_command("workr", recipes[..]) == "worker", "worker typo")
+    testing.expect(suggest_command("buld", recipes[..]) == "build", "recipe typo")
+    testing.expect(suggest_command("relese", recipes[..]) == "release", "release recipe typo")
+    testing.expect(suggest_command("trigger", recipes[..]) == "runs trigger", "top-level trigger hint")
+    testing.expect(suggest_command("approve", recipes[..]) == "runs approve", "top-level approve hint")
+    testing.expect(suggest_command("triger", recipes[..]) == "runs trigger", "trigger typo hint")
+    testing.expect(suggest_command("nope", recipes[..]).len == 0, "no noisy suggestion for nope")
+    testing.expect(suggest_command("zzzxyz", recipes[..]).len == 0, "no suggestion for unrelated input")
+  }
+}

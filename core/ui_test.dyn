@@ -221,3 +221,68 @@ fn test_ui_audit_cache_and_run_log_tail() {
     testing.expect(strings.contains(rr, "line-one") && strings.contains(rr, "line-three") && strings.contains(rr, "29 bytes"), "ui_run renders logs and size")
   }
 }
+
+fn test_ui_mobile_sidebar_and_stylesheet() {
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    st := ServerState{ deck: d }
+    sid := make_admin_session(d)
+
+    req := strings.format("GET /ui HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}\r\n\r\n", sid)
+    page := ui_dispatch(&st, req)
+    testing.expect(strings.starts_with(page, "HTTP/1.1 200 OK\r\n"), "ui 200")
+    testing.expect(strings.contains(page, "id=\"nav-toggle\" class=\"mobile-nav-toggle sidebar-toggle\""), "pure-CSS mobile checkbox toggle")
+    testing.expect(strings.contains(page, "<label for=\"nav-toggle\" class=\"mobile-nav-btn\""), "mobile Menu toggle label")
+    testing.expect(strings.contains(page, "<div class=\"sidebar-drawer\">"), "collapsible sidebar drawer")
+    testing.expect(!strings.contains(page, "<script"), "strictly zero JS")
+    testing.expect(!strings.contains(page, "<style"), "no inline style tag under strict CSP")
+
+    css := ui_dispatch(&st, "GET /ui/style.css HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    testing.expect(strings.starts_with(css, "HTTP/1.1 200 OK\r\n"), "style.css 200")
+    testing.expect(strings.contains(css, "@media (max-width: 840px)"), "mobile media query present")
+    testing.expect(strings.contains(css, ".mobile-nav-toggle:checked ~ .sidebar-drawer"), "pure-CSS drawer expand rule")
+  }
+}
+
+fn test_ui_run_auto_refresh_pause_and_log_end() {
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    st := ServerState{ deck: d }
+    sid := make_admin_session(d)
+
+    make_stack(d, "liveapp", "")
+    run_id := trigger(d, "liveapp", TypeTracked, ShaA)
+    append_log(d.store, run_id, "plan", "step 1: planning\nstep 2: checking\n") catch {}
+
+    // Active run defaults to 3s meta refresh, Pause link (?refresh=off), and #log-end jump anchor.
+    req_live := strings.format("GET /ui/runs/{} HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}\r\n\r\n", run_id, sid)
+    live := ui_dispatch(&st, req_live)
+    testing.expect(strings.starts_with(live, "HTTP/1.1 200 OK\r\n"), "live run 200")
+    testing.expect(strings.contains(live, "<meta http-equiv=\"refresh\" content=\"3\">"), "active run auto-refreshes every 3s")
+    want_pause := strings.format("href=\"/ui/runs/{}?refresh=off\">Pause auto-refresh</a>", run_id)
+    testing.expect(strings.contains(live, want_pause), "Pause auto-refresh link present")
+    testing.expect(strings.contains(live, "<span class=\"badge info\">auto-refresh 3s</span>"), "auto-refresh badge")
+    testing.expect(strings.contains(live, "<a class=\"btn xs ghost\" href=\"#log-end\">Jump to bottom &darr;</a>"), "Jump to bottom anchor")
+    testing.expect(strings.contains(live, "<span id=\"log-end\"></span></pre>"), "log-end anchor inside terminal")
+    testing.expect(!strings.contains(live, "<script"), "active run page stays zero-JS")
+
+    // With ?refresh=off: omits <meta http-equiv="refresh">, offers Resume auto-refresh (3s).
+    req_paused := strings.format("GET /ui/runs/{}?refresh=off HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}\r\n\r\n", run_id, sid)
+    paused := ui_dispatch(&st, req_paused)
+    testing.expect(strings.starts_with(paused, "HTTP/1.1 200 OK\r\n"), "paused run 200")
+    testing.expect(!strings.contains(paused, "<meta http-equiv=\"refresh\""), "refresh=off omits meta refresh")
+    want_resume := strings.format("href=\"/ui/runs/{}\">Resume auto-refresh (3s)</a>", run_id)
+    testing.expect(strings.contains(paused, want_resume), "Resume auto-refresh (3s) link present")
+    testing.expect(strings.contains(paused, "<span class=\"badge warn\">auto-refresh paused</span>"), "paused badge")
+    want_refresh := strings.format("<a class=\"btn sm\" href=\"/ui/runs/{}?refresh=off\">Refresh</a>", run_id)
+    testing.expect(strings.contains(paused, want_refresh), "manual Refresh preserves refresh=off")
+    testing.expect(strings.contains(paused, "<span id=\"log-end\"></span></pre>"), "log-end anchor still present when paused")
+
+    // Legacy ?norefresh=1 also omits meta refresh.
+    req_legacy := strings.format("GET /ui/runs/{}?norefresh=1 HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}\r\n\r\n", run_id, sid)
+    legacy := ui_dispatch(&st, req_legacy)
+    testing.expect(!strings.contains(legacy, "<meta http-equiv=\"refresh\""), "norefresh=1 still omits meta refresh")
+  }
+}

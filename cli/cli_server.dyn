@@ -38,7 +38,7 @@ const WorkerValFlags: [10]str = [
 fn check_cmd_flags(cmd_name: str, args: []const str, bool_flags: []const str, val_flags: []const str) i32 in region {
   sc := scan_flags(args, bool_flags, val_flags)
   if sc.help {
-    print_usage()
+    if !print_subcommand_help(cmd_name) { print_usage() }
     return 0
   }
   if !sc.ok {
@@ -528,7 +528,7 @@ fn cmd_stack(args: []const str) i32 in region {
   }
   sub := args[0]
   if sub == "-h" || sub == "--help" {
-    print_usage()
+    _ = print_subcommand_help("stack")
     return 0
   }
   rest := args[1..]
@@ -616,7 +616,7 @@ fn cmd_stack(args: []const str) i32 in region {
     console.println("{}d stack {}", sub, name)
     return 0
   }
-  console.eprintln("deck: unknown stack command '{}'", sub)
+  suggest_subcommand("stack", sub, StackSubcommands[..])
   return 2
 }
 
@@ -856,7 +856,7 @@ fn cmd_run(args: []const str) i32 in region {
   }
   sub := args[0]
   if sub == "-h" || sub == "--help" {
-    print_usage()
+    _ = print_subcommand_help("runs")
     return 0
   }
   rest := args[1..]
@@ -999,7 +999,7 @@ fn cmd_run(args: []const str) i32 in region {
     if note.len > 0 { console.println("{}", note) }
     return 0
   }
-  console.eprintln("deck: unknown runs command '{}'", sub)
+  suggest_subcommand("runs", sub, RunsSubcommands[..])
   return 2
 }
 
@@ -1107,7 +1107,7 @@ fn cmd_token(args: []const str) i32 in region {
   }
   sub := args[0]
   if sub == "-h" || sub == "--help" {
-    print_usage()
+    _ = print_subcommand_help("token")
     return 0
   }
   rest := args[1..]
@@ -1172,7 +1172,7 @@ fn cmd_token(args: []const str) i32 in region {
     console.println("revoked {}", id)
     return 0
   }
-  console.eprintln("deck: unknown token command '{}'", sub)
+  suggest_subcommand("token", sub, TokenSubcommands[..])
   return 2
 }
 
@@ -1189,7 +1189,7 @@ fn cmd_identity(args: []const str) i32 in region {
   }
   sub := args[0]
   if sub == "-h" || sub == "--help" {
-    print_usage()
+    _ = print_subcommand_help("identity")
     return 0
   }
   rest := args[1..]
@@ -1232,7 +1232,7 @@ fn cmd_identity(args: []const str) i32 in region {
     console.println("unmapped {}", json_field(r.body, "identity"))
     return 0
   }
-  console.eprintln("deck: unknown identity command '{}'", sub)
+  suggest_subcommand("identity", sub, IdentitySubcommands[..])
   return 2
 }
 
@@ -1251,7 +1251,7 @@ fn cmd_user(args: []const str) i32 in region {
   }
   sub := args[0]
   if sub == "-h" || sub == "--help" {
-    print_usage()
+    _ = print_subcommand_help("user")
     return 0
   }
   rest := args[1..]
@@ -1307,7 +1307,7 @@ fn cmd_user(args: []const str) i32 in region {
     console.println("revoked {}'s role and ended their sessions", subject)
     return 0
   }
-  console.eprintln("deck: unknown user command '{}'", sub)
+  suggest_subcommand("user", sub, UserSubcommands[..])
   return 2
 }
 
@@ -1445,7 +1445,7 @@ fn cmd_notify(args: []const str) i32 in region {
   }
   sub := args[0]
   if sub == "-h" || sub == "--help" {
-    print_usage()
+    _ = print_subcommand_help("notify")
     return 0
   }
   rest := args[1..]
@@ -1515,7 +1515,7 @@ fn cmd_notify(args: []const str) i32 in region {
     return 0
   }
   if sub != "set" {
-    console.eprintln("deck: unknown notify command '{}'", sub)
+    suggest_subcommand("notify", sub, NotifySubcommands[..])
     return 2
   }
   chk := check_cmd_flags("deck notify set", rest, ClientBoolFlags[..], NotifySetValFlags[..])
