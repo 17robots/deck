@@ -6,8 +6,7 @@ use "std/net/http"
 use "std/testing"
 
 fn ui_dispatch(st: *ServerState, raw_req: str) str in region {
-  router := http.router(server_routes[..], st)
-  router.fallback = h_fallback
+  router := make_server_router(st)
   testing.expect(!router.failed, "server router builds")
   framed := http.frame_request(raw_req, 64 * 1024) catch {
     testing.expect(false, raw_req)

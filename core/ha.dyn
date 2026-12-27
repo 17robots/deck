@@ -280,6 +280,7 @@ pub fn ha_loop(d: *Deck) {
     conn_mem := region(label: "deck.ha.conn", limit: 4 * 1024 * 1024)
     conn: db.Database = nil
     app := strings.format("deck leader {}", h.name)
+    leader_lock_sql := strings.format("SELECT pg_try_advisory_lock({})", LeaderLockId)
     for !ha_stopping(h) {
       sync.lock(&h.lock)
       leading := h.leader
@@ -326,7 +327,7 @@ pub fn ha_loop(d: *Deck) {
             }
           } else {
             got := false
-            q := db.prepare(conn, strings.format("SELECT pg_try_advisory_lock({})", LeaderLockId)) catch .{}
+            q := db.prepare(conn, leader_lock_sql) catch .{}
             if q.statement.conn != nil {
               if db.first(&q.statement) catch false { got = db.text(&q.statement, 0) == "t" }
               db.finalize(&q.statement)

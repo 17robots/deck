@@ -9,9 +9,11 @@
 // newest rows is detected as well; `--audit-anchor FILE` mirrors that checkpoint outside the
 // database, so restoring an older copy of the whole database is detected too.
 
+use crypto_core "core/crypto/core"
 use "core/crypto/hmac"
 use "core/io"
 use "core/parse"
+use "core/slice"
 use "core/strings"
 use "std/console"
 use "std/fs"
@@ -127,38 +129,21 @@ fn audit_key(store: *const Store) [32]u8 {
 
 pub fn audit_entry_mac(store: *const Store, preimage: str) str in region {
   k := audit_key(store)
+  defer crypto_core.zeroize_value(&k)
   return hmac_sha256_hex(k[..], preimage)
 }
 
 fn checkpoint_mac_with(key: *const [32]u8, buf: []u8, last_id: i64, count: i64, head: str) str {
   msg_buf: [256]u8
-  pos: usize = 0
-  pre := "deck-audit-checkpoint-v1;"
-  for i in 0..pre.len {
-    msg_buf[pos] = pre[i]
-    pos += 1
-  }
+  pos := slice.copy(msg_buf[..], #cast([]const u8, "deck-audit-checkpoint-v1;"))
   nbuf: [24]u8
-  s_id := fmt_i64_buf(nbuf[..], last_id)
-  for i in 0..s_id.len {
-    msg_buf[pos] = s_id[i]
-    pos += 1
-  }
+  pos += slice.copy(msg_buf[pos..], #cast([]const u8, fmt_i64_buf(nbuf[..], last_id)))
   msg_buf[pos] = ';'
   pos += 1
-  s_cnt := fmt_i64_buf(nbuf[..], count)
-  for i in 0..s_cnt.len {
-    msg_buf[pos] = s_cnt[i]
-    pos += 1
-  }
+  pos += slice.copy(msg_buf[pos..], #cast([]const u8, fmt_i64_buf(nbuf[..], count)))
   msg_buf[pos] = ';'
   pos += 1
-  copy_len := head.len
-  if pos + copy_len > msg_buf.len { copy_len = msg_buf.len - pos }
-  for i in 0..copy_len {
-    msg_buf[pos] = head[i]
-    pos += 1
-  }
+  pos += slice.copy(msg_buf[pos..], #cast([]const u8, head))
   return hmac_sha256_hex_buf(buf, key.*[..], msg_buf[..pos])
 }
 
@@ -170,6 +155,7 @@ fn format_checkpoint_with(key: *const [32]u8, ck: *const AuditCheckpoint) str in
 
 fn format_checkpoint(store: *const Store, ck: *const AuditCheckpoint) str in region {
   k := audit_key(store)
+  defer crypto_core.zeroize_value(&k)
   return format_checkpoint_with(&k, ck)
 }
 
@@ -200,13 +186,14 @@ fn read_checkpoint_with(store: *const Store, key: *const [32]u8) AuditCheckpoint
 
 fn read_checkpoint(store: *const Store) AuditCheckpoint!io.IoErr in region {
   k := audit_key(store)
+  defer crypto_core.zeroize_value(&k)
   return try read_checkpoint_with(store, &k)
 }
 
-fn write_checkpoint_with(store: *const Store, key: *const [32]u8, ck: *const AuditCheckpoint) !io.IoErr in region {
+fn write_checkpoint_text(store: *const Store, text: str) !io.IoErr {
   p := try db.prepare(store.db, "INSERT INTO meta (key, value) VALUES ('audit_checkpoint', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
   defer db.finalize(&p.statement)
-  try db.run(&p.statement, format_checkpoint_with(key, ck))
+  try db.run(&p.statement, text)
 }
 
 fn read_tip(store: *const Store) AuditCheckpoint!io.IoErr in region {
@@ -227,7 +214,7 @@ fn checkpoint_is_head(ck: *const AuditCheckpoint, head: *const AuditCheckpoint) 
   return ck.present && head.present && ck.last_id == head.last_id && ck.count == head.count && ct_equal(ck.head_hash, head.head_hash)
 }
 
-fn record_audit_in(store: *const Store, subject_in: str, action_in: str, target_in: str, outcome_in: str, detail_in: str) !io.IoErr in region {
+fn record_audit_in(store: *Store, subject_in: str, action_in: str, target_in: str, outcome_in: str, detail_in: str) !io.IoErr in region {
   // The MAC covers the text as stored: valid UTF-8 without NUL, which both databases keep
   // byte for byte (PostgreSQL would change anything else).
   subject := db.clean_text(subject_in)
@@ -238,6 +225,7 @@ fn record_audit_in(store: *const Store, subject_in: str, action_in: str, target_
   try db.begin(store.db)
   errdefer db.rollback(store.db) catch {}
   key := audit_key(store)
+  defer crypto_core.zeroize_value(&key)
   prev := try read_tip(store)
   old := try read_checkpoint_with(store, &key)
   if prev.present {
@@ -267,14 +255,16 @@ fn record_audit_in(store: *const Store, subject_in: str, action_in: str, target_
   // Advance the checkpoint only while it still describes the head this row chains onto: a
   // checkpoint that no longer matches (rows dropped or rewritten) stays, so verify keeps failing.
   advanced := false
+  ck_text: str = ""
   ck := AuditCheckpoint{ present: true, last_id: id, count: prev.count + 1, head_hash: eh }
   if !old.forged && (!old.present || checkpoint_is_head(&old, &prev)) {
-    try write_checkpoint_with(store, &key, &ck)
+    ck_text = format_checkpoint_with(&key, &ck)
+    try write_checkpoint_text(store, ck_text)
     advanced = true
   }
   try db.commit(store.db)
   if advanced && store.audit_anchor.len > 0 {
-    line := strings.format("{}\n", format_checkpoint_with(&key, &ck))
+    line := strings.format("{}\n", ck_text)
     if db.in_transaction(store.db) {
       // Outer critical section has not committed yet: buffer until unlock_deck confirms COMMIT.
       stage_pending_anchor(store, line)
@@ -285,7 +275,7 @@ fn record_audit_in(store: *const Store, subject_in: str, action_in: str, target_
 }
 
 /// Appends one row to the chain and advances the checkpoint, in one transaction.
-pub fn record_audit(store: *const Store, subject_in: str, action_in: str, target_in: str, outcome_in: str, detail_in: str) !io.IoErr {
+pub fn record_audit(store: *Store, subject_in: str, action_in: str, target_in: str, outcome_in: str, detail_in: str) !io.IoErr {
   raw_len := subject_in.len + action_in.len + target_in.len + outcome_in.len + detail_in.len
   if raw_len <= 1024 && store.audit_anchor.len <= 512 {
     buf: [12 * KiB]u8
@@ -300,12 +290,10 @@ pub fn record_audit(store: *const Store, subject_in: str, action_in: str, target
 }
 
 /// Buffers a checkpoint line on `store` to be flushed after the outer transaction commits.
-fn stage_pending_anchor(store: *const Store, line: str) {
-  s := #cast(*Store, store)
-  if line.len > s.pending_anchor_buf.len { return }
-  for i in 0..line.len { s.pending_anchor_buf[i] = line[i] }
-  s.pending_anchor_len = line.len
-  s.pending_anchor_ready = true
+fn stage_pending_anchor(store: *Store, line: str) {
+  if line.len > store.pending_anchor_buf.len { return }
+  store.pending_anchor_len = slice.copy(store.pending_anchor_buf[..], #cast([]const u8, line))
+  store.pending_anchor_ready = true
 }
 
 /// Flushes any staged audit anchor line to disk (called by unlock_deck AFTER COMMIT succeeds).
@@ -370,6 +358,7 @@ pub fn verify_audit_row_mac(store: *const Store, id: i64) bool {
       entry_hash: db.text(&q.statement, 8),
     }
     key := audit_key(store)
+    defer crypto_core.zeroize_value(&key)
     pre := audit_preimage(r.id, r.prev_hash, r.created_at, r.subject, r.action, r.target, r.outcome, r.detail)
     want_buf: [64]u8
     want := hmac_sha256_hex_buf(want_buf[..], key[..], pre)
@@ -383,6 +372,7 @@ pub fn check_audit_anchor(store: *const Store, anchor_path: str) str in region {
   raw := fs.read_text_bounded(anchor_path, 4096) catch ""
   if raw.len == 0 { return strings.format("cannot read the audit anchor {}", anchor_path) }
   key := audit_key(store)
+  defer crypto_core.zeroize_value(&key)
   ck := parse_checkpoint_with(&key, raw)
   if ck.forged { return "the audit anchor's MAC does not verify (not written with this master key, or edited)" }
   if !ck.present { return "the audit anchor is malformed" }
@@ -469,8 +459,7 @@ pub const AuditChunk: i64 = 2000
 /// Starts a walk (under the lock). Fails when the log cannot be read.
 pub fn audit_walk_start(store: *const Store, w: *AuditWalk) bool in region {
   w.* = .{}
-  for c, i in "genesis" { w.expected_prev[i] = c }
-  w.prev_len = 7
+  w.prev_len = slice.copy(w.expected_prev[..], #cast([]const u8, "genesis"))
   w.ck = read_checkpoint(store) catch {
     audit_walk_fail(w, .ReadCheckpoint, .{ ok: false })
     return false
@@ -527,6 +516,7 @@ pub fn audit_walk_rows(store: *const Store, w: *AuditWalk) []AuditRecord in regi
 pub fn audit_walk_check(store: *const Store, w: *AuditWalk, rows: []const AuditRecord) {
   if rows.len == 0 || w.done { return }
   key := audit_key(store)
+  defer crypto_core.zeroize_value(&key)
   want_buf: [64]u8
   region scratch(label: "deck.audit.walk_check", limit: 1024 * 1024) {
     pre := strings.make_builder(512)
@@ -543,8 +533,7 @@ pub fn audit_walk_check(store: *const Store, w: *AuditWalk, rows: []const AuditR
         audit_walk_fail(w, .Tampered, .{ ok: false, checked: w.checked, broken_id: r.id, last_id: w.last_id })
         return
       }
-      for c, i in r.entry_hash { w.expected_prev[i] = c }
-      w.prev_len = r.entry_hash.len
+      w.prev_len = slice.copy(w.expected_prev[..], #cast([]const u8, r.entry_hash))
       w.checked += 1
       w.last_id = r.id
       if w.ck.present && r.id == w.ck.last_id {
@@ -619,11 +608,9 @@ pub fn audit_walk_from_cache(w: *AuditWalk, cache: *const AuditCache, ck: AuditC
     last_id: cache.last_id,
   }
   if cache.checked == 0 {
-    for c, i in "genesis" { w.expected_prev[i] = c }
-    w.prev_len = 7
+    w.prev_len = slice.copy(w.expected_prev[..], #cast([]const u8, "genesis"))
   } else {
-    for i in 0..cache.head_len { w.expected_prev[i] = cache.head_hash[i] }
-    w.prev_len = cache.head_len
+    w.prev_len = slice.copy(w.expected_prev[..], cache.head_hash[..cache.head_len])
   }
 }
 
@@ -636,7 +623,6 @@ pub fn audit_cache_update(cache: *AuditCache, r: *const AuditVerifyResult) {
   cache.valid = true
   cache.last_id = r.last_id
   cache.checked = r.checked
-  cache.head_len = r.head_hash.len
+  cache.head_len = slice.copy(cache.head_hash[..], #cast([]const u8, r.head_hash))
   cache.cached_at = now_unix_secs()
-  for i in 0..r.head_hash.len { cache.head_hash[i] = r.head_hash[i] }
 }

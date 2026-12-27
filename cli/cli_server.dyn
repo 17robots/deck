@@ -1,6 +1,7 @@
 // deck CLI: server, worker, and remote client administration commands (stacks, runs, tokens,
 // identities, users, notifications, and audit).
 
+use crypto_core "core/crypto/core"
 use "core/io"
 use "core/parse"
 use json "core/encoding/json"
@@ -88,6 +89,7 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
       console.eprintln("deck: DECK_MASTER_KEY must be 64 hex digits, or {}/master.key must be readable and valid", data_dir)
       return 1
     }
+    defer crypto_core.zeroize_value(&key)
     ha: *core.Ha = nil
     if pg_raw.len > 0 {
       url := db.parse_pg_url(pg_raw)
@@ -1342,6 +1344,7 @@ fn cmd_audit(args: []const str) i32 in region {
       console.eprintln("deck: cannot read the master key of {}", data_dir)
       return 1
     }
+    defer crypto_core.zeroize_value(&key)
     store := core.open_store(db_path, key) catch {
       console.eprintln("deck: cannot open {}", db_path)
       return 1

@@ -174,7 +174,7 @@ repository:
 ```sh
 mise install          # the pinned Dyn SDK, dcf and dam
 just deps build       # dyn get; dyn build . --output build/deck
-just test             # unit tests, plain, --race and --check-memory --check-overflow
+just test             # unit tests, plain, --race and --check-memory
 just smoke            # live suites: smoke_local.sh (the recipe runner), smoke.sh (needs dam, git,
                       # curl, python3) and smoke_basic.sh
 just site             # the documentation site into build/site (pure Dyn, site/)

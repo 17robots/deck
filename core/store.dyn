@@ -7,6 +7,7 @@
 // Every function expects the caller to serialize access (the server holds one mutex around
 // the store).
 
+use crypto_core "core/crypto/core"
 use "core/io"
 use "core/slice"
 use "core/strings"
@@ -343,6 +344,7 @@ pub fn pg_open_error(url: db.PgUrl, ca_file: str, err: io.IoErr) str in region {
 }
 
 pub fn close_store(store: *Store) {
+  crypto_core.zeroize_value(&store.master_key)
   if !store.open { return }
   plan_cache_close(store.plan_cache)
   store.plan_cache = nil
@@ -663,6 +665,11 @@ const SqlListRunsStackState: str = "SELECT id, stack, run_type, state, trigger, 
 const SqlListRunsStack: str = "SELECT id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes FROM runs WHERE stack = ? ORDER BY created_at DESC, rowid DESC LIMIT ?"
 const SqlListRunsState: str = "SELECT id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes FROM runs WHERE state = ? ORDER BY created_at DESC, rowid DESC LIMIT ?"
 const SqlListRunsAll: str = "SELECT id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?"
+const SqlListRunsBeforeStackState: str = "SELECT id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes FROM runs WHERE stack = ? AND state = ? AND (created_at < ? OR (created_at = ? AND rowid < ?)) ORDER BY created_at DESC, rowid DESC LIMIT ?"
+const SqlListRunsBeforeStack: str = "SELECT id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes FROM runs WHERE stack = ? AND (created_at < ? OR (created_at = ? AND rowid < ?)) ORDER BY created_at DESC, rowid DESC LIMIT ?"
+const SqlListRunsBeforeState: str = "SELECT id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes FROM runs WHERE state = ? AND (created_at < ? OR (created_at = ? AND rowid < ?)) ORDER BY created_at DESC, rowid DESC LIMIT ?"
+const SqlListRunsBeforeAll: str = "SELECT id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes FROM runs WHERE (created_at < ? OR (created_at = ? AND rowid < ?)) ORDER BY created_at DESC, rowid DESC LIMIT ?"
+const SqlListExpiredLeasedRuns: str = "SELECT id, stack, run_type, state, trigger, triggered_by, branch, commit_sha, pr_number, message, config_version, has_changes, plan_summary, policy_json, policy_denies, policy_warns, error, worker, lease_hash, lease_expires, cancel_requested, created_at, updated_at, started_at, finished_at, author, rollback, pool, args, gate_approvals, inputs, outputs, handed_at, gate_index, gate_question, log_bytes FROM runs WHERE state IN ('preparing','planning','applying') AND lease_expires > 0 AND lease_expires <= ? ORDER BY created_at ASC, rowid ASC"
 
 pub fn get_run(store: *const Store, id: str) RunRecord!io.IoErr in region {
   q := try db.prepare(store.db, SqlGetRun)
@@ -694,6 +701,11 @@ pub fn list_runs(store: *const Store, stack: str, state: str, limit: i64) []RunR
   }
   defer db.finalize(&q.statement)
   rows: [..]RunRecord
+  if limit > 0 {
+    cap := limit
+    if cap > 64 { cap = 64 }
+    #reserve(&rows, #cast(usize, cap))
+  }
   for try db.next(&q.statement) {
     #push(&rows, read_run_row(&q.statement))
   }
@@ -729,24 +741,29 @@ pub fn list_runs_before(store: *const Store, stack: str, state: str, before_id: 
   b_rowid := db.integer(&cq.statement, 1)
   q: db.Prepared
   if stack.len > 0 && state.len > 0 {
-    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE stack = ? AND state = ? AND (created_at < ? OR (created_at = ? AND rowid < ?)) ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    q = try db.prepare(store.db, SqlListRunsBeforeStackState)
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, stack, state, b_created, b_created, b_rowid, limit)
   } else if stack.len > 0 {
-    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE stack = ? AND (created_at < ? OR (created_at = ? AND rowid < ?)) ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    q = try db.prepare(store.db, SqlListRunsBeforeStack)
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, stack, b_created, b_created, b_rowid, limit)
   } else if state.len > 0 {
-    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE state = ? AND (created_at < ? OR (created_at = ? AND rowid < ?)) ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    q = try db.prepare(store.db, SqlListRunsBeforeState)
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, state, b_created, b_created, b_rowid, limit)
   } else {
-    q = try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE (created_at < ? OR (created_at = ? AND rowid < ?)) ORDER BY created_at DESC, rowid DESC LIMIT ?", RunCols))
+    q = try db.prepare(store.db, SqlListRunsBeforeAll)
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, b_created, b_created, b_rowid, limit)
   }
   defer db.finalize(&q.statement)
   rows: [..]RunRecord
+  if limit > 0 {
+    cap := limit
+    if cap > 64 { cap = 64 }
+    #reserve(&rows, #cast(usize, cap))
+  }
   for try db.next(&q.statement) {
     #push(&rows, read_run_row(&q.statement))
   }
@@ -776,7 +793,7 @@ pub fn stack_has_pending_drift_or_apply(store: *const Store, stack: str) bool!io
 
 /// Active worker runs whose lease has already expired at `now`.
 pub fn list_expired_leased_runs(store: *const Store, now: i64) []RunRecord!io.IoErr in region {
-  q := try db.prepare(store.db, strings.format("SELECT {} FROM runs WHERE state IN ('preparing','planning','applying') AND lease_expires > 0 AND lease_expires <= ? ORDER BY created_at ASC, rowid ASC", RunCols))
+  q := try db.prepare(store.db, SqlListExpiredLeasedRuns)
   defer db.finalize(&q.statement)
   try db.query(&q.statement, now)
   rows: [..]RunRecord
@@ -994,6 +1011,11 @@ pub fn list_logs(store: *const Store, run_id: str, after: i64, limit: i64) []Log
   defer db.finalize(&q.statement)
   try db.query(&q.statement, run_id, after, limit)
   rows: [..]LogEntry
+  if limit > 0 {
+    cap := limit
+    if cap > 64 { cap = 64 }
+    #reserve(&rows, #cast(usize, cap))
+  }
   for try db.next(&q.statement) {
     #push(&rows, .{ id: db.integer(&q.statement, 0), phase: db.text(&q.statement, 1), data: db.text(&q.statement, 2), created_at: db.integer(&q.statement, 3) })
   }
@@ -1520,6 +1542,8 @@ pub fn enqueue_outbox(store: *const Store, o: *const OutboxRecord) !io.IoErr {
 const SqlClaimOutbox: str = "SELECT id, kind, channel, event, stack, run_id, payload, attempts, next_at, state, last_error, created_at, updated_at, claim FROM outbox WHERE state = 'pending' AND next_at <= ? ORDER BY next_at, id LIMIT ?"
 const SqlListOutboxRun: str = "SELECT id, kind, channel, event, stack, run_id, payload, attempts, next_at, state, last_error, created_at, updated_at, claim FROM outbox WHERE run_id = ? ORDER BY id DESC LIMIT ?"
 const SqlListOutboxAll: str = "SELECT id, kind, channel, event, stack, run_id, payload, attempts, next_at, state, last_error, created_at, updated_at, claim FROM outbox ORDER BY id DESC LIMIT ?"
+const SqlListOutboxBeforeRun: str = "SELECT id, kind, channel, event, stack, run_id, payload, attempts, next_at, state, last_error, created_at, updated_at, claim FROM outbox WHERE run_id = ? AND id < ? ORDER BY id DESC LIMIT ?"
+const SqlListOutboxBeforeAll: str = "SELECT id, kind, channel, event, stack, run_id, payload, attempts, next_at, state, last_error, created_at, updated_at, claim FROM outbox WHERE id < ? ORDER BY id DESC LIMIT ?"
 
 /// Pending deliveries that are due, oldest first, each claimed for `hold_secs` under a new
 /// claim token (a dispatcher that dies mid-delivery leaves them to be retried then; one that
@@ -1529,6 +1553,11 @@ pub fn claim_outbox(store: *const Store, now: i64, limit: i64, hold_secs: i64) [
   defer db.finalize(&q.statement)
   try db.query(&q.statement, now, limit)
   rows: [..]OutboxRecord
+  if limit > 0 {
+    cap := limit
+    if cap > 64 { cap = 64 }
+    #reserve(&rows, #cast(usize, cap))
+  }
   for try db.next(&q.statement) { #push(&rows, read_outbox_row(&q.statement)) }
   out := rows[..]
   if out.len == 0 { return out }
@@ -1594,6 +1623,11 @@ pub fn list_outbox(store: *const Store, run_id: str, limit: i64) []OutboxRecord!
   }
   defer db.finalize(&q.statement)
   rows: [..]OutboxRecord
+  if limit > 0 {
+    cap := limit
+    if cap > 64 { cap = 64 }
+    #reserve(&rows, #cast(usize, cap))
+  }
   for try db.next(&q.statement) { #push(&rows, read_outbox_row(&q.statement)) }
   return rows[..]
 }
@@ -1603,16 +1637,21 @@ pub fn list_outbox_before(store: *const Store, run_id: str, before_id: i64, limi
   if before_id <= 0 { return try list_outbox(store, run_id, limit) }
   q: db.Prepared
   if run_id.len > 0 {
-    q = try db.prepare(store.db, strings.format("SELECT {} FROM outbox WHERE run_id = ? AND id < ? ORDER BY id DESC LIMIT ?", OutboxCols))
+    q = try db.prepare(store.db, SqlListOutboxBeforeRun)
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, run_id, before_id, limit)
   } else {
-    q = try db.prepare(store.db, strings.format("SELECT {} FROM outbox WHERE id < ? ORDER BY id DESC LIMIT ?", OutboxCols))
+    q = try db.prepare(store.db, SqlListOutboxBeforeAll)
     errdefer db.finalize(&q.statement)
     try db.query(&q.statement, before_id, limit)
   }
   defer db.finalize(&q.statement)
   rows: [..]OutboxRecord
+  if limit > 0 {
+    cap := limit
+    if cap > 64 { cap = 64 }
+    #reserve(&rows, #cast(usize, cap))
+  }
   for try db.next(&q.statement) { #push(&rows, read_outbox_row(&q.statement)) }
   return rows[..]
 }

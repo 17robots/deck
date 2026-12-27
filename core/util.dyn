@@ -67,6 +67,19 @@ pub fn find_byte(s: str, needle: u8) usize {
 
 const HexDigits: str = "0123456789abcdef"
 
+fn make_hex_decode_table() [256]i8 {
+  t: [256]i8
+  for i in 0..256 { t[i] = -1 }
+  for i in 0..10 { t['0' + i] = #cast(i8, i) }
+  for i in 0..6 {
+    t['a' + i] = #cast(i8, 10 + i)
+    t['A' + i] = #cast(i8, 10 + i)
+  }
+  return t
+}
+
+const HexDecodeTable := make_hex_decode_table()
+
 /// Lowercase hex encoding into a caller-supplied buffer (`dst.len >= data.len * 2`).
 pub fn hex_encode_into(dst: []u8, data: []const u8) str {
   for i in 0..data.len {
@@ -77,22 +90,15 @@ pub fn hex_encode_into(dst: []u8, data: []const u8) str {
   return #cast(str, dst[..data.len * 2])
 }
 
-fn hex_nibble(c: u8) i32 {
-  if c >= '0' && c <= '9' { return c - '0' }
-  if c >= 'a' && c <= 'f' { return (c - 'a') + 10 }
-  if c >= 'A' && c <= 'F' { return (c - 'A') + 10 }
-  return -1
-}
-
 /// Decodes hex `text` into a caller-supplied buffer (`dst.len >= text.len / 2`), returning byte count.
 pub fn hex_decode_into(dst: []u8, text: str) usize!io.IoErr {
   if (text.len & 1) != 0 { fail .InvalidInput }
   n := text.len / 2
   if n > dst.len { fail .InvalidInput }
   for i in 0..n {
-    hi := hex_nibble(text[i * 2])
-    lo := hex_nibble(text[i * 2 + 1])
-    if hi < 0 || lo < 0 { fail .InvalidInput }
+    hi := #cast(i32, HexDecodeTable[text[i * 2]])
+    lo := #cast(i32, HexDecodeTable[text[i * 2 + 1]])
+    if (hi | lo) < 0 { fail .InvalidInput }
     dst[i] = #cast(u8, (hi << 4) | lo)
   }
   return n

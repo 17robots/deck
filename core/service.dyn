@@ -7,10 +7,55 @@ use "core/io"
 use "core/encoding/base64"
 use json "core/encoding/json"
 use "core/strings"
+use atomic "core/sync/atomic"
 use "std/sync"
 use db "../db"
 
-pub struct Deck {
+/// A Sync condition-variable wake signal for background threads and long-poll waiters.
+pub nocopy struct WakeSignal {
+  lock: sync.Mutex,
+  cond: sync.Condition,
+  gen: atomic.AtomicU64,
+  stop: atomic.AtomicU32,
+}
+
+pub fn wake_notify(w: *const WakeSignal) {
+  sync.lock(&w.lock)
+  _ = atomic.fetch_add_u64(&w.gen, 1, atomic.Release)
+  sync.condition_broadcast(&w.cond)
+  sync.unlock(&w.lock)
+}
+
+pub fn wake_stop(w: *const WakeSignal) {
+  sync.lock(&w.lock)
+  atomic.store_u32(&w.stop, 1, atomic.Release)
+  _ = atomic.fetch_add_u64(&w.gen, 1, atomic.Release)
+  sync.condition_broadcast(&w.cond)
+  sync.unlock(&w.lock)
+}
+
+pub fn wake_stopped(w: *const WakeSignal) bool {
+  return atomic.load_u32(&w.stop, atomic.Acquire) != 0
+}
+
+pub fn wake_gen(w: *const WakeSignal) u64 {
+  sync.lock(&w.lock)
+  g := atomic.load_u64(&w.gen, atomic.Acquire)
+  sync.unlock(&w.lock)
+  return g
+}
+
+pub fn wake_wait(w: *const WakeSignal, gen: u64, wait_ns: i64) bool {
+  sync.lock(&w.lock)
+  defer sync.unlock(&w.lock)
+  if atomic.load_u32(&w.stop, atomic.Acquire) != 0 { return false }
+  if atomic.load_u64(&w.gen, atomic.Acquire) == gen {
+    _ = sync.condition_wait_timeout(&w.cond, &w.lock, wait_ns) catch .TimedOut
+  }
+  return atomic.load_u32(&w.stop, atomic.Acquire) == 0
+}
+
+pub nocopy struct Deck {
   store: *Store,
   lock: sync.Mutex,
   /// How long a worker's claim on a run lives without a heartbeat.
@@ -27,43 +72,28 @@ pub struct Deck {
   /// Several servers on one PostgreSQL database (nil on SQLite).
   ha: *Ha,
   /// Wakeup signal for worker long-poll threads when runs become claimable or shutdown starts.
-  work_lock: sync.Mutex,
-  work_cond: sync.Condition,
-  work_gen: u64,
+  work_wake: WakeSignal,
   /// Wakeup signal for the outbox dispatcher when deliveries are enqueued, leadership changes, or shutdown starts.
-  outbox_lock: sync.Mutex,
-  outbox_cond: sync.Condition,
-  outbox_gen: u64,
+  outbox_wake: WakeSignal,
   /// Wakeup signal for the background ticker when leases are claimed, schedules change, leadership changes, or shutdown starts.
-  ticker_lock: sync.Mutex,
-  ticker_cond: sync.Condition,
-  ticker_gen: u64,
+  ticker_wake: WakeSignal,
   /// Cached verified tip of the audit chain (guarded by `lock`).
   audit_cache: AuditCache,
 }
 
 /// Wakes any worker long-poll threads waiting for runnable work.
 pub fn notify_work(d: *Deck) {
-  sync.lock(&d.work_lock)
-  d.work_gen += 1
-  sync.condition_broadcast(&d.work_cond)
-  sync.unlock(&d.work_lock)
+  wake_notify(&d.work_wake)
 }
 
 /// Wakes the outbox dispatcher thread so newly queued deliveries send without polling delay.
 pub fn notify_outbox(d: *Deck) {
-  sync.lock(&d.outbox_lock)
-  d.outbox_gen += 1
-  sync.condition_broadcast(&d.outbox_cond)
-  sync.unlock(&d.outbox_lock)
+  wake_notify(&d.outbox_wake)
 }
 
 /// Wakes the background ticker thread when a lease is claimed or a schedule changes.
 pub fn notify_ticker(d: *Deck) {
-  sync.lock(&d.ticker_lock)
-  d.ticker_gen += 1
-  sync.condition_broadcast(&d.ticker_cond)
-  sync.unlock(&d.ticker_lock)
+  wake_notify(&d.ticker_wake)
 }
 
 /// The result of an operation: `status` is the HTTP status to answer with.
@@ -283,13 +313,14 @@ pub fn apply_stack_json(c: *BodyCheck, s: *StackRecord, obj: *const json.Value) 
   if json.kind(af) == .Array {
     names: [..]str
     #reserve(&names, json.count(af))
-    for i in 0..json.count(af) {
-      e := json.at(af, i)
+    e := af.first
+    for e != nil {
       if json.kind(e) != .String || !valid_name(e.text) {
         bc_fail(c, "after", "must be a list of pipeline names")
         break
       }
       #push(&names, e.text)
+      e = e.next
     }
     s.upstreams = strings.join(names[..], ",")
   } else if json.kind(af) != .Missing && json.kind(af) != .Null {
@@ -299,13 +330,14 @@ pub fn apply_stack_json(c: *BodyCheck, s: *StackRecord, obj: *const json.Value) 
   if json.kind(ps) == .Array {
     names: [..]str
     #reserve(&names, json.count(ps))
-    for i in 0..json.count(ps) {
-      e := json.at(ps, i)
+    e := ps.first
+    for e != nil {
       if json.kind(e) != .String {
         bc_fail(c, "protected_steps", "must be a list of step names")
         break
       }
       #push(&names, e.text)
+      e = e.next
     }
     s.protected_steps = strings.join(names[..], ",")
   } else if json.kind(ps) != .Missing && json.kind(ps) != .Null {
@@ -318,13 +350,15 @@ pub fn apply_stack_json(c: *BodyCheck, s: *StackRecord, obj: *const json.Value) 
   u := json.object_get(obj, "unset")
   k := json.kind(u)
   if k == .Array {
-    for i in 0..json.count(u) {
-      e := json.at(u, i)
+    #reserve(&unset, json.count(u))
+    e := u.first
+    for e != nil {
       if json.kind(e) != .String {
         bc_fail(c, "unset", "must be a list of variable names")
         break
       }
       #push(&unset, e.text)
+      e = e.next
     }
   } else if k != .Missing && k != .Null {
     bc_fail(c, "unset", "must be a list of variable names")
@@ -521,8 +555,9 @@ pub fn bc_args(c: *BodyCheck, obj: *const json.Value) []str in region {
   }
   if n == 0 { return empty }
   out := #alloc([]str, n)
-  for i in 0..n {
-    e := json.at(v, i)
+  e := v.first
+  i: usize = 0
+  for e != nil && i < n {
     if json.kind(e) != .String || e.text.len > MaxRunArgBytes {
       bc_fail(c, "args", strings.format("must be strings of at most {} bytes", MaxRunArgBytes))
       return empty
@@ -534,6 +569,8 @@ pub fn bc_args(c: *BodyCheck, obj: *const json.Value) []str in region {
       }
     }
     out[i] = e.text
+    i += 1
+    e = e.next
   }
   return out
 }

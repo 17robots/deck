@@ -1,0 +1,10 @@
+#raw
+#target(kernel: linux)
+// Raw memory view of Linux's initial environ range (env_start..env_end from /proc/self/stat),
+// isolated here so core/proc_linux.dyn stays safe.
+
+fn scrub_proc_env_range(start: usize, len: usize, names: []const str) bool {
+  block := #slice(#cast(*u8, start), len)
+  _ = scrub_env_block(block, names)
+  return !env_block_holds(block, names)
+}

@@ -4,11 +4,13 @@
 // unknown key id refetches the keys, at most every ten seconds.
 
 use "core/bytes"
+use crypto_core "core/crypto/core"
 use "core/crypto/p256"
 use "core/crypto/rsa"
 use "core/crypto/sha256"
 use "core/encoding/base64"
 use json "core/encoding/json"
+use "core/slice"
 use "core/strings"
 use "core/io"
 use "std/net/http"
@@ -112,6 +114,7 @@ fn oidc_login_aad(cfg: *const OidcConfig) str in region {
 /// The cookie value for `l`.
 pub fn seal_oidc_login(master: *const [32]u8, cfg: *const OidcConfig, l: *const OidcLogin) str!io.IoErr in region out {
   key := purpose_key(master, "deck-oidc-login-key-v1")
+  defer crypto_core.zeroize_value(&key)
   region scratch(label: "deck.oidc.seal_login", limit: 16 * 1024, zero_on_exit: true) {
     plain := json.marshal<OidcLogin>(l.*) catch { fail .InvalidInput }
     aad := oidc_login_aad(cfg)
@@ -126,6 +129,7 @@ pub fn seal_oidc_login(master: *const [32]u8, cfg: *const OidcConfig, l: *const 
 pub fn open_oidc_login(master: *const [32]u8, cfg: *const OidcConfig, sealed: str, now: i64) OidcLogin in region out {
   if sealed.len == 0 || sealed.len > 2048 { return .{} }
   key := purpose_key(master, "deck-oidc-login-key-v1")
+  defer crypto_core.zeroize_value(&key)
   region scratch(label: "deck.oidc.open_login", limit: 16 * 1024, zero_on_exit: true) {
     plain := open_with(&key, oidc_login_aad(cfg), sealed) catch ""
     if plain.len == 0 { return .{} }
@@ -323,9 +327,12 @@ pub fn parse_jwks(body: []const u8) []Jwk in region {
   if json.kind(keys) != .Array { return out[..] }
   n := json.count(keys)
   #reserve(&out, n)
-  for i in 0..n {
-    k := json.at(keys, i)
-    if json.kind(k) != .Object { continue }
+  k := keys.first
+  for k != nil {
+    if json.kind(k) != .Object {
+      k = k.next
+      continue
+    }
     empty_b: []u8
     j := Jwk{
       kid: json_text(k, "kid"), kty: json_text(k, "kty"), alg: json_text(k, "alg"), usage: json_text(k, "use"),
@@ -334,8 +341,12 @@ pub fn parse_jwks(body: []const u8) []Jwk in region {
       x: b64url_decode(json_text(k, "x")) catch empty_b,
       y: b64url_decode(json_text(k, "y")) catch empty_b,
     }
-    if j.kty == "EC" && json_text(k, "crv") != "P-256" { continue }
+    if j.kty == "EC" && json_text(k, "crv") != "P-256" {
+      k = k.next
+      continue
+    }
     #push(&out, j)
+    k = k.next
   }
   return out[..]
 }
@@ -416,8 +427,7 @@ fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool, kid_hi
     }
     if o.failed_at > 0 && now - o.failed_at < FailureCacheSecs {
       why_buf: [240]u8
-      why_len := o.failed_len
-      for i in 0..why_len { why_buf[i] = o.failed_why[i] }
+      why_len := slice.copy(why_buf[..], o.failed_why[..o.failed_len])
       sync.unlock(&o.lock)
       return .{ error: #clone(#cast(str, why_buf[..why_len])) }
     }
@@ -484,9 +494,7 @@ fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool, kid_hi
             }
           }
         }
-        why_len = why.len
-        if why_len > why_buf.len { why_len = why_buf.len }
-        for i in 0..why_len { why_buf[i] = why[i] }
+        why_len = slice.copy(why_buf[..], #cast([]const u8, why))
       }
 
       sync.lock(&o.lock)
@@ -499,8 +507,7 @@ fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool, kid_hi
       done := now_unix_secs()
       if why_len > 0 {
         o.failed_at = done
-        for i in 0..why_len { o.failed_why[i] = why_buf[i] }
-        o.failed_len = why_len
+        o.failed_len = slice.copy(o.failed_why[..], why_buf[..why_len])
         o.updating = false
         o.fetching = false
         sync.condition_broadcast(&o.fetched)
@@ -602,10 +609,8 @@ fn verify_signature(alg: str, signing_input: []const u8, sig: []const u8, k: *co
     if k.kty != "EC" || k.x.len != 32 || k.y.len != 32 || sig.len != 64 { return false }
     pubkey: [65]u8
     pubkey[0] = 4
-    for i in 0..32 {
-      pubkey[1 + i] = k.x[i]
-      pubkey[33 + i] = k.y[i]
-    }
+    _ = slice.copy(pubkey[1..33], k.x)
+    _ = slice.copy(pubkey[33..65], k.y)
     return p256.verify(sig, signing_input, pubkey[..])
   }
   return false

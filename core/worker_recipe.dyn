@@ -68,8 +68,7 @@ fn clean_git_rel_dir(p: str) str in region {
   return strings.text(&b)
 }
 
-fn worker_var_shell(user: rawptr, argv: []const str, dir: str) ShellOut in region {
-  job := #cast(*Job, user)
+fn worker_var_shell(job: *Job, argv: []const str, dir: str) ShellOut in region {
   args: [..]str
   #reserve(&args, argv.len)
   #push(&args, job_program(job, argv[0]))
@@ -316,7 +315,7 @@ fn recipe_job(job: *Job, ws: str, src: str, dir: str, policies: []const str) Job
   }
   env := env_kvs(job.env)
   safe_env := env_kvs_without_secrets(job.env, spec.secrets)
-  shell := VarShell{ run: worker_var_shell, user: #cast(rawptr, job) }
+  shell := VarShell.Worker(job)
   // No command of the commit's runs and no pipeline secret is visible before the gate is
   // placed: steps are resolved without `sh` vars and without secrets; both are enabled only
   // after the gate is placed and the gate question is computed.

@@ -114,84 +114,91 @@ pub struct ServerState {
   login_refusals: RefusalWindow,
 }
 
-server_routes: [_]http.Route<ServerState> = [
-  http.get("/v1/health", h_health),
-  http.get("/v1/whoami", h_whoami),
-  http.get("/v1/stacks", h_stacks_list),
-  http.post("/v1/stacks", h_stack_create),
-  http.get("/v1/stacks/:name", h_stack_get),
-  http.post("/v1/stacks/:name", h_stack_update),
-  http.post("/v1/stacks/:name/delete", h_stack_delete),
-  http.post("/v1/stacks/:name/runs", h_run_trigger),
-  // A stack is a pipeline: the same resources under their 0.2.0 name.
-  http.get("/v1/pipelines", h_stacks_list),
-  http.post("/v1/pipelines", h_stack_create),
-  http.get("/v1/pipelines/:name", h_stack_get),
-  http.post("/v1/pipelines/:name", h_stack_update),
-  http.post("/v1/pipelines/:name/delete", h_stack_delete),
-  http.post("/v1/pipelines/:name/runs", h_run_trigger),
-  http.get("/v1/runs", h_runs_list),
-  http.get("/v1/runs/:id", h_run_get),
-  http.get("/v1/runs/:id/logs", h_run_logs),
-  http.get("/v1/runs/:id/plan", h_run_plan),
-  http.post("/v1/runs/:id/approve", h_run_approve),
-  http.post("/v1/runs/:id/reject", h_run_reject),
-  http.post("/v1/runs/:id/cancel", h_run_cancel),
-  http.post("/v1/runs/:id/discard", h_run_discard),
-  http.get("/v1/tokens", h_tokens_list),
-  http.post("/v1/tokens", h_token_create),
-  http.post("/v1/tokens/:id/revoke", h_token_revoke),
-  http.get("/v1/identities", h_identities_list),
-  http.post("/v1/identities", h_identity_map),
-  http.post("/v1/identities/delete", h_identity_unmap),
-  http.get("/v1/users", h_users_list),
-  http.post("/v1/users", h_user_grant),
-  http.post("/v1/users/revoke", h_user_revoke),
-  http.get("/v1/channels", h_channels_list),
-  http.post("/v1/channels", h_channel_save),
-  http.post("/v1/channels/:name/delete", h_channel_delete),
-  http.post("/v1/channels/:name/test", h_channel_test),
-  http.get("/v1/deliveries", h_deliveries_list),
-  http.get("/v1/audit", h_audit_list),
-  http.get("/v1/audit/verify", h_audit_verify),
-  http.post("/v1/webhooks/github", h_github_webhook),
-  http.post("/v1/webhooks/generic/:stack", h_generic_webhook),
-  http.post("/v1/worker/poll", h_worker_poll),
-  http.post("/v1/worker/runs/:id/progress", h_worker_progress),
-  http.post("/v1/worker/runs/:id/complete", h_worker_complete),
-  http.get("/", h_root),
-  http.get("/ui", ui_stacks),
-  http.get("/ui/", ui_stacks),
-  http.get("/ui/style.css", ui_style),
-  http.get("/ui/login", ui_login_page),
-  http.post("/ui/login", ui_login),
-  http.post("/ui/logout", ui_logout),
-  http.post("/ui/mode", ui_mode_set),
-  http.get("/ui/theme", ui_theme_set),
-  http.get("/ui/oidc/start", ui_oidc_start),
-  http.get("/ui/oidc/callback", ui_oidc_callback),
-  http.post("/ui/stacks/create", ui_stack_create),
-  http.get("/ui/stacks/:name", ui_stack),
-  http.post("/ui/stacks/:name/edit", ui_stack_edit),
-  http.post("/ui/stacks/:name/delete", ui_stack_delete),
-  http.post("/ui/stacks/:name/trigger", ui_trigger),
-  http.get("/ui/runs/:id", ui_run),
-  http.get("/ui/runs/:id/plan", ui_run_plan),
-  http.post("/ui/runs/:id/:action", ui_run_action),
-  http.get("/ui/tokens", ui_tokens),
-  http.post("/ui/tokens/create", ui_token_create),
-  http.post("/ui/tokens/:id/revoke", ui_token_revoke),
-  http.get("/ui/users", ui_users),
-  http.post("/ui/identities/map", ui_identity_map),
-  http.post("/ui/identities/unmap", ui_identity_unmap),
-  http.post("/ui/users/grant", ui_user_grant),
-  http.post("/ui/users/revoke", ui_user_revoke),
-  http.get("/ui/notifications", ui_notifications),
-  http.post("/ui/notifications/save", ui_channel_save),
-  http.post("/ui/notifications/:name/test", ui_channel_test),
-  http.post("/ui/notifications/:name/delete", ui_channel_delete),
-  http.get("/ui/audit", ui_audit),
-]
+fn make_server_router(st: *ServerState) http.Router<ServerState> in region {
+  routes: [_]http.Route<ServerState> = [
+    http.get("/v1/health", h_health),
+    http.get("/v1/whoami", h_whoami),
+    http.get("/v1/stacks", h_stacks_list),
+    http.post("/v1/stacks", h_stack_create),
+    http.get("/v1/stacks/:name", h_stack_get),
+    http.post("/v1/stacks/:name", h_stack_update),
+    http.post("/v1/stacks/:name/delete", h_stack_delete),
+    http.post("/v1/stacks/:name/runs", h_run_trigger),
+    // A stack is a pipeline: the same resources under their 0.2.0 name.
+    http.get("/v1/pipelines", h_stacks_list),
+    http.post("/v1/pipelines", h_stack_create),
+    http.get("/v1/pipelines/:name", h_stack_get),
+    http.post("/v1/pipelines/:name", h_stack_update),
+    http.post("/v1/pipelines/:name/delete", h_stack_delete),
+    http.post("/v1/pipelines/:name/runs", h_run_trigger),
+    http.get("/v1/runs", h_runs_list),
+    http.get("/v1/runs/:id", h_run_get),
+    http.get("/v1/runs/:id/logs", h_run_logs),
+    http.get("/v1/runs/:id/plan", h_run_plan),
+    http.post("/v1/runs/:id/approve", h_run_approve),
+    http.post("/v1/runs/:id/reject", h_run_reject),
+    http.post("/v1/runs/:id/cancel", h_run_cancel),
+    http.post("/v1/runs/:id/discard", h_run_discard),
+    http.get("/v1/tokens", h_tokens_list),
+    http.post("/v1/tokens", h_token_create),
+    http.post("/v1/tokens/:id/revoke", h_token_revoke),
+    http.get("/v1/identities", h_identities_list),
+    http.post("/v1/identities", h_identity_map),
+    http.post("/v1/identities/delete", h_identity_unmap),
+    http.get("/v1/users", h_users_list),
+    http.post("/v1/users", h_user_grant),
+    http.post("/v1/users/revoke", h_user_revoke),
+    http.get("/v1/channels", h_channels_list),
+    http.post("/v1/channels", h_channel_save),
+    http.post("/v1/channels/:name/delete", h_channel_delete),
+    http.post("/v1/channels/:name/test", h_channel_test),
+    http.get("/v1/deliveries", h_deliveries_list),
+    http.get("/v1/audit", h_audit_list),
+    http.get("/v1/audit/verify", h_audit_verify),
+    http.post("/v1/webhooks/github", h_github_webhook),
+    http.post("/v1/webhooks/generic/:stack", h_generic_webhook),
+    http.post("/v1/worker/poll", h_worker_poll),
+    http.post("/v1/worker/runs/:id/progress", h_worker_progress),
+    http.post("/v1/worker/runs/:id/complete", h_worker_complete),
+    http.get("/", h_root),
+    http.get("/ui", ui_stacks),
+    http.get("/ui/", ui_stacks),
+    http.get("/ui/style.css", ui_style),
+    http.get("/ui/login", ui_login_page),
+    http.post("/ui/login", ui_login),
+    http.post("/ui/logout", ui_logout),
+    http.post("/ui/mode", ui_mode_set),
+    http.get("/ui/theme", ui_theme_set),
+    http.get("/ui/oidc/start", ui_oidc_start),
+    http.get("/ui/oidc/callback", ui_oidc_callback),
+    http.post("/ui/stacks/create", ui_stack_create),
+    http.get("/ui/stacks/:name", ui_stack),
+    http.post("/ui/stacks/:name/edit", ui_stack_edit),
+    http.post("/ui/stacks/:name/delete", ui_stack_delete),
+    http.post("/ui/stacks/:name/trigger", ui_trigger),
+    http.get("/ui/runs/:id", ui_run),
+    http.get("/ui/runs/:id/plan", ui_run_plan),
+    http.post("/ui/runs/:id/:action", ui_run_action),
+    http.get("/ui/tokens", ui_tokens),
+    http.post("/ui/tokens/create", ui_token_create),
+    http.post("/ui/tokens/:id/revoke", ui_token_revoke),
+    http.get("/ui/users", ui_users),
+    http.post("/ui/identities/map", ui_identity_map),
+    http.post("/ui/identities/unmap", ui_identity_unmap),
+    http.post("/ui/users/grant", ui_user_grant),
+    http.post("/ui/users/revoke", ui_user_revoke),
+    http.get("/ui/notifications", ui_notifications),
+    http.post("/ui/notifications/save", ui_channel_save),
+    http.post("/ui/notifications/:name/test", ui_channel_test),
+    http.post("/ui/notifications/:name/delete", ui_channel_delete),
+    http.get("/ui/audit", ui_audit),
+  ]
+  out := #alloc([]http.Route<ServerState>, routes.len)
+  for i in 0..routes.len { out[i] = routes[i] }
+  router := http.router(out, st)
+  router.fallback = h_fallback
+  return router
+}
 
 const SecurityHeaders: [4]http.Header = [
   .{ name: "X-Content-Type-Options", value: "nosniff" },
@@ -672,27 +679,14 @@ pub fn ticker_wait_secs(is_ha: bool, next_lease: i64, has_drift: bool, has_refus
 
 struct Ticker {
   st: *ServerState,
-  stop: bool,
 }
 
 fn ticker_stop(t: *Ticker) {
-  d := t.st.deck
-  sync.lock(&d.ticker_lock)
-  t.stop = true
-  d.ticker_gen += 1
-  sync.condition_broadcast(&d.ticker_cond)
-  sync.unlock(&d.ticker_lock)
+  wake_stop(&t.st.deck.ticker_wake)
 }
 
 fn ticker_wait(t: *Ticker, gen: u64, wait_secs: i64) bool {
-  d := t.st.deck
-  sync.lock(&d.ticker_lock)
-  defer sync.unlock(&d.ticker_lock)
-  if t.stop { return false }
-  if d.ticker_gen == gen {
-    _ = sync.condition_wait_timeout(&d.ticker_cond, &d.ticker_lock, wait_secs * time.Second) catch .TimedOut
-  }
-  return !t.stop
+  return wake_wait(&t.st.deck.ticker_wake, gen, wait_secs * time.Second)
 }
 
 fn ticker_loop(t: *Ticker) {
@@ -704,11 +698,9 @@ fn ticker_loop(t: *Ticker) {
   last_standby_flush: i64 = 0
   idle_secs: i64 = 1
   for {
-    sync.lock(&d.ticker_lock)
-    stop := t.stop
-    gen := d.ticker_gen
-    sync.unlock(&d.ticker_lock)
-    if stop { return }
+    if wake_stopped(&d.ticker_wake) { return }
+    gen := wake_gen(&d.ticker_wake)
+    if wake_stopped(&d.ticker_wake) { return }
     if is_ha && !ha_leading(d.ha) {
       now_local := now_unix_secs()
       if now_local - last_standby_flush >= StandbyRefusalFlushSecs {
@@ -764,35 +756,18 @@ fn ticker_loop(t: *Ticker) {
 /// then records each result. One delivery at a time; a slow receiver only delays the queue.
 struct Dispatcher {
   st: *ServerState,
-  stop: bool,
 }
 
 fn dispatcher_stopping(t: *Dispatcher) bool {
-  d := t.st.deck
-  sync.lock(&d.outbox_lock)
-  stop := t.stop
-  sync.unlock(&d.outbox_lock)
-  return stop
+  return wake_stopped(&t.st.deck.outbox_wake)
 }
 
 fn dispatcher_stop(t: *Dispatcher) {
-  d := t.st.deck
-  sync.lock(&d.outbox_lock)
-  t.stop = true
-  d.outbox_gen += 1
-  sync.condition_broadcast(&d.outbox_cond)
-  sync.unlock(&d.outbox_lock)
+  wake_stop(&t.st.deck.outbox_wake)
 }
 
 fn dispatcher_wait(t: *Dispatcher, gen: u64, wait_secs: i64) bool {
-  d := t.st.deck
-  sync.lock(&d.outbox_lock)
-  defer sync.unlock(&d.outbox_lock)
-  if t.stop { return false }
-  if d.outbox_gen == gen {
-    _ = sync.condition_wait_timeout(&d.outbox_cond, &d.outbox_lock, wait_secs * time.Second) catch .TimedOut
-  }
-  return !t.stop
+  return wake_wait(&t.st.deck.outbox_wake, gen, wait_secs * time.Second)
 }
 
 /// How long a dispatcher's claim on a batch lasts, and the batch's size.
@@ -802,12 +777,16 @@ pub const OutboxBatch: i64 = 20
 /// timeout, 15 seconds), so a result is always recorded while the claim holds.
 pub const OutboxStartWithinSecs: i64 = OutboxHoldSecs - 60
 
-/// Under the lock: whether row `p` may be sent now: this server still leads (the fencing
-/// epoch is checked again before every delivery), and the row is still pending under the
-/// batch's claim.
-fn may_deliver(d: *Deck, p: *const Prepared) bool {
-  if !leader_holds(d) { return false }
-  return outbox_claim_held(d.store, p.row.id, p.row.claim) catch false
+/// Outcome of checking whether a claimed outbox row may still be delivered right now.
+enum DeliverCheck { Ready, Superseded, StopBatch }
+
+/// Under the lock: checks whether this server still leads (fencing epoch) and whether row `p`
+/// is still pending under the batch's claim. Distinguishes fencing/DB errors (stop batch) from
+/// a single superseded/canceled row (skip row, keep delivering remaining rows).
+fn check_deliverable(d: *Deck, p: *const Prepared) DeliverCheck {
+  if !leader_holds(d) { return .StopBatch }
+  if outbox_claim_held(d.store, p.row.id, p.row.claim) catch false { return .Ready }
+  return .Superseded
 }
 
 fn dispatcher_loop(t: *Dispatcher) {
@@ -818,11 +797,9 @@ fn dispatcher_loop(t: *Dispatcher) {
   last_prune: i64 = 0
   idle_secs: i64 = 1
   for {
-    sync.lock(&d.outbox_lock)
-    stop := t.stop
-    gen := d.outbox_gen
-    sync.unlock(&d.outbox_lock)
-    if stop { return }
+    if wake_stopped(&d.outbox_wake) { return }
+    gen := wake_gen(&d.outbox_wake)
+    if wake_stopped(&d.outbox_wake) { return }
     if is_ha && !ha_leading(d.ha) {
       idle_secs = 1
       if !dispatcher_wait(t, gen, StandbyPollSecs) { return }
@@ -833,56 +810,64 @@ fn dispatcher_loop(t: *Dispatcher) {
     next_at: i64 = 0
     now: i64 = 0
     region batch(label: "deck.bg.outbox_batch", limit: 8 * 1024 * 1024) {
-      empty_preps: []Prepared
-      preps := empty_preps
       empty_rows: []OutboxRecord
       rows := empty_rows
-      lock_deck(d)
-      // Read after lock_deck, which may have just measured PostgreSQL's clock.
-      now = now_unix_secs()
-      // Only the leader sends (see core/ha.dyn); always this server on SQLite.
-      if leader_holds(d) {
-        rows = claim_outbox(d.store, now, OutboxBatch, OutboxHoldSecs) catch empty_rows
-        if rows.len > 0 {
-          preps = #alloc([]Prepared, rows.len)
-          for i in 0..rows.len { preps[i] = prepare_delivery(d, &rows[i]) }
-        } else {
-          next_at = next_pending_outbox_at(d.store) catch 0
+      // Opened channel credentials (webhook secrets, Slack URLs, SMTP passwords) stay in a
+      // dedicated <1 MiB zero-on-exit region scrubbed as soon as the batch ends.
+      region sec_mem(label: "deck.bg.outbox_secrets", limit: 512 * 1024, zero_on_exit: true) {
+        empty_preps: []Prepared
+        preps := empty_preps
+        lock_deck(d)
+        // Read after lock_deck, which may have just measured PostgreSQL's clock.
+        now = now_unix_secs()
+        // Only the leader sends (see core/ha.dyn); always this server on SQLite.
+        if leader_holds(d) {
+          in batch {
+            rows = claim_outbox(d.store, now, OutboxBatch, OutboxHoldSecs) catch empty_rows
+          }
+          if rows.len > 0 {
+            preps = #alloc([]Prepared, rows.len)
+            for i in 0..rows.len { preps[i] = prepare_delivery(d, &rows[i]) }
+          } else {
+            next_at = next_pending_outbox_at(d.store) catch 0
+          }
+          if now - last_prune > 3600 {
+            prune_outbox(d.store, now - 30 * 86400) catch {}
+            prune_expired_sessions(d.store, now) catch {}
+            prune_old_pushers(d.store, now - 90 * 86400) catch {}
+            last_prune = now
+          }
         }
-        if now - last_prune > 3600 {
-          prune_outbox(d.store, now - 30 * 86400) catch {}
-          prune_expired_sessions(d.store, now) catch {}
-          prune_old_pushers(d.store, now - 90 * 86400) catch {}
-          last_prune = now
+        // A claim that did not commit was not made.
+        if !unlock_deck(d) { preps = empty_preps }
+        empty = rows.len == 0
+        handled: usize = 0
+        for *p in preps {
+          if dispatcher_stopping(t) || now_unix_secs() - now >= OutboxStartWithinSecs { break }
+          region item(label: "deck.bg.outbox_item", limit: 4 * 1024 * 1024) {
+            lock_deck(d)
+            chk := check_deliverable(d, p)
+            if !unlock_deck(d) { chk = .StopBatch }
+            if chk == .StopBatch { break }
+            if chk == .Ready {
+              res := deliver(d, p)
+              lock_deck(d)
+              record_delivery_result(d, &p.row, &res, now_unix_secs())
+              _ = unlock_deck(d)
+            }
+          }
+          handled += 1
         }
-      }
-      // A claim that did not commit was not made.
-      if !unlock_deck(d) { preps = empty_preps }
-      empty = rows.len == 0
-      sent: usize = 0
-      for *p in preps {
-        if dispatcher_stopping(t) || now_unix_secs() - now >= OutboxStartWithinSecs { break }
-        region item(label: "deck.bg.outbox_item", limit: 4 * 1024 * 1024) {
+        did_work = handled > 0
+        if handled < preps.len {
+          // Give back what was not sent (fenced, stopping, or out of time): due again at once,
+          // for whoever leads. Only rows still under this batch's claim change.
           lock_deck(d)
-          go := may_deliver(d, p)
-          if !unlock_deck(d) { go = false }
-          if !go { break }
-          res := deliver(d, p)
-          lock_deck(d)
-          record_delivery_result(d, &p.row, &res, now_unix_secs())
+          for *p in preps[handled..] {
+            release_outbox(d.store, p.row.id, p.row.claim, now_unix_secs()) catch {}
+          }
           _ = unlock_deck(d)
         }
-        sent += 1
-      }
-      did_work = sent > 0
-      if sent < preps.len {
-        // Give back what was not sent (fenced, stopping, or out of time): due again at once,
-        // for whoever leads. Only rows still under this batch's claim change.
-        lock_deck(d)
-        for *p in preps[sent..] {
-          release_outbox(d.store, p.row.id, p.row.claim, now_unix_secs()) catch {}
-        }
-        _ = unlock_deck(d)
       }
     }
     if empty || !did_work {
@@ -950,8 +935,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
     }
     defer tasks.stop(pool) catch {}
 
-    router := http.router(server_routes[..], st)
-    router.fallback = h_fallback
+    router := make_server_router(st)
     if router.failed { fail router.failure }
 
     ecfg := evented.default_config()
@@ -992,7 +976,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
 
     disp := #alloc(Dispatcher)
     disp.* = .{ st: st }
-    dt := posix.spawn<Dispatcher>(dispatcher_loop, disp, .{ stack_size: 1024 * KiB }) catch {
+    dt := spawn_dispatcher_thread(disp, 1024 * KiB) catch {
       evented.stop(active_workers)
       evented.join(active_workers) catch {}
       console.eprintln("deck: cannot start the dispatcher thread")
@@ -1001,7 +985,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
 
     ht: *posix.Thread = nil
     if deck.ha != nil {
-      ht = posix.spawn<Deck>(ha_loop, deck, .{ stack_size: 512 * KiB }) catch {
+      ht = spawn_ha_thread(deck, 512 * KiB) catch {
         dispatcher_stop(disp)
         posix.join(dt) catch {}
         evented.stop(active_workers)
@@ -1013,7 +997,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
 
     ticker := #alloc(Ticker)
     ticker.* = .{ st: st }
-    tt := posix.spawn<Ticker>(ticker_loop, ticker, .{ stack_size: 512 * KiB }) catch {
+    tt := spawn_ticker_thread(ticker, 512 * KiB) catch {
       dispatcher_stop(disp)
       posix.join(dt) catch {}
       if deck.ha != nil && ht != nil {

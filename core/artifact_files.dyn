@@ -48,12 +48,21 @@ pub fn collect_artifact(root: str, rel_dir: str, rel: str, files: *[..]ArtifactF
   if !safe_artifact_path(rel) { return strings.format("artifact '{}' is not a relative path inside the recipe's directory", rel) }
   what := strings.format("artifact '{}'", rel)
   name := name_of(rel_dir, rel)
-  why := check_parents(root, name, what)
-  if why.len > 0 { return why }
-  path := under(root, name)
-  info := fs.link_metadata(path) catch { return strings.format("{} was not written", what) }
-  if fs.is_symbolic_link(info) { return strings.format("{} is a symbolic link; deck never follows links in artifacts", what) }
-  if fs.is_directory(info) {
+  fs_root := fs.Root{ path: root }
+  file := fs.open_in(fs_root, name) catch {
+    why := check_parents(root, name, what)
+    if why.len > 0 { return why }
+    info := fs.link_metadata(under(root, name)) catch { return strings.format("{} was not written", what) }
+    if fs.is_symbolic_link(info) { return strings.format("{} is a symbolic link; deck never follows links in artifacts", what) }
+    return strings.format("cannot open {} (a symbolic link?)", what)
+  }
+  opened := fs.file_metadata(&file) catch {
+    fs.close(&file)
+    return strings.format("cannot read {}", what)
+  }
+  if fs.is_directory(opened) {
+    fs.close(&file)
+    path := under(root, name)
     entries := fs.list(path) catch { return strings.format("cannot list {}", what) }
     for *e in entries {
       if e.name == "." || e.name == ".." { continue }
@@ -62,7 +71,8 @@ pub fn collect_artifact(root: str, rel_dir: str, rel: str, files: *[..]ArtifactF
     }
     return ""
   }
-  if !fs.is_file(info) { return strings.format("{} is not a regular file or a directory", what) }
+  defer fs.close(&file)
+  if !fs.is_file(opened) { return strings.format("{} is not a regular file or a directory", what) }
   if files.len >= MaxArtifactFiles {
     return strings.format("the run's artifacts contain more than {} files", MaxArtifactFiles)
   }
@@ -71,10 +81,6 @@ pub fn collect_artifact(root: str, rel_dir: str, rel: str, files: *[..]ArtifactF
       return strings.format("artifact '{}' was collected more than once", rel)
     }
   }
-  file := fs.open_no_follow(path) catch { return strings.format("cannot open {} (a symbolic link?)", what) }
-  defer fs.close(&file)
-  opened := fs.file_metadata(&file) catch { return strings.format("cannot read {}", what) }
-  if !fs.is_file(opened) || !fs.same_file(opened, info) { return strings.format("{} changed while it was read", what) }
   rem: usize = 0
   if total.* < limit { rem = limit - total.* }
   region scratch(label: "deck.artifact.read", limit: 16 * 1024 * 1024) {
@@ -158,12 +164,36 @@ pub fn read_no_follow(path: str, limit: usize) NoFollowRead in region {
   return .{ ok: true, data: data }
 }
 
+/// Reads regular file `name` inside `root` using kernel-jailed `fs.open_in` (`openat2`
+/// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS` on Linux), at most
+/// `limit` bytes.
+pub fn read_in_root(root: fs.Root, name: str, limit: usize) NoFollowRead in region {
+  file := fs.open_in(root, name) catch err {
+    if err == .NotFound { return .{ error: "missing" } }
+    if err == .InvalidInput { return .{ error: "a symbolic link or outside root, which deck does not follow" } }
+    return .{ error: "cannot be opened" }
+  }
+  defer fs.close(&file)
+  opened := fs.file_metadata(&file) catch { return .{ error: "cannot be read" } }
+  if !fs.is_file(opened) { return .{ error: "not a regular file" } }
+  data := fs.read_contents(&file, limit) catch { return .{ error: "cannot be read, or is too large" } }
+  return .{ ok: true, data: data }
+}
+
 /// Reads `name` (relative to the checkout `root`), refusing a symbolic link anywhere on the
-/// way.
+/// way via kernel-jailed `fs.open_in`.
 pub fn read_in_checkout(root: str, name: str, limit: usize) NoFollowRead in region {
-  why := check_parents(root, name, strings.format("'{}'", name))
-  if why.len > 0 { return .{ error: why } }
-  r := read_no_follow(under(root, name), limit)
-  if !r.ok { r.error = strings.format("'{}' is {}", name, r.error) }
-  return r
+  fs_root := fs.Root{ path: root }
+  file := fs.open_in(fs_root, name) catch {
+    why := check_parents(root, name, strings.format("'{}'", name))
+    if why.len > 0 { return .{ error: why } }
+    info := fs.link_metadata(under(root, name)) catch { return .{ error: strings.format("'{}' is missing", name) } }
+    if fs.is_symbolic_link(info) { return .{ error: strings.format("'{}' is a symbolic link, which deck does not follow", name) } }
+    return .{ error: strings.format("'{}' cannot be opened", name) }
+  }
+  defer fs.close(&file)
+  opened := fs.file_metadata(&file) catch { return .{ error: strings.format("'{}' cannot be read", name) } }
+  if !fs.is_file(opened) { return .{ error: strings.format("'{}' is not a regular file", name) } }
+  data := fs.read_contents(&file, limit) catch { return .{ error: strings.format("'{}' cannot be read, or is too large", name) } }
+  return .{ ok: true, data: data }
 }

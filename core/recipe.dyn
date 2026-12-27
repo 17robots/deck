@@ -6,7 +6,6 @@
 // turns a recipe and its arguments into the ordered steps to run.
 
 use "core/strings"
-use "std/sync"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
@@ -15,8 +14,7 @@ nocopy struct RecipeSchemaCache {
   schema: *const dcf.Schema,
 }
 
-recipe_schema_lock: sync.Mutex
-recipe_schema_cache: RecipeSchemaCache
+thread_local recipe_schema_cache: RecipeSchemaCache
 
 /// Compiles the embedded `schemas/deck.schema.dcf` once into `cache.mem`.
 fn ensure_recipe_schema(cache: *RecipeSchemaCache, problem: *dcf.Problem) !dcf.Err {
@@ -40,21 +38,14 @@ fn ensure_recipe_schema(cache: *RecipeSchemaCache, problem: *dcf.Problem) !dcf.E
 }
 
 fn resolve_recipe_tree(src: str, err_out: *str) *const dcf.Value in region {
-  sync.lock(&recipe_schema_lock)
-  ready := recipe_schema_cache.schema != nil
-  sync.unlock(&recipe_schema_lock)
   problem: dcf.Problem
-  if !ready {
+  if recipe_schema_cache.schema == nil {
     built := RecipeSchemaCache{ mem: region(label: "deck.recipe.schema", limit: 2 * 1024 * 1024) }
     ensure_recipe_schema(&built, &problem) catch {
       err_out.* = strings.format("deck's own schema is broken: {}", dcf.describe(&problem))
       return nil
     }
-    sync.lock(&recipe_schema_lock)
-    if recipe_schema_cache.schema == nil {
-      recipe_schema_cache = #take(&built)
-    }
-    sync.unlock(&recipe_schema_lock)
+    recipe_schema_cache = #take(&built)
   }
   raw := dcf.parse_tree(src, &problem) catch {
     err_out.* = dcf.describe(&problem)

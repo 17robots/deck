@@ -6,6 +6,7 @@
 
 
 use "core/bytes"
+use crypto_core "core/crypto/core"
 use fmt "core/fmt"
 use "core/io"
 use html "core/html"
@@ -172,13 +173,25 @@ nocopy struct Page {
   current_path: str,
 }
 
+fn make_html_special_table() [256]u8 {
+  t: [256]u8
+  t['&'] = 1
+  t['<'] = 1
+  t['>'] = 1
+  t['"'] = 1
+  t['\''] = 1
+  return t
+}
+
+const HtmlSpecial := make_html_special_table()
+
 fn pg_write_escaped(b: *strings.Builder, text: str) in region {
   start: usize = 0
   for i in 0..text.len {
-    ent := html.entity(text[i])
-    if ent.len > 0 {
+    c := text[i]
+    if HtmlSpecial[c] != 0 {
       if i > start { strings.push(b, text[start..i]) }
-      strings.push_bytes(b, ent)
+      strings.push_bytes(b, html.entity(c))
       start = i + 1
     }
   }
@@ -602,7 +615,7 @@ fn ui_login_page(res: *http.Response, req: *const http.Request, st: *ServerState
 }
 
 fn ui_login(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
-  region req_mem(label: "deck.ui.login", limit: 256 * 1024, block: 64 * 1024) {
+  region req_mem(label: "deck.ui.login", limit: 256 * 1024, block: 64 * 1024, zero_on_exit: true) {
     fc := FormCheck{}
     want := http.cookie(req, cookie_name(st, LoginCsrfCookie)) catch ""
     got := read_form_value(&fc, req, "csrf", 128)
@@ -684,20 +697,31 @@ fn oidc_start_work(job: *OidcStartJob) {
   }
 }
 
-fn oidc_start_respond(res: *http.Response, req: *const http.Request, st: *ServerState, ok: bool, auth_ep: str, ep_err: str, hint: str, next: str) !io.IoErr in region {
+fn oidc_start_respond(res: *http.Response, req: *const http.Request, st: *ServerState, ok: bool, auth_ep: str, ep_err: str, hint: str, next: str) !io.IoErr in region out {
   o := st.deck.oidc
   if !ok {
     console.eprintln("deck: sign-in: {}", ep_err)
     try login_form_with_next(res, req, st, 502, "The identity provider cannot be reached; try again later, or log in with a token.", next)
     return
   }
-  l := OidcLogin{ state: random_hex(32), nonce: random_hex(24), verifier: random_hex(32), expires_at: now_unix_secs() + OidcLoginTtlSecs, next: safe_ui_next(next) }
-  sealed := seal_oidc_login(&st.deck.store.master_key, &o.cfg, &l) catch ""
+  sealed: str = ""
+  url: str = ""
+  region login_sec(label: "deck.oidc.start_sec", limit: 16 * 1024, zero_on_exit: true) {
+    l := OidcLogin{ state: random_hex(32), nonce: random_hex(24), verifier: random_hex(32), expires_at: now_unix_secs() + OidcLoginTtlSecs, next: safe_ui_next(next) }
+    in out {
+      sealed = seal_oidc_login(&st.deck.store.master_key, &o.cfg, &l) catch ""
+    }
+    if sealed.len > 0 {
+      challenge := pkce_challenge(l.verifier)
+      in out {
+        url = authorize_url(auth_ep, &o.cfg, oidc_redirect_uri(st), l.state, l.nonce, challenge, hint)
+      }
+    }
+  }
   if sealed.len == 0 {
     try login_form_with_next(res, req, st, 500, "The sign-in could not be started.", next)
     return
   }
-  url := authorize_url(auth_ep, &o.cfg, oidc_redirect_uri(st), l.state, l.nonce, pkce_challenge(l.verifier), hint)
   try ui_redirect(res, st, url, [ui_cookie(st, OidcCookie, sealed, OidcCookiePath, OidcLoginTtlSecs, .Lax)])
 }
 
@@ -747,7 +771,7 @@ pub struct RefusalWindow {
 }
 
 /// Under the lock: closes a minute's window for a rate-limited audit bucket.
-pub fn flush_refusals_for(store: *const Store, w: *RefusalWindow, now: i64, actor: str, action: str, target: str, label: str) {
+pub fn flush_refusals_for(store: *Store, w: *RefusalWindow, now: i64, actor: str, action: str, target: str, label: str) {
   if now - w.started < 60 { return }
   if w.dropped > 0 {
     buf: [1024]u8
@@ -759,7 +783,7 @@ pub fn flush_refusals_for(store: *const Store, w: *RefusalWindow, now: i64, acto
 }
 
 /// Under the lock: audits one refusal in a rate-limited bucket, or counts it past the minute's allowance.
-pub fn audit_refusal_for(store: *const Store, w: *RefusalWindow, now: i64, actor: str, action: str, target: str, detail: str, label: str) {
+pub fn audit_refusal_for(store: *Store, w: *RefusalWindow, now: i64, actor: str, action: str, target: str, detail: str, label: str) {
   flush_refusals_for(store, w, now, actor, action, target, label)
   if w.audited >= RefusalsAuditedPerMinute {
     w.dropped += 1
@@ -770,13 +794,13 @@ pub fn audit_refusal_for(store: *const Store, w: *RefusalWindow, now: i64, actor
 }
 
 /// Under the lock: closes a minute's window, auditing how many refusals were only counted.
-pub fn flush_refusals(store: *const Store, w: *RefusalWindow, now: i64) {
+pub fn flush_refusals(store: *Store, w: *RefusalWindow, now: i64) {
   flush_refusals_for(store, w, now, "anonymous", "ui_login", "oidc", "refused sign-in callbacks")
 }
 
 /// Under the lock: audits a refused callback, or counts it past the minute's allowance, so
 /// anonymous junk cannot grow the audit log faster than about 21 rows a minute.
-pub fn audit_refusal(store: *const Store, w: *RefusalWindow, now: i64, detail: str) {
+pub fn audit_refusal(store: *Store, w: *RefusalWindow, now: i64, detail: str) {
   audit_refusal_for(store, w, now, "anonymous", "ui_login", "oidc", detail, "refused sign-in callbacks")
 }
 
@@ -809,7 +833,19 @@ struct OidcCallbackJob {
   user_msg_len: usize,
 }
 
+fn zeroize_oidc_callback_secrets(job: *OidcCallbackJob) {
+  if job.code_len > 0 {
+    crypto_core.zeroize(job.code[..job.code_len])
+    job.code_len = 0
+  }
+  crypto_core.zeroize_value(&job.verifier)
+  job.verifier_len = 0
+  crypto_core.zeroize_value(&job.nonce)
+  job.nonce_len = 0
+}
+
 fn oidc_callback_work(job: *OidcCallbackJob) {
+  defer zeroize_oidc_callback_secrets(job)
   region work(label: "deck.job.oidc_callback", limit: 4 * 1024 * 1024) {
     o := job.st.deck.oidc
     ep := oidc_endpoints(o, &job.st.deck.outbound)
@@ -940,6 +976,7 @@ fn ui_oidc_callback(res: *http.Response, req: *const http.Request, st: *ServerSt
       job.nonce_len = copy_into(job.nonce[..], l.nonce)
       job.next_len = copy_into(job.next[..], safe_ui_next(l.next))
       evented.run<OidcCallbackJob>(res, job, oidc_callback_work, oidc_callback_finish) catch {
+        zeroize_oidc_callback_secrets(job)
         try login_form(res, req, st, 503, "The server is busy; try again.")
       }
       return

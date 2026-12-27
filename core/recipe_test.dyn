@@ -287,41 +287,31 @@ recipes {
 }
 `
 
-struct ShellCalls {
-  count: usize,
-}
-
-fn counting_shell(user: rawptr, argv: []const str, dir: str) ShellOut in region {
-  calls := #cast(*ShellCalls, user)
-  calls.count += 1
-  return .{ ok: true, output: #clone("ran") }
-}
-
 fn test_sh_vars_never_run_before_the_gate() {
   region {
     l := load(ShVars)
     testing.expect(l.ok, l.error)
-    calls := ShellCalls{}
-    shell := VarShell{ run: counting_shell, user: #cast(rawptr, &calls) }
+    calls: usize = 0
+    shell := VarShell.Counter(&calls)
     ctx := make_recipe_ctx(&l.file, [], [], "/work/repo", &shell)
     // A dep that interpolates a `sh` var is refused, without running it.
     p := flatten_for_gate(&ctx, "deploy", [])
     testing.expect(!p.ok && strings.contains(p.error, "var 'x' is computed by a shell command"), p.error)
-    testing.expect(calls.count == 0, "a sh var in a dep ran before the gate")
+    testing.expect(calls == 0, "a sh var in a dep ran before the gate")
     // So is an argument default.
     p2 := flatten_for_gate(&ctx, "dflt", [])
     testing.expect(!p2.ok && strings.contains(p2.error, "var 'x'"), p2.error)
-    testing.expect(calls.count == 0, "a sh var in an argument default ran before the gate")
+    testing.expect(calls == 0, "a sh var in an argument default ran before the gate")
     testing.expect(ctx.shell != nil, "the context's shell is back afterwards")
     // A `sh` var in a step is computed only when that step is resolved to run.
     p3 := flatten_for_gate(&ctx, "late", [])
-    testing.expect(p3.ok && calls.count == 0, p3.error)
+    testing.expect(p3.ok && calls == 0, p3.error)
     r := resolve_step(&ctx, &p3.steps[0])
-    testing.expect(r.ok && calls.count == 1 && r.argv[1] == "ran", r.error)
+    testing.expect(r.ok && calls == 1 && r.argv[1] == "ran", r.error)
     // Run locally (no gate to place), the dep's var is computed.
     local := make_recipe_ctx(&l.file, [], [], "/work/repo", &shell)
     p4 := flatten(&local, "deploy", [])
-    testing.expect(p4.ok && calls.count == 2, p4.error)
+    testing.expect(p4.ok && calls == 2, p4.error)
   }
 }
 

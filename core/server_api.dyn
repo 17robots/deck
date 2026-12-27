@@ -1,8 +1,10 @@
 // REST API, webhook, and worker long-poll handlers for `deck server`.
 
+use crypto_core "core/crypto/core"
 use "core/io"
 use "core/parse"
 use json "core/encoding/json"
+use "core/slice"
 use "core/strings"
 use "std/net/http"
 use "std/net/http/evented"
@@ -33,9 +35,20 @@ fn send_worker_denied(res: *http.Response, st: *const ServerState, p: *const Pri
   try send_err(res, st, 403, "a worker token is required")
 }
 
-fn clamp_limit(raw: str, fallback: i64, max: i64) i64 {
+fn query_eq(req: *const http.Request, name: str, want: str) bool {
+  buf: [32]u8
+  return (http.query_or(req, name, buf[..], "") catch "") == want
+}
+
+fn query_i64(req: *const http.Request, name: str, fallback: i64) i64 {
+  buf: [32]u8
+  raw := http.query_or(req, name, buf[..], "") catch ""
   if raw.len == 0 { return fallback }
-  v := parse.value<i64>(raw) catch { return fallback }
+  return parse.value<i64>(raw) catch fallback
+}
+
+fn query_limit(req: *const http.Request, name: str, fallback: i64, max: i64) i64 {
+  v := query_i64(req, name, fallback)
   if v < 1 { return fallback }
   if v > max { return max }
   return v
@@ -84,7 +97,7 @@ fn h_stack_get(res: *http.Response, req: *const http.Request, st: *ServerState) 
       return
     }
     name := http.param(req, "name") catch ""
-    want_policy := query_param(req, "include_policy") == "1"
+    want_policy := query_eq(req, "include_policy", "1")
     lock_deck(st.deck)
     p := bearer_principal_locked(st, &pre)
     s := StackRecord{}
@@ -235,7 +248,7 @@ fn h_runs_list(res: *http.Response, req: *const http.Request, st: *ServerState) 
     if stack.len == 0 { stack = query_param(req, "pipeline") }
     state := query_param(req, "state")
     before := query_param(req, "before")
-    limit := clamp_limit(query_param(req, "limit"), 50, 500)
+    limit := query_limit(req, "limit", 50, 500)
     lock_deck(st.deck)
     p := bearer_principal_locked(st, &pre)
     runs: []RunRecord
@@ -291,7 +304,7 @@ fn h_run_logs(res: *http.Response, req: *const http.Request, st: *ServerState) !
       return
     }
     id := http.param(req, "id") catch ""
-    after := parse.value<i64>(query_param(req, "after")) catch 0
+    after := query_i64(req, "after", 0)
     lock_deck(st.deck)
     p := bearer_principal_locked(st, &pre)
     r := RunRecord{}
@@ -714,8 +727,8 @@ fn h_audit_list(res: *http.Response, req: *const http.Request, st: *ServerState)
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
       return
     }
-    limit := clamp_limit(query_param(req, "limit"), 100, 10000)
-    before := parse.value<i64>(query_param(req, "before")) catch 0
+    limit := query_limit(req, "limit", 100, 10000)
+    before := query_i64(req, "before", 0)
     lock_deck(st.deck)
     p := bearer_principal_locked(st, &pre)
     rows: []AuditRecord
@@ -831,8 +844,8 @@ fn h_deliveries_list(res: *http.Response, req: *const http.Request, st: *ServerS
       try send_err(res, st, 401, "missing, unknown, revoked or expired token")
       return
     }
-    limit := clamp_limit(query_param(req, "limit"), 100, 1000)
-    before := parse.value<i64>(query_param(req, "before")) catch 0
+    limit := query_limit(req, "limit", 100, 1000)
+    before := query_i64(req, "before", 0)
     run := query_param(req, "run")
     lock_deck(st.deck)
     p := bearer_principal_locked(st, &pre)
@@ -1008,10 +1021,7 @@ struct PollJob {
 }
 
 fn copy_into(dst: []u8, src: str) usize {
-  n := src.len
-  if n > dst.len { n = dst.len }
-  for i in 0..n { dst[i] = src[i] }
-  return n
+  return slice.copy(dst, #cast([]const u8, src))
 }
 
 fn h_worker_poll(res: *http.Response, req: *const http.Request, st: *ServerState) !io.IoErr {
@@ -1069,9 +1079,7 @@ fn poll_work(job: *PollJob) {
   max_wait: i64 = 5 * time.Second
   if d.ha != nil { max_wait = time.Second }
   for {
-    sync.lock(&d.work_lock)
-    gen := d.work_gen
-    sync.unlock(&d.work_lock)
+    gen := wake_gen(&d.work_wake)
     stopping := false
     region attempt(label: "deck.job.worker_poll", limit: 4 * 1024 * 1024) {
       lock_deck(d)
@@ -1095,15 +1103,15 @@ fn poll_work(job: *PollJob) {
     if now >= deadline { return }
     wait_ns := deadline - now
     if wait_ns > max_wait { wait_ns = max_wait }
-    sync.lock(&d.work_lock)
-    if d.work_gen == gen {
-      _ = sync.condition_wait_timeout(&d.work_cond, &d.work_lock, wait_ns) catch .TimedOut
-    }
-    sync.unlock(&d.work_lock)
+    _ = wake_wait(&d.work_wake, gen, wait_ns)
   }
 }
 
 fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !io.IoErr {
+  defer {
+    crypto_core.zeroize_value(&job.lease)
+    job.lease_len = 0
+  }
   if job.run_len == 0 {
     try http.respond_str(res, "", .{ status: 204, headers: api_headers(job.st) })
     return

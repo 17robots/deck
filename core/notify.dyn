@@ -87,13 +87,14 @@ fn bc_list(c: *BodyCheck, obj: *const json.Value, key: str) []str in region {
   }
   n := json.count(v)
   #reserve(&out, n)
-  for i in 0..n {
-    e := json.at(v, i)
+  e := v.first
+  for e != nil {
     if json.kind(e) != .String {
       bc_fail(c, key, "must be a list of strings")
       return out[..]
     }
     #push(&out, trim_ascii(e.text))
+    e = e.next
   }
   return out[..]
 }
@@ -436,14 +437,18 @@ pub fn deliver_notification(ob: *const Outbound, p: *const Prepared) Delivered i
   if p.kind == "webhook" {
     ts := now_unix_secs()
     body := with_delivery_id(p.row.payload, p.row.id)
-    hdrs: [..]http.Header
-    #push(&hdrs, .{ name: "Content-Type", value: "application/json" })
-    #push(&hdrs, .{ name: "User-Agent", value: agent })
-    #push(&hdrs, .{ name: "X-Deck-Event", value: p.row.event })
-    #push(&hdrs, .{ name: "X-Deck-Delivery", value: strings.format("{}", p.row.id) })
-    #push(&hdrs, .{ name: "X-Deck-Timestamp", value: strings.format("{}", ts) })
-    if p.secret.len > 0 { #push(&hdrs, .{ name: "X-Deck-Signature", value: webhook_signature(p.secret, ts, body) }) }
-    r := out_request(ob, "POST", p.url, hdrs[..], body)
+    hdrs: [6]http.Header
+    hdrs[0] = .{ name: "Content-Type", value: "application/json" }
+    hdrs[1] = .{ name: "User-Agent", value: agent }
+    hdrs[2] = .{ name: "X-Deck-Event", value: p.row.event }
+    hdrs[3] = .{ name: "X-Deck-Delivery", value: strings.format("{}", p.row.id) }
+    hdrs[4] = .{ name: "X-Deck-Timestamp", value: strings.format("{}", ts) }
+    n: usize = 5
+    if p.secret.len > 0 {
+      hdrs[5] = .{ name: "X-Deck-Signature", value: webhook_signature(p.secret, ts, body) }
+      n = 6
+    }
+    r := out_request(ob, "POST", p.url, hdrs[..n], body)
     return http_result(&r)
   }
   text := doc.text
