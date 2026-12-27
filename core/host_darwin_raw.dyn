@@ -1,0 +1,35 @@
+#raw
+#target(kernel: darwin)
+// macOS libSystem lookup of _NSGetEnviron (cached once through std/dynlib) and mutable byte
+// views of environ entries for in-place secret scrubbing; isolated here so core/host_darwin.dyn
+// stays safe.
+
+use heap_c "core/c"
+use atomic "core/sync/atomic"
+use "std/dynlib"
+
+// 0 = unresolved, 1 = unavailable, otherwise function pointer to _NSGetEnviron.
+cached_ns_get_environ: atomic.AtomicUsize = .{}
+
+fn ns_get_environ() *const *const heap_c.string {
+  addr := atomic.load_usize(&cached_ns_get_environ, atomic.Acquire)
+  if addr == 0 {
+    resolved: usize = 1
+    nil_h: dynlib.Handle = nil
+    h := dynlib.open("/usr/lib/libSystem.B.dylib", dynlib.Lazy) catch nil_h
+    if h != nil {
+      nil_p: rawptr = nil
+      sym := dynlib.symbol(h, "_NSGetEnviron") catch nil_p
+      if sym != nil { resolved = #cast(usize, sym) }
+    }
+    atomic.store_usize(&cached_ns_get_environ, resolved, atomic.Release)
+    addr = resolved
+  }
+  if addr <= 1 { return nil }
+  get := #cast(fn() *const *const heap_c.string, #cast(rawptr, addr))
+  return get()
+}
+
+fn c_string_bytes_mut(p: heap_c.string, len: usize) []u8 {
+  return heap_c.array_mut(#cast(*u8, p), len)
+}

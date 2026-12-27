@@ -152,8 +152,7 @@ fn github_push(d: *Deck, v: *const json.Value, repo: *const json.Value) HookResu
     // A push of a commit this stack already applied or planned as a tracked run is a replay
     // (or a revert to it): never roll back on a webhook. Older commits are refused by the
     // worker, which requires the commit to descend from the last applied one.
-    seen := run_exists_for_commit(d.store, s.name, TypeTracked, sha) catch true
-    if sha == s.last_applied_sha || seen {
+    if sha == s.last_applied_sha || (run_exists_for_commit(d.store, s.name, TypeTracked, sha) catch true) {
       #push(&errs, strings.format("{}: commit {} was already planned or applied", s.name, sha))
       continue
     }

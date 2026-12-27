@@ -44,6 +44,47 @@ fn fields2(line: []const u8) Two {
   return r
 }
 
+fn collect_descendants(pids: []const isize, parents: []const isize, root: isize) []isize in region out {
+  tree: [..]isize
+  #push(&tree, root)
+  if pids.len == 0 { return tree[..] }
+  region scratch(from: &out) {
+    heads: map[isize]usize
+    #reserve(&heads, pids.len)
+    next := #alloc([]isize, pids.len)
+    seen := #alloc([]bool, pids.len)
+    i := pids.len
+    for i > 0 {
+      i -= 1
+      ppid := parents[i]
+      prev := heads[ppid] catch pids.len
+      if prev < pids.len {
+        next[i] = #cast(isize, prev)
+      } else {
+        next[i] = -1
+      }
+      heads[ppid] = i
+    }
+    k: usize = 0
+    for k < tree.len {
+      parent := tree[k]
+      idx := heads[parent] catch pids.len
+      cur: isize = -1
+      if idx < pids.len { cur = #cast(isize, idx) }
+      for cur >= 0 {
+        u := #cast(usize, cur)
+        if !seen[u] && pids[u] != root {
+          seen[u] = true
+          in out { #push(&tree, pids[u]) }
+        }
+        cur = next[u]
+      }
+      k += 1
+    }
+  }
+  return tree[..]
+}
+
 /// Kills every descendant of `root` (a child the caller has not reaped), and the process groups
 /// they lead, from a `ps` snapshot.
 pub fn kill_process_tree(root: isize, ps: str) {
@@ -70,16 +111,7 @@ pub fn kill_process_tree(root: isize, ps: str) {
           #push(&parents, f.b)
         }
       }
-      tree: [..]isize
-      #push(&tree, root)
-      k: usize = 0
-      for k < tree.len {
-        parent := tree[k]
-        for j in 0..pids.len {
-          if parents[j] == parent { #push(&tree, pids[j]) }
-        }
-        k += 1
-      }
+      tree := collect_descendants(pids[..], parents[..], root)
       for t in 1..tree.len {
         d := tree[t]
         unix.send_signal(0 - d, 9) catch {}
@@ -126,15 +158,7 @@ pub fn sweep_descendants(ps: str) usize {
       #push(&pids, f.a)
       #push(&parents, f.b)
     }
-    tree: [..]isize
-    #push(&tree, me)
-    k: usize = 0
-    for k < tree.len {
-      for j in 0..pids.len {
-        if parents[j] == tree[k] { #push(&tree, pids[j]) }
-      }
-      k += 1
-    }
+    tree := collect_descendants(pids[..], parents[..], me)
     for t in 1..tree.len {
       unix.send_signal(0 - tree[t], 9) catch {}
       unix.send_signal(tree[t], 9) catch {}

@@ -5,6 +5,7 @@
 // them: their environment is built from scratch.
 
 use "core/bytes"
+use crypto_core "core/crypto/core"
 
 /// The environment variables that carry a worker's or a client's credentials.
 pub const CredentialEnvNames: [2]str = ["DECK_WORKER_TOKEN", "DECK_TOKEN"]
@@ -19,7 +20,7 @@ pub fn scrub_env_block(block: []u8, names: []const str) usize {
     entry := block[start..i]
     for n in names {
       if entry.len > n.len && bytes.starts_with(entry, n) && entry[n.len] == '=' {
-        for j in start..i { block[j] = 0 }
+        crypto_core.zeroize(block[start..i])
         cleared += 1
         break
       }

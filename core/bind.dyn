@@ -2,6 +2,7 @@
 
 use "core/io"
 use "core/parse"
+use "core/slice"
 use "core/strings"
 use "std/net"
 use dns "std/net/dns"
@@ -45,7 +46,7 @@ fn parse_bind_host(text: str) BindAddr! {
   if strings.contains(text, ":") {
     v6 := try dns.parse_ipv6_literal(text)
     b.ipv6 = true
-    for i in 0..16 { b.ip.bytes[i] = v6.bytes[i] }
+    _ = slice.copy(b.ip.bytes[..16], v6.bytes[..])
     b.ip.length = 16
     return b
   }
@@ -79,7 +80,7 @@ pub fn bind_url_host(b: *const BindAddr) str in region {
 pub fn bind_listen(b: *const BindAddr, backlog: usize) net.Listener!io.IoErr {
   if b.ipv6 {
     raw: [16]u8
-    for i in 0..16 { raw[i] = b.ip.bytes[i] }
+    _ = slice.copy(raw[..], b.ip.bytes[..16])
     a6 := socket.ipv6(raw, b.port, 0)
     return try net.listen_tcp_ipv6(&a6, backlog)
   }

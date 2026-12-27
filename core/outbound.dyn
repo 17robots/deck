@@ -5,6 +5,7 @@
 use "core/bytes"
 use "core/io"
 use "core/parse"
+use "core/slice"
 use "core/encoding/base64"
 use "core/strings"
 use "std/fs"
@@ -12,7 +13,7 @@ use "std/net"
 use dns "std/net/dns"
 use "std/net/http"
 use "std/net/socket"
-use "std/net/tls13"
+use "std/net/tls"
 use "std/sync"
 use "std/time"
 use db "../db"
@@ -46,13 +47,13 @@ pub fn new_outbound(ca_file: str, timeout_secs: i64) Outbound!io.IoErr in region
     region scratch(label: "deck.outbound.ca", limit: 8 * 1024 * 1024) {
       pem := try fs.read_all(ca_file, 4 * MiB)
       roots: []const []const u8
-      in out { roots = try tls13.load_pem_roots(pem) }
+      in out { roots = try tls.load_pem_roots(pem) }
       if roots.len == 0 { fail .InvalidInput }
       ob.anchors = roots
     }
   } else {
     // Load and cache system CA roots once rather than re-reading the bundle on every request.
-    roots := tls13.load_system_roots() catch []
+    roots := tls.load_system_roots() catch []
     ob.anchors = roots
   }
   p := #alloc(OutboundPool)
@@ -315,7 +316,7 @@ pub fn valid_mail_address(a: str) bool {
 
 struct Smtp {
   conn: net.Connection,
-  tls: *tls13.Session,
+  tls: *tls.Session,
   buf: [8192]u8,
   have: usize,
   deadline_ns: i64,
@@ -334,7 +335,7 @@ fn smtp_write(s: *Smtp, data: []const u8) !io.IoErr {
     off: usize = 0
     for off < data.len {
       try smtp_check_deadline(s)
-      off += try tls13.write(s.tls, data[off..])
+      off += try tls.write(s.tls, data[off..])
     }
     return
   }
@@ -346,7 +347,7 @@ fn smtp_read_some(s: *Smtp) !io.IoErr {
   if s.have >= s.buf.len { fail .Capacity }
   n: usize = 0
   if s.tls != nil {
-    n = try tls13.read(s.tls, s.buf[s.have..])
+    n = try tls.read(s.tls, s.buf[s.have..])
   } else {
     n = try net.connection_read(&s.conn, s.buf[s.have..])
   }
@@ -367,7 +368,7 @@ fn smtp_reply(s: *Smtp, text: *str) u16!io.IoErr in region {
         code := parse.value_bytes<u16>(line[..3]) catch { fail .InvalidInput }
         text.* = #clone(trim_ascii(#cast(str, line)))
         rest := s.have - (i + 1)
-        for k in 0..rest { s.buf[k] = s.buf[i + 1 + k] }
+        _ = slice.move(s.buf[..rest], s.buf[i + 1..i + 1 + rest])
         s.have = rest
         return code
       }
@@ -376,7 +377,7 @@ fn smtp_reply(s: *Smtp, text: *str) u16!io.IoErr in region {
     }
     if start > 0 {
       rest := s.have - start
-      for k in 0..rest { s.buf[k] = s.buf[start + k] }
+      _ = slice.move(s.buf[..rest], s.buf[start..start + rest])
       s.have = rest
     }
     try smtp_read_some(s)
@@ -445,13 +446,13 @@ fn tcp_connect(host: str, port: u16, timeout_secs: i64) net.Connection!io.IoErr 
 
 fn start_tls(s: *Smtp, ob: *const Outbound, host: str) !io.IoErr in region {
   anchors := ob.anchors
-  if anchors.len == 0 { anchors = try tls13.load_system_roots() }
-  cfg: tls13.ClientConfig = .{
+  if anchors.len == 0 { anchors = try tls.load_system_roots() }
+  cfg: tls.ClientConfig = .{
     hostname: host,
     now_unix: now_unix_secs(),
     anchors: anchors,
   }
-  s.tls = try tls13.client_handshake(net.connection_reader(&s.conn), net.connection_writer(&s.conn), cfg)
+  s.tls = try tls.client_handshake(net.connection_reader(&s.conn), net.connection_writer(&s.conn), cfg)
 }
 
 /// The text of a mail: headers (from, to, subject, date) and a plain-text body with lines
@@ -561,7 +562,7 @@ pub fn smtp_send_result(ob: *const Outbound, url: str, password: str, from: str,
     }
     _ = smtp_cmd(s, "QUIT\r\n", 221, 0, "QUIT", &err, &perm)
     if s.tls != nil {
-      tls13.close_notify(s.tls) catch {}
+      tls.close_notify(s.tls) catch {}
     }
     return .{}
   }

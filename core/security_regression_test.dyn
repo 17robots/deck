@@ -1,6 +1,7 @@
 // Regression tests for security, correctness, performance, and usability fixes.
 
 use "core/strings"
+use "std/fs"
 use "std/testing"
 
 fn test_path_and_repo_url_hardening() {
@@ -288,5 +289,83 @@ fn test_api_auth_status_and_ui_form_overflow_and_next() {
     testing.expect(strings.contains(r_adm_pol, "\"policy\":\"rules {}\\n\""), r_adm_pol)
     r_rdr_pol := ui_dispatch(&st, strings.format("GET /v1/stacks/polstack?include_policy=1 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\n\r\n", reader_nt.raw))
     testing.expect(strings.contains(r_rdr_pol, "\"policy\":\"\""), r_rdr_pol)
+  }
+}
+
+fn test_fs_root_master_key_zeroize_and_outbox_superseded() {
+  region {
+    tmp := testing.temporary_directory("deck-sec-root") catch {
+      testing.expect(false, "temp dir")
+      return
+    }
+    defer testing.remove_temporary_in(&tmp) catch {}
+    real_key_file := strings.format("{}/real.key", tmp.path)
+    good_hex := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    fs.write_text(real_key_file, good_hex) catch {}
+    data_dir := strings.format("{}/data", tmp.path)
+    fs.make_directory(data_dir) catch {}
+
+    // 1. read_master_key refuses a symlinked master.key (kernel-jailed fs.Root).
+    link_key := strings.format("{}/master.key", data_dir)
+    fs.symbolic_link(real_key_file, link_key) catch {}
+    sym_rejected := false
+    for _ in 0..1 {
+      _ = read_master_key(data_dir, "") catch {
+        sym_rejected = true
+        break
+      }
+    }
+    testing.expect(sym_rejected, "symlinked master.key refused")
+    fs.remove(link_key) catch {}
+    fs.write_text(link_key, good_hex) catch {}
+    zero_key: [32]u8
+    loaded := read_master_key(data_dir, "") catch zero_key
+    testing.expect(loaded[0] == 0x01 && loaded[31] == 0xef, "regular master.key loaded")
+
+    // 2. read_in_root refuses escapes and symlinks while reading regular files.
+    fs.write_text(strings.format("{}/ok.txt", data_dir), "hello") catch {}
+    fs.symbolic_link(real_key_file, strings.format("{}/sym.txt", data_dir)) catch {}
+    r_ok := read_in_root(.{ path: data_dir }, "ok.txt", 1024)
+    testing.expect(r_ok.ok && #cast(str, r_ok.data) == "hello", r_ok.error)
+    r_sym := read_in_root(.{ path: data_dir }, "sym.txt", 1024)
+    testing.expect(!r_sym.ok, "read_in_root refuses symlink")
+    r_esc := read_in_root(.{ path: data_dir }, "../real.key", 1024)
+    testing.expect(!r_esc.ok, "read_in_root refuses traversal")
+
+    // 3. close_store zeroizes Store.master_key in memory.
+    st := open_store(":memory:", loaded) catch {
+      testing.expect(false, "open_store")
+      return
+    }
+    testing.expect(st.master_key[0] == 0x01 && st.master_key[31] == 0xef, "store holds master key")
+    close_store(&st)
+    all_zero := true
+    for b in st.master_key {
+      if b != 0 { all_zero = false }
+    }
+    testing.expect(all_zero, "close_store zeroizes master_key")
+
+    // 4. check_deliverable distinguishes a single superseded outbox row from fencing.
+    d := new_deck()
+    defer close_store(d.store)
+    o1 := OutboxRecord{ kind: KindGitHubStatus, channel: "github", event: "status.pending", stack: "app", run_id: "r1", payload: "{}" }
+    o2 := OutboxRecord{ kind: KindGitHubStatus, channel: "github", event: "status.success", stack: "app", run_id: "r2", payload: "{}" }
+    enqueue_outbox(d.store, &o1) catch {}
+    enqueue_outbox(d.store, &o2) catch {}
+    claimed := claim_outbox(d.store, now_unix_secs(), 10, 300) catch []
+    testing.expect(claimed.len == 2, "two outbox rows claimed")
+    supersede_github_statuses(d.store, "r1") catch {}
+    p1 := Prepared{ row: claimed[0], kind: claimed[0].kind }
+    p2 := Prepared{ row: claimed[1], kind: claimed[1].kind }
+    testing.expect(check_deliverable(d, &p1) == .Superseded, "superseded row skipped without stopping batch")
+    testing.expect(check_deliverable(d, &p2) == .Ready, "subsequent row in batch stays deliverable")
+
+    // 5. Single-pass read_artifact_bundle rejects missing wait and duplicate paths cleanly.
+    no_wait := "{\"format\":\"deck-artifacts/v2\",\"manifest\":{\"recipe\":\"r\",\"gate\":0,\"total\":0,\"approvals\":0,\"steps\":[]},\"files\":[]}"
+    testing.expect(!read_artifact_bundle(no_wait).ok, "missing wait rejected")
+    dup_file := "{\"format\":\"deck-artifacts/v2\",\"manifest\":{\"recipe\":\"r\",\"gate\":0,\"total\":0,\"wait\":false,\"approvals\":0,\"steps\":[]},\"files\":[{\"path\":\"a.txt\",\"data_b64\":\"YQ==\"},{\"path\":\"a.txt\",\"data_b64\":\"Yg==\"}]}"
+    testing.expect(!read_artifact_bundle(dup_file).ok, "duplicate artifact path rejected")
+    bad_plan_cnt := "{\"format\":\"dam-plan/v2\",\"summary\":{\"creates\":\"oops\"},\"actions\":[]}"
+    testing.expect(!plan_facts(bad_plan_cnt).ok, "non-numeric plan count rejected")
   }
 }

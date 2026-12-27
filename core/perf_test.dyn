@@ -8,6 +8,7 @@
 
 use "core/io"
 use "core/strings"
+use atomic "core/sync/atomic"
 use "std/fs"
 use "std/net"
 use "std/net/http"
@@ -139,35 +140,24 @@ fn test_plan_cache_hits_on_run_detail_and_evicts_lru() {
   }
 }
 
-struct WakeTestCtx {
-  disp: *Dispatcher,
-  ticker: *Ticker,
-  disp_woke: bool,
-  ticker_woke: bool,
-  disp_elapsed_ms: i64,
-  ticker_elapsed_ms: i64,
+nocopy struct WakeWaitResult {
+  woke: atomic.AtomicU32,
+  elapsed_ms: atomic.AtomicU64,
 }
 
-fn disp_waiter_thread(ctx: *WakeTestCtx) {
-  d := ctx.disp.st.deck
-  sync.lock(&d.outbox_lock)
-  gen := d.outbox_gen
-  sync.unlock(&d.outbox_lock)
-  t0 := time.monotonic_ns()
-  _ = dispatcher_wait(ctx.disp, gen, 30)
-  ctx.disp_elapsed_ms = (time.monotonic_ns() - t0) / time.Millisecond
-  ctx.disp_woke = true
+struct WakeWaitJob {
+  wake: *const WakeSignal,
+  gen: u64,
+  res: *const WakeWaitResult,
 }
 
-fn ticker_waiter_thread(ctx: *WakeTestCtx) {
-  d := ctx.ticker.st.deck
-  sync.lock(&d.ticker_lock)
-  gen := d.ticker_gen
-  sync.unlock(&d.ticker_lock)
+fn wake_waiter_thread(job: WakeWaitJob) {
   t0 := time.monotonic_ns()
-  _ = ticker_wait(ctx.ticker, gen, 30)
-  ctx.ticker_elapsed_ms = (time.monotonic_ns() - t0) / time.Millisecond
-  ctx.ticker_woke = true
+  _ = wake_wait(job.wake, job.gen, 30 * time.Second)
+  elapsed := (time.monotonic_ns() - t0) / time.Millisecond
+  if elapsed < 0 { elapsed = 0 }
+  atomic.store_u64(&job.res.elapsed_ms, #cast(u64, elapsed), atomic.Release)
+  atomic.store_u32(&job.res.woke, 1, atomic.Release)
 }
 
 fn test_ticker_and_dispatcher_backoff_and_wakeup() {
@@ -208,16 +198,16 @@ fn test_ticker_and_dispatcher_backoff_and_wakeup() {
     testing.expect((next_pending_outbox_at(d.store) catch 0) > 0, "pending outbox next_at tracked")
 
     // Condition-variable wakeup wakes 30s idle waits immediately.
-    st := ServerState{ deck: d }
-    disp := Dispatcher{ st: &st }
-    tick := Ticker{ st: &st }
-    ctx := WakeTestCtx{ disp: &disp, ticker: &tick }
-    td := posix.spawn<WakeTestCtx>(disp_waiter_thread, &ctx, .{ stack_size: 256 * KiB }) catch {
+    disp_res := WakeWaitResult{}
+    ticker_res := WakeWaitResult{}
+    disp_gen := wake_gen(&d.outbox_wake)
+    ticker_gen := wake_gen(&d.ticker_wake)
+    td := posix.spawn<WakeWaitJob>(wake_waiter_thread, .{ wake: &d.outbox_wake, gen: disp_gen, res: &disp_res }, .{ stack_size: 256 * KiB }) catch {
       testing.expect(false, "spawn disp waiter")
       return
     }
-    tt := posix.spawn<WakeTestCtx>(ticker_waiter_thread, &ctx, .{ stack_size: 256 * KiB }) catch {
-      dispatcher_stop(&disp)
+    tt := posix.spawn<WakeWaitJob>(wake_waiter_thread, .{ wake: &d.ticker_wake, gen: ticker_gen, res: &ticker_res }, .{ stack_size: 256 * KiB }) catch {
+      wake_stop(&d.outbox_wake)
       posix.join(td) catch {}
       testing.expect(false, "spawn ticker waiter")
       return
@@ -227,27 +217,32 @@ fn test_ticker_and_dispatcher_backoff_and_wakeup() {
     notify_ticker(d)
     posix.join(td) catch {}
     posix.join(tt) catch {}
-    testing.expect(ctx.disp_woke && ctx.disp_elapsed_ms < 2000, "dispatcher woke immediately on notify_outbox")
-    testing.expect(ctx.ticker_woke && ctx.ticker_elapsed_ms < 2000, "ticker woke immediately on notify_ticker")
+    testing.expect(atomic.load_u32(&disp_res.woke, atomic.Acquire) == 1 && atomic.load_u64(&disp_res.elapsed_ms, atomic.Acquire) < 2000, "dispatcher woke immediately on notify_outbox")
+    testing.expect(atomic.load_u32(&ticker_res.woke, atomic.Acquire) == 1 && atomic.load_u64(&ticker_res.elapsed_ms, atomic.Acquire) < 2000, "ticker woke immediately on notify_ticker")
   }
 }
 
-struct KeepAliveServer {
-  listener: *net.Listener,
-  accepts: i64,
-  requests: i64,
+nocopy struct KeepAliveStats {
+  accepts: atomic.AtomicU64,
+  requests: atomic.AtomicU64,
 }
 
-fn keep_alive_server_loop(s: *KeepAliveServer) {
-  conn := net.listener_accept(s.listener) catch { return }
+struct KeepAliveServerJob {
+  listener_fd: isize,
+  stats: *const KeepAliveStats,
+}
+
+fn keep_alive_server_loop(job: KeepAliveServerJob) {
+  listener := net.listener_from_descriptor(job.listener_fd)
+  conn := net.listener_accept(&listener) catch { return }
   defer net.connection_close(&conn)
-  s.accepts += 1
+  _ = atomic.fetch_add_u64(&job.stats.accepts, 1, atomic.AcqRel)
   buf: [4096]u8
   // Serve 2 HTTP/1.1 keep-alive requests on the exact same TCP connection.
   for _ in 0..2 {
     n := net.connection_read(&conn, buf[..]) catch { return }
     if n == 0 { return }
-    s.requests += 1
+    _ = atomic.fetch_add_u64(&job.stats.requests, 1, atomic.AcqRel)
     reply := "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
     net.connection_write(&conn, reply) catch { return }
   }
@@ -289,8 +284,8 @@ fn test_outbound_pool_reuses_connections_and_closes_cleanly() {
       return
     }
     port: u16 = #cast(u16, bound.bytes[2]) * 256 + #cast(u16, bound.bytes[3])
-    srv := KeepAliveServer{ listener: &listener }
-    th := posix.spawn<KeepAliveServer>(keep_alive_server_loop, &srv, .{ stack_size: 256 * KiB }) catch {
+    stats := KeepAliveStats{}
+    th := posix.spawn<KeepAliveServerJob>(keep_alive_server_loop, .{ listener_fd: listener.descriptor, stats: &stats }, .{ stack_size: 256 * KiB }) catch {
       testing.expect(false, "spawn server")
       return
     }
@@ -302,7 +297,7 @@ fn test_outbound_pool_reuses_connections_and_closes_cleanly() {
     posix.join(th) catch {}
     testing.expect(r1.ok && r1.status == 200 && #cast(str, r1.body) == "ok", r1.error)
     testing.expect(r2.ok && r2.status == 200 && #cast(str, r2.body) == "ok", r2.error)
-    testing.expect(srv.accepts == 1 && srv.requests == 2, "two webhook requests reused one TCP connection")
+    testing.expect(atomic.load_u64(&stats.accepts, atomic.Acquire) == 1 && atomic.load_u64(&stats.requests, atomic.Acquire) == 2, "two webhook requests reused one TCP connection")
   }
 }
 
@@ -369,6 +364,39 @@ fn test_db_sqlite_stmt_cache_above_128_and_pg_sql_cache() {
     }
     defer db.finalize(&pu.statement)
     testing.expect(db.sqlite_cache_count(conn) == 160, "prepare_uncached leaves cache count unchanged")
+
+    // Multi-statement SQL is not cached so scripts are never truncated.
+    pm := db.prepare(conn, "SELECT 1; SELECT 2") catch {
+      testing.expect(false, "pm")
+      return
+    }
+    defer db.finalize(&pm.statement)
+    testing.expect(!pm.statement.cached && db.sqlite_cache_count(conn) == 160, "multi-statement SQL stays uncached")
+
+    // Reusing the same Prepared across multiple first()/run() calls and after a constraint error
+    // resets state and clears bindings cleanly.
+    db.execute(conn, "CREATE TABLE uniq_t (k TEXT PRIMARY KEY)") catch {
+      testing.expect(false, "create uniq_t")
+      return
+    }
+    pr := db.prepare(conn, "SELECT 1 + ?") catch {
+      testing.expect(false, "pr")
+      return
+    }
+    defer db.finalize(&pr.statement)
+    testing.expect((db.first(&pr.statement, 10) catch false) && db.integer(&pr.statement, 0) == 11, "reuse first 1")
+    testing.expect((db.first(&pr.statement, 20) catch false) && db.integer(&pr.statement, 0) == 21, "reuse first 2")
+
+    pi := db.prepare(conn, "INSERT INTO uniq_t (k) VALUES (?)") catch {
+      testing.expect(false, "pi")
+      return
+    }
+    defer db.finalize(&pi.statement)
+    db.run(&pi.statement, "a") catch { testing.expect(false, "insert a") }
+    dup_err := false
+    db.run(&pi.statement, "a") catch err { dup_err = db.constraint(err) }
+    testing.expect(dup_err, "duplicate constraint caught")
+    db.run(&pi.statement, "b") catch { testing.expect(false, "insert b after constraint error") }
 
     // PostgreSQL SQL translation cache caches `?` -> `$1, $2` translations.
     pgc := db.new_pg_sql_cache()

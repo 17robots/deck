@@ -301,11 +301,10 @@ fn render_policy_card(pg: *Page, raw: str, denies: i64, warns: i64) in region {
   empty_v: *const json.Value = nil
   v := json.parse_borrowed(raw) catch empty_v
   list := json.object_get(v, "violations")
-  if v != nil && json.kind(list) == .Array && json.count(list) > 0 {
+  if v != nil && json.kind(list) == .Array && list.first != nil {
     pg_print(pg, "<div class=\"stack\">")
-    n := json.count(list)
-    for i in 0..n {
-      e := json.at(list, i)
+    e := list.first
+    for e != nil {
       sev := json.get<str>(e, "severity") catch ""
       rule := json.get<str>(e, "rule") catch ""
       msg := json.get<str>(e, "message") catch ""
@@ -315,6 +314,7 @@ fn render_policy_card(pg: *Page, raw: str, denies: i64, warns: i64) in region {
       pg_print(pg, "<div class=\"viol-card\"><div class=\"row\"><span class=\"{}\">{}</span><strong>{}</strong>", sev_cls, sev, rule)
       if addr.len > 0 { pg_print(pg, "<code>{}</code>", addr) }
       pg_print(pg, "</div><div class=\"muted\">{}</div></div>", msg)
+      e = e.next
     }
     pg_print(pg, "</div>")
   } else {
@@ -515,6 +515,7 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     } else {
       if tail.truncated { pg_print(pg, "<p class=\"muted\">Showing the last {} bytes; <code>deck runs logs {}</code> prints it all.</p>", tail.bytes, r.id) }
       pg_print(pg, "<pre class=\"terminal\">")
+      strings.reserve(&pg.b, strings.len(&pg.b) + tail.bytes + 64)
       for *e in tail.entries { pg_text(pg, e.data) }
       pg_print(pg, "</pre>")
     }
@@ -594,14 +595,14 @@ fn policy_text(raw: str) str in region {
   list := json.object_get(v, "violations")
   if json.kind(list) != .Array { return raw }
   out := strings.make_builder(256)
-  n := json.count(list)
-  for i in 0..n {
-    e := json.at(list, i)
+  e := list.first
+  for e != nil {
     sev := json.get<str>(e, "severity") catch ""
     rule := json.get<str>(e, "rule") catch ""
     msg := json.get<str>(e, "message") catch ""
     addr := json.get<str>(e, "address") catch ""
     strings.push_format(&out, "[{}] {} ({}): {}\n", sev, rule, addr, msg)
+    e = e.next
   }
   return strings.text(&out)
 }

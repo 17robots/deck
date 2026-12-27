@@ -1,0 +1,43 @@
+#raw
+#target(kernel: darwin)
+// SIGPIPE handling on macOS. The Dyn linker cannot bind libc's signal directly on macOS,
+// so resolve it once from libSystem at run time through std/dynlib and cache the pointer.
+
+use atomic "core/sync/atomic"
+use "std/dynlib"
+
+// 0 = unresolved, 1 = unavailable, otherwise function pointer to libSystem's signal(2).
+cached_signal_fn: atomic.AtomicUsize = .{}
+
+fn resolve_signal_fn() usize {
+  v := atomic.load_usize(&cached_signal_fn, atomic.Acquire)
+  if v != 0 { return v }
+  resolved: usize = 1
+  nil_h: dynlib.Handle = nil
+  h := dynlib.open("/usr/lib/libSystem.B.dylib", dynlib.Lazy) catch nil_h
+  if h != nil {
+    nil_p: rawptr = nil
+    sym := dynlib.symbol(h, "signal") catch nil_p
+    if sym != nil { resolved = #cast(usize, sym) }
+  }
+  atomic.store_usize(&cached_signal_fn, resolved, atomic.Release)
+  return resolved
+}
+
+fn set_sigpipe(handler: usize) {
+  addr := resolve_signal_fn()
+  if addr <= 1 { return }
+  f := #cast(fn(i32, usize) usize, #cast(rawptr, addr))
+  _ = f(13, handler) // SIGPIPE = 13
+}
+
+// SIGPIPE (13 on Linux and macOS) ignored: writing to a vanished peer then fails with EPIPE.
+pub fn ignore_sigpipe() {
+  set_sigpipe(1) // SIG_IGN = 1
+}
+
+/// Restores SIGPIPE to its default action (SIG_DFL), used around child spawns so steps
+/// inherit standard Unix pipeline termination on broken pipes.
+pub fn default_sigpipe() {
+  set_sigpipe(0) // SIG_DFL = 0
+}

@@ -15,6 +15,7 @@ use "core/bytes"
 use "core/io"
 use base64 "core/encoding/base64"
 use json "core/encoding/json"
+use "core/slice"
 use "core/strings"
 use "std/console"
 use "std/fs"
@@ -246,7 +247,7 @@ fn drop_pending_prefix(job: *Job, cut: usize) in region job_mem {
   rem := data.len - cut
   if rem <= 4096 {
     tmp: [4096]u8
-    for i in 0..rem { tmp[i] = data[cut + i] }
+    _ = slice.copy(tmp[..rem], #cast([]const u8, data[cut..]))
     strings.clear(&job.pending)
     strings.push_bytes(&job.pending, tmp[..rem])
   } else {
@@ -576,8 +577,8 @@ fn bundle_dir(dir: str) str!io.IoErr in region out {
       rem: usize = 0
       if total < MaxArtifactBytes { rem = MaxArtifactBytes - total }
       region scratch(label: "deck.worker.bundle_file", limit: 16 * 1024 * 1024) {
-        // Never through a link: one a job made could point at the worker's own environment.
-        rd := read_no_follow(strings.format("{}/{}", dir, e.name), rem)
+        // Never through a link: kernel-jailed open inside dir refuses links and escapes.
+        rd := read_in_root(.{ path: dir }, e.name, rem)
         if !rd.ok { fail .InvalidInput }
         data := rd.data
         total += data.len
@@ -680,7 +681,7 @@ fn run_job(w: *Worker, spec: *const JobSpec) str in region {
       job.git_env = git_env(w, spec, ws, "")
       job.git_fetch_env = git_env(w, spec, ws, askpass)
       out = job_steps(&job, ws)
-      if recipe && out.outcome == "ok" && spec.run_type == TypeTracked { collect_outputs(&job, out_file) }
+      if recipe && out.outcome == "ok" && spec.run_type == TypeTracked { collect_outputs(&job, ws, "deck-output") }
     }
   } else {
     out = .{ outcome: "failed", error: strings.format("cannot create the workspace {}", ws) }
@@ -738,12 +739,12 @@ fn run_job(w: *Worker, spec: *const JobSpec) str in region {
   return "unreported"
 }
 
-/// Reads what the recipe wrote to DECK_OUTPUT (not following a link), redacting secrets
-/// from the values.
-fn collect_outputs(job: *Job, path: str) in region out {
-  if !fs.exists(path) && !is_link(path) { return }
-  rd := read_no_follow(path, MaxOutputFileBytes)
+/// Reads what the recipe wrote to DECK_OUTPUT inside `ws` (kernel-jailed, never following a
+/// link), redacting secrets from the values.
+fn collect_outputs(job: *Job, ws: str, name: str) in region out {
+  rd := read_in_root(.{ path: ws }, name, MaxOutputFileBytes)
   if !rd.ok {
+    if rd.error == "missing" { return }
     log_line(job, strings.format("deck: DECK_OUTPUT is {}; no outputs", rd.error))
     return
   }
@@ -1069,7 +1070,7 @@ fn stack_plan(job: *Job, ws: str, dir: str, policies: []const str) JobOutcome in
   if job.abort.len > 0 || !r.started || r.exit.signal != 0 || (r.exit.code != 0 && r.exit.code != 2) {
     return job_failed(job, strings.format("dam plan failed ({})", exit_text(r.exit)))
   }
-  rd := read_no_follow(plan_path, MaxArtifactBytes)
+  rd := read_in_root(.{ path: ws }, "plan.json", MaxArtifactBytes)
   if !rd.ok { return job_failed(job, strings.format("dam plan wrote no readable plan file (it is {}; at most 8 MiB)", rd.error)) }
   data := rd.data
   out := JobOutcome{ outcome: "ok", plan: data }
@@ -1097,9 +1098,10 @@ fn policy_lines(raw: str) str in region {
   strings.push_format(&b, "{} deny, {} warn", d, wn)
   list := json.object_get(v, "violations")
   if json.kind(list) == .Array {
-    for i in 0..json.count(list) {
-      e := json.at(list, i)
+    e := list.first
+    for e != nil {
       strings.push_format(&b, "\n  [{}] {} ({}): {}", json.get<str>(e, "severity") catch "", json.get<str>(e, "rule") catch "", json.get<str>(e, "address") catch "", json.get<str>(e, "message") catch "")
+      e = e.next
     }
   }
   return strings.text(&b)

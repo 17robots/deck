@@ -19,18 +19,20 @@ struct CronMask {
   dow_star: bool,
 }
 
+const CronFieldLo: [5]u32 = [0, 0, 1, 1, 0]
+const CronFieldHi: [5]u32 = [59, 23, 31, 12, 7]
+const CronMaxDays: [13]u32 = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
 fn cron_parse_mask(expr: str) CronMask {
   fields: [5]str
   if !cron_split(expr, &fields) { return .{} }
-  lo: [5]u32 = [0, 0, 1, 1, 0]
-  hi: [5]u32 = [59, 23, 31, 12, 7]
   m := CronMask{ ok: true, dom_star: fields[2] == "*", dow_star: fields[4] == "*" }
   for f, i in fields {
     if f.len == 0 { return .{} }
     start: usize = 0
     for j in 0..f.len + 1 {
       if j < f.len && f[j] != ',' { continue }
-      r := cron_part_range(f[start..j], lo[i], hi[i])
+      r := cron_part_range(f[start..j], CronFieldLo[i], CronFieldHi[i])
       start = j + 1
       if !r.ok { return .{} }
       v := r.lo
@@ -54,11 +56,10 @@ fn cron_parse_mask(expr: str) CronMask {
   }
   if m.min == 0 || m.hour == 0 || m.dom == 0 || m.month == 0 || m.dow == 0 { return .{} }
   // Verify at least one calendar (month, day) combination can ever occur (rejects Feb 30/31, Apr 31, etc.).
-  max_days: [13]u32 = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
   possible := false
   for mo in 1..13 {
     if (m.month & (#cast(u16, 1) << mo)) == 0 { continue }
-    for d in 1..max_days[mo] + 1 {
+    for d in 1..CronMaxDays[mo] + 1 {
       if (m.dom & (#cast(u32, 1) << d)) != 0 {
         possible = true
         break
@@ -144,18 +145,6 @@ fn cron_split(expr: str, fields: *[5]str) bool {
   return count == 5
 }
 
-fn cron_field_matches(field: str, value: u32, min_v: u32, max_v: u32) bool {
-  if field.len == 0 { return false }
-  start: usize = 0
-  for i in 0..field.len + 1 {
-    if i == field.len || field[i] == ',' {
-      if cron_part_matches(field[start..i], value, min_v, max_v) { return true }
-      start = i + 1
-    }
-  }
-  return false
-}
-
 struct CronRange {
   ok: bool,
   lo: u32,
@@ -186,18 +175,4 @@ fn cron_part_range(part: str, min_v: u32, max_v: u32) CronRange {
   }
   if lo < min_v || hi > max_v || lo > hi { return .{} }
   return .{ ok: true, lo: lo, hi: hi, step: step }
-}
-
-fn cron_part_valid(part: str, min_v: u32, max_v: u32) bool {
-  return cron_part_range(part, min_v, max_v).ok
-}
-
-fn cron_part_matches(part: str, value: u32, min_v: u32, max_v: u32) bool {
-  r := cron_part_range(part, min_v, max_v)
-  if !r.ok { return false }
-  v := value
-  // Day of week 7 is Sunday too.
-  if max_v == 7 && v == 0 && r.lo <= 7 && r.hi >= 7 && !(r.lo <= 0) { v = 7 }
-  if v < r.lo || v > r.hi { return false }
-  return ((v - r.lo) % r.step) == 0
 }

@@ -9,9 +9,21 @@
 use "core/strings"
 
 /// Runs a var's `sh` command: argv is the file's shell and the command; returns its output.
-pub struct VarShell {
-  run: fn(rawptr, []const str, str) ShellOut in region,
-  user: rawptr,
+pub enum VarShell {
+  Local(*LocalRun),
+  Worker(*Job),
+  Counter(*usize),
+}
+
+fn run_var_shell(shell: *const VarShell, argv: []const str, dir: str) ShellOut in region {
+  case shell.* {
+    .Local(lr) => { return shell_runner(lr, argv, dir) }
+    .Worker(job) => { return worker_var_shell(job, argv, dir) }
+    .Counter(count) => {
+      count.* += 1
+      return .{ ok: true, output: #clone("ran") }
+    }
+  }
 }
 
 pub struct ShellOut {
@@ -143,7 +155,7 @@ pub fn var_value(ctx: *RecipeCtx, name: str, depth: usize) Text in region {
       argv := #alloc([]str, ctx.file.shell.len + 1)
       for k in 0..ctx.file.shell.len { argv[k] = ctx.file.shell[k] }
       argv[ctx.file.shell.len] = v.sh
-      out := ctx.shell.run(ctx.shell.user, argv, ctx.file.dir)
+      out := run_var_shell(ctx.shell, argv, ctx.file.dir)
       if !out.ok { return text_err(strings.format("var '{}': its command failed: {}", name, out.error)) }
       val = trim_ascii(out.output)
       got = true
@@ -195,13 +207,17 @@ fn interpolate_in(ctx: *RecipeCtx, s: str, bound: []const Bound, recipe: *const 
   if !strings.contains(s, "{{") { return text_ok(s) }
   out := strings.make_builder(s.len + 32)
   i: usize = 0
+  lit: usize = 0
   for i < s.len {
     if s[i] == '\\' && i + 2 < s.len && s[i + 1] == '{' && s[i + 2] == '{' {
+      if i > lit { strings.push(&out, s[lit..i]) }
       strings.push(&out, "{{")
       i += 3
+      lit = i
       continue
     }
     if i + 1 < s.len && s[i] == '{' && s[i + 1] == '{' {
+      if i > lit { strings.push(&out, s[lit..i]) }
       j := i + 2
       found := false
       for j + 1 < s.len {
@@ -216,11 +232,12 @@ fn interpolate_in(ctx: *RecipeCtx, s: str, bound: []const Bound, recipe: *const 
       if !t.ok { return t }
       strings.push(&out, t.value)
       i = j + 2
+      lit = i
       continue
     }
-    strings.push(&out, s[i..i + 1])
     i += 1
   }
+  if lit < s.len { strings.push(&out, s[lit..]) }
   return text_ok(strings.text(&out))
 }
 
@@ -313,7 +330,7 @@ pub fn usage_of(r: *const RecipeDef) str in region {
 
 nocopy struct Walk {
   steps: [..]FlatStep,
-  done: [..]str,
+  done: map[str]bool,
   path: [..]str,
   secrets: [..]str,
 }
@@ -346,9 +363,7 @@ fn visit(ctx: *RecipeCtx, w: *Walk, r: *const RecipeDef, args: []const str) Text
     }
   }
   key := strings.text(&key_b)
-  for d in w.done {
-    if d == key { return text_ok("") }
-  }
+  if w.done[key] catch false { return text_ok("") }
   #push(&w.path, r.name)
   for dep in r.deps {
     raw_words := split_words(dep)
@@ -376,7 +391,7 @@ fn visit(ctx: *RecipeCtx, w: *Walk, r: *const RecipeDef, args: []const str) Text
     if !t2.ok { return t2 }
   }
   _ = #pop(&w.path) catch r.name
-  #push(&w.done, key)
+  w.done[key] = true
   for s in r.secrets { add_unique_name(&w.secrets, s) }
   values: [..]str
   val_count: usize = 0

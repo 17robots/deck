@@ -8,22 +8,6 @@ use "core/strings"
 use unix "std/os/unix"
 use heap_c "core/c"
 
-extern fn native_dlopen "dlopen"(path: *const u8, flags: i32) rawptr
-extern fn native_dlsym "dlsym"(handle: rawptr, name: *const u8) rawptr
-
-fn ns_get_environ() *const *const heap_c.string {
-  path: [64]u8
-  name: [32]u8
-  lib_path := heap_c.string_into(path[..], "/usr/lib/libSystem.B.dylib") catch { return nil }
-  lib := native_dlopen(lib_path, 2)
-  if lib == nil { return nil }
-  sym_name := heap_c.string_into(name[..], "_NSGetEnviron") catch { return nil }
-  sym := native_dlsym(lib, sym_name)
-  if sym == nil { return nil }
-  get := #cast(fn() *const *const heap_c.string, sym)
-  return get()
-}
-
 /// Whether a signal watch leaves the watched signals ignored, which children inherit.
 pub const WatchIgnoresSignals: bool = true
 
@@ -81,7 +65,7 @@ pub fn scrub_own_environment(names: []const str) bool {
       left = true
       continue
     }
-    block := heap_c.array_mut(#cast(*u8, p), entry.len)
+    block := c_string_bytes_mut(p, entry.len)
     _ = scrub_env_block(block, names)
     if env_block_holds(block, names) { left = true }
   }

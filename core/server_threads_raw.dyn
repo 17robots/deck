@@ -1,0 +1,22 @@
+#raw
+// Spawns the server's three long-lived background POSIX threads (outbox dispatcher, HA leader
+// election, and lease/drift ticker), which share `*ServerState` / `*Deck` under `Deck.lock`.
+// Isolated here so core/server.dyn stays safe.
+
+use "core/io"
+use "std/thread/posix"
+
+fn spawn_dispatcher_thread(disp: *Dispatcher, stack_size: usize) *posix.Thread!io.IoErr in region {
+  #tie(return, disp)
+  return try posix.spawn_raw(fn(raw: rawptr) { dispatcher_loop(#cast(*Dispatcher, raw)) }, #cast(rawptr, disp), .{ stack_size: stack_size })
+}
+
+fn spawn_ha_thread(deck: *Deck, stack_size: usize) *posix.Thread!io.IoErr in region {
+  #tie(return, deck)
+  return try posix.spawn_raw(fn(raw: rawptr) { ha_loop(#cast(*Deck, raw)) }, #cast(rawptr, deck), .{ stack_size: stack_size })
+}
+
+fn spawn_ticker_thread(ticker: *Ticker, stack_size: usize) *posix.Thread!io.IoErr in region {
+  #tie(return, ticker)
+  return try posix.spawn_raw(fn(raw: rawptr) { ticker_loop(#cast(*Ticker, raw)) }, #cast(rawptr, ticker), .{ stack_size: stack_size })
+}

@@ -214,8 +214,7 @@ struct LocalPlan {
   changed: bool,
 }
 
-fn shell_runner(user: rawptr, argv: []const str, dir: str) ShellOut in region {
-  lr := #cast(*LocalRun, user)
+fn shell_runner(lr: *LocalRun, argv: []const str, dir: str) ShellOut in region {
   env := env_entries(lr.base_env, [])
   path := program_path(argv[0], lr.base_env)
   lift_watch(lr)
@@ -372,15 +371,17 @@ pub fn shell_quote(s: str) str in region {
   }
   if plain { return s }
   out := strings.make_builder(s.len + 8)
-  strings.push(&out, "'")
+  strings.push_byte(&out, '\'')
+  lit: usize = 0
   for i in 0..s.len {
     if s[i] == '\'' {
+      if i > lit { strings.push(&out, s[lit..i]) }
       strings.push(&out, "'\\''")
-    } else {
-      strings.push(&out, s[i..i + 1])
+      lit = i + 1
     }
   }
-  strings.push(&out, "'")
+  if lit < s.len { strings.push(&out, s[lit..]) }
+  strings.push_byte(&out, '\'')
   return strings.text(&out)
 }
 
@@ -437,7 +438,7 @@ pub fn run_local(opts: *const LocalOptions) i32 {
     }
     defer signal.close(&signals)
     lr := LocalRun{ opts: opts, base_env: base[..], signals: &signals }
-    shell := VarShell{ run: shell_runner, user: #cast(rawptr, &lr) }
+    shell := VarShell.Local(&lr)
     ctx := make_recipe_ctx(f, base[..], opts.overrides, working_dir(), &shell)
     lr.ctx = &ctx
     lr.dam = opts.dam

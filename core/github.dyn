@@ -278,42 +278,46 @@ struct CreatedId {
 }
 
 /// Sends a GitHub request (outside the lock).
-pub fn deliver_github(ob: *const Outbound, gh: *const GitHub, p: *const Prepared) Delivered in region {
-  token := github_token(gh)
-  if token.len == 0 { return .{ error: "no GitHub token (the token file is empty or unreadable)" } }
-  hdrs := github_headers(token)
-  if p.kind == KindGitHubStatus {
-    st := json.unmarshal<StatusRequest>(p.row.payload) catch .{}
-    if !valid_github_repo(st.repo) || !valid_commit_sha(st.sha) { return .{ permanent: true, error: "a malformed status request" } }
-    body: str = ""
-    if st.target_url.len == 0 {
-      body = strings.format("{{\"state\":{},\"description\":{},\"context\":{}}}", json_str(st.state), json_str(st.description), json_str(st.context))
-    } else {
-      body = strings.format("{{\"state\":{},\"description\":{},\"context\":{},\"target_url\":{}}}", json_str(st.state), json_str(st.description), json_str(st.context), json_str(st.target_url))
-    }
-    r := out_request(ob, "POST", strings.format("{}/repos/{}/statuses/{}", gh.api, st.repo, st.sha), hdrs, body)
-    return github_result(&r)
-  }
-  if p.kind == KindGitHubComment {
-    c := json.unmarshal<CommentRequest>(p.row.payload) catch .{}
-    if !valid_github_repo(c.repo) || c.pr <= 0 { return .{ permanent: true, error: "a malformed comment request" } }
-    body := strings.format("{{\"body\":{}}}", json_str(c.body))
-    if p.comment_id > 0 {
-      r := out_request(ob, "PATCH", strings.format("{}/repos/{}/issues/comments/{}", gh.api, c.repo, p.comment_id), hdrs, body)
-      if !r.ok || r.status != 404 {
+pub fn deliver_github(ob: *const Outbound, gh: *const GitHub, p: *const Prepared) Delivered in region out {
+  region auth_sec(label: "deck.github.auth", limit: 128 * 1024, zero_on_exit: true) {
+    token := github_token(gh)
+    if token.len == 0 { return .{ error: "no GitHub token (the token file is empty or unreadable)" } }
+    hdrs := github_headers(token)
+    in out {
+      if p.kind == KindGitHubStatus {
+        st := json.unmarshal<StatusRequest>(p.row.payload) catch .{}
+        if !valid_github_repo(st.repo) || !valid_commit_sha(st.sha) { return .{ permanent: true, error: "a malformed status request" } }
+        body: str = ""
+        if st.target_url.len == 0 {
+          body = strings.format("{{\"state\":{},\"description\":{},\"context\":{}}}", json_str(st.state), json_str(st.description), json_str(st.context))
+        } else {
+          body = strings.format("{{\"state\":{},\"description\":{},\"context\":{},\"target_url\":{}}}", json_str(st.state), json_str(st.description), json_str(st.context), json_str(st.target_url))
+        }
+        r := out_request(ob, "POST", strings.format("{}/repos/{}/statuses/{}", gh.api, st.repo, st.sha), hdrs, body)
+        return github_result(&r)
+      }
+      if p.kind == KindGitHubComment {
+        c := json.unmarshal<CommentRequest>(p.row.payload) catch .{}
+        if !valid_github_repo(c.repo) || c.pr <= 0 { return .{ permanent: true, error: "a malformed comment request" } }
+        body := strings.format("{{\"body\":{}}}", json_str(c.body))
+        if p.comment_id > 0 {
+          r := out_request(ob, "PATCH", strings.format("{}/repos/{}/issues/comments/{}", gh.api, c.repo, p.comment_id), hdrs, body)
+          if !r.ok || r.status != 404 {
+            res := github_result(&r)
+            res.comment_id = p.comment_id
+            return res
+          }
+          // The comment was deleted (confirmed 404): post a new one.
+        }
+        r := out_request(ob, "POST", strings.format("{}/repos/{}/issues/{}/comments", gh.api, c.repo, c.pr), hdrs, body)
         res := github_result(&r)
-        res.comment_id = p.comment_id
+        if res.ok {
+          created := json.unmarshal_bytes<CreatedId>(r.body) catch .{}
+          res.comment_id = created.id
+        }
         return res
       }
-      // The comment was deleted (confirmed 404): post a new one.
+      return .{ permanent: true, error: "unknown GitHub request" }
     }
-    r := out_request(ob, "POST", strings.format("{}/repos/{}/issues/{}/comments", gh.api, c.repo, c.pr), hdrs, body)
-    res := github_result(&r)
-    if res.ok {
-      created := json.unmarshal_bytes<CreatedId>(r.body) catch .{}
-      res.comment_id = created.id
-    }
-    return res
   }
-  return .{ permanent: true, error: "unknown GitHub request" }
 }

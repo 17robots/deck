@@ -1,3 +1,4 @@
+#raw
 #target(kernel: linux)
 // SIGPIPE handling on Linux (direct libc signal).
 

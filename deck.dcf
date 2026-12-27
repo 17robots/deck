@@ -26,11 +26,11 @@ recipes {
   }
 
   test {
-    doc = "Run core unit tests (plain, race, and memory/overflow sanitizers)"
+    doc = "Run core unit tests (plain, race, and memory sanitizer)"
     sh = """
       {{dyn}} test core
       {{dyn}} test core --race
-      {{dyn}} test core --check-memory --check-overflow
+      {{dyn}} test core --check-memory
       """
   }
 

@@ -7,8 +7,10 @@
 // - API tokens are 160 random bits; only their SHA-256 is stored.
 
 use aead "core/crypto/chacha20poly1305"
+use crypto_core "core/crypto/core"
 use "core/crypto/hmac"
 use "core/io"
+use "core/slice"
 use "core/strings"
 use "std/console"
 use "std/crypto/random"
@@ -21,23 +23,27 @@ pub fn parse_master_key(text: str) [32]u8!io.IoErr {
   trimmed := trim_ascii(text)
   if trimmed.len != KeyLen * 2 { fail .InvalidInput }
   key: [32]u8
+  errdefer crypto_core.zeroize_value(&key)
   n := try hex_decode_into(key[..], trimmed)
   if n != KeyLen { fail .InvalidInput }
   return key
 }
 
 /// Read-only load of `<data_dir>/master.key` (or `env_key` when set). Never creates
-/// directories or writes a new key file.
+/// directories or writes a new key file. Uses kernel-jailed `fs.open_in` so `master.key`
+/// cannot be a symbolic link and its mode is checked on the opened descriptor (no TOCTOU).
 pub fn read_master_key(data_dir: str, env_key: str) [32]u8!io.IoErr {
   if trim_ascii(env_key).len > 0 { return try parse_master_key(env_key) }
   region scratch(label: "deck.crypto.read_key", limit: 16 * 1024, zero_on_exit: true) {
-    path := strings.format("{}/master.key", data_dir)
-    info := try fs.link_metadata(path)
+    f := try fs.open_in(.{ path: data_dir }, "master.key")
+    defer fs.close(&f)
+    info := try fs.file_metadata(&f)
+    if !fs.is_file(info) { fail .InvalidInput }
     if (info.mode & 0o077) != 0 {
-      console.eprintln("deck: warning: {} is readable by group or others (expected mode 0600)", path)
+      console.eprintln("deck: warning: {}/master.key is readable by group or others (expected mode 0600)", data_dir)
     }
-    raw := try fs.read_text_bounded(path, 256)
-    return try parse_master_key(raw)
+    raw := try fs.read_contents(&f, 256)
+    return try parse_master_key(#cast(str, raw))
   }
 }
 
@@ -50,6 +56,7 @@ pub fn ensure_master_key(data_dir: str, env_key: str) [32]u8!io.IoErr {
     path := strings.format("{}/master.key", data_dir)
     if fs.exists(path) { return try read_master_key(data_dir, "") }
     key: [32]u8
+    errdefer crypto_core.zeroize_value(&key)
     random.fill(key[..]) catch { fail .InvalidInput }
     tmp := strings.format("{}/master.key.tmp.{}", data_dir, random_hex(8))
     f := try fs.create_private(tmp)
@@ -63,10 +70,12 @@ pub fn ensure_master_key(data_dir: str, env_key: str) [32]u8!io.IoErr {
     // Race-safe publish: if another instance created master.key concurrently, keep theirs.
     if fs.exists(path) {
       fs.remove(tmp) catch {}
+      crypto_core.zeroize_value(&key)
       return try read_master_key(data_dir, "")
     }
     fs.rename(tmp, path) catch {
       fs.remove(tmp) catch {}
+      crypto_core.zeroize_value(&key)
       if fs.exists(path) { return try read_master_key(data_dir, "") }
       fail .InvalidInput
     }
@@ -76,6 +85,16 @@ pub fn ensure_master_key(data_dir: str, env_key: str) [32]u8!io.IoErr {
 
 fn secret_subkey(master: *const [32]u8) [32]u8 {
   return purpose_key(master, "deck-secret-key-v1")
+}
+
+fn secret_aad_buf(buf: []u8, stack: str, name: str) str {
+  pre := "deck-secret-v1:"
+  pos := slice.copy(buf, #cast([]const u8, pre))
+  pos += slice.copy(buf[pos..], #cast([]const u8, stack))
+  buf[pos] = ':'
+  pos += 1
+  pos += slice.copy(buf[pos..], #cast([]const u8, name))
+  return #cast(str, buf[..pos])
 }
 
 fn secret_aad(stack: str, name: str) str in region {
@@ -93,6 +112,11 @@ pub fn purpose_key(master: *const [32]u8, label: str) [32]u8 {
 /// Seals a stack secret: "v1:<nonce hex>:<tag hex>:<ciphertext hex>".
 pub fn seal_secret(master: *const [32]u8, stack: str, name: str, plaintext: str) str!io.IoErr in region {
   key := secret_subkey(master)
+  defer crypto_core.zeroize_value(&key)
+  if 16 + stack.len + name.len <= 256 {
+    aad_buf: [256]u8
+    return try seal_with(&key, secret_aad_buf(aad_buf[..], stack, name), plaintext)
+  }
   return try seal_with(&key, secret_aad(stack, name), plaintext)
 }
 
@@ -139,6 +163,11 @@ pub fn seal_with(key: *const [32]u8, aad: str, plaintext: str) str!io.IoErr in r
 /// when the key, the stack, the name or the ciphertext do not match.
 pub fn open_secret(master: *const [32]u8, stack: str, name: str, sealed: str) str!io.IoErr in region {
   key := secret_subkey(master)
+  defer crypto_core.zeroize_value(&key)
+  if 16 + stack.len + name.len <= 256 {
+    aad_buf: [256]u8
+    return try open_with(&key, secret_aad_buf(aad_buf[..], stack, name), sealed)
+  }
   return try open_with(&key, secret_aad(stack, name), sealed)
 }
 
@@ -159,6 +188,7 @@ pub fn open_with(key: *const [32]u8, aad: str, sealed: str) str!io.IoErr in regi
     cipher_buf: [1024]u8
     _ = try hex_decode_into(cipher_buf[..clen], p2.after)
     plain := #try_alloc([]u8, clen) catch { fail .Capacity }
+    errdefer crypto_core.zeroize(plain)
     aead.open(plain, cipher_buf[..clen], tag[..], aad, key.*[..], nonce[..]) catch { fail .PermissionDenied }
     return #cast(str, plain)
   }
@@ -166,6 +196,7 @@ pub fn open_with(key: *const [32]u8, aad: str, sealed: str) str!io.IoErr in regi
     cipher := try hex_decode(p2.after)
     in out {
       plain := #try_alloc([]u8, cipher.len) catch { fail .Capacity }
+      errdefer crypto_core.zeroize(plain)
       aead.open(plain, cipher, tag[..], aad, key.*[..], nonce[..]) catch { fail .PermissionDenied }
       return #cast(str, plain)
     }
@@ -194,11 +225,13 @@ pub fn verify_hmac_signature(secret: str, message: []const u8, header: str) bool
   given := h[7..]
   if given.len != 64 { return false }
   lower_buf: [64]u8
+  defer crypto_core.zeroize_value(&lower_buf)
   for i in 0..64 {
     c := given[i]
     if c >= 'A' && c <= 'Z' { lower_buf[i] = c + 32 } else { lower_buf[i] = c }
   }
   want_buf: [64]u8
+  defer crypto_core.zeroize_value(&want_buf)
   want := hmac_sha256_hex_buf(want_buf[..], secret, message)
   return ct_equal(want, #cast(str, lower_buf[..]))
 }

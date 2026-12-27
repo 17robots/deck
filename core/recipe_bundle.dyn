@@ -84,37 +84,165 @@ pub struct BundleRead {
   bundle: ArtifactBundle,
 }
 
-/// Parses and checks a recipe run's artifact.
-pub fn read_artifact_bundle(data: []const u8) BundleRead in region out {
-  b := json.unmarshal_bytes<ArtifactBundle>(data) catch { return .{ error: "not a deck artifact bundle" } }
-  if b.format != ArtifactFormat { return .{ error: strings.format("artifact format '{}' is not {}", clip(b.format, 40), ArtifactFormat) } }
-  has_wait := false
-  region scratch(label: "deck.bundle.probe", limit: 24 * 1024 * 1024) {
-    doc := json.parse_borrowed_bytes(data) catch &json.Nil
-    has_wait = json.kind(json.object_get(json.object_get(doc, "manifest"), "wait")) == .Bool
+fn bundle_str_field(obj: *const json.Value, key: str) str {
+  v := json.object_get(obj, key)
+  if json.kind(v) != .String { return "" }
+  return v.text
+}
+
+fn bundle_bool_field(obj: *const json.Value, key: str) bool {
+  v := json.object_get(obj, key)
+  if json.kind(v) != .Bool { return false }
+  return v.boolean
+}
+
+fn bundle_opt_i64(obj: *const json.Value, key: str, out_val: *i64) bool {
+  v := json.object_get(obj, key)
+  k := json.kind(v)
+  if k == .Missing || k == .Null {
+    out_val.* = 0
+    return true
   }
-  if !has_wait { return .{ error: "the manifest does not say whether the run waits for approval (wait)" } }
-  m := &b.manifest
-  if m.total < 0 || m.gate < 0 || m.gate > m.total || m.total > 10000 { return .{ error: "the manifest's gate is out of range" } }
-  if m.gate_index < 0 || m.gate_index > 1000 { return .{ error: "the manifest's gate_index is out of range" } }
-  if #cast(i64, m.steps.len) != m.total { return .{ error: "the manifest lists the wrong number of steps" } }
-  if m.approvals < 0 || m.approvals > 10 { return .{ error: "the manifest asks for an impossible number of approvals" } }
-  if manifest_waits(m) && m.approvals < 1 { return .{ error: "the manifest has a gate without approvals" } }
-  if b.files.len > MaxArtifactFiles { return .{ error: strings.format("the artifact bundle holds more than {} files", MaxArtifactFiles) } }
-  region dup_scratch(from: &out) {
-    seen_paths: map[str]bool
-    #reserve(&seen_paths, b.files.len)
-    for *f in b.files {
-      if !safe_artifact_path(f.path) {
-        in out { return .{ error: strings.format("artifact path '{}' is not a relative path inside the recipe's directory", clip(f.path, 80)) } }
+  if k != .Number { return false }
+  n := json.as<i64>(v) catch { return false }
+  out_val.* = n
+  return true
+}
+
+/// Parses and checks a recipe run's artifact in a single `json.parse_borrowed_bytes` pass,
+/// validating the manifest and file paths before cloning base64 payloads into `out`.
+pub fn read_artifact_bundle(data: []const u8) BundleRead in region out {
+  region scratch(label: "deck.bundle.parse", limit: 24 * 1024 * 1024) {
+    doc := json.parse_borrowed_bytes(data) catch &json.Nil
+    if json.kind(doc) != .Object { return .{ error: "not a deck artifact bundle" } }
+    format := bundle_str_field(doc, "format")
+    if format != ArtifactFormat {
+      in out { return .{ error: strings.format("artifact format '{}' is not {}", clip(format, 40), ArtifactFormat) } }
+    }
+    mn := json.object_get(doc, "manifest")
+    if json.kind(mn) != .Object { return .{ error: "not a deck artifact bundle" } }
+    wait_v := json.object_get(mn, "wait")
+    if json.kind(wait_v) != .Bool {
+      return .{ error: "the manifest does not say whether the run waits for approval (wait)" }
+    }
+    gate: i64 = 0
+    gate_index: i64 = 0
+    total: i64 = 0
+    approvals: i64 = 0
+    if !bundle_opt_i64(mn, "gate", &gate) || !bundle_opt_i64(mn, "gate_index", &gate_index) || !bundle_opt_i64(mn, "total", &total) || !bundle_opt_i64(mn, "approvals", &approvals) {
+      return .{ error: "not a deck artifact bundle" }
+    }
+    if total < 0 || gate < 0 || gate > total || total > 10000 { return .{ error: "the manifest's gate is out of range" } }
+    if gate_index < 0 || gate_index > 1000 { return .{ error: "the manifest's gate_index is out of range" } }
+    steps_v := json.object_get(mn, "steps")
+    sk := json.kind(steps_v)
+    steps_n: usize = 0
+    if sk == .Array {
+      steps_n = json.count(steps_v)
+    } else if sk != .Missing && sk != .Null { return .{ error: "not a deck artifact bundle" } }
+    if #cast(i64, steps_n) != total { return .{ error: "the manifest lists the wrong number of steps" } }
+    if approvals < 0 || approvals > 10 { return .{ error: "the manifest asks for an impossible number of approvals" } }
+    if (gate < total || wait_v.boolean) && approvals < 1 { return .{ error: "the manifest has a gate without approvals" } }
+    args_v := json.object_get(mn, "args")
+    ak := json.kind(args_v)
+    args_n: usize = 0
+    if ak == .Array {
+      args_n = json.count(args_v)
+    } else if ak != .Missing && ak != .Null { return .{ error: "not a deck artifact bundle" } }
+    files_v := json.object_get(doc, "files")
+    fk := json.kind(files_v)
+    files_n: usize = 0
+    if fk == .Array {
+      files_n = json.count(files_v)
+    } else if fk != .Missing && fk != .Null { return .{ error: "not a deck artifact bundle" } }
+    if files_n > MaxArtifactFiles {
+      in out { return .{ error: strings.format("the artifact bundle holds more than {} files", MaxArtifactFiles) } }
+    }
+    // Validate file entries and duplicate paths before cloning multi-MiB payloads into `out`.
+    if files_n > 0 {
+      seen_paths: map[str]bool
+      #reserve(&seen_paths, files_n)
+      fi := files_v.first
+      for fi != nil {
+        if json.kind(fi) != .Object { return .{ error: "not a deck artifact bundle" } }
+        fp := bundle_str_field(fi, "path")
+        if !safe_artifact_path(fp) {
+          in out { return .{ error: strings.format("artifact path '{}' is not a relative path inside the recipe's directory", clip(fp, 80)) } }
+        }
+        if seen_paths[fp] catch false {
+          in out { return .{ error: strings.format("artifact path '{}' appears more than once in the bundle", clip(fp, 80)) } }
+        }
+        seen_paths[fp] = true
+        fi = fi.next
       }
-      if seen_paths[f.path] catch false {
-        in out { return .{ error: strings.format("artifact path '{}' appears more than once in the bundle", clip(f.path, 80)) } }
+    }
+    in out {
+      args: []str
+      if args_n > 0 {
+        args = #alloc([]str, args_n)
+        ai := args_v.first
+        idx: usize = 0
+        for ai != nil {
+          if json.kind(ai) != .String { return .{ error: "not a deck artifact bundle" } }
+          args[idx] = #clone(ai.text)
+          idx += 1
+          ai = ai.next
+        }
       }
-      seen_paths[f.path] = true
+      steps: []ManifestStep
+      if steps_n > 0 {
+        steps = #alloc([]ManifestStep, steps_n)
+        si := steps_v.first
+        idx: usize = 0
+        for si != nil {
+          if json.kind(si) != .Object { return .{ error: "not a deck artifact bundle" } }
+          steps[idx] = .{
+            key: #clone(bundle_str_field(si, "key")),
+            kind: #clone(bundle_str_field(si, "kind")),
+            canon_sha256: #clone(bundle_str_field(si, "canon_sha256")),
+            ran: bundle_bool_field(si, "ran"),
+            changes: bundle_bool_field(si, "changes"),
+            dam_target: #clone(bundle_str_field(si, "dam_target")),
+            dam_plan_rel: #clone(bundle_str_field(si, "dam_plan_rel")),
+          }
+          idx += 1
+          si = si.next
+        }
+      }
+      files: []ArtifactFile
+      if files_n > 0 {
+        files = #alloc([]ArtifactFile, files_n)
+        fi := files_v.first
+        idx: usize = 0
+        for fi != nil {
+          files[idx] = .{
+            path: #clone(bundle_str_field(fi, "path")),
+            data_b64: #clone(bundle_str_field(fi, "data_b64")),
+          }
+          idx += 1
+          fi = fi.next
+        }
+      }
+      b := ArtifactBundle{
+        format: ArtifactFormat,
+        manifest: .{
+          recipe: #clone(bundle_str_field(mn, "recipe")),
+          args: args,
+          gate: gate,
+          gate_index: gate_index,
+          gate_question: #clone(bundle_str_field(mn, "gate_question")),
+          total: total,
+          wait: wait_v.boolean,
+          approvals: approvals,
+          reason: #clone(bundle_str_field(mn, "reason")),
+          changes: bundle_bool_field(mn, "changes"),
+          steps: steps,
+        },
+        files: files,
+      }
+      return .{ ok: true, bundle: b }
     }
   }
-  return .{ ok: true, bundle: b }
 }
 
 /// Whether a run with this manifest waits for approval.
