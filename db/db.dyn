@@ -44,6 +44,8 @@ nocopy struct PgSession {
   conn: net.Connection,
   tls: *kitpg.TlsSession,
   tls_mem: region = region(label: "deck.db.pg_tls", limit: 2 * 1024 * 1024),
+  tls_in: io.Reader,
+  tls_out: io.Writer,
   client: pgdb.Client,
 }
 
@@ -374,6 +376,40 @@ fn set_error(c: *Conn, msg: str) {
   }
 }
 
+// On Linux, blocking sockets with SO_RCVTIMEO / SO_SNDTIMEO are not auto-restarted by the
+// kernel on EINTR, and OpenSSL reports EINTR as SSL_ERROR_WANT_READ/WRITE (mapped to
+// IoErr.WouldBlock by kit/tls). Retry transient WouldBlock until PgReplyTimeout elapses.
+fn pg_tls_read(pg: *PgSession, dst: []u8) usize!io.IoErr {
+  deadline := time.monotonic_ns() + PgReplyTimeout
+  for {
+    return io.read(pg.tls_in, dst) catch err {
+      case err {
+        .WouldBlock, .Interrupted => {
+          if time.monotonic_ns() < deadline { continue }
+          fail err
+        }
+        _ => { fail err }
+      }
+    }
+  }
+}
+
+fn pg_tls_write(pg: *PgSession, src: []const u8) usize!io.IoErr {
+  deadline := time.monotonic_ns() + PgReplyTimeout
+  for {
+    io.write(pg.tls_out, src) catch err {
+      case err {
+        .WouldBlock, .Interrupted => {
+          if time.monotonic_ns() < deadline { continue }
+          fail err
+        }
+        _ => { fail err }
+      }
+    }
+    return src.len
+  }
+}
+
 fn pg_drop(c: *Conn) {
   if !c.pg.connected { return }
   pgdb.terminate(&c.pg.client) catch {}
@@ -450,7 +486,9 @@ fn pg_dial(c: *Conn) bool {
         pg_drop(c)
         return false
       }
-      c.pg.client = pgdb.client(kitpg.tls_reader(c.pg.tls), kitpg.tls_writer(c.pg.tls))
+      c.pg.tls_in = kitpg.tls_reader(c.pg.tls)
+      c.pg.tls_out = kitpg.tls_writer(c.pg.tls)
+      c.pg.client = pgdb.client(io.reader(&c.pg, pg_tls_read), io.writer(&c.pg, pg_tls_write))
     } else {
       c.pg.client = pgdb.client(net.connection_reader(&c.pg.conn), net.connection_writer(&c.pg.conn))
     }
