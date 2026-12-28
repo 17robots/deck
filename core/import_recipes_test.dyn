@@ -1,0 +1,252 @@
+// Unit tests for `deck import` (justfile, Makefile, package.json), stack-aware `deck init`,
+// DCF `use`/`extend` relative loader, list/show JSON, and dependency cycle validation.
+
+use "core/strings"
+use "std/fs"
+use "std/testing"
+
+fn test_import_justfile_full_and_parses() {
+  region {
+    jf := strings.format(`set dotenv-load
+set shell := ["bash", "-euo", "pipefail", "-c"]
+import 'extra.just'
+
+ver := {}
+out_dir := absolute_path(env('OUT', 'build'))
+export APP_ENV := "dev"
+
+alias b := build
+
+# Build the binary
+[group('ci')]
+build mode="debug":
+    echo "building {{{{mode}}}} {{{{ver}}}} into {{{{out_dir}}}}"
+
+# Run tests
+test *flags: build
+    go test {{{{flags}}}}
+
+[confirm("Ship release?")]
+[linux]
+release: (build "release")
+    echo "shipping"
+
+[private]
+helper:
+    echo "private"
+`, "`git rev-parse --short HEAD`")
+    res := import_justfile(jf)
+    testing.expect(res.ok, res.error)
+    testing.expect(res.recipe_count == 4, "4 recipes imported")
+    testing.expect(res.todo_count >= 2, "unsupported import and [linux] noted as TODO")
+    testing.expect(strings.contains(res.dcf, "dotenv = \".env\""), "dotenv-load mapped")
+    testing.expect(strings.contains(res.dcf, "aliases = [b]"), "alias mapped")
+    testing.expect(strings.contains(res.dcf, "group = \"ci\""), "group mapped")
+    testing.expect(strings.contains(res.dcf, "approve = \"Ship release?\""), "confirm mapped to approve step")
+    // Must parse cleanly under deck's own schema & semantic validator!
+    parsed := parse_recipe_file(res.dcf, "/tmp")
+    testing.expect(parsed.ok, parsed.error)
+    testing.expect(parsed.file.dotenv == ".env", "parsed dotenv")
+    b := find_recipe(&parsed.file, "b")
+    testing.expect(b != nil && b.name == "build", "parsed alias b -> build")
+    testing.expect(b.group == "ci", "parsed group")
+    testing.expect(b.steps.len == 1 && strings.contains(b.steps[0].sh, "$mode"), "{{arg}} converted to $mode in sh")
+    t := find_recipe(&parsed.file, "test")
+    testing.expect(t != nil && t.steps.len == 1 && strings.contains(t.steps[0].sh, "\"$@\""), "variadic {{flags}} converted to $@ in sh")
+    rel := find_recipe(&parsed.file, "release")
+    testing.expect(rel != nil && rel.steps.len == 2 && rel.steps[0].kind == .Approve, "parsed approve step")
+    h := find_recipe(&parsed.file, "helper")
+    testing.expect(h != nil && h.private, "parsed private recipe")
+  }
+}
+
+fn test_import_makefile_and_parses() {
+  region {
+    mk := `.PHONY: all build test
+.DEFAULT_GOAL := test
+CC ?= gcc
+SHA := $(shell git rev-parse HEAD)
+
+%.o: %.c
+	$(CC) -c $< -o $@
+
+# Compile binary
+build: src/main.c
+	@echo "building $(SHA) with $(CC)"
+	-rm -f old.tmp
+
+test: build ## Run test suite
+	@echo "testing"
+`
+    res := import_makefile(mk)
+    testing.expect(res.ok, res.error)
+    testing.expect(res.recipe_count == 2, "2 non-pattern targets imported")
+    testing.expect(res.todo_count >= 2, "pattern rule and file prerequisite noted as TODO")
+    testing.expect(strings.contains(res.dcf, "default = test"), ".DEFAULT_GOAL mapped")
+    testing.expect(strings.contains(res.dcf, "rm -f old.tmp || true"), "Make '-' prefix mapped")
+    testing.expect(strings.contains(res.dcf, "doc = \"Run test suite\""), "inline ## doc mapped")
+    parsed := parse_recipe_file(res.dcf, "/tmp")
+    testing.expect(parsed.ok, parsed.error)
+    testing.expect(default_recipe(&parsed.file).name == "test", "default recipe is test")
+    t := find_recipe(&parsed.file, "test")
+    testing.expect(t != nil && t.deps.len == 1 && t.deps[0] == "build", "test depends on build")
+  }
+}
+
+fn test_import_package_json_and_parses() {
+  region {
+    pj := `{
+  "name": "demo",
+  "scripts": {
+    "pretest": "eslint .",
+    "test": "vitest run",
+    "build:prod": "vite build --mode production",
+    "postbuild:prod": "echo done"
+  }
+}`
+    res := import_package_json(pj)
+    testing.expect(res.ok, res.error)
+    testing.expect(res.recipe_count == 4, "4 npm scripts imported")
+    testing.expect(res.todo_count >= 2, "renamed scripts and post hook noted as TODO")
+    testing.expect(strings.contains(res.dcf, "\"build-prod\""), "colon sanitized to dash")
+    parsed := parse_recipe_file(res.dcf, "/tmp")
+    testing.expect(parsed.ok, parsed.error)
+    t := find_recipe(&parsed.file, "test")
+    testing.expect(t != nil && t.deps.len == 1 && t.deps[0] == "pretest", "pretest wired as dep")
+    bp := find_recipe(&parsed.file, "build-prod")
+    testing.expect(bp != nil, "sanitized build-prod recipe exists")
+  }
+}
+
+fn test_stack_aware_init_scaffolds_all_parse() {
+  region {
+    base := strings.format("/tmp/deck-init-test-{}", random_hex(6))
+    fs.make_directory_all(base) catch { testing.expect(false, "mkdir base") }
+    defer fs.remove_tree_in(base) catch {}
+
+    cases: [6][3]str = [
+      ["dyn", "dyn.dcf", "dyn"],
+      ["go", "go.mod", "go"],
+      ["rust", "Cargo.toml", "rust"],
+      ["node", "package.json", "node"],
+      ["python", "pyproject.toml", "python"],
+      ["empty", "", "starter"],
+    ]
+    for c in cases {
+      region scratch(label: "deck.test.init_case", limit: 2 * 1024 * 1024) {
+        d := strings.format("{}/{}", base, c[0])
+        fs.make_directory_all(d) catch { testing.expect(false, "mkdir case") }
+        if c[1].len > 0 {
+          fs.write_text(strings.format("{}/{}", d, c[1]), "{}\n") catch { testing.expect(false, "write marker") }
+        }
+        if c[0] == "node" {
+          fs.write_text(strings.format("{}/pnpm-lock.yaml", d), "lockfileVersion: 9\n") catch {}
+        }
+        if c[0] == "python" {
+          fs.write_text(strings.format("{}/uv.lock", d), "version = 1\n") catch {}
+        }
+        if c[0] == "go" {
+          fs.write_text(strings.format("{}/.env", d), "FOO=bar\n") catch {}
+        }
+        sc := scaffold_init_dcf(d)
+        testing.expect(sc.stack == c[2], strings.format("expected stack {} got {}", c[2], sc.stack))
+        if c[0] == "go" {
+          testing.expect(sc.has_dotenv && strings.contains(sc.dcf, "dotenv = \".env\""), "go + .env sets dotenv")
+        }
+        if c[0] == "node" {
+          testing.expect(strings.contains(sc.dcf, "pnpm"), "node detects pnpm")
+        }
+        if c[0] == "python" {
+          testing.expect(strings.contains(sc.dcf, "uv"), "python detects uv")
+        }
+        parsed := parse_recipe_file(sc.dcf, d)
+        testing.expect(parsed.ok, strings.format("scaffold {} failed to parse: {}", c[0], parsed.error))
+      }
+    }
+  }
+}
+
+fn test_recipe_dcf_use_and_extend_loader() {
+  region {
+    base := strings.format("/tmp/deck-use-test-{}", random_hex(6))
+    sub := strings.format("{}/services/api", base)
+    fs.make_directory_all(sub) catch { testing.expect(false, "mkdir sub") }
+    defer fs.remove_tree_in(base) catch {}
+
+    common := `shell = [bash, "-euo", pipefail, "-c"]
+vars {
+  org = "acme"
+}
+recipes {
+  lint {
+    doc = "Shared lint"
+    cmd = [echo, "lint-{{org}}"]
+  }
+}
+`
+    fs.write_text(strings.format("{}/common.dcf", base), common) catch { testing.expect(false, "write common.dcf") }
+
+    child := `extend "../../common.dcf"
+recipes {
+  test {
+    doc = "API tests"
+    deps = [lint]
+    cmd = [echo, "test-{{org}}"]
+  }
+}
+`
+    child_path := strings.format("{}/deck.dcf", sub)
+    fs.write_text(child_path, child) catch { testing.expect(false, "write deck.dcf") }
+
+    l := load_recipe_path(child_path, sub)
+    testing.expect(l.ok, l.error)
+    testing.expect(find_recipe(&l.file, "lint") != nil, "inherited lint recipe from common.dcf")
+    testing.expect(find_recipe(&l.file, "test") != nil, "child test recipe present")
+    testing.expect(l.file.vars.len == 1 && l.file.vars[0].name == "org", "inherited var org")
+
+    // Confined loader blocks escaping checkout root.
+    escaped := parse_recipe_file_opts(child, sub, sub, true)
+    testing.expect(!escaped.ok && strings.contains(escaped.error, "escapes"), "confined loader rejects escaping checkout")
+
+    // Absolute imports are rejected.
+    abs_src := "extend \"/etc/passwd\"\nrecipes { a { cmd = [echo, x] } }\n"
+    abs_res := parse_recipe_file(abs_src, sub)
+    testing.expect(!abs_res.ok && strings.contains(abs_res.error, "relative"), "absolute import rejected")
+  }
+}
+
+fn test_list_show_json_and_dep_cycle_check() {
+  region {
+    src := `default = test
+recipes {
+  build { doc = "Build app", cmd = [echo, b] }
+  test { doc = "Run tests", deps = [build], cmd = [echo, t] }
+  _priv { cmd = [echo, p] }
+}
+`
+    l := parse_recipe_file(src, "/tmp")
+    testing.expect(l.ok, l.error)
+    testing.expect(check_recipe_dep_cycles(&l.file).len == 0, "acyclic graph ok")
+
+    j_pub := format_recipes_json(&l.file, "/tmp/deck.dcf", false)
+    testing.expect(strings.contains(j_pub, "\"default\":\"test\""), "json default name")
+    testing.expect(strings.contains(j_pub, "\"default\":true"), "json default flag on recipe")
+    testing.expect(!strings.contains(j_pub, "_priv"), "private hidden by default")
+
+    j_all := format_recipes_json(&l.file, "/tmp/deck.dcf", true)
+    testing.expect(strings.contains(j_all, "_priv") && strings.contains(j_all, "\"private\":true"), "private included with --all")
+
+    j_show := format_recipe_detail_json(&l.file, find_recipe(&l.file, "test"))
+    testing.expect(strings.contains(j_show, "\"name\":\"test\"") && strings.contains(j_show, "\"default\":true"), "show json")
+
+    cyc_src := `recipes {
+  a { deps = [b], cmd = [echo, a] }
+  b { deps = [a], cmd = [echo, b] }
+}
+`
+    lc := parse_recipe_file(cyc_src, "/tmp")
+    testing.expect(lc.ok, lc.error)
+    cerr := check_recipe_dep_cycles(&lc.file)
+    testing.expect(strings.contains(cerr, "cycle"), "cycle detected")
+  }
+}

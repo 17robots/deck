@@ -1,0 +1,12 @@
+#target(kernel: darwin)
+
+use watch "std/fs/watch"
+use "std/time"
+
+const WatchIdleWaitMs: i64 = 250
+
+// FSEvents delivers callbacks onto an atomic ring buffer without a pollable descriptor.
+fn watch_wait_readable(_w: *const watch.Watcher, timeout_ns: i64) bool {
+  if timeout_ns > 0 { time.sleep(timeout_ns) }
+  return false
+}

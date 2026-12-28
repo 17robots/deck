@@ -6,6 +6,7 @@
 use "core/io"
 use json "core/encoding/json"
 use "core/strings"
+use atomic "core/sync/atomic"
 use "std/console"
 use "std/fs"
 use "std/net"
@@ -16,6 +17,7 @@ use "std/sync"
 use tasks "std/thread/pool"
 use "std/thread/posix"
 use "std/time"
+use kit "../deps/kit"
 
 pub struct ServerConfig {
   addr: str,
@@ -31,9 +33,15 @@ pub struct ServerConfig {
   /// Written with the port the server listens on (for `--addr 127.0.0.1:0`).
   port_file: str,
   /// Local development mode (`deck server --dev`): prints a startup banner with UI URL,
-  /// admin token, and CLI/worker hints.
+  /// admin token, and embedded worker status.
   dev_mode: bool,
   dev_admin_token: str,
+  /// Embedded background worker for `--dev` mode (enabled unless `--no-worker`).
+  dev_worker: bool,
+  dev_worker_token: str,
+  dev_worker_dam: str,
+  dev_worker_git: str,
+  dev_worker_dir: str,
   /// Optional thread/buffer sizing overrides (0 uses sane defaults).
   poll_threads: usize,
   http_workers: usize,
@@ -100,6 +108,7 @@ pub struct ServerState {
   webhook_secret: str,
   poll_wait_secs: i64,
   secure_cookies: bool,
+  dev_mode: bool,
   tls_on: bool,
   /// Set at shutdown (under deck.lock) so long polls answer at once.
   stopping: bool,
@@ -886,6 +895,55 @@ fn deliver(d: *Deck, p: *const Prepared) Delivered in region {
   return deliver_notification(&d.outbound, p)
 }
 
+// --- Embedded dev worker ---
+
+struct EmbeddedWorker {
+  cfg: WorkerConfig,
+  stop: atomic.AtomicU32,
+}
+
+fn dev_worker_loop(ew: *EmbeddedWorker) {
+  _ = run_embedded_worker(&ew.cfg, &ew.stop)
+}
+
+/// Writes `<data_dir>/dev.dcf` (mode 0600) and upserts the `dev` context in the user's
+/// `deck` CLI context store so `deck whoami`, `deck stack`, and `deck runs` work right away.
+pub fn write_dev_context_files(data_dir: str, base: str, token: str) str in region {
+  if token.len == 0 || base.len == 0 { return "run 'deck login --dev' to save local credentials" }
+  entry := kit.ContextEntry{ name: "dev", server: base, token: token }
+  // 1. Always write <data_dir>/dev.dcf (0600, atomic) for automatic local discovery.
+  dev_file := strings.format("{}/dev.dcf", data_dir)
+  local_entries: [1]kit.ContextEntry = [entry]
+  local_store := kit.ContextStore{ current: "dev", entries: local_entries[..], path: dev_file }
+  _ = kit.context_save_file(dev_file, "deck", &local_store) catch {}
+
+  // 2. Upsert the `dev` context in ~/.config/deck/config.dcf (or $DECK_CONFIG).
+  explicit := strings.trim(kit.env_or("DECK_CONFIG", ""))
+  store := kit.ContextStore{}
+  if explicit.len > 0 {
+    store = kit.context_load_file(explicit)
+  } else {
+    store = kit.context_load("deck")
+  }
+  was_other := store.current.len > 0 && store.current != "dev"
+  prev_cur := store.current
+  set_cur := !was_other
+  kit.context_upsert(&store, entry, set_cur)
+  saved_ok := true
+  if explicit.len > 0 {
+    kit.context_save_file(explicit, "deck", &store) catch { saved_ok = false }
+  } else {
+    kit.context_save("deck", &store) catch { saved_ok = false }
+  }
+  if saved_ok && set_cur {
+    return strings.format("active 'dev' context ready (also {}) — run 'deck whoami', 'deck stack list', 'deck runs list'", dev_file)
+  }
+  if saved_ok && was_other {
+    return strings.format("updated 'dev' context (current is '{}'; run 'deck context use dev' to switch)", prev_cur)
+  }
+  return strings.format("wrote {} (auto-discovered by deck CLI in this directory)", dev_file)
+}
+
 // --- Serving ---
 
 fn wait_for_stop(signals: *signal.Watch) {
@@ -905,6 +963,7 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
       webhook_secret: cfg.webhook_secret,
       poll_wait_secs: cfg.poll_wait_secs,
       secure_cookies: cfg.secure_cookies,
+      dev_mode: cfg.dev_mode,
     }
     if cfg.tls_cert.len > 0 || cfg.tls_key.len > 0 {
       if cfg.tls_cert.len == 0 || cfg.tls_key.len == 0 {
@@ -1011,17 +1070,45 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
     }
 
     console.println("deck server {} listening on {}://{}:{} (ui at /ui)", deck_version(), scheme, host, port)
+    ew: *EmbeddedWorker = nil
+    wt: *posix.Thread = nil
+    if cfg.dev_mode && cfg.dev_worker && cfg.dev_worker_token.len > 0 && cfg.dev_worker_git.len > 0 {
+      ew = #alloc(EmbeddedWorker)
+      dev_poll := cfg.poll_wait_secs
+      if dev_poll < 1 || dev_poll > 5 { dev_poll = 5 }
+      ew.* = .{
+        cfg: .{
+          server: strings.format("{}://{}:{}", scheme, host, port),
+          token: cfg.dev_worker_token,
+          name: "dev-worker",
+          work_dir: cfg.dev_worker_dir,
+          dam: cfg.dev_worker_dam,
+          git: cfg.dev_worker_git,
+          poll_wait_secs: dev_poll,
+          no_cgroup: true,
+        },
+      }
+      wt = spawn_dev_worker_thread(ew, 2 * MiB) catch nil
+      if wt == nil {
+        console.eprintln("deck: warning: cannot start embedded --dev worker thread")
+        ew = nil
+      }
+    }
     if cfg.dev_mode {
-      b_buf: [256]u8
-      region dev_banner(b_buf[..], label: "deck.server.banner") {
+      region dev_banner(label: "deck.server.banner", limit: 256 * 1024) {
         base := strings.format("{}://{}:{}", scheme, host, port)
+        dev_ctx_status := write_dev_context_files(cfg.data_dir, base, cfg.dev_admin_token)
         console.println("")
         console.println("  deck --dev mode (LOCAL DEVELOPMENT ONLY - do not use in production)")
         console.println("  Data dir:     {}", cfg.data_dir)
         console.println("  Web UI:       {}/ui", base)
         console.println("  Admin token:  {}", cfg.dev_admin_token)
-        console.println("  CLI setup:    export DECK_SERVER={} DECK_TOKEN={}", base, cfg.dev_admin_token)
-        console.println("  Worker setup: deck token create --subject local --role worker  (then: DECK_WORKER_TOKEN=<token> deck worker --server {})", base)
+        console.println("  CLI context:  {}", dev_ctx_status)
+        if wt != nil {
+          console.println("  Worker:       embedded ('dev-worker', pool 'default'; pass --no-dev-worker to disable)")
+        } else {
+          console.println("  Worker setup: deck token create --subject local --role worker  (then: DECK_WORKER_TOKEN=<token> deck worker --server {})", base)
+        }
         console.println("")
       }
     }
@@ -1041,10 +1128,14 @@ pub fn serve(deck: *Deck, cfg: *const ServerConfig) !io.IoErr {
     }
     wait_for_stop(&signals)
     console.println("deck server stopping")
+    if ew != nil { atomic.store_u32(&ew.stop, 1, atomic.Release) }
     lock_deck(deck)
     st.stopping = true
     _ = unlock_deck(deck)
     notify_work(deck)
+    if wt != nil {
+      posix.join(wt) catch {}
+    }
     evented.stop(active_workers)
     evented.join(active_workers) catch {}
     ticker_stop(ticker)

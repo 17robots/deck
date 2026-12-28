@@ -17,11 +17,11 @@ use kit "../deps/kit"
 use db "../db"
 
 const ClientBoolFlags: [1]str = ["--json"]
-const ClientValFlags: [4]str = ["--server", "--token", "--token-file", "--ca"]
+const ClientValFlags: [5]str = ["--server", "--token", "--token-file", "--ca", "--context"]
 
-const ServerBoolFlags: [4]str = ["--dev", "--secure-cookies", "--github-status-details", "--oidc-api-tokens"]
-const ServerValFlags: [29]str = [
-  "--addr", "--data-dir", "--admin-token", "--admin-token-file", "--tls-cert", "--tls-key",
+const ServerBoolFlags: [6]str = ["--dev", "--no-worker", "--no-dev-worker", "--secure-cookies", "--github-status-details", "--oidc-api-tokens"]
+const ServerValFlags: [30]str = [
+  "--config", "--addr", "--data-dir", "--admin-token", "--admin-token-file", "--tls-cert", "--tls-key",
   "--github-secret", "--github-secret-file", "--webhook-secret", "--webhook-secret-file",
   "--lease-secs", "--poll-wait-secs", "--port-file", "--audit-anchor", "--public-url",
   "--outbound-ca", "--github-token-file", "--github-api", "--oidc-issuer", "--oidc-client-id",
@@ -50,6 +50,40 @@ fn check_cmd_flags(cmd_name: str, args: []const str, bool_flags: []const str, va
 
 // --- server ---
 
+fn server_opt(args: []const str, flag: str, env_name: str, cfg_val: str, fallback: str) str in region {
+  if flag_present(args, flag, ServerValFlags[..]) {
+    return flag_value(args, flag, ServerValFlags[..], "")
+  }
+  if env_name.len > 0 {
+    ev := env_or(env_name, "")
+    if ev.len > 0 { return ev }
+  }
+  if cfg_val.len > 0 { return cfg_val }
+  return fallback
+}
+
+fn server_secret_opt(args: []const str, flag: str, env_name: str, cfg_file: str) SecretInput in region {
+  file_flag := strings.format("{}-file", flag)
+  if flag_present(args, flag, ServerValFlags[..]) || flag_present(args, file_flag, ServerValFlags[..]) {
+    return read_secret_input(args, flag, "", ServerValFlags[..])
+  }
+  if env_name.len > 0 {
+    ev := env_or(env_name, "")
+    if ev.len > 0 { return .{ ok: true, value: ev } }
+  }
+  if cfg_file.len > 0 {
+    data := fs.read_text_bounded(cfg_file, 64 * 1024) catch {
+      return .{ error: strings.format("cannot read {} '{}' (from server config)", file_flag, cfg_file) }
+    }
+    trimmed := strings.trim(data)
+    if trimmed.len == 0 {
+      return .{ error: strings.format("{} '{}' (from server config) is empty", file_flag, cfg_file) }
+    }
+    return .{ ok: true, value: trimmed }
+  }
+  return .{ ok: true, value: "" }
+}
+
 fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, oidc_out: **core.Oidc, d: *core.Deck, cfg: *core.ServerConfig) i32 in region app {
   // T0 boot region: CLI flag parsing, startup probes, and bootstrap secrets exit
   // before long-lived serving begins.
@@ -57,8 +91,25 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
     chk := check_cmd_flags("deck server", args, ServerBoolFlags[..], ServerValFlags[..])
     if chk >= 0 { return chk }
     dev := flag_present(args, "--dev", ServerValFlags[..])
-    addr := flag_value(args, "--addr", ServerValFlags[..], env_or("DECK_ADDR", "127.0.0.1:9300"))
-    pg_in := read_secret_input(args, "--pg-url", "DECK_PG_URL", ServerValFlags[..])
+    fcfg := ServerFileConfig{ ok: true }
+    cfg_path := flag_value(args, "--config", ServerValFlags[..], env_or("DECK_SERVER_CONFIG", ""))
+    auto_cfg := false
+    if cfg_path.len == 0 && !dev && fs.exists("deck.server.dcf") {
+      cfg_path = "deck.server.dcf"
+      auto_cfg = true
+    }
+    if cfg_path.len > 0 {
+      fcfg = load_server_config_file(cfg_path)
+      if !fcfg.ok {
+        console.eprintln("deck server: {}", fcfg.error)
+        return 2
+      }
+      if auto_cfg {
+        console.println("deck: loaded server config from {}", cfg_path)
+      }
+    }
+    addr := server_opt(args, "--addr", "DECK_ADDR", fcfg.addr, "127.0.0.1:9300")
+    pg_in := server_secret_opt(args, "--pg-url", "DECK_PG_URL", fcfg.pg_url_file)
     if !pg_in.ok {
       console.eprintln("deck server: {}", pg_in.error)
       return 2
@@ -80,7 +131,26 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
     }
     default_data_dir := "deck-data"
     if dev { default_data_dir = ".deck-dev" }
-    data_dir := flag_value(args, "--data-dir", ServerValFlags[..], env_or("DECK_DATA_DIR", default_data_dir))
+    cfg_data_dir := fcfg.data_dir
+    custom_db_path: str = ""
+    if fcfg.db.len > 0 {
+      if strings.ends_with(fcfg.db, ".db") || strings.ends_with(fcfg.db, ".sqlite") || strings.ends_with(fcfg.db, ".sqlite3") {
+        custom_db_path = fcfg.db
+        if cfg_data_dir.len == 0 {
+          par := config_parent_dir(fcfg.db)
+          if par.len > 0 {
+            cfg_data_dir = par
+          } else {
+            cfg_data_dir = "."
+          }
+        }
+      } else if cfg_data_dir.len == 0 {
+        cfg_data_dir = fcfg.db
+      }
+    }
+    explicit_data_dir := flag_present(args, "--data-dir", ServerValFlags[..]) || env_or("DECK_DATA_DIR", "").len > 0
+    if explicit_data_dir { custom_db_path = "" }
+    data_dir := server_opt(args, "--data-dir", "DECK_DATA_DIR", cfg_data_dir, default_data_dir)
     fs.make_directory_all(data_dir) catch {
       console.eprintln("deck: cannot create --data-dir '{}'", data_dir)
       return 1
@@ -97,7 +167,7 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
         console.eprintln("deck: --pg-url: {}", url.error)
         return 2
       }
-      pg_ca := flag_value(args, "--pg-ca", ServerValFlags[..], env_or("DECK_PG_CA", ""))
+      pg_ca := server_opt(args, "--pg-ca", "DECK_PG_CA", fcfg.pg_ca, "")
       if pg_ca.len > 0 {
         ca_check := core.new_outbound(pg_ca, 15) catch {
           console.eprintln("deck: --pg-ca must be a readable PEM bundle of CA certificates")
@@ -105,7 +175,7 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
         }
         core.close_outbound(&ca_check)
       }
-      name := flag_value(args, "--server-name", ServerValFlags[..], env_or("DECK_SERVER_NAME", strings.format("deck-{}", core.random_hex(3))))
+      name := server_opt(args, "--server-name", "DECK_SERVER_NAME", fcfg.server_name, strings.format("deck-{}", core.random_hex(3)))
       if !core.valid_name(name) {
         console.eprintln("deck: --server-name must be a lowercase name (letters, digits, '-', '_', '.')")
         return 2
@@ -132,7 +202,8 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
       }
       console.println("deck: sharing the PostgreSQL database at {}:{}/{} as {}", url.host, url.port, url.database, name)
     } else {
-      db_path := strings.format("{}/deck.db", data_dir)
+      db_path := custom_db_path
+      if db_path.len == 0 { db_path = strings.format("{}/deck.db", data_dir) }
       in app {
         store.* = core.open_store(db_path, key) catch {
           console.eprintln("deck: cannot open the database {} (written by a newer deck?)", db_path)
@@ -140,7 +211,7 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
         }
       }
     }
-    anchor := flag_value(args, "--audit-anchor", ServerValFlags[..], env_or("DECK_AUDIT_ANCHOR", ""))
+    anchor := server_opt(args, "--audit-anchor", "DECK_AUDIT_ANCHOR", fcfg.audit_anchor, "")
     if anchor.len > 0 {
       if fs.exists(anchor) {
         why := core.check_audit_anchor(store, anchor)
@@ -152,29 +223,29 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
       }
       in app { store.audit_anchor = #clone(anchor) }
     }
-    lease := parse.value<i64>(flag_value(args, "--lease-secs", ServerValFlags[..], "60")) catch 0
-    wait := parse.value<i64>(flag_value(args, "--poll-wait-secs", ServerValFlags[..], "25")) catch -1
+    lease := parse.value<i64>(server_opt(args, "--lease-secs", "", fcfg.lease_secs, "60")) catch 0
+    wait := parse.value<i64>(server_opt(args, "--poll-wait-secs", "", fcfg.poll_wait_secs, "25")) catch -1
     if lease < 5 || lease > 3600 || wait < 0 || wait > 120 {
       console.eprintln("deck: --lease-secs must be 5-3600 and --poll-wait-secs 0-120")
       return 2
     }
-    public_url := flag_value(args, "--public-url", ServerValFlags[..], env_or("DECK_PUBLIC_URL", ""))
+    public_url := server_opt(args, "--public-url", "DECK_PUBLIC_URL", fcfg.public_url, "")
     for public_url.len > 0 && public_url[public_url.len - 1] == '/' { public_url = public_url[..public_url.len - 1] }
     if public_url.len > 0 && (!core.valid_out_url(public_url) || strings.contains(public_url, "?") || strings.contains(public_url, "#")) {
       console.eprintln("deck: --public-url must be the http(s) URL people open deck at, without credentials, query or fragment")
       return 2
     }
-    out_ca := flag_value(args, "--outbound-ca", ServerValFlags[..], env_or("DECK_OUTBOUND_CA", ""))
+    out_ca := server_opt(args, "--outbound-ca", "DECK_OUTBOUND_CA", fcfg.outbound_ca, "")
     in app {
       outbound.* = core.new_outbound(out_ca, 15) catch {
         console.eprintln("deck: --outbound-ca must be a readable PEM bundle of CA certificates")
         return 2
       }
     }
-    gh_api := flag_value(args, "--github-api", ServerValFlags[..], env_or("DECK_GITHUB_API", core.GitHubApi))
-    gh_token_file := flag_value(args, "--github-token-file", ServerValFlags[..], env_or("DECK_GITHUB_TOKEN_FILE", ""))
+    gh_api := server_opt(args, "--github-api", "DECK_GITHUB_API", fcfg.github_api, core.GitHubApi)
+    gh_token_file := server_opt(args, "--github-token-file", "DECK_GITHUB_TOKEN_FILE", fcfg.github_token_file, "")
     gh_token := env_or("DECK_GITHUB_TOKEN", "")
-    gh_status_details := flag_present(args, "--github-status-details", ServerValFlags[..]) || env_or("DECK_GITHUB_STATUS_DETAILS", "") == "1"
+    gh_status_details := flag_present(args, "--github-status-details", ServerValFlags[..]) || env_or("DECK_GITHUB_STATUS_DETAILS", "") == "1" || (fcfg.has_github_status_details && fcfg.github_status_details)
     for gh_api.len > 0 && gh_api[gh_api.len - 1] == '/' { gh_api = gh_api[..gh_api.len - 1] }
     if !core.valid_out_url(gh_api) || (!strings.starts_with(gh_api, "https://") && !core.is_loopback_host(core.url_host(gh_api))) {
       console.eprintln("deck: --github-api must be an https:// URL (http:// only to a loopback address)")
@@ -200,17 +271,17 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
       }
     }
     oidc: *core.Oidc = nil
-    issuer := flag_value(args, "--oidc-issuer", ServerValFlags[..], env_or("DECK_OIDC_ISSUER", ""))
+    issuer := server_opt(args, "--oidc-issuer", "DECK_OIDC_ISSUER", fcfg.oidc_issuer, "")
     if issuer.len > 0 {
-      oidc_sec := read_secret_input(args, "--oidc-client-secret", "DECK_OIDC_CLIENT_SECRET", ServerValFlags[..])
+      oidc_sec := server_secret_opt(args, "--oidc-client-secret", "DECK_OIDC_CLIENT_SECRET", fcfg.oidc_client_secret_file)
       if !oidc_sec.ok {
         console.eprintln("deck server: {}", oidc_sec.error)
         return 2
       }
-      client_id := flag_value(args, "--oidc-client-id", ServerValFlags[..], env_or("DECK_OIDC_CLIENT_ID", ""))
-      scopes := flag_value(args, "--oidc-scopes", ServerValFlags[..], "openid email profile")
-      label := flag_value(args, "--oidc-label", ServerValFlags[..], "single sign-on")
-      api_tokens := flag_present(args, "--oidc-api-tokens", ServerValFlags[..])
+      client_id := server_opt(args, "--oidc-client-id", "DECK_OIDC_CLIENT_ID", fcfg.oidc_client_id, "")
+      scopes := server_opt(args, "--oidc-scopes", "", fcfg.oidc_scopes, "openid email profile")
+      label := server_opt(args, "--oidc-label", "", fcfg.oidc_label, "single sign-on")
+      api_tokens := flag_present(args, "--oidc-api-tokens", ServerValFlags[..]) || (fcfg.has_oidc_api_tokens && fcfg.oidc_api_tokens)
       if !core.oidc_url_ok(issuer) {
         console.eprintln("deck: --oidc-issuer must be an https:// URL (http:// only to a loopback address)")
         return 2
@@ -262,7 +333,7 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
     }
     dev_admin_token: str = ""
     region admin_sec(label: "deck.boot.admin_token", limit: 128 * 1024, zero_on_exit: true) {
-      admin_in := read_secret_input(args, "--admin-token", "DECK_ADMIN_TOKEN", ServerValFlags[..])
+      admin_in := server_secret_opt(args, "--admin-token", "DECK_ADMIN_TOKEN", fcfg.admin_token_file)
       if !admin_in.ok {
         console.eprintln("deck server: {}", admin_in.error)
         return 2
@@ -283,20 +354,56 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
         }
       }
     }
-    gh_sec := read_secret_input(args, "--github-secret", "DECK_GITHUB_WEBHOOK_SECRET", ServerValFlags[..])
+    gh_sec := server_secret_opt(args, "--github-secret", "DECK_GITHUB_WEBHOOK_SECRET", fcfg.github_secret_file)
     if !gh_sec.ok {
       console.eprintln("deck server: {}", gh_sec.error)
       return 2
     }
-    wh_sec := read_secret_input(args, "--webhook-secret", "DECK_WEBHOOK_SECRET", ServerValFlags[..])
+    wh_sec := server_secret_opt(args, "--webhook-secret", "DECK_WEBHOOK_SECRET", fcfg.webhook_secret_file)
     if !wh_sec.ok {
       console.eprintln("deck server: {}", wh_sec.error)
       return 2
     }
-    tls_cert := flag_value(args, "--tls-cert", ServerValFlags[..], "")
-    tls_key := flag_value(args, "--tls-key", ServerValFlags[..], "")
-    secure_cookies := flag_present(args, "--secure-cookies", ServerValFlags[..])
-    port_file := flag_value(args, "--port-file", ServerValFlags[..], "")
+    tls_cert := server_opt(args, "--tls-cert", "", fcfg.tls_cert, "")
+    tls_key := server_opt(args, "--tls-key", "", fcfg.tls_key, "")
+    secure_cookies := flag_present(args, "--secure-cookies", ServerValFlags[..]) || (fcfg.has_secure_cookies && fcfg.secure_cookies)
+    port_file := server_opt(args, "--port-file", "", fcfg.port_file, "")
+    no_worker := flag_present(args, "--no-worker", ServerValFlags[..]) || flag_present(args, "--no-dev-worker", ServerValFlags[..])
+    dev_worker := false
+    dev_worker_token: str = ""
+    dev_worker_dam: str = ""
+    dev_worker_git: str = ""
+    dev_worker_dir: str = ""
+    if dev && !no_worker {
+      git_bin := process.find_executable("git") catch ""
+      if git_bin.len == 0 {
+        console.eprintln("deck: warning: git not found on PATH; embedded --dev worker disabled")
+      } else {
+        dam_bin := process.find_executable("dam") catch ""
+        if dam_bin.len == 0 {
+          console.eprintln("deck: note: dam not found on PATH; embedded --dev worker enabled for recipe pipelines, dam stack runs will require dam")
+        }
+        wtok := core.new_token()
+        ok_wtok := true
+        core.install_dev_worker_token(d, wtok) catch {
+          console.eprintln("deck: warning: cannot install embedded --dev worker token; embedded worker disabled")
+          ok_wtok = false
+        }
+        if ok_wtok {
+          dev_worker = true
+          wdir := strings.format("{}/worker", data_dir)
+          if !strings.starts_with(wdir, "/") {
+            wdir = core.join_dir(core.working_dir(), wdir)
+          }
+          in app {
+            dev_worker_token = #clone(wtok)
+            dev_worker_dam = #clone(dam_bin)
+            dev_worker_git = #clone(git_bin)
+            dev_worker_dir = #clone(wdir)
+          }
+        }
+      }
+    }
     in app {
       cfg.* = .{
         addr: #clone(addr),
@@ -310,6 +417,11 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
         port_file: #clone(port_file),
         dev_mode: dev,
         dev_admin_token: dev_admin_token,
+        dev_worker: dev_worker,
+        dev_worker_token: dev_worker_token,
+        dev_worker_dam: dev_worker_dam,
+        dev_worker_git: dev_worker_git,
+        dev_worker_dir: dev_worker_dir,
       }
     }
     return -1
@@ -367,11 +479,13 @@ fn cmd_worker(args: []const str) i32 {
       host := env_or("HOSTNAME", "worker")
       dam := flag_value(args, "--dam", WorkerValFlags[..], "")
       if dam.len == 0 { dam = process.find_executable("dam") catch "" }
+      if dam.len == 0 {
+        console.eprintln("deck worker: note: dam not found on PATH; recipe pipelines enabled, dam stack runs will require dam")
+      }
       git := flag_value(args, "--git", WorkerValFlags[..], "")
       if git.len == 0 { git = process.find_executable("git") catch "" }
-      if dam.len == 0 || git.len == 0 {
-        console.eprintln("deck worker: cannot find dam and git on PATH (pass --dam and --git)")
-        return 2
+      if git.len == 0 {
+        console.eprintln("deck worker: warning: git not found on PATH; git-backed runs will require git (pass --git or install git)")
       }
       wait := parse.value<i64>(flag_value(args, "--poll-wait-secs", WorkerValFlags[..], "25")) catch -1
       if wait < 1 || wait > 120 {
@@ -380,6 +494,9 @@ fn cmd_worker(args: []const str) i32 {
       }
       name := flag_value(args, "--name", WorkerValFlags[..], env_or("DECK_WORKER_NAME", host))
       work_dir := flag_value(args, "--work-dir", WorkerValFlags[..], default_worker_dir())
+      if !strings.starts_with(work_dir, "/") {
+        work_dir = core.join_dir(core.working_dir(), work_dir)
+      }
       ca_file := flag_value(args, "--ca", WorkerValFlags[..], env_or("DECK_CA", ""))
       inherit_env := flag_value(args, "--inherit-env", WorkerValFlags[..], "")
       once := flag_present(args, "--once", WorkerValFlags[..])
@@ -408,14 +525,45 @@ fn cmd_worker(args: []const str) i32 {
 
 // --- client plumbing ---
 
+thread_local connect_failed_default: bool = false
+
+fn note_connect_failure(base: str) {
+  if normalize_server_url(base) == DefaultServer {
+    connect_failed_default = true
+  }
+}
+
 fn client_for(args: []const str, val_flags: []const str) *core.Client in region {
-  server := flag_value(args, "--server", val_flags, env_or("DECK_SERVER", DefaultServer))
-  tok_in := read_secret_input(args, "--token", "DECK_TOKEN", val_flags)
+  has_srv := flag_present(args, "--server", val_flags)
+  flag_srv := flag_value(args, "--server", val_flags, "")
+  has_tok := flag_present(args, "--token", val_flags) || flag_present(args, "--token-file", val_flags)
+  tok_in := read_secret_input(args, "--token", "", val_flags)
   if !tok_in.ok {
     console.eprintln("deck: {}", tok_in.error)
     return nil
   }
-  c := core.new_client(server, tok_in.value, flag_value(args, "--ca", val_flags, env_or("DECK_CA", "")), 60) catch {
+  has_ca := flag_present(args, "--ca", val_flags)
+  flag_ca := flag_value(args, "--ca", val_flags, "")
+  ctx_name := flag_value(args, "--context", val_flags, "")
+  ctx_err := ""
+  saved := load_active_client_config(ctx_name, core.working_dir(), &ctx_err)
+  if ctx_err.len > 0 {
+    console.eprintln("deck: {}", ctx_err)
+    return nil
+  }
+  resolved := resolve_client_settings(
+    flag_srv,
+    has_srv,
+    tok_in.value,
+    has_tok,
+    flag_ca,
+    has_ca,
+    env_or("DECK_SERVER", ""),
+    env_or("DECK_TOKEN", ""),
+    env_or("DECK_CA", ""),
+    &saved,
+  )
+  c := core.new_client(resolved.server, resolved.token, resolved.ca, 60) catch {
     console.eprintln("deck: --server must be an http:// or https:// URL, and --ca a readable PEM bundle")
     return nil
   }
@@ -426,6 +574,7 @@ fn client_for(args: []const str, val_flags: []const str) *core.Client in region 
 /// server).
 fn request(c: *core.Client, method: str, path: str, body: str) core.Reply in region {
   r := core.call(c, method, path, body) catch err {
+    note_connect_failure(c.base)
     console.eprintln("deck: cannot reach {}: {}", c.base, err)
     return .{}
   }
@@ -461,7 +610,7 @@ fn json_or_print(args: []const str, val_flags: []const str, r: *const core.Reply
   return false
 }
 
-// --- whoami ---
+// --- whoami view ---
 
 struct WhoamiView {
   subject: str,
@@ -469,23 +618,6 @@ struct WhoamiView {
   stacks: str,
   pool: str,
   token_id: str,
-}
-
-fn cmd_whoami(args: []const str) i32 in region {
-  chk := check_cmd_flags("deck whoami", args, ClientBoolFlags[..], ClientValFlags[..])
-  if chk >= 0 { return chk }
-  c := client_for(args, ClientValFlags[..])
-  if c == nil { return 2 }
-  defer core.close_client(c)
-  r := request(c, "GET", "/v1/whoami", "")
-  if json_or_print(args, ClientValFlags[..], &r) || !ok_reply(&r) { return exit_for(&r) }
-  w := json.unmarshal_bytes<WhoamiView>(r.body) catch .{}
-  console.println("subject:  {}", w.subject)
-  console.println("role:     {}", w.role)
-  if w.stacks.len > 0 { console.println("stacks:   {}", w.stacks) }
-  if w.pool.len > 0 { console.println("pool:     {}", w.pool) }
-  if w.token_id.len > 0 { console.println("token_id: {}", w.token_id) }
-  return 0
 }
 
 fn url_part(s: str) str in region {
@@ -511,8 +643,8 @@ struct StackList {
 
 const StackShowBoolFlags: [2]str = ["--json", "--policy"]
 const StackSaveBoolFlags: [2]str = ["--json", "--clear-policy-local"]
-const StackSaveValFlags: [33]str = [
-  "--server", "--token", "--token-file", "--ca",
+const StackSaveValFlags: [34]str = [
+  "--server", "--token", "--token-file", "--ca", "--context",
   "--repo", "--branch", "--path", "--stack-file", "--project-file", "--policy-file",
   "--drift-schedule", "--pool", "--proposed-pool", "--recipe", "--github-repo",
   "--autodeploy", "--drift-remediate", "--allow-self-approval", "--allow-unmapped-authors", "--github-comments",
@@ -842,12 +974,12 @@ struct LogPage {
   done: bool,
 }
 
-const RunListValFlags: [9]str = ["--server", "--token", "--token-file", "--ca", "--stack", "--pipeline", "--state", "--limit", "--before"]
+const RunListValFlags: [10]str = ["--server", "--token", "--token-file", "--ca", "--context", "--stack", "--pipeline", "--state", "--limit", "--before"]
 const RunTriggerBoolFlags: [2]str = ["--json", "--rollback"]
-const RunTriggerValFlags: [9]str = ["--server", "--token", "--token-file", "--ca", "--type", "--branch", "--commit", "--message", "--arg"]
+const RunTriggerValFlags: [10]str = ["--server", "--token", "--token-file", "--ca", "--context", "--type", "--branch", "--commit", "--message", "--arg"]
 const RunLogsBoolFlags: [2]str = ["--json", "--follow"]
-const RunPlanValFlags: [5]str = ["--server", "--token", "--token-file", "--ca", "--out"]
-const RunActionValFlags: [5]str = ["--server", "--token", "--token-file", "--ca", "--note"]
+const RunPlanValFlags: [6]str = ["--server", "--token", "--token-file", "--ca", "--context", "--out"]
+const RunActionValFlags: [6]str = ["--server", "--token", "--token-file", "--ca", "--context", "--note"]
 
 fn cmd_run(args: []const str) i32 in region {
   if args.len == 0 {
@@ -1098,7 +1230,7 @@ struct TokenList {
   tokens: []core.TokenView,
 }
 
-const TokenCreateValFlags: [9]str = ["--server", "--token", "--token-file", "--ca", "--subject", "--role", "--stacks", "--pool", "--ttl"]
+const TokenCreateValFlags: [10]str = ["--server", "--token", "--token-file", "--ca", "--context", "--subject", "--role", "--stacks", "--pool", "--ttl"]
 
 fn cmd_token(args: []const str) i32 in region {
   if args.len == 0 {
@@ -1242,7 +1374,7 @@ struct UserList {
   users: []core.GrantRecord,
 }
 
-const UserGrantValFlags: [6]str = ["--server", "--token", "--token-file", "--ca", "--role", "--stacks"]
+const UserGrantValFlags: [7]str = ["--server", "--token", "--token-file", "--ca", "--context", "--role", "--stacks"]
 
 fn cmd_user(args: []const str) i32 in region {
   if args.len == 0 {
@@ -1318,7 +1450,7 @@ struct AuditList {
 }
 
 const AuditBoolFlags: [2]str = ["--json", "--verify"]
-const AuditValFlags: [8]str = ["--server", "--token", "--token-file", "--ca", "--limit", "--before", "--data-dir", "--anchor"]
+const AuditValFlags: [9]str = ["--server", "--token", "--token-file", "--ca", "--context", "--limit", "--before", "--data-dir", "--anchor"]
 
 fn format_ts(ts: i64) str in region {
   if ts == 0 { return "-" }
@@ -1374,6 +1506,7 @@ fn cmd_audit(args: []const str) i32 in region {
   if verify {
     r := core.call(c, "GET", "/v1/audit/verify", "") catch .{}
     if r.status == 0 {
+      note_connect_failure(c.base)
       console.eprintln("deck: cannot reach {}", c.base)
       return 1
     }
@@ -1431,9 +1564,9 @@ struct DeliveryList {
   deliveries: []core.DeliveryView,
 }
 
-const NotifyDelivValFlags: [7]str = ["--server", "--token", "--token-file", "--ca", "--run", "--limit", "--before"]
-const NotifySetValFlags: [16]str = [
-  "--server", "--token", "--token-file", "--ca",
+const NotifyDelivValFlags: [8]str = ["--server", "--token", "--token-file", "--ca", "--context", "--run", "--limit", "--before"]
+const NotifySetValFlags: [17]str = [
+  "--server", "--token", "--token-file", "--ca", "--context",
   "--kind", "--url", "--url-file", "--url-env", "--secret", "--secret-file", "--secret-env",
   "--events", "--stacks", "--from", "--to", "--name",
 ]

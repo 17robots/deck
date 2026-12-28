@@ -26,9 +26,9 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     env:
-      DYN_VERSION: 0.1.0-preview.98
+      DYN_VERSION: 0.1.0-preview.100
       # The dam release deck is tested against; keep it in step with mise.toml and the README.
-      DAM_VERSION: 0.33.3
+      DAM_VERSION: 0.33.7
     steps:
       - uses: actions/checkout@v7
 
@@ -61,6 +61,9 @@ jobs:
           dyn test core
           dyn test core --check-memory
           dyn test core --race
+          dyn test cli
+          dyn test cli --check-memory
+          dyn test cli --race
           mkdir -p build
           dyn build . --release --output build/deck
 
@@ -85,9 +88,9 @@ jobs:
     # Release builds for macOS are otherwise only compiled; run them for real.
     runs-on: macos-15
     env:
-      DYN_VERSION: 0.1.0-preview.98
+      DYN_VERSION: 0.1.0-preview.100
       # The dam release deck is tested against; keep it in step with mise.toml and the README.
-      DAM_VERSION: 0.33.3
+      DAM_VERSION: 0.33.7
     steps:
       - uses: actions/checkout@v7
 
@@ -120,6 +123,7 @@ jobs:
       - name: Test and build
         run: |
           dyn test core
+          dyn test cli
           mkdir -p build
           dyn build . --release --output build/deck
 

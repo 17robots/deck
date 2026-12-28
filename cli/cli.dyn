@@ -1,5 +1,6 @@
 // deck CLI: dispatch, usage, shell completions, shared flag helpers, and local recipe commands.
 
+use "core/parse"
 use "core/strings"
 use "std/console"
 use "std/fs"
@@ -55,6 +56,16 @@ fn scan_flags(args: []const str, bool_flags: []const str, val_flags: []const str
           i += 2
         }
         continue
+      }
+      cands: [..]str
+      #reserve(&cands, bool_flags.len + val_flags.len + 2)
+      #push(&cands, "-h")
+      #push(&cands, "--help")
+      for f in bool_flags { #push(&cands, f) }
+      for f in val_flags { #push(&cands, f) }
+      did := kit.did_you_mean(name, cands[..])
+      if did.len > 0 {
+        return .{ error: strings.format("unknown flag '{}' (did you mean '{}'?)", name, did) }
       }
       return .{ error: strings.format("unknown flag '{}'", name) }
     }
@@ -202,12 +213,65 @@ fn read_secret_input(args: []const str, flag: str, env_name: str, val_flags: []c
   return .{ ok: true, value: "" }
 }
 
+/// Strips a single leading `--` delimiter placed right after a recipe name
+/// (`deck test -- -k foo` -> `["-k", "foo"]`, while `deck test -- -- -k` -> `["--", "-k"]`).
+pub fn strip_recipe_arg_sep(args: []const str) []const str {
+  if args.len > 0 && args[0] == "--" { return args[1..] }
+  return args
+}
+
+/// True when `a` is a local runner flag (`-n`/`--dry-run`, `-y`/`--yes`, `-q`/`--quiet`,
+/// `-f`/`--file`, `--set`, `--dam`), optionally with `=VALUE`.
+pub fn is_local_runner_flag(a: str) bool {
+  if !strings.starts_with(a, "-") || a.len < 2 { return false }
+  eq := core.find_byte(a, '=')
+  name := a
+  if eq < a.len { name = a[..eq] }
+  return name == "-n" || name == "--dry-run" ||
+    name == "-y" || name == "--yes" ||
+    name == "-q" || name == "--quiet" ||
+    name == "-f" || name == "--file" ||
+    name == "--set" || name == "--dam"
+}
+
+fn deck_schema_files() [1]kit.SchemaFile {
+  return [
+    .{ rel_path: "deck.schema.dcf", content: core.recipe_schema_source() },
+  ]
+}
+
+fn ensure_deck_schemas() {
+  files := deck_schema_files()
+  kit.ensure_schemas("deck", core.deck_version(), files[..])
+}
+
+/// Returns an actionable local-recipe hint when `cmd` matches a recipe in `recipe_path`, or `""`.
+pub fn local_recipe_hint_for(cmd: str, recipe_path: str, cwd: str) str in region {
+  if cmd.len == 0 || recipe_path.len == 0 { return "" }
+  l := core.load_recipe_path(recipe_path, cwd)
+  if !l.ok { return "" }
+  if core.find_recipe(&l.file, cmd) == nil { return "" }
+  return strings.format("hint: deck.dcf has a local recipe '{}'; run 'deck r {}' to execute it locally", cmd, cmd)
+}
+
+fn maybe_print_local_recipe_hint(cmd: str) in region {
+  if !connect_failed_default { return }
+  cwd := core.working_dir()
+  path := core.find_recipe_path(cwd, "")
+  hint := local_recipe_hint_for(cmd, path, cwd)
+  if hint.len > 0 {
+    console.eprintln("{}", hint)
+  }
+}
+
 pub fn run(args: []const str) i32 {
+  connect_failed_default = false
   if args.len < 2 {
     region bare_mem(label: "deck.cli.bare", limit: 16 * 1024 * 1024) {
       cwd := core.working_dir()
       path := core.find_recipe_path(cwd, "")
       if path.len > 0 {
+        ensure_deck_schemas()
         opts := core.LocalOptions{ file: path }
         code := core.list_recipes(&opts)
         if code == 0 {
@@ -228,13 +292,20 @@ pub fn run(args: []const str) i32 {
   if cmd == "server" { return cmd_server(rest) }
   if cmd == "worker" { return cmd_worker(rest) }
   region cli_mem(label: "deck.cli", limit: 64 * 1024 * 1024) {
+    // Leading local runner flags before recipe name (`deck -n test`, `deck --yes deploy`).
+    if is_local_runner_flag(cmd) { return cmd_run_leading_flags(args[1..]) }
     // The local runner first: a recipe's own arguments may look like deck's flags.
     if cmd == "run" { return cmd_run_any(rest) }
     if cmd == "r" { return cmd_run_local(rest) }
     if cmd == "list" || cmd == "--list" || cmd == "-l" { return cmd_list(rest) }
     if cmd == "show" { return cmd_show(rest) }
+    if cmd == "watch" { return cmd_watch(rest) }
+    if cmd == "validate" { return cmd_validate(rest) }
+    if cmd == "doctor" { return cmd_doctor(rest) }
     if cmd == "init" { return cmd_init(rest) }
+    if cmd == "import" { return cmd_import(rest) }
     if cmd == "schemas" { return cmd_schemas(rest) }
+    if cmd == "context" { return cmd_context(rest) }
     if cmd == "help" || cmd == "-h" || cmd == "--help" {
       if cmd == "help" && rest.len > 0 {
         topic := rest[0]
@@ -265,15 +336,10 @@ pub fn run(args: []const str) i32 {
     }
     if cmd == "completions" { return cmd_completions(rest) }
     if is_server_cmd(cmd) {
-      if cmd == "whoami" { return cmd_whoami(rest) }
-      if cmd == "stack" { return cmd_stack(rest) }
-      if cmd == "runs" { return cmd_run(rest) }
-      if cmd == "pipeline" { return cmd_stack(rest) }
-      if cmd == "token" { return cmd_token(rest) }
-      if cmd == "identity" { return cmd_identity(rest) }
-      if cmd == "user" || cmd == "users" { return cmd_user(rest) }
-      if cmd == "notify" { return cmd_notify(rest) }
-      if cmd == "audit" { return cmd_audit(rest) }
+      code: i32 = 2
+      if cmd == "login" { code = cmd_login(rest) } else if cmd == "logout" { code = cmd_logout(rest) } else if cmd == "whoami" { code = cmd_whoami(rest) } else if cmd == "stack" { code = cmd_stack(rest) } else if cmd == "runs" { code = cmd_run(rest) } else if cmd == "pipeline" { code = cmd_stack(rest) } else if cmd == "token" { code = cmd_token(rest) } else if cmd == "identity" { code = cmd_identity(rest) } else if cmd == "user" || cmd == "users" { code = cmd_user(rest) } else if cmd == "notify" { code = cmd_notify(rest) } else if cmd == "audit" { code = cmd_audit(rest) }
+      if code != 0 { maybe_print_local_recipe_hint(cmd) }
+      return code
     }
     // Shorthand `deck <recipe> [arg...]`: only when deck.dcf defines a matching recipe or alias,
     // so built-ins always win and typos still report an unknown command.
@@ -288,7 +354,8 @@ pub fn run(args: []const str) i32 {
           return 2
         }
         if core.find_recipe(&l.file, cmd) != nil {
-          opts := core.LocalOptions{ recipe: cmd, args: rest }
+          ensure_deck_schemas()
+          opts := core.LocalOptions{ recipe: cmd, args: strip_recipe_arg_sep(rest) }
           return core.run_local(&opts)
         }
         #reserve(&recipe_names, l.file.recipes.len)
@@ -315,9 +382,9 @@ pub fn run(args: []const str) i32 {
 }
 
 fn is_server_cmd(cmd: str) bool {
-  return cmd == "server" || cmd == "worker" || cmd == "whoami" || cmd == "stack" ||
-    cmd == "runs" || cmd == "pipeline" || cmd == "token" ||
-    cmd == "identity" || cmd == "user" || cmd == "users" ||
+  return cmd == "server" || cmd == "worker" || cmd == "login" || cmd == "logout" ||
+    cmd == "whoami" || cmd == "stack" || cmd == "runs" || cmd == "pipeline" ||
+    cmd == "token" || cmd == "identity" || cmd == "user" || cmd == "users" ||
     cmd == "notify" || cmd == "audit"
 }
 
@@ -325,16 +392,20 @@ fn print_usage() {
   console.println("deck {} — a recipe runner for your machine and a run service that gates and approves them", core.deck_version())
   console.println("")
   console.println("Recipes (deck.dcf in this directory or a parent; no server needed):")
-  console.println("  deck run | r [--file F] [--dry-run] [--yes] [--quiet] [--set VAR=VALUE]... [--dam PATH] [RECIPE [ARG...]]")
-  console.println("  deck RECIPE [ARG...]               shorthand when RECIPE is not a built-in command")
-  console.println("  deck list | deck --list            the recipes, with their arguments")
-  console.println("  deck show RECIPE                   a recipe's arguments, deps and steps")
-  console.println("  deck init [FILE]                   write a starter deck.dcf")
-  console.println("  deck schemas [DIR]                 install deck.schema.dcf for dcf lsp (prefix $deck)")
+  console.println("  deck run | r [--file F] [--dry-run|-n] [--yes|-y] [--quiet|-q] [--set VAR=VALUE]... [--dam PATH] [RECIPE [--] [ARG...]]")
+  console.println("  deck [RUNNER FLAGS] RECIPE [--] [ARG...]   shorthand when RECIPE is not a built-in command")
+  console.println("  deck list | --list | -l [--all|-a] [--json] [-f F]   list recipes with default badge and arguments")
+  console.println("  deck show RECIPE [--json] [-f F]           a recipe's arguments, deps and steps")
+  console.println("  deck watch [--path DIR]... [RECIPE [ARG...]]  watch files and rerun a recipe on changes")
+  console.println("  deck validate [-f F] [--json]              validate deck.dcf syntax, schema, and dependency graph")
+  console.println("  deck doctor [-f F] [--json]                check deck.dcf, schemas, dotenv, server config, and tools")
+  console.println("  deck init [FILE] [-f|--force]              scaffold a stack-aware deck.dcf")
+  console.println("  deck import [FILE] [-o deck.dcf] [-f|--force]  convert a justfile, Makefile, or package.json to deck.dcf")
+  console.println("  deck schemas [DIR]                         install deck.schema.dcf for dcf lsp (prefix $deck)")
   console.println("")
   console.println("Server:")
-  console.println("  deck server [--dev] [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--tls-cert C --tls-key K]")
-  console.println("              (--dev: local-only loopback SQLite mode in .deck-dev with a built-in dev admin token)")
+  console.println("  deck server [--dev [--no-dev-worker]] [--config deck.server.dcf] [--addr 127.0.0.1:9300] [--data-dir DIR] [--admin-token-file F] [--tls-cert C --tls-key K]")
+  console.println("              (--dev: loopback SQLite in .deck-dev with embedded worker & auto-configured 'dev' context)")
   console.println("              [--github-secret-file F] [--webhook-secret-file F] [--lease-secs 60] [--poll-wait-secs 25]")
   console.println("              [--secure-cookies] [--port-file F] [--audit-anchor F] [--public-url URL] [--outbound-ca F]")
   console.println("              [--github-token-file F] [--github-api URL] [--github-status-details]")
@@ -343,7 +414,10 @@ fn print_usage() {
   console.println("              [--pg-url-file F] [--pg-ca F] [--server-name NAME]")
   console.println("  deck worker --server URL [--token-file F] [--name N] [--work-dir DIR] [--dam PATH] [--git PATH]")
   console.println("              [--inherit-env A,B] [--ca FILE] [--once] [--keep-workspaces] [--no-cgroup]")
-  console.println("  deck whoami                        show the authenticated principal for the current token")
+  console.println("  deck login [URL] [--name NAME] [--token T | --token-file F | --dev] [--ca FILE]  verify and save context (0600)")
+  console.println("  deck logout [CONTEXT | --all]              remove saved CLI context(s)")
+  console.println("  deck context list | current | use NAME | rm NAME  manage saved server contexts")
+  console.println("  deck whoami                                show the authenticated principal for the current token")
   console.println("  deck stack (or pipeline) list | show NAME [--policy] | delete NAME")
   console.println("  deck stack create|update NAME [--repo URL] [--branch B] [--path P] [--stack-file F | --project-file F | --recipe R]")
   console.println("              [--protect STEP,...] (recipe pipelines: steps that always need approval; '*' for all)")
@@ -372,8 +446,8 @@ fn print_usage() {
   console.println("  deck completions <bash|zsh|fish>")
   console.println("  deck --version | -V | version")
   console.println("")
-  console.println("Client commands read --server (DECK_SERVER, default {}), --token or --token-file (DECK_TOKEN)", DefaultServer)
-  console.println("and --ca (DECK_CA); --json prints the server's JSON answer.")
+  console.println("Client precedence: CLI flags (--server/--token/--token-file/--ca/--context) > DECK_SERVER/DECK_TOKEN/DECK_CA >")
+  console.println("active context in ~/.config/deck/config.dcf (bound strictly to its URL) > .deck-dev/dev.dcf > {}.", DefaultServer)
 }
 
 
@@ -392,6 +466,10 @@ struct LocalArgs {
 
 fn local_options(args: []const str, opts: *core.LocalOptions, help_cmd: str) LocalArgs in region {
   sets: [..]core.KV
+  #reserve(&sets, opts.overrides.len)
+  for existing in opts.overrides {
+    #push(&sets, existing)
+  }
   i: usize = 0
   for i < args.len {
     a := args[i]
@@ -476,7 +554,12 @@ fn local_options(args: []const str, opts: *core.LocalOptions, help_cmd: str) Loc
         return .{ stop: true }
       }
       _ => {
-        console.eprintln("deck: unknown option '{}' for deck run (put the recipe's own arguments after its name)", a)
+        did := kit.did_you_mean(flag_name, RunCompFlags[..])
+        if did.len > 0 {
+          console.eprintln("deck: unknown option '{}' (did you mean '{}'?) for deck run (put the recipe's own arguments after its name)", a, did)
+        } else {
+          console.eprintln("deck: unknown option '{}' for deck run (put the recipe's own arguments after its name)", a)
+        }
         return .{ stop: true, code: 2 }
       }
     }
@@ -486,13 +569,37 @@ fn local_options(args: []const str, opts: *core.LocalOptions, help_cmd: str) Loc
   return .{ next: i }
 }
 
+fn cmd_run_leading_flags(args: []const str) i32 in region {
+  opts := core.LocalOptions{}
+  la := local_options(args, &opts, "run")
+  if la.stop { return la.code }
+  ensure_deck_schemas()
+  if la.next < args.len {
+    head := args[la.next]
+    if head == "run" || head == "r" {
+      sub_args := args[la.next + 1..]
+      la2 := local_options(sub_args, &opts, "run")
+      if la2.stop { return la2.code }
+      if la2.next < sub_args.len {
+        opts.recipe = sub_args[la2.next]
+        opts.args = strip_recipe_arg_sep(sub_args[la2.next + 1..])
+      }
+      return core.run_local(&opts)
+    }
+    opts.recipe = head
+    opts.args = strip_recipe_arg_sep(args[la.next + 1..])
+  }
+  return core.run_local(&opts)
+}
+
 fn cmd_run_local(args: []const str) i32 in region {
   opts := core.LocalOptions{}
   la := local_options(args, &opts, "run")
   if la.stop { return la.code }
+  ensure_deck_schemas()
   if la.next < args.len {
     opts.recipe = args[la.next]
-    opts.args = args[la.next + 1..]
+    opts.args = strip_recipe_arg_sep(args[la.next + 1..])
   }
   return core.run_local(&opts)
 }
@@ -520,33 +627,246 @@ fn cmd_run_any(args: []const str) i32 in region {
   return cmd_run_local(args)
 }
 
+const ListBoolFlags: [3]str = ["-a", "--all", "--json"]
+const ListValFlags: [2]str = ["-f", "--file"]
+
 fn cmd_list(args: []const str) i32 in region {
-  opts := core.LocalOptions{}
-  la := local_options(args, &opts, "list")
-  if la.stop { return la.code }
+  chk := check_cmd_flags("deck list", args, ListBoolFlags[..], ListValFlags[..])
+  if chk >= 0 { return chk }
+  pos := positional_args(args, ListValFlags[..])
+  if pos.len > 0 {
+    console.eprintln("deck list: unexpected argument '{}'", pos[0])
+    console.eprintln("usage: deck list [-a|--all] [--json] [-f FILE]")
+    return 2
+  }
+  ensure_deck_schemas()
+  opts := core.LocalOptions{
+    file: flag_value(args, "--file", ListValFlags[..], flag_value(args, "-f", ListValFlags[..], "")),
+    all: flag_present(args, "--all", ListValFlags[..]) || flag_present(args, "-a", ListValFlags[..]),
+    as_json: flag_present(args, "--json", ListValFlags[..]),
+  }
   return core.list_recipes(&opts)
 }
 
+const ShowBoolFlags: [1]str = ["--json"]
+const ShowValFlags: [2]str = ["-f", "--file"]
+
 fn cmd_show(args: []const str) i32 in region {
-  if kit.has_flag(args, "--help") || kit.has_flag(args, "-h") {
-    _ = print_subcommand_help("show")
-    return 0
-  }
-  opts := core.LocalOptions{}
-  la := local_options(args, &opts, "show")
-  if la.stop { return la.code }
-  if la.next >= args.len {
-    console.eprintln("usage: deck show RECIPE")
+  chk := check_cmd_flags("deck show", args, ShowBoolFlags[..], ShowValFlags[..])
+  if chk >= 0 { return chk }
+  pos := positional_args(args, ShowValFlags[..])
+  if pos.len != 1 {
+    if pos.len > 1 { console.eprintln("deck show: unexpected argument '{}'", pos[1]) }
+    console.eprintln("usage: deck show RECIPE [--json] [-f FILE]")
     return 2
   }
-  opts.recipe = args[la.next]
+  ensure_deck_schemas()
+  opts := core.LocalOptions{
+    file: flag_value(args, "--file", ShowValFlags[..], flag_value(args, "-f", ShowValFlags[..], "")),
+    recipe: pos[0],
+    as_json: flag_present(args, "--json", ShowValFlags[..]),
+  }
   return core.show_recipe(&opts)
 }
 
-const StarterRecipes: str = "//@schema $deck/deck.schema.dcf\n// Recipes for `deck run` (docs: https://github.com/17robots/deck/blob/main/docs/recipes.md).\nshell = [bash, \"-euo\", pipefail, \"-c\"]\n\nrecipes {\n  build {\n    doc = \"Build the project\"\n    cmd = [echo, \"building...\"]\n  }\n  test {\n    doc = \"Run the tests\"\n    deps = [build]\n    sh = \"\"\"\n      echo \"testing $DECK_RECIPE\"\n      \"\"\"\n  }\n}\n"
+const ValidateBoolFlags: [1]str = ["--json"]
+const ValidateValFlags: [2]str = ["-f", "--file"]
+
+fn cmd_validate(args: []const str) i32 in region {
+  chk := check_cmd_flags("deck validate", args, ValidateBoolFlags[..], ValidateValFlags[..])
+  if chk >= 0 { return chk }
+  pos := positional_args(args, ValidateValFlags[..])
+  if pos.len > 1 {
+    console.eprintln("usage: deck validate [FILE] [-f FILE] [--json]")
+    return 2
+  }
+  ensure_deck_schemas()
+  file := flag_value(args, "--file", ValidateValFlags[..], flag_value(args, "-f", ValidateValFlags[..], ""))
+  if file.len == 0 && pos.len == 1 { file = pos[0] }
+  opts := core.LocalOptions{
+    file: file,
+    as_json: flag_present(args, "--json", ValidateValFlags[..]),
+  }
+  return core.validate_recipes(&opts)
+}
+
+fn cmd_watch(args: []const str) i32 in region {
+  local_opts := core.LocalOptions{}
+  sets: [..]core.KV
+  paths: [..]str
+  debounce_ms: i64 = 200
+  interval_ms: i64 = 250
+  once := false
+  i: usize = 0
+  for i < args.len {
+    a := args[i]
+    if a == "--" {
+      i += 1
+      break
+    }
+    if !strings.starts_with(a, "-") { break }
+    eq := core.find_byte(a, '=')
+    flag_name := a
+    if eq < a.len { flag_name = a[..eq] }
+    has_eq := eq < a.len
+    inline_val: str = ""
+    if has_eq { inline_val = a[eq + 1..] }
+    case flag_name {
+      "-h", "--help" => {
+        _ = print_subcommand_help("watch")
+        return 0
+      }
+      "--once" => {
+        if has_eq {
+          console.eprintln("deck watch: option '{}' does not take a value", flag_name)
+          return 2
+        }
+        once = true
+      }
+      "--dry-run", "-n" => {
+        if has_eq {
+          console.eprintln("deck watch: option '{}' does not take a value", flag_name)
+          return 2
+        }
+        local_opts.dry_run = true
+      }
+      "--yes", "-y" => {
+        if has_eq {
+          console.eprintln("deck watch: option '{}' does not take a value", flag_name)
+          return 2
+        }
+        local_opts.yes = true
+      }
+      "--quiet", "-q" => {
+        if has_eq {
+          console.eprintln("deck watch: option '{}' does not take a value", flag_name)
+          return 2
+        }
+        local_opts.quiet = true
+      }
+      "--file", "-f" => {
+        if has_eq {
+          local_opts.file = inline_val
+        } else {
+          if i + 1 >= args.len {
+            console.eprintln("deck watch: option '{}' requires a value", flag_name)
+            return 2
+          }
+          local_opts.file = args[i + 1]
+          i += 1
+        }
+      }
+      "--dam" => {
+        if has_eq {
+          local_opts.dam = inline_val
+        } else {
+          if i + 1 >= args.len {
+            console.eprintln("deck watch: option '{}' requires a value", flag_name)
+            return 2
+          }
+          local_opts.dam = args[i + 1]
+          i += 1
+        }
+      }
+      "--set" => {
+        kv := inline_val
+        if !has_eq {
+          if i + 1 >= args.len {
+            console.eprintln("deck watch: option '--set' requires a value")
+            return 2
+          }
+          kv = args[i + 1]
+          i += 1
+        }
+        veq := core.find_byte(kv, '=')
+        if veq == 0 || veq >= kv.len {
+          console.eprintln("deck watch: --set takes NAME=VALUE")
+          return 2
+        }
+        #push(&sets, .{ name: kv[..veq], value: kv[veq + 1..] })
+      }
+      "--path", "-p" => {
+        pv := inline_val
+        if !has_eq {
+          if i + 1 >= args.len {
+            console.eprintln("deck watch: option '{}' requires a directory path", flag_name)
+            return 2
+          }
+          pv = args[i + 1]
+          i += 1
+        }
+        if pv.len == 0 {
+          console.eprintln("deck watch: --path cannot be empty")
+          return 2
+        }
+        #push(&paths, pv)
+      }
+      "--debounce" => {
+        raw := inline_val
+        if !has_eq {
+          if i + 1 >= args.len {
+            console.eprintln("deck watch: option '--debounce' requires milliseconds")
+            return 2
+          }
+          raw = args[i + 1]
+          i += 1
+        }
+        v := parse.value<i64>(raw) catch -1
+        if v < 0 {
+          console.eprintln("deck watch: --debounce must be a non-negative integer (ms)")
+          return 2
+        }
+        debounce_ms = v
+      }
+      "--interval" => {
+        raw := inline_val
+        if !has_eq {
+          if i + 1 >= args.len {
+            console.eprintln("deck watch: option '--interval' requires milliseconds")
+            return 2
+          }
+          raw = args[i + 1]
+          i += 1
+        }
+        v := parse.value<i64>(raw) catch -1
+        if v < 100 {
+          console.eprintln("deck watch: --interval must be >= 100 (ms)")
+          return 2
+        }
+        interval_ms = v
+      }
+      _ => {
+        did := kit.did_you_mean(flag_name, WatchCompFlags[..])
+        if did.len > 0 {
+          console.eprintln("deck watch: unknown option '{}' (did you mean '{}'?) (put the recipe's own arguments after its name)", a, did)
+        } else {
+          console.eprintln("deck watch: unknown option '{}' (put the recipe's own arguments after its name)", a)
+        }
+        return 2
+      }
+    }
+    i += 1
+  }
+  ensure_deck_schemas()
+  local_opts.overrides = sets[..]
+  if i < args.len {
+    local_opts.recipe = args[i]
+    local_opts.args = strip_recipe_arg_sep(args[i + 1..])
+  }
+  wopts := core.WatchOptions{
+    local: local_opts,
+    paths: paths[..],
+    debounce_ms: debounce_ms,
+    interval_ms: interval_ms,
+    once: once,
+  }
+  return core.watch_recipe(&wopts)
+}
+
+const InitBoolFlags: [2]str = ["-f", "--force"]
 
 fn cmd_init(args: []const str) i32 in region {
-  sc := scan_flags(args, [], [])
+  sc := scan_flags(args, InitBoolFlags[..], [])
   if sc.help {
     _ = print_subcommand_help("init")
     return 0
@@ -555,22 +875,73 @@ fn cmd_init(args: []const str) i32 in region {
     console.eprintln("deck init: {}", sc.error)
     return 2
   }
+  force := flag_present(args, "--force", []) || flag_present(args, "-f", [])
   pos := positional_args(args, [])
   if pos.len > 1 {
-    console.eprintln("usage: deck init [FILE]")
+    console.eprintln("usage: deck init [FILE] [-f|--force]")
     return 2
   }
+  ensure_deck_schemas()
   path := core.RecipeFileName
   if pos.len == 1 { path = pos[0] }
-  if fs.exists(path) {
-    console.eprintln("deck: {} already exists", path)
+  if fs.exists(path) && !force {
+    console.eprintln("deck: {} already exists (pass -f/--force to overwrite)", path)
     return 1
   }
-  fs.write_text(path, StarterRecipes) catch {
+  dir := config_parent_dir(path)
+  if dir.len == 0 { dir = "." }
+  scaffold := core.scaffold_init_dcf(dir)
+  fs.write_text(path, scaffold.dcf) catch {
     console.eprintln("deck: cannot write {}", path)
     return 1
   }
-  console.println("wrote {}; `deck schemas` sets up completion in dcf lsp; `deck list` shows the recipes", path)
+  if scaffold.stack != "starter" {
+    if scaffold.has_dotenv {
+      console.println("wrote {} (detected {} project + .env); `deck list` shows the recipes", path, scaffold.stack)
+    } else {
+      console.println("wrote {} (detected {} project); `deck list` shows the recipes", path, scaffold.stack)
+    }
+  } else {
+    console.println("wrote {}; `deck list` shows the recipes", path)
+  }
+  return 0
+}
+
+const ImportBoolFlags: [2]str = ["-f", "--force"]
+const ImportValFlags: [2]str = ["-o", "--output"]
+
+fn cmd_import(args: []const str) i32 in region {
+  chk := check_cmd_flags("deck import", args, ImportBoolFlags[..], ImportValFlags[..])
+  if chk >= 0 { return chk }
+  pos := positional_args(args, ImportValFlags[..])
+  if pos.len > 1 {
+    console.eprintln("usage: deck import [FILE] [-o deck.dcf] [-f|--force]")
+    return 2
+  }
+  ensure_deck_schemas()
+  src_file := ""
+  if pos.len == 1 { src_file = pos[0] }
+  out_path := flag_value(args, "--output", ImportValFlags[..], flag_value(args, "-o", ImportValFlags[..], core.RecipeFileName))
+  force := flag_present(args, "--force", ImportValFlags[..]) || flag_present(args, "-f", ImportValFlags[..])
+  if fs.exists(out_path) && !force {
+    console.eprintln("deck import: {} already exists (pass -f/--force to overwrite)", out_path)
+    return 1
+  }
+  cwd := core.working_dir()
+  res := core.import_recipe_file(src_file, cwd)
+  if !res.ok {
+    console.eprintln("deck import: {}", res.error)
+    return 2
+  }
+  fs.write_text(out_path, res.dcf) catch {
+    console.eprintln("deck import: cannot write {}", out_path)
+    return 1
+  }
+  if res.todo_count > 0 {
+    console.println("imported {} ({}) -> {} ({} recipes, {} TODOs to review); run `deck validate`", res.source_path, core.import_kind_name(res.kind), out_path, res.recipe_count, res.todo_count)
+  } else {
+    console.println("imported {} ({}) -> {} ({} recipes); run `deck list`", res.source_path, core.import_kind_name(res.kind), out_path, res.recipe_count)
+  }
   return 0
 }
 
@@ -579,53 +950,168 @@ fn cmd_schemas(args: []const str) i32 {
     _ = print_subcommand_help("schemas")
     return 0
   }
-  return kit.run_schemas_cmd("deck", core.deck_version(), "deck", "deck.schema.dcf", [
-    .{ rel_path: "deck.schema.dcf", content: core.recipe_schema_source() },
-  ], args)
+  files := deck_schema_files()
+  return kit.run_schemas_cmd("deck", core.deck_version(), "deck", "deck.schema.dcf", files[..], args)
 }
 
-fn cmd_completions(args: []const str) i32 {
-  if kit.has_flag(args, "--help") || kit.has_flag(args, "-h") {
-    _ = print_subcommand_help("completions")
-    return 0
-  }
-  cmds: [21]kit.CompletionCmd = [
-    .{ name: "run", desc: "Run a recipe from deck.dcf" },
-    .{ name: "r", desc: "Short alias for run" },
-    .{ name: "list", desc: "List recipes in deck.dcf" },
-    .{ name: "show", desc: "Show a recipe's arguments, deps and steps" },
-    .{ name: "init", desc: "Write a starter deck.dcf" },
+const RunCompFlags: [10]str = ["-f", "--file", "-n", "--dry-run", "-y", "--yes", "-q", "--quiet", "--set", "--dam"]
+const ListCompFlags: [5]str = ["-f", "--file", "-a", "--all", "--json"]
+const ShowCompFlags: [3]str = ["-f", "--file", "--json"]
+const WatchCompFlags: [15]str = ["-f", "--file", "-p", "--path", "--debounce", "--interval", "--once", "-n", "--dry-run", "-y", "--yes", "-q", "--quiet", "--set", "--dam"]
+const ValidateCompFlags: [3]str = ["-f", "--file", "--json"]
+const DoctorCompFlags: [3]str = ["-f", "--file", "--json"]
+const InitCompFlags: [2]str = ["-f", "--force"]
+const ImportCompFlags: [4]str = ["-o", "--output", "-f", "--force"]
+const LoginCompFlags: [8]str = ["--server", "--name", "--context", "--token", "--token-file", "--dev", "--ca", "--json"]
+const LogoutCompFlags: [1]str = ["--all"]
+const ContextCompFlags: [1]str = ["--json"]
+const ClientCompFlags: [6]str = ["--server", "--token", "--token-file", "--ca", "--context", "--json"]
+const ServerCompFlags: [30]str = [
+  "--dev", "--no-dev-worker", "--no-worker", "--config", "--addr", "--data-dir", "--admin-token-file",
+  "--tls-cert", "--tls-key", "--secure-cookies", "--port-file", "--public-url",
+  "--lease-secs", "--poll-wait-secs", "--audit-anchor", "--outbound-ca",
+  "--github-secret-file", "--github-token-file", "--github-api", "--github-status-details",
+  "--webhook-secret-file", "--pg-url-file", "--pg-ca", "--server-name",
+  "--oidc-issuer", "--oidc-client-id", "--oidc-client-secret-file", "--oidc-scopes", "--oidc-label", "--oidc-api-tokens",
+]
+const WorkerCompFlags: [12]str = [
+  "--server", "--token-file", "--name", "--work-dir", "--dam", "--git",
+  "--inherit-env", "--ca", "--poll-wait-secs", "--once", "--keep-workspaces", "--no-cgroup",
+]
+const StackShowCompFlags: [1]str = ["--policy"]
+const StackSaveCompFlags: [16]str = [
+  "--repo", "--branch", "--path", "--stack-file", "--project-file", "--recipe",
+  "--protect", "--after", "--autodeploy", "--approvals", "--drift-schedule",
+  "--pool", "--timeout", "--env", "--secret-file", "--unset",
+]
+const RunsListCompFlags: [5]str = ["--stack", "--pipeline", "--state", "--limit", "--before"]
+const RunsLogsCompFlags: [1]str = ["--follow"]
+const RunsPlanCompFlags: [1]str = ["--out"]
+const RunsTriggerCompFlags: [6]str = ["--type", "--branch", "--commit", "--message", "--arg", "--rollback"]
+const RunsNoteCompFlags: [1]str = ["--note"]
+const TokenCreateCompFlags: [5]str = ["--subject", "--role", "--stacks", "--pool", "--ttl"]
+const UserGrantCompFlags: [2]str = ["--role", "--stacks"]
+const NotifySetCompFlags: [10]str = ["--kind", "--url", "--url-file", "--url-env", "--secret-file", "--secret-env", "--events", "--stacks", "--from", "--to"]
+const NotifyDelivCompFlags: [3]str = ["--run", "--limit", "--before"]
+const AuditCompFlags: [11]str = ["--limit", "--before", "--verify", "--data-dir", "--anchor", "--server", "--token", "--token-file", "--ca", "--context", "--json"]
+const SelfUpdateCompFlags: [3]str = ["--version", "--check", "--force"]
+const DeckCompletionGlobalFlags: [22]str = [
+  "--help", "-h", "--version", "-V", "--list", "-l",
+  "--file", "-f", "--dry-run", "-n", "--yes", "-y", "--quiet", "-q",
+  "--set", "--dam", "--server", "--token", "--token-file", "--ca", "--context", "--json",
+]
+const DeckDynamicSubcmds: [4]str = ["r", "run", "show", "watch"]
+
+/// Renders nested per-subcommand shell completions for `shell` (`bash`, `zsh`, or `fish`).
+pub fn render_deck_completions(shell: str) str in region {
+  stack_subs: [5]kit.CompletionCmd = [
+    .{ name: "list", desc: "List stacks and pipelines" },
+    .{ name: "show", desc: "Show stack details", flags: StackShowCompFlags[..] },
+    .{ name: "create", desc: "Create a stack or pipeline", flags: StackSaveCompFlags[..] },
+    .{ name: "update", desc: "Update a stack or pipeline", flags: StackSaveCompFlags[..] },
+    .{ name: "delete", desc: "Delete a stack or pipeline" },
+  ]
+  runs_subs: [9]kit.CompletionCmd = [
+    .{ name: "list", desc: "List server runs", flags: RunsListCompFlags[..] },
+    .{ name: "show", desc: "Show run details" },
+    .{ name: "logs", desc: "Fetch or stream run logs", flags: RunsLogsCompFlags[..] },
+    .{ name: "plan", desc: "Download a run plan artifact", flags: RunsPlanCompFlags[..] },
+    .{ name: "trigger", desc: "Queue a new run", flags: RunsTriggerCompFlags[..] },
+    .{ name: "approve", desc: "Approve a waiting run", flags: RunsNoteCompFlags[..] },
+    .{ name: "reject", desc: "Reject a waiting run", flags: RunsNoteCompFlags[..] },
+    .{ name: "cancel", desc: "Cancel an active or queued run", flags: RunsNoteCompFlags[..] },
+    .{ name: "discard", desc: "Discard an unconfirmed run", flags: RunsNoteCompFlags[..] },
+  ]
+  token_subs: [3]kit.CompletionCmd = [
+    .{ name: "create", desc: "Create a new API token", flags: TokenCreateCompFlags[..] },
+    .{ name: "list", desc: "List API tokens" },
+    .{ name: "revoke", desc: "Revoke an API token" },
+  ]
+  identity_subs: [3]kit.CompletionCmd = [
+    .{ name: "list", desc: "List external identity mappings" },
+    .{ name: "map", desc: "Map an external identity to a subject" },
+    .{ name: "unmap", desc: "Remove an external identity mapping" },
+  ]
+  user_subs: [3]kit.CompletionCmd = [
+    .{ name: "list", desc: "List OIDC user role grants" },
+    .{ name: "grant", desc: "Grant a role to a user", flags: UserGrantCompFlags[..] },
+    .{ name: "revoke", desc: "Revoke a user's role" },
+  ]
+  notify_subs: [5]kit.CompletionCmd = [
+    .{ name: "list", desc: "List notification channels" },
+    .{ name: "set", desc: "Create or update a notification channel", flags: NotifySetCompFlags[..] },
+    .{ name: "delete", desc: "Delete a notification channel" },
+    .{ name: "test", desc: "Send a test notification" },
+    .{ name: "deliveries", desc: "List recent notification deliveries", flags: NotifyDelivCompFlags[..] },
+  ]
+  context_subs: [4]kit.CompletionCmd = [
+    .{ name: "list", desc: "List saved contexts", flags: ContextCompFlags[..] },
+    .{ name: "current", desc: "Show active context", flags: ContextCompFlags[..] },
+    .{ name: "use", desc: "Switch active context" },
+    .{ name: "rm", desc: "Remove a saved context" },
+  ]
+  shell_subs: [3]kit.CompletionCmd = [
+    .{ name: "bash", desc: "Bash completion script" },
+    .{ name: "zsh", desc: "Zsh completion script" },
+    .{ name: "fish", desc: "Fish completion script" },
+  ]
+  cmds: [28]kit.CompletionCmd = [
+    .{ name: "run", desc: "Run a recipe from deck.dcf", flags: RunCompFlags[..] },
+    .{ name: "r", desc: "Short alias for run", flags: RunCompFlags[..] },
+    .{ name: "list", desc: "List recipes in deck.dcf", flags: ListCompFlags[..] },
+    .{ name: "show", desc: "Show a recipe's arguments, deps and steps", flags: ShowCompFlags[..] },
+    .{ name: "watch", desc: "Watch files and rerun a recipe on changes", flags: WatchCompFlags[..] },
+    .{ name: "validate", desc: "Validate deck.dcf syntax, schema, and deps", flags: ValidateCompFlags[..] },
+    .{ name: "doctor", desc: "Check deck.dcf, schemas, dotenv, server, and tools", flags: DoctorCompFlags[..] },
+    .{ name: "init", desc: "Scaffold a stack-aware deck.dcf", flags: InitCompFlags[..] },
+    .{ name: "import", desc: "Import recipes from justfile, Makefile, or package.json", flags: ImportCompFlags[..] },
     .{ name: "schemas", desc: "Install deck.schema.dcf for dcf lsp" },
-    .{ name: "server", desc: "Run the deck pipeline server" },
-    .{ name: "worker", desc: "Run a deck pipeline worker" },
-    .{ name: "whoami", desc: "Show authenticated principal for the current token" },
-    .{ name: "stack", desc: "Manage stacks and pipelines" },
-    .{ name: "pipeline", desc: "Alias for stack" },
-    .{ name: "runs", desc: "List, trigger, inspect, or approve server runs" },
-    .{ name: "token", desc: "Create, list, or revoke API tokens" },
-    .{ name: "identity", desc: "Map external identities to deck subjects" },
-    .{ name: "user", desc: "Manage OpenID Connect user role grants" },
-    .{ name: "notify", desc: "Manage notification channels and deliveries" },
-    .{ name: "audit", desc: "Inspect or verify the audit log" },
-    .{ name: "self-update", desc: "Update deck to the latest release" },
-    .{ name: "completions", desc: "Print shell completion script (bash, zsh, fish)" },
+    .{ name: "server", desc: "Run the deck pipeline server", flags: ServerCompFlags[..] },
+    .{ name: "worker", desc: "Run a deck pipeline worker", flags: WorkerCompFlags[..] },
+    .{ name: "login", desc: "Verify and save CLI context credentials (0600)", flags: LoginCompFlags[..] },
+    .{ name: "logout", desc: "Remove saved CLI context credentials", flags: LogoutCompFlags[..] },
+    .{ name: "context", desc: "Manage saved CLI server contexts", subcommands: context_subs[..] },
+    .{ name: "whoami", desc: "Show authenticated principal for the current token", flags: ClientCompFlags[..] },
+    .{ name: "stack", desc: "Manage stacks and pipelines", flags: ClientCompFlags[..], subcommands: stack_subs[..] },
+    .{ name: "pipeline", desc: "Alias for stack", flags: ClientCompFlags[..], subcommands: stack_subs[..] },
+    .{ name: "runs", desc: "List, trigger, inspect, or approve server runs", flags: ClientCompFlags[..], subcommands: runs_subs[..] },
+    .{ name: "token", desc: "Create, list, or revoke API tokens", flags: ClientCompFlags[..], subcommands: token_subs[..] },
+    .{ name: "identity", desc: "Map external identities to deck subjects", flags: ClientCompFlags[..], subcommands: identity_subs[..] },
+    .{ name: "user", desc: "Manage OpenID Connect user role grants", flags: ClientCompFlags[..], subcommands: user_subs[..] },
+    .{ name: "notify", desc: "Manage notification channels and deliveries", flags: ClientCompFlags[..], subcommands: notify_subs[..] },
+    .{ name: "audit", desc: "Inspect or verify the audit log", flags: AuditCompFlags[..] },
+    .{ name: "self-update", desc: "Update deck to the latest release", flags: SelfUpdateCompFlags[..] },
+    .{ name: "completions", desc: "Print shell completion script (bash, zsh, fish)", subcommands: shell_subs[..] },
     .{ name: "version", desc: "Show deck version" },
     .{ name: "help", desc: "Show usage information" },
-  ]
-  flags: [21]str = [
-    "--help", "-h", "--version", "-V", "--list", "-l",
-    "--file", "-f", "--dry-run", "-n", "--yes", "-y", "--quiet", "-q",
-    "--set", "--dam", "--server", "--token", "--token-file", "--ca", "--json",
   ]
   spec: kit.CompletionSpec = .{
     tool: "deck",
     commands: cmds[..],
-    flags: flags[..],
+    flags: DeckCompletionGlobalFlags[..],
     dynamic_bash: "extra=$(deck list 2>/dev/null | awk '/^    [^ ]/ { print $1 }')",
     dynamic_zsh: "dynamic_items=(${(f)\"$(deck list 2>/dev/null | awk '/^    [^ ]/ { n=$1; i=index($0, \"# \"); if (i>0) { d=substr($0, i+2); gsub(/:/, \"\\\\:\", d); print n \":\" d } else { print n } }')\"})",
     dynamic_fish: "deck list 2>/dev/null | string match -r \"^    [^ ]+\" | string trim",
-    dynamic_subcmds: ["r", "run", "show"],
+    dynamic_subcmds: DeckDynamicSubcmds[..],
   }
-  return kit.run_completions_cmd(&spec, args)
+  return kit.render_completions(&spec, shell)
+}
+
+fn cmd_completions(args: []const str) i32 in region {
+  if kit.has_flag(args, "--help") || kit.has_flag(args, "-h") {
+    _ = print_subcommand_help("completions")
+    return 0
+  }
+  if args.len != 1 {
+    console.eprintln("usage: deck completions <bash|zsh|fish>")
+    return 2
+  }
+  out := render_deck_completions(args[0])
+  if out.len == 0 {
+    console.eprintln("deck completions: unsupported shell '{}' (expected bash, zsh, or fish)", args[0])
+    return 2
+  }
+  console.print("{}", out)
+  return 0
 }
 

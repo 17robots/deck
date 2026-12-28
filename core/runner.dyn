@@ -12,6 +12,7 @@ use "std/process"
 use "std/process/signal"
 use "std/terminal"
 use "std/time"
+use kit "../deps/kit"
 
 pub struct LocalOptions {
   /// The recipe file; "" searches the current directory and its parents.
@@ -22,6 +23,10 @@ pub struct LocalOptions {
   dry_run: bool,
   yes: bool,
   quiet: bool,
+  /// Include private recipes in `deck list`.
+  all: bool,
+  /// Emit JSON output for `deck list`, `deck show`, or `deck validate`.
+  as_json: bool,
   /// The dam program for dam steps ("" finds dam on PATH, or $DAM).
   dam: str,
 }
@@ -80,41 +85,39 @@ fn open_file(opts: *const LocalOptions) RecipeLoad in region {
   return load_recipe_path(path, cwd)
 }
 
-const AnsiReset: str = "\x1b[0m"
-const AnsiBold: str = "\x1b[1m"
-const AnsiDim: str = "\x1b[2m"
-const AnsiRed: str = "\x1b[31m"
-const AnsiGreen: str = "\x1b[32m"
-const AnsiYellow: str = "\x1b[33m"
-const AnsiCyan: str = "\x1b[36m"
+const AnsiReset: str = kit.AnsiReset
+const AnsiBold: str = kit.AnsiBold
+const AnsiDim: str = kit.AnsiDim
+const AnsiRed: str = kit.AnsiRed
+const AnsiGreen: str = kit.AnsiGreen
+const AnsiYellow: str = kit.AnsiYellow
+const AnsiCyan: str = kit.AnsiCyan
 const AnsiBoldCyan: str = "\x1b[1;36m"
 
 /// True when ANSI colors should be emitted: attached to a TTY, `NO_COLOR` is unset/empty,
 /// and `TERM` is not `"dumb"`.
 pub fn use_ansi_color(is_tty: bool, no_color: str, term: str) bool {
-  if !is_tty { return false }
-  if no_color.len > 0 { return false }
-  if term == "dumb" { return false }
-  return true
+  return kit.use_color_from_env(is_tty, no_color, "", term)
 }
 
 fn stderr_color(env: []const KV) bool {
-  return use_ansi_color(terminal.is_attached(2), env_lookup(env, "NO_COLOR").value, env_lookup(env, "TERM").value)
+  return kit.use_color_from_env(
+    terminal.is_attached(2),
+    env_lookup(env, "NO_COLOR").value,
+    env_lookup(env, "CLICOLOR_FORCE").value,
+    env_lookup(env, "TERM").value,
+  )
 }
 
-fn stdout_color() bool in region {
-  no_color := process.environment("NO_COLOR") catch ""
-  term := process.environment("TERM") catch ""
-  return use_ansi_color(terminal.is_attached(1), no_color, term)
+fn stdout_color() bool {
+  return kit.use_color(1)
 }
 
 /// Formats an elapsed step duration in milliseconds (`42ms`, `0.8s`, `1.4s`, `2m5s`).
 pub fn format_duration_ms(ms: i64) str in region {
   d := ms
   if d < 0 { d = 0 }
-  if d < 100 {
-    return strings.format("{}ms", d)
-  }
+  if d < 100 { return strings.format("{}ms", d) }
   if d < 59950 {
     tenths := (d + 50) / 100
     return strings.format("{}.{}s", tenths / 10, tenths % 10)
@@ -131,9 +134,7 @@ pub fn format_step_start(key: str, color: bool) str in region {
 }
 
 pub fn format_step_cmd(cmd: str, color: bool) str in region {
-  if color {
-    return strings.format("{}{}{}", AnsiDim, cmd, AnsiReset)
-  }
+  if color { return strings.format("{}{}{}", AnsiDim, cmd, AnsiReset) }
   return cmd
 }
 
@@ -177,20 +178,320 @@ pub fn suggest_recipe(f: *const RecipeFile, input: str) str in region {
   return suggest_closest(input, cands[..])
 }
 
-/// `deck list`: the public recipes, grouped, with their arguments and docs.
+fn push_str_array_json(b: *strings.Builder, items: []const str) in region {
+  strings.push_byte(b, '[')
+  for i in 0..items.len {
+    if i > 0 { strings.push_byte(b, ',') }
+    push_json_str(b, items[i])
+  }
+  strings.push_byte(b, ']')
+}
+
+fn push_arg_json(b: *strings.Builder, a: *const ArgDef) in region {
+  strings.push(b, "{\"name\":")
+  push_json_str(b, a.name)
+  kind := a.kind
+  if kind.len == 0 { kind = "string" }
+  strings.push(b, ",\"type\":")
+  push_json_str(b, kind)
+  if a.variadic == '+' {
+    strings.push(b, ",\"variadic\":\"+\"")
+  } else if a.variadic == '*' {
+    strings.push(b, ",\"variadic\":\"*\"")
+  } else {
+    strings.push(b, ",\"variadic\":\"\"")
+  }
+  strings.push(b, ",\"has_default\":")
+  strings.push(b, bool_text(a.has_default))
+  if a.has_default {
+    strings.push(b, ",\"default\":")
+    push_json_str(b, a.default)
+  }
+  if a.choices.len > 0 {
+    strings.push(b, ",\"choices\":")
+    push_str_array_json(b, a.choices)
+  }
+  if a.doc.len > 0 {
+    strings.push(b, ",\"doc\":")
+    push_json_str(b, a.doc)
+  }
+  strings.push_byte(b, '}')
+}
+
+fn push_step_json(b: *strings.Builder, s: *const StepDef) in region {
+  strings.push(b, "{\"name\":")
+  push_json_str(b, s.name)
+  strings.push(b, ",\"kind\":")
+  case s.kind {
+    .Cmd => {
+      strings.push(b, "\"cmd\",\"cmd\":")
+      push_str_array_json(b, s.cmd)
+    }
+    .Sh => {
+      strings.push(b, "\"sh\",\"sh\":")
+      push_json_str(b, s.sh)
+    }
+    .Dam => {
+      strings.push(b, "\"dam\",\"dam\":{\"action\":")
+      push_json_str(b, s.dam.action)
+      if s.dam.stack.len > 0 {
+        strings.push(b, ",\"stack\":")
+        push_json_str(b, s.dam.stack)
+      }
+      if s.dam.project.len > 0 {
+        strings.push(b, ",\"project\":")
+        push_json_str(b, s.dam.project)
+      }
+      if s.dam.policy.len > 0 {
+        strings.push(b, ",\"policy\":")
+        push_str_array_json(b, s.dam.policy)
+      }
+      strings.push_byte(b, '}')
+    }
+    .Approve => {
+      strings.push(b, "\"approve\",\"approve\":")
+      push_json_str(b, s.approve)
+      strings.push_format(b, ",\"approvals\":{}", s.approvals)
+    }
+  }
+  if s.doc.len > 0 {
+    strings.push(b, ",\"doc\":")
+    push_json_str(b, s.doc)
+  }
+  if s.dir.len > 0 {
+    strings.push(b, ",\"dir\":")
+    push_json_str(b, s.dir)
+  }
+  if s.artifacts.len > 0 {
+    strings.push(b, ",\"artifacts\":")
+    push_str_array_json(b, s.artifacts)
+  }
+  if s.changes_exit_code != 0 {
+    strings.push_format(b, ",\"changes_exit_code\":{}", s.changes_exit_code)
+  }
+  strings.push_byte(b, '}')
+}
+
+/// Formats `deck list --json` payload for `f`.
+pub fn format_recipes_json(f: *const RecipeFile, path: str, include_private: bool) str in region {
+  def := default_recipe(f)
+  def_name: str = ""
+  if def != nil { def_name = def.name }
+  b := strings.make_builder(512)
+  strings.push(&b, "{\"file\":")
+  push_json_str(&b, path)
+  strings.push(&b, ",\"default\":")
+  push_json_str(&b, def_name)
+  strings.push(&b, ",\"recipes\":[")
+  first := true
+  for *r in f.recipes {
+    if !include_private && r.private { continue }
+    if !first { strings.push_byte(&b, ',') }
+    first = false
+    strings.push(&b, "{\"name\":")
+    push_json_str(&b, r.name)
+    strings.push(&b, ",\"doc\":")
+    push_json_str(&b, r.doc)
+    strings.push(&b, ",\"group\":")
+    push_json_str(&b, r.group)
+    strings.push(&b, ",\"default\":")
+    strings.push(&b, bool_text(def != nil && r.name == def.name))
+    strings.push(&b, ",\"private\":")
+    strings.push(&b, bool_text(r.private))
+    strings.push(&b, ",\"aliases\":")
+    push_str_array_json(&b, r.aliases)
+    strings.push(&b, ",\"deps\":")
+    push_str_array_json(&b, r.deps)
+    strings.push(&b, ",\"args\":[")
+    for i in 0..r.args.len {
+      if i > 0 { strings.push_byte(&b, ',') }
+      push_arg_json(&b, &r.args[i])
+    }
+    strings.push(&b, "]}")
+  }
+  strings.push(&b, "]}")
+  return strings.text(&b)
+}
+
+/// Formats `deck show --json` payload for `r` in `f`.
+pub fn format_recipe_detail_json(f: *const RecipeFile, r: *const RecipeDef) str in region {
+  def := default_recipe(f)
+  is_def := def != nil && r.name == def.name
+  b := strings.make_builder(512)
+  strings.push(&b, "{\"name\":")
+  push_json_str(&b, r.name)
+  strings.push(&b, ",\"doc\":")
+  push_json_str(&b, r.doc)
+  strings.push(&b, ",\"default\":")
+  strings.push(&b, bool_text(is_def))
+  strings.push(&b, ",\"private\":")
+  strings.push(&b, bool_text(r.private))
+  strings.push(&b, ",\"group\":")
+  push_json_str(&b, r.group)
+  strings.push(&b, ",\"dir\":")
+  push_json_str(&b, r.dir)
+  strings.push(&b, ",\"interpolate_args\":")
+  strings.push(&b, bool_text(r.interpolate_args))
+  strings.push(&b, ",\"aliases\":")
+  push_str_array_json(&b, r.aliases)
+  strings.push(&b, ",\"deps\":")
+  push_str_array_json(&b, r.deps)
+  eff_shell := r.shell
+  if eff_shell.len == 0 { eff_shell = f.shell }
+  strings.push(&b, ",\"shell\":")
+  push_str_array_json(&b, eff_shell)
+  strings.push(&b, ",\"args\":[")
+  for i in 0..r.args.len {
+    if i > 0 { strings.push_byte(&b, ',') }
+    push_arg_json(&b, &r.args[i])
+  }
+  strings.push(&b, "],\"env\":[")
+  for i in 0..r.env.len {
+    if i > 0 { strings.push_byte(&b, ',') }
+    push_json_str(&b, r.env[i].name)
+  }
+  strings.push(&b, "],\"secrets\":[")
+  sfirst := true
+  for s in f.secrets {
+    if !sfirst { strings.push_byte(&b, ',') }
+    sfirst = false
+    push_json_str(&b, s)
+  }
+  for s in r.secrets {
+    if !sfirst { strings.push_byte(&b, ',') }
+    sfirst = false
+    push_json_str(&b, s)
+  }
+  strings.push(&b, "],\"steps\":[")
+  for i in 0..r.steps.len {
+    if i > 0 { strings.push_byte(&b, ',') }
+    push_step_json(&b, &r.steps[i])
+  }
+  strings.push(&b, "]}")
+  return strings.text(&b)
+}
+
+/// Checks every recipe's dependency graph for static cycles; returns "" when acyclic.
+pub fn check_recipe_dep_cycles(f: *const RecipeFile) str in region {
+  n := f.recipes.len
+  if n == 0 { return "" }
+  // 0 = unvisited, 1 = visiting (on stack), 2 = done
+  state := #alloc([]u8, n)
+  for i in 0..n { state[i] = 0 }
+  for i in 0..n {
+    if state[i] != 0 { continue }
+    err := dep_cycle_dfs(f, i, state)
+    if err.len > 0 { return err }
+  }
+  return ""
+}
+
+fn recipe_index(f: *const RecipeFile, name: str) usize {
+  for i in 0..f.recipes.len {
+    if f.recipes[i].name == name { return i }
+  }
+  for i in 0..f.recipes.len {
+    for al in f.recipes[i].aliases {
+      if al == name { return i }
+    }
+  }
+  return f.recipes.len
+}
+
+fn dep_cycle_dfs(f: *const RecipeFile, idx: usize, state: []u8) str in region {
+  state[idx] = 1
+  r := &f.recipes[idx]
+  for dep in r.deps {
+    w := first_word(dep)
+    if w.len == 0 { continue }
+    next := recipe_index(f, w)
+    if next >= f.recipes.len { continue }
+    if state[next] == 1 {
+      return strings.format("dependency cycle involving '{}' -> '{}'", r.name, f.recipes[next].name)
+    }
+    if state[next] == 0 {
+      err := dep_cycle_dfs(f, next, state)
+      if err.len > 0 { return err }
+    }
+  }
+  state[idx] = 2
+  return ""
+}
+
+/// `deck validate`: checks `deck.dcf` syntax, schema, semantics, and dependency cycles.
+pub fn validate_recipes(opts: *const LocalOptions) i32 {
+  region work(label: "deck.cli.validate", limit: 16 * 1024 * 1024) {
+    cwd := working_dir()
+    path := find_recipe_path(cwd, opts.file)
+    if path.len == 0 {
+      msg := strings.format("no {} here or in any parent directory (deck init writes one)", RecipeFileName)
+      if opts.as_json {
+        console.println("{{\"valid\":false,\"file\":\"\",\"error\":{}}}", json_str(msg))
+      } else {
+        console.eprintln("deck: {}", msg)
+      }
+      return 2
+    }
+    l := load_recipe_path(path, cwd)
+    if !l.ok {
+      if opts.as_json {
+        console.println("{{\"valid\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(l.error))
+      } else {
+        console.eprintln("deck: {}", l.error)
+      }
+      return 2
+    }
+    cycle_err := check_recipe_dep_cycles(&l.file)
+    if cycle_err.len > 0 {
+      full_err := strings.format("{}: {}", path, cycle_err)
+      if opts.as_json {
+        console.println("{{\"valid\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(full_err))
+      } else {
+        console.eprintln("deck: {}", full_err)
+      }
+      return 2
+    }
+    def := default_recipe(&l.file)
+    def_name: str = ""
+    if def != nil { def_name = def.name }
+    if opts.as_json {
+      console.println("{{\"valid\":true,\"file\":{},\"recipes\":{},\"default\":{}}}", json_str(path), l.file.recipes.len, json_str(def_name))
+    } else {
+      if def_name.len > 0 {
+        console.println("valid: {} ({} recipes, default: {})", path, l.file.recipes.len, def_name)
+      } else {
+        console.println("valid: {} ({} recipes)", path, l.file.recipes.len)
+      }
+    }
+    return 0
+  }
+}
+
+/// `deck list`: the recipes, grouped, with their arguments, default badge, aliases, and docs.
 pub fn list_recipes(opts: *const LocalOptions) i32 {
   region work(label: "deck.cli.list", limit: 16 * 1024 * 1024) {
-    l := open_file(opts)
+    cwd := working_dir()
+    path := find_recipe_path(cwd, opts.file)
+    if path.len == 0 {
+      console.eprintln("deck: no {} here or in any parent directory (deck init writes one)", RecipeFileName)
+      return 2
+    }
+    l := load_recipe_path(path, cwd)
     if !l.ok {
       console.eprintln("deck: {}", l.error)
       return 2
     }
     f := &l.file
+    if opts.as_json {
+      console.println("{}", format_recipes_json(f, path, opts.all))
+      return 0
+    }
+    def := default_recipe(f)
     color := stdout_color()
     groups: [..]str
     #push(&groups, "")
     for *r in f.recipes {
-      if r.private || r.group.len == 0 { continue }
+      if (!opts.all && r.private) || r.group.len == 0 { continue }
       known := false
       for g in groups {
         if g == r.group { known = true }
@@ -211,14 +512,19 @@ pub fn list_recipes(opts: *const LocalOptions) i32 {
         }
       }
       for *r in f.recipes {
-        if r.private || r.group != g { continue }
+        if (!opts.all && r.private) || r.group != g { continue }
         region scratch(from: &work) {
+          is_def := def != nil && r.name == def.name
           head := r.name
-          if r.args.len > 0 { head = strings.format("{} {}", r.name, usage_of(r)) }
+          if r.args.len > 0 { head = strings.format("{} {}", head, usage_of(r)) }
+          if is_def { head = strings.format("{} (default)", head) }
+          if r.private { head = strings.format("{} (private)", head) }
           if r.aliases.len > 0 { head = strings.format("{} (alias: {})", head, strings.join(r.aliases, ", ")) }
           if color {
             styled := strings.format("{}{}{}", AnsiCyan, r.name, AnsiReset)
             if r.args.len > 0 { styled = strings.format("{} {}", styled, usage_of(r)) }
+            if is_def { styled = strings.format("{} {}(default){}", styled, AnsiGreen, AnsiReset) }
+            if r.private { styled = strings.format("{} {}(private){}", styled, AnsiDim, AnsiReset) }
             if r.aliases.len > 0 { styled = strings.format("{} {}(alias: {}){}", styled, AnsiDim, strings.join(r.aliases, ", "), AnsiReset) }
             if r.doc.len > 0 {
               console.println("    {} {}{}# {}{}", styled, pad_to(head.len, 30), AnsiDim, r.doc, AnsiReset)
@@ -262,7 +568,16 @@ pub fn show_recipe(opts: *const LocalOptions) i32 {
       if did.len > 0 { console.eprintln("did you mean '{}'?", did) }
       return 2
     }
-    console.println("recipe {}", r.name)
+    if opts.as_json {
+      console.println("{}", format_recipe_detail_json(f, r))
+      return 0
+    }
+    def := default_recipe(f)
+    if def != nil && def.name == r.name {
+      console.println("recipe {} (default)", r.name)
+    } else {
+      console.println("recipe {}", r.name)
+    }
     if r.doc.len > 0 { console.println("  doc: {}", r.doc) }
     console.println("  args: {}", usage_of(r))
     if r.deps.len > 0 { console.println("  deps: {}", strings.join(r.deps, ", ")) }

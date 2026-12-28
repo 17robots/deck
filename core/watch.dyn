@@ -1,0 +1,603 @@
+// Native cross-platform filesystem watcher for `deck watch`: OS-backed (inotify on Linux,
+// FSEvents on macOS) with automatic adaptive-polling fallback, `.gitignore` + `.git`/`.deck`
+// filtering, editor-save debouncing, and clean signal handling.
+
+use "core/strings"
+use "std/console"
+use "std/fs"
+use watch "std/fs/watch"
+use "std/process/signal"
+use "std/time"
+
+pub const WatchWaitTimeout: u8 = 0
+pub const WatchWaitChanged: u8 = 1
+pub const WatchWaitRescan: u8 = 2
+pub const WatchWaitFallback: u8 = 3
+
+const MaxOsWatchDirs: usize = 4096
+const MaxWatchWalkDepth: usize = 32
+
+pub struct IgnoreRule {
+  pattern: str,
+  negated: bool,
+  dir_only: bool,
+  anchored: bool,
+  has_slash: bool,
+}
+
+pub struct WatchOptions {
+  local: LocalOptions,
+  /// Directories to watch (empty watches the directory of deck.dcf).
+  paths: []const str,
+  /// Debounce duration in milliseconds to coalesce rapid saves (default 200ms).
+  debounce_ms: i64,
+  /// Poll / wake cadence in milliseconds (default 250ms).
+  interval_ms: i64,
+  /// Run once and exit (useful for scripts and tests).
+  once: bool,
+}
+
+/// Parses `.gitignore` text into structured ignore rules.
+pub fn parse_gitignore(content: str) []IgnoreRule in region {
+  out: [..]IgnoreRule
+  lines := strings.splitter(content, "\n")
+  for strings.next(&lines) {
+    line := lines.item
+    if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+    line = trim_ascii(line)
+    if line.len == 0 || line[0] == '#' { continue }
+    negated := false
+    if line[0] == '!' {
+      negated = true
+      line = line[1..]
+      if line.len == 0 { continue }
+    }
+    dir_only := false
+    if line[line.len - 1] == '/' {
+      dir_only = true
+      for line.len > 0 && line[line.len - 1] == '/' { line = line[..line.len - 1] }
+      if line.len == 0 { continue }
+    }
+    anchored := false
+    if line[0] == '/' {
+      anchored = true
+      line = line[1..]
+      if line.len == 0 { continue }
+    }
+    if strings.starts_with(line, "**/") {
+      line = line[3..]
+      anchored = false
+      if line.len == 0 { continue }
+    }
+    has_slash := find_byte(line, '/') < line.len
+    #push(&out, .{
+      pattern: #clone(line),
+      negated: negated,
+      dir_only: dir_only,
+      anchored: anchored,
+      has_slash: has_slash,
+    })
+  }
+  return out[..]
+}
+
+/// Built-in ignored directory/file names that are never watched.
+pub fn is_hard_ignored_name(name: str) bool {
+  return name == ".git" || name == ".deck" || name == ".deck-dev" || name == ".jj"
+}
+
+fn watch_basename(rel: str) str {
+  slash := strings.find_last_byte(rel, '/') catch { return rel }
+  return rel[slash + 1..]
+}
+
+fn ignore_rule_matches(rule: *const IgnoreRule, rel: str, is_dir: bool) bool {
+  if rule.dir_only && !is_dir { return false }
+  if rule.anchored || rule.has_slash { return strings.glob_match(rule.pattern, rel) }
+  base := watch_basename(rel)
+  if strings.glob_match(rule.pattern, base) { return true }
+  return strings.glob_match(rule.pattern, rel)
+}
+
+/// True when relative path `rel` (within a watched root) should be ignored.
+pub fn watch_is_ignored(rules: []const IgnoreRule, rel: str, is_dir: bool) bool {
+  if rel.len == 0 { return false }
+  base := watch_basename(rel)
+  if is_hard_ignored_name(base) { return true }
+  ignored := false
+  for *r in rules {
+    if ignore_rule_matches(r, rel, is_dir) {
+      ignored = !r.negated
+    }
+  }
+  return ignored
+}
+
+fn load_gitignore_for(root: str) []IgnoreRule in region {
+  p := join_dir(root, ".gitignore")
+  if !fs.exists(p) { return [] }
+  data := fs.read_text_bounded(p, 512 * 1024) catch { return [] }
+  return parse_gitignore(data)
+}
+
+fn sort_strings_inplace(items: []str) {
+  if items.len < 2 { return }
+  for i in 1..items.len {
+    key := items[i]
+    j := i
+    for j > 0 && strings.compare(items[j - 1], key) > 0 {
+      items[j] = items[j - 1]
+      j -= 1
+    }
+    items[j] = key
+  }
+}
+
+fn collect_watch_dirs_rec(
+  root: str,
+  cur_dir: str,
+  rel_prefix: str,
+  rules: []const IgnoreRule,
+  out: *[..]str,
+  seen: *map[str]bool,
+  limit: usize,
+  depth: usize,
+) in region {
+  if depth > MaxWatchWalkDepth || out.len > limit { return }
+  if !(cur_dir in seen.*) {
+    seen.*[cur_dir] = true
+    #push(out, #clone(cur_dir))
+    if out.len > limit { return }
+  }
+  entries := fs.list(cur_dir) catch { return }
+  for *e in entries {
+    if e.name == "." || e.name == ".." { continue }
+    if is_hard_ignored_name(e.name) { continue }
+    rel := e.name
+    if rel_prefix.len > 0 { rel = strings.format("{}/{}", rel_prefix, e.name) }
+    full := join_dir(cur_dir, e.name)
+    meta := fs.link_metadata(full) catch { continue }
+    if fs.is_symbolic_link(meta) || !fs.is_directory(meta) { continue }
+    if watch_is_ignored(rules, rel, true) { continue }
+    collect_watch_dirs_rec(root, full, rel, rules, out, seen, limit, depth + 1)
+    if out.len > limit { return }
+  }
+}
+
+fn hash_tree_rec(
+  cur_dir: str,
+  rel_prefix: str,
+  rules: []const IgnoreRule,
+  b: *strings.Builder,
+  depth: usize,
+) in region {
+  if depth > MaxWatchWalkDepth { return }
+  entries := fs.list(cur_dir) catch { return }
+  if entries.len == 0 { return }
+  names := #alloc([]str, entries.len)
+  n: usize = 0
+  for *e in entries {
+    if e.name == "." || e.name == ".." { continue }
+    if is_hard_ignored_name(e.name) { continue }
+    names[n] = e.name
+    n += 1
+  }
+  sorted := names[..n]
+  sort_strings_inplace(sorted)
+  for name in sorted {
+    rel := name
+    if rel_prefix.len > 0 { rel = strings.format("{}/{}", rel_prefix, name) }
+    full := join_dir(cur_dir, name)
+    meta := fs.link_metadata(full) catch { continue }
+    if fs.is_symbolic_link(meta) { continue }
+    is_dir := fs.is_directory(meta)
+    if watch_is_ignored(rules, rel, is_dir) { continue }
+    if is_dir {
+      strings.push_format(b, "D:{}\n", rel)
+      hash_tree_rec(full, rel, rules, b, depth + 1)
+    } else if fs.is_file(meta) {
+      strings.push_format(
+        b,
+        "F:{}:{}:{}:{}:{}:{}\n",
+        rel,
+        meta.size,
+        meta.inode,
+        meta.modified_seconds,
+        meta.modified_nanoseconds,
+        meta.changed_seconds,
+      )
+    }
+  }
+}
+
+/// Computes a deterministic SHA-256 fingerprint of all non-ignored files under `roots` plus
+/// `recipe_path`. Changes to `.git`/`.deck`/`.gitignore`-matched paths do not alter it.
+pub fn watch_stat_signature(roots: []const str, recipe_path: str) str in region out {
+  region scratch(label: "deck.watch.sig", limit: 16 * MiB, block: 64 * 1024) {
+    b := strings.make_builder(1024)
+    if recipe_path.len > 0 {
+      m := fs.metadata(recipe_path) catch .{}
+      strings.push_format(
+        &b,
+        "R:{}:{}:{}:{}:{}:{}\n",
+        recipe_path,
+        m.size,
+        m.inode,
+        m.modified_seconds,
+        m.modified_nanoseconds,
+        m.changed_seconds,
+      )
+    }
+    for root in roots {
+      if root.len == 0 || !fs.exists(root) { continue }
+      m := fs.metadata(root) catch { continue }
+      if fs.is_file(m) {
+        strings.push_format(
+          &b,
+          "P:{}:{}:{}:{}:{}:{}\n",
+          root,
+          m.size,
+          m.inode,
+          m.modified_seconds,
+          m.modified_nanoseconds,
+          m.changed_seconds,
+        )
+        continue
+      }
+      if !fs.is_directory(m) { continue }
+      rules := load_gitignore_for(root)
+      strings.push_format(&b, "ROOT:{}\n", root)
+      hash_tree_rec(root, "", rules, &b, 0)
+    }
+    in out {
+      return sha256_hex(strings.bytes(&b))
+    }
+  }
+}
+
+pub nocopy struct DirWatcher {
+  mem: region = region(label: "deck.watcher", limit: 256 * 1024),
+  os_active: bool,
+  watcher: watch.Watcher,
+  storage: []u8,
+  dir_count: usize,
+  base_interval_ms: i64,
+  cur_poll_ms: i64,
+  poll_elapsed_ms: i64,
+  max_os_dirs: usize,
+}
+
+pub fn dir_watcher_init(base_interval_ms: i64) DirWatcher {
+  iv: i64 = 100
+  if base_interval_ms >= 100 { iv = base_interval_ms }
+  return .{
+    base_interval_ms: iv,
+    cur_poll_ms: iv,
+  }
+}
+
+pub fn dir_watcher_close(dw: *DirWatcher) {
+  if dw.os_active {
+    watch.close(&dw.watcher)
+    dw.os_active = false
+  }
+  dw.dir_count = 0
+  #clear(&dw.mem)
+}
+
+fn dir_watcher_limit(dw: *const DirWatcher) usize {
+  os_cap: usize = MaxOsWatchDirs
+  if watch.FixedWatchCapacity > 0 { os_cap = watch.FixedWatchCapacity }
+  if dw.max_os_dirs > 0 && dw.max_os_dirs < os_cap { return dw.max_os_dirs }
+  return os_cap
+}
+
+fn watch_parent_of(p: str) str {
+  if p.len == 0 { return "." }
+  s := p
+  for s.len > 1 && s[s.len - 1] == '/' { s = s[..s.len - 1] }
+  slash := strings.find_last_byte(s, '/') catch { return "." }
+  if slash == 0 { return "/" }
+  return s[..slash]
+}
+
+/// Synchronizes OS watches for `roots` and `recipe_path`. Returns true when OS watching is
+/// active, false when adaptive polling fallback is used.
+pub fn dir_watcher_sync(dw: *DirWatcher, roots: []const str, recipe_path: str) bool {
+  dir_watcher_close(dw)
+  limit := dir_watcher_limit(dw)
+  region scratch(label: "deck.watch.sync", limit: 8 * MiB, block: 64 * 1024) {
+    dirs: [..]str
+    seen: map[str]bool
+    #reserve(&dirs, 32)
+    #reserve(&seen, 32)
+    if recipe_path.len > 0 {
+      rdir := watch_parent_of(recipe_path)
+      if rdir.len > 0 && fs.exists(rdir) && !(rdir in seen) {
+        seen[rdir] = true
+        #push(&dirs, rdir)
+      }
+    }
+    for root in roots {
+      if root.len == 0 || !fs.exists(root) { continue }
+      m := fs.metadata(root) catch { continue }
+      if fs.is_file(m) {
+        pdir := watch_parent_of(root)
+        if pdir.len > 0 && fs.exists(pdir) && !(pdir in seen) {
+          seen[pdir] = true
+          #push(&dirs, pdir)
+        }
+        continue
+      }
+      if !fs.is_directory(m) { continue }
+      rules := load_gitignore_for(root)
+      collect_watch_dirs_rec(root, root, "", rules, &dirs, &seen, limit, 0)
+      if dirs.len > limit { break }
+    }
+    if dirs.len == 0 || dirs.len > limit {
+      dw.os_active = false
+      dw.dir_count = 0
+      return false
+    }
+    mask := watch.SupportedEvents & (watch.Modify | watch.CloseWrite | watch.Attributes | watch.Create | watch.Delete | watch.MoveFrom | watch.MoveTo | watch.DeleteSelf | watch.MoveSelf)
+    if mask == 0 {
+      dw.os_active = false
+      return false
+    }
+    in dw.mem {
+      dw.storage = #alloc([]u8, 16 * 1024)
+      w := watch.open(dw.storage) catch {
+        dw.os_active = false
+        return false
+      }
+      dw.watcher = #take(&w)
+    }
+    dw.os_active = true
+    added: usize = 0
+    for d in dirs[..] {
+      _ = watch.add(&dw.watcher, d, mask) catch {
+        dir_watcher_close(dw)
+        return false
+      }
+      added += 1
+    }
+    dw.dir_count = added
+    dw.cur_poll_ms = dw.base_interval_ms
+    dw.poll_elapsed_ms = 0
+    return true
+  }
+}
+
+/// Drains buffered OS watch events without blocking.
+pub fn dir_watcher_drain(dw: *DirWatcher) u8 {
+  if !dw.os_active { return WatchWaitTimeout }
+  changed := false
+  rescan := false
+  for {
+    has_ev := watch.next(&dw.watcher) catch {
+      dir_watcher_close(dw)
+      return WatchWaitRescan
+    }
+    if !has_ev { break }
+    in dw.mem {
+      ev := dw.watcher.item
+      if ev.rescan || dw.watcher.rescan_required {
+        rescan = true
+        changed = true
+        watch.acknowledge_rescan(&dw.watcher)
+        continue
+      }
+      name := #cast(str, ev.name)
+      if is_hard_ignored_name(name) { continue }
+      if (ev.mask & (watch.IsDirectory | watch.DeleteSelf | watch.MoveSelf | watch.Ignored)) != 0 {
+        rescan = true
+      }
+      changed = true
+    }
+  }
+  if rescan { return WatchWaitRescan }
+  if changed { return WatchWaitChanged }
+  return WatchWaitTimeout
+}
+
+/// Waits up to `wait_ms` for a filesystem event (or sleeps on adaptive polling fallback).
+pub fn dir_watcher_wait(dw: *DirWatcher, wait_ms: i64) u8 {
+  if !dw.os_active {
+    sleep_ms := dw.cur_poll_ms
+    if wait_ms > 0 && wait_ms < sleep_ms { sleep_ms = wait_ms }
+    if sleep_ms > 0 { time.sleep(sleep_ms * time.Millisecond) }
+    max_ms := dw.base_interval_ms * 4
+    if max_ms < 1000 { max_ms = 1000 }
+    if max_ms > 2000 { max_ms = 2000 }
+    next_ms := dw.cur_poll_ms + 100
+    if next_ms > max_ms { next_ms = max_ms }
+    dw.cur_poll_ms = next_ms
+    return WatchWaitFallback
+  }
+  r := dir_watcher_drain(dw)
+  if r != WatchWaitTimeout { return r }
+  eff_ms := wait_ms
+  if eff_ms <= 0 {
+    eff_ms = WatchIdleWaitMs
+    if eff_ms <= 0 { eff_ms = dw.base_interval_ms }
+  }
+  _ = watch_wait_readable(&dw.watcher, eff_ms * time.Millisecond)
+  return dir_watcher_drain(dw)
+}
+
+fn watch_signal_stopped(sigs: *signal.Watch) i32 {
+  for {
+    k := signal.poll(sigs) catch { return 0 }
+    case k {
+      .Interrupt => return 130
+      .Terminate => return 143
+      .None => return 0
+      _ => {}
+    }
+  }
+}
+
+fn watch_copy_sig(dst: *[64]u8, src: str) usize {
+  n := src.len
+  if n > 64 { n = 64 }
+  for i in 0..n { dst.*[i] = src[i] }
+  return n
+}
+
+fn watch_sig_equals(buf: *const [64]u8, n: usize, s: str) bool {
+  if n != s.len { return false }
+  for i in 0..n {
+    if buf.*[i] != s[i] { return false }
+  }
+  return true
+}
+
+/// `deck watch`: runs a recipe, watches paths for changes (respecting `.gitignore`, `.git`,
+/// `.deck`), debounces saves, and reruns cleanly until interrupted.
+pub fn watch_recipe(wopts: *const WatchOptions) i32 {
+  region work(label: "deck.cli.watch", limit: 32 * 1024 * 1024) {
+    cwd := working_dir()
+    recipe_path := find_recipe_path(cwd, wopts.local.file)
+    if recipe_path.len == 0 {
+      console.eprintln("deck: no {} here or in any parent directory (deck init writes one)", RecipeFileName)
+      return 2
+    }
+    l := load_recipe_path(recipe_path, cwd)
+    if !l.ok {
+      console.eprintln("deck: {}", l.error)
+      return 2
+    }
+    target_name := wopts.local.recipe
+    if target_name.len == 0 {
+      d := default_recipe(&l.file)
+      if d == nil {
+        console.eprintln("deck: {} has no public recipe to run", RecipeFileName)
+        return 2
+      }
+      target_name = d.name
+    } else if find_recipe(&l.file, target_name) == nil {
+      console.eprintln("deck: no recipe '{}' in {}", target_name, RecipeFileName)
+      did := suggest_recipe(&l.file, target_name)
+      if did.len > 0 { console.eprintln("did you mean '{}'?", did) }
+      return 2
+    }
+
+    roots: [..]str
+    if wopts.paths.len > 0 {
+      for p in wopts.paths {
+        abs := p
+        if !strings.starts_with(p, "/") { abs = join_dir(cwd, p) }
+        if !fs.exists(abs) {
+          console.eprintln("deck watch: path '{}' does not exist", p)
+          return 2
+        }
+        #push(&roots, abs)
+      }
+    } else {
+      #push(&roots, l.file.dir)
+    }
+
+    debounce_ms := wopts.debounce_ms
+    if debounce_ms < 0 { debounce_ms = 200 }
+    interval_ms := wopts.interval_ms
+    if interval_ms < 100 { interval_ms = 250 }
+
+    if !wopts.local.quiet {
+      console.eprintln("deck watch: running '{}' (watching {}, Ctrl+C to stop)", target_name, strings.join(roots[..], ", "))
+    }
+    first_code := run_local(&wopts.local)
+    if wopts.once { return first_code }
+    if first_code == 130 || first_code == 143 { return first_code }
+
+    dw := dir_watcher_init(interval_ms)
+    defer dir_watcher_close(&dw)
+    _ = dir_watcher_sync(&dw, roots[..], recipe_path)
+    _ = dir_watcher_drain(&dw)
+    last_sig_buf: [64]u8
+    last_sig_len: usize = 0
+    region init_sig(label: "deck.watch.init_sig", limit: 64 * 1024) {
+      last_sig_len = watch_copy_sig(&last_sig_buf, watch_stat_signature(roots[..], recipe_path))
+    }
+
+    for {
+      sigs := signal.watch(.{ interrupt: true, terminate: true }) catch {
+        console.eprintln("deck watch: cannot watch signals")
+        return 1
+      }
+      need_rerun := false
+      need_resync := false
+      stop_code: i32 = 0
+      for {
+        stop_code = watch_signal_stopped(&sigs)
+        if stop_code != 0 { break }
+        ev: u8 = WatchWaitTimeout
+        if !dw.os_active {
+          remaining := dw.cur_poll_ms - dw.poll_elapsed_ms
+          if remaining <= 0 { remaining = dw.cur_poll_ms }
+          if remaining > 250 {
+            time.sleep(250 * time.Millisecond)
+            dw.poll_elapsed_ms += 250
+            ev = WatchWaitTimeout
+          } else {
+            dw.poll_elapsed_ms = 0
+            ev = dir_watcher_wait(&dw, remaining)
+          }
+        } else {
+          ev = dir_watcher_wait(&dw, 250)
+        }
+        stop_code = watch_signal_stopped(&sigs)
+        if stop_code != 0 { break }
+        if ev == WatchWaitTimeout { continue }
+        if ev == WatchWaitRescan { need_resync = true }
+        if ev == WatchWaitChanged || ev == WatchWaitRescan {
+          // Debounce rapid multi-syscall editor saves (temp file + rename).
+          if debounce_ms > 0 {
+            time.sleep(debounce_ms * time.Millisecond)
+            ev2 := dir_watcher_drain(&dw)
+            if ev2 == WatchWaitRescan { need_resync = true }
+          }
+        }
+        changed_sig := false
+        region tick(label: "deck.watch.tick", limit: 64 * 1024) {
+          cur_sig := watch_stat_signature(roots[..], recipe_path)
+          if !watch_sig_equals(&last_sig_buf, last_sig_len, cur_sig) {
+            last_sig_len = watch_copy_sig(&last_sig_buf, cur_sig)
+            changed_sig = true
+          }
+        }
+        if changed_sig {
+          need_rerun = true
+          break
+        }
+        if need_resync {
+          _ = dir_watcher_sync(&dw, roots[..], recipe_path)
+          _ = dir_watcher_drain(&dw)
+          need_resync = false
+        }
+      }
+      signal.close(&sigs)
+      if stop_code != 0 {
+        if !wopts.local.quiet { console.eprintln("deck watch: stopping") }
+        return stop_code
+      }
+      if need_rerun {
+        if !wopts.local.quiet {
+          console.eprintln("")
+          console.eprintln("deck watch: change detected; rerunning '{}'...", target_name)
+        }
+        rc := run_local(&wopts.local)
+        if rc == 130 || rc == 143 { return rc }
+        if need_resync || !dw.os_active {
+          _ = dir_watcher_sync(&dw, roots[..], recipe_path)
+        }
+        // Drain events and snapshot after the run so the recipe's own writes don't self-trigger.
+        _ = dir_watcher_drain(&dw)
+        region post_sig(label: "deck.watch.post_sig", limit: 64 * 1024) {
+          last_sig_len = watch_copy_sig(&last_sig_buf, watch_stat_signature(roots[..], recipe_path))
+        }
+        dw.cur_poll_ms = dw.base_interval_ms
+        dw.poll_elapsed_ms = 0
+      }
+    }
+  }
+}

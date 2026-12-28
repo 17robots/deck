@@ -145,7 +145,7 @@ checkout.
 
 ### Supported dam versions
 
-Workers need dam 0.29.0 through 0.33.3; the smoke suite and CI run 0.33.3, pinned in
+Workers that run `dam` stacks need dam 0.29.0 through 0.33.7 (optional for recipe-only pipelines); the smoke suite and CI run 0.33.7, pinned in
 `mise.toml` and `.github/workflows/test.yml`. deck relies on `dam-plan/v2` plan files,
 `dam plan --out --detailed-exitcode`, `dam policy check --plan --json`, `dam apply PLAN` and
 `dam project plan|apply|destroy` with `--policy`/`--policy-json`. A newer dam is supported

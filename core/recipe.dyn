@@ -6,6 +6,7 @@
 // turns a recipe and its arguments into the ordered steps to run.
 
 use "core/strings"
+use "std/fs"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
@@ -37,7 +38,97 @@ fn ensure_recipe_schema(cache: *RecipeSchemaCache, problem: *dcf.Problem) !dcf.E
   }
 }
 
-fn resolve_recipe_tree(src: str, err_out: *str) *const dcf.Value in region {
+struct RecipeImportCtx {
+  root_limit: str,
+  allow_fs: bool,
+}
+
+fn normalize_import_path(raw: str) str in region {
+  is_abs := raw.len > 0 && raw[0] == '/'
+  seg_cap: usize = 1
+  for i in 0..raw.len {
+    if raw[i] == '/' { seg_cap += 1 }
+  }
+  segs: [..]str
+  #reserve(&segs, seg_cap)
+  pos: usize = 0
+  for pos < raw.len {
+    for pos < raw.len && raw[pos] == '/' { pos += 1 }
+    if pos >= raw.len { break }
+    end := pos
+    for end < raw.len && raw[end] != '/' { end += 1 }
+    part := raw[pos..end]
+    pos = end
+    if part == "." { continue }
+    if part == ".." {
+      if segs.len > 0 && segs[segs.len - 1] != ".." {
+        _ = #pop(&segs) catch ""
+        continue
+      }
+      if is_abs { continue }
+    }
+    #push(&segs, part)
+  }
+  b := strings.make_builder(raw.len + 1)
+  if is_abs { strings.push_byte(&b, '/') }
+  for i in 0..segs.len {
+    if i > 0 { strings.push_byte(&b, '/') }
+    strings.push(&b, segs[i])
+  }
+  out := strings.text(&b)
+  if out.len == 0 {
+    if is_abs { return "/" }
+    return "."
+  }
+  return out
+}
+
+fn import_parent_dir(p: str) str {
+  if p.len == 0 { return "." }
+  slash := strings.find_last_byte(p, '/') catch { return "." }
+  if slash == 0 { return "/" }
+  return p[..slash]
+}
+
+fn recipe_fs_loader(ctx: *RecipeImportCtx, base_path: str, import_path: str) dcf.SchemaLoadResult in region {
+  if ctx == nil || !ctx.allow_fs {
+    return .{ ok: false, resolved_path: import_path, error_message: "filesystem imports are not allowed here" }
+  }
+  if import_path.len == 0 {
+    return .{ ok: false, resolved_path: import_path, error_message: "empty import path" }
+  }
+  for c in import_path {
+    if c == 0 {
+      return .{ ok: false, resolved_path: import_path, error_message: "invalid import path" }
+    }
+  }
+  if import_path[0] == '/' {
+    return .{ ok: false, resolved_path: import_path, error_message: strings.format("recipe import '{}' must be a relative path", import_path) }
+  }
+  if !strings.ends_with(import_path, ".dcf") {
+    return .{ ok: false, resolved_path: import_path, error_message: strings.format("recipe import '{}' must name a .dcf file", import_path) }
+  }
+  base_dir := import_parent_dir(base_path)
+  resolved := normalize_import_path(join_dir(base_dir, import_path))
+  if ctx.root_limit.len > 0 {
+    root := normalize_import_path(ctx.root_limit)
+    if !inside(resolved, root) {
+      return .{ ok: false, resolved_path: resolved, error_message: strings.format("recipe import '{}' escapes the checkout", import_path) }
+    }
+    rel := rel_dir_of(resolved, root)
+    rd := read_in_checkout(root, rel, 4 * MiB)
+    if !rd.ok {
+      return .{ ok: false, resolved_path: resolved, error_message: strings.format("cannot read imported file '{}': {}", import_path, rd.error) }
+    }
+    return .{ ok: true, source: #cast(str, rd.data), resolved_path: resolved }
+  }
+  data := fs.read_text_bounded(resolved, 4 * MiB) catch {
+    return .{ ok: false, resolved_path: resolved, error_message: strings.format("cannot read imported file '{}'", resolved) }
+  }
+  return .{ ok: true, source: data, resolved_path: resolved }
+}
+
+fn resolve_recipe_tree(src: str, base_path: str, root_limit: str, allow_fs: bool, err_out: *str) *const dcf.Value in region {
   problem: dcf.Problem
   if recipe_schema_cache.schema == nil {
     built := RecipeSchemaCache{ mem: region(label: "deck.recipe.schema", limit: 2 * 1024 * 1024) }
@@ -47,7 +138,9 @@ fn resolve_recipe_tree(src: str, err_out: *str) *const dcf.Value in region {
     }
     recipe_schema_cache = #take(&built)
   }
-  raw := dcf.parse_tree(src, &problem) catch {
+  imp_ctx := RecipeImportCtx{ root_limit: root_limit, allow_fs: allow_fs }
+  loader := dcf.schema_loader(&imp_ctx, recipe_fs_loader, nil)
+  raw := dcf.parse_tree_with_loader(src, base_path, &loader, &problem) catch {
     err_out.* = dcf.describe(&problem)
     return nil
   }
@@ -506,8 +599,16 @@ fn first_word(s: str) str {
 
 /// Parses and checks a recipe file. `dir` is the directory it was read from.
 pub fn parse_recipe_file(src: str, dir: str) RecipeLoad in region out {
+  return parse_recipe_file_opts(src, dir, "", dir.len > 0)
+}
+
+/// Parses and checks a recipe file, optionally confining filesystem `use`/`extend` imports to
+/// `root_limit` (or disabling filesystem imports when `allow_fs` is false).
+pub fn parse_recipe_file_opts(src: str, dir: str, root_limit: str, allow_fs: bool) RecipeLoad in region out {
   err_msg: str = ""
-  root := resolve_recipe_tree(src, &err_msg)
+  base_path: str = RecipeFileName
+  if dir.len > 0 { base_path = join_dir(dir, RecipeFileName) }
+  root := resolve_recipe_tree(src, base_path, root_limit, allow_fs, &err_msg)
   if root == nil { return load_err(err_msg) }
   f := RecipeFile{ dir: dir }
   f.shell = str_list(dcf.get(root, "shell"))

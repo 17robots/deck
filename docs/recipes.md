@@ -191,7 +191,7 @@ Strings in `cmd`, `sh`, `env`, `dir`, `deps`, artifacts, dam paths and var defau
 | --- | --- |
 | an argument | its value (in `sh` only with `interpolate_args`) |
 | a var | the var's value (`--set name=value` overrides it) |
-| `env.NAME` | the environment variable, empty when unset |
+| `env.NAME` | the environment variable (fails if unset; use a `var` with `env` and `default` for a fallback) |
 | `deck.dir` | the directory of deck.dcf |
 | `deck.invocation_dir` | the directory `deck run` was started in |
 | `deck.os`, `deck.arch` | `linux` or `macos`; `x86_64`, `aarch64` or `riscv64` |

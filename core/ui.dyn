@@ -284,7 +284,7 @@ fn pending_gates_locked(store: *const Store) i64 {
 
 /// Starts the kit/ui sidebar shell and leaves `.topbar-title` open so the caller can append
 /// badges before calling `topbar_actions` and `topbar_end`.
-fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i64, p: *const Principal, refresh_secs: i64, full_mode: bool, current_path: str, theme: str) in region {
+fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i64, p: *const Principal, refresh_secs: i64, full_mode: bool, current_path: str, theme: str, dev_mode: bool) in region {
   next_path := safe_ui_next(current_path)
   pg.current_path = next_path
   html_open(pg, theme)
@@ -310,7 +310,7 @@ fn shell_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i
   pg_print(pg, "</nav>")
   if p.ok {
     pg_print(pg, "<div class=\"sidebar-foot\">")
-    suite := kit.suite_links_from_env()
+    suite := kit.suite_links_from_env_or_dev(dev_mode)
     suite_html := kit.suite_links_html("deck", &suite)
     if suite_html.len > 0 { pg_print(pg, "{}", html.trusted(suite_html)) }
     if is_admin(p) {
@@ -340,8 +340,8 @@ fn topbar_end(pg: *Page) in region {
   pg_print(pg, "</div></header><main class=\"body\">")
 }
 
-fn page_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i64, p: *const Principal, refresh_secs: i64, full_mode: bool, current_path: str, theme: str) in region {
-  shell_head(pg, title, heading, active, pending_gates, p, refresh_secs, full_mode, current_path, theme)
+fn page_head(pg: *Page, title: str, heading: str, active: str, pending_gates: i64, p: *const Principal, refresh_secs: i64, full_mode: bool, current_path: str, theme: str, dev_mode: bool) in region {
+  shell_head(pg, title, heading, active, pending_gates, p, refresh_secs, full_mode, current_path, theme, dev_mode)
   topbar_actions(pg)
   topbar_end(pg)
 }
@@ -1198,7 +1198,7 @@ fn kv_lines_entries(raw: str, plan_safe_obj: bool) KvParseResult in region {
 
 fn not_found_page(res: *http.Response, req: *const http.Request, st: *const ServerState, p: *const Principal, what: str) !io.IoErr in region {
   pg := new_page()
-  page_head(pg, "Not found", "Not found", "", 0, p, 0, ui_is_full(req, st), "/ui", ui_theme(req, st))
+  page_head(pg, "Not found", "Not found", "", 0, p, 0, ui_is_full(req, st), "/ui", ui_theme(req, st), st.dev_mode)
   pg_print(pg, "<div class=\"banner bad\"><div><div class=\"banner-title\">Not found</div><div class=\"banner-sub\">{}</div></div><a class=\"btn sm\" href=\"/ui\">Back to stacks</a></div>", what)
   page_end(pg)
   try send_page(res, st, 404, pg)
@@ -1221,7 +1221,7 @@ fn ui_unavailable(res: *http.Response, st: *const ServerState, theme: str) !io.I
 fn error_page(res: *http.Response, req: *const http.Request, st: *const ServerState, p: *const Principal, status: u16, msg: str, back: str) !io.IoErr in region {
   safe_back := safe_ui_next(back)
   pg := new_page()
-  page_head(pg, "Error", "Request failed", "", 0, p, 0, ui_is_full(req, st), safe_back, ui_theme(req, st))
+  page_head(pg, "Error", "Request failed", "", 0, p, 0, ui_is_full(req, st), safe_back, ui_theme(req, st), st.dev_mode)
   pg_print(pg, "<div class=\"banner bad\"><div><div class=\"banner-title\">That did not work</div><div class=\"banner-sub\">{}</div></div><a class=\"btn sm\" href=\"{}\">Back</a></div>", msg, safe_back)
   page_end(pg)
   try send_page(res, st, status, pg)
@@ -1261,7 +1261,7 @@ fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !i
     full_mode := ui_is_full(req, st)
     theme := ui_theme(req, st)
     pg := new_page()
-    shell_head(pg, "Stacks", "Stacks & Runs", "stacks", pending, &p, 0, full_mode, "/ui", theme)
+    shell_head(pg, "Stacks", "Stacks & Runs", "stacks", pending, &p, 0, full_mode, "/ui", theme, st.dev_mode)
     pg_print(pg, "<span class=\"badge\">{} stacks</span>", stacks.len)
     if pending > 0 { pg_print(pg, "<span class=\"badge warn\">{} awaiting approval</span>", pending) }
     topbar_actions(pg)

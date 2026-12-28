@@ -115,7 +115,7 @@ fn trusted_recipe(job: *Job, ws: str, src: str, rev: str, label: str, dir: str, 
   if ls.stdout.len == 0 { return .{} }
   r := git_ok(job, src, ws, ["show", strings.format("{}:{}", rev, rel)], .Capture)
   if !exited_ok(&r) { return closed }
-  l := parse_recipe_file(r.stdout, dir)
+  l := parse_recipe_file_opts(r.stdout, dir, "", false)
   if !l.ok {
     log_line(job, strings.format("deck: the recipe file at the {} does not parse; gating every step: {}", label, clip(l.error, 300)))
     return closed
@@ -191,6 +191,9 @@ fn run_recipe_step(job: *Job, ctx: *RecipeCtx, st: *const FlatStep, src: str, pl
       for x in rs.argv[1..] { #push(&argv, x) }
     }
     .Dam => {
+      if job.w.cfg.dam.len == 0 {
+        return .{ error: strings.format("{}: dam is not installed on this worker; dam steps require dam (pass --dam or install dam)", st.key) }
+      }
       d := &rs.dam
       target := d.project
       if d.stack.len > 0 { target = d.stack }
@@ -306,7 +309,7 @@ fn recipe_job(job: *Job, ws: str, src: str, dir: str, policies: []const str) Job
   rd := read_in_checkout(src, name_of(rel_dir_of(dir, src), RecipeFileName), 4 * MiB)
   if !rd.ok { return job_failed(job, strings.format("no readable {} in '{}' at {}: {}", RecipeFileName, spec.path, job.commit_sha, rd.error)) }
   data := rd.data
-  l := parse_recipe_file(#cast(str, data), dir)
+  l := parse_recipe_file_opts(#cast(str, data), dir, src, true)
   if !l.ok { return job_failed(job, strings.format("{}: {}", RecipeFileName, clip(l.error, 1000))) }
   f := #alloc(RecipeFile)
   f.* = l.file

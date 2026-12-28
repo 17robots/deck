@@ -1,0 +1,81 @@
+// Unit tests for `deck watch` (.gitignore filtering, stat signatures, and OS/fallback watcher).
+
+use "core/strings"
+use "std/fs"
+use "std/testing"
+
+fn test_watch_gitignore_rules() {
+  region {
+    gi := `# build artifacts
+build/
+*.log
+!keep.log
+/root_only.txt
+sub/*.tmp
+`
+    rules := parse_gitignore(gi)
+    testing.expect(watch_is_ignored(rules, ".git", true), ".git always ignored")
+    testing.expect(watch_is_ignored(rules, ".deck", true), ".deck always ignored")
+    testing.expect(watch_is_ignored(rules, ".deck-dev", true), ".deck-dev always ignored")
+    testing.expect(watch_is_ignored(rules, "build", true), "dir-only build/ matches dir")
+    testing.expect(!watch_is_ignored(rules, "build", false), "dir-only build/ does not match file")
+    testing.expect(watch_is_ignored(rules, "app.log", false), "*.log ignored")
+    testing.expect(!watch_is_ignored(rules, "keep.log", false), "!keep.log un-ignored")
+    testing.expect(watch_is_ignored(rules, "root_only.txt", false), "anchored root file ignored")
+    testing.expect(!watch_is_ignored(rules, "nested/root_only.txt", false), "anchored rule does not match nested")
+    testing.expect(watch_is_ignored(rules, "sub/a.tmp", false), "path glob ignored")
+    testing.expect(!watch_is_ignored(rules, "src/main.dyn", false), "normal source file watched")
+  }
+}
+
+fn test_watch_stat_signature_and_dir_watcher() {
+  region {
+    base := strings.format("/tmp/deck-watch-test-{}", random_hex(6))
+    fs.make_directory_all(strings.format("{}/src", base)) catch { testing.expect(false, "mkdir src") }
+    fs.make_directory_all(strings.format("{}/.git", base)) catch { testing.expect(false, "mkdir .git") }
+    fs.make_directory_all(strings.format("{}/.deck", base)) catch { testing.expect(false, "mkdir .deck") }
+    fs.make_directory_all(strings.format("{}/ignored", base)) catch { testing.expect(false, "mkdir ignored") }
+    defer fs.remove_tree_in(base) catch {}
+
+    recipe := strings.format("{}/deck.dcf", base)
+    fs.write_text(recipe, "recipes { ok { cmd = [echo, hi] } }\n") catch { testing.expect(false, "write deck.dcf") }
+    fs.write_text(strings.format("{}/.gitignore", base), "ignored/\n*.tmp\n") catch { testing.expect(false, "write .gitignore") }
+    fs.write_text(strings.format("{}/src/a.txt", base), "v1\n") catch { testing.expect(false, "write a.txt") }
+
+    roots: [1]str = [base]
+    sig0 := watch_stat_signature(roots[..], recipe)
+    testing.expect(sig0.len == 64, "sha256 hex signature")
+
+    // Writes to .git, .deck, ignored/, and *.tmp must NOT change the signature.
+    fs.write_text(strings.format("{}/.git/HEAD", base), "ref: refs/heads/main\n") catch {}
+    fs.write_text(strings.format("{}/.deck/plan", base), "plan\n") catch {}
+    fs.write_text(strings.format("{}/ignored/out.bin", base), "bin\n") catch {}
+    fs.write_text(strings.format("{}/scratch.tmp", base), "tmp\n") catch {}
+    sig1 := watch_stat_signature(roots[..], recipe)
+    testing.expect(sig1 == sig0, "ignored writes do not alter signature")
+
+    // Start OS watcher and verify modifying src/a.txt triggers change + new signature.
+    dw := dir_watcher_init(100)
+    defer dir_watcher_close(&dw)
+    os_ok := dir_watcher_sync(&dw, roots[..], recipe)
+    _ = dir_watcher_drain(&dw)
+
+    fs.write_text(strings.format("{}/src/a.txt", base), "v2-updated\n") catch { testing.expect(false, "update a.txt") }
+    sig2 := watch_stat_signature(roots[..], recipe)
+    testing.expect(sig2 != sig0, "watched file edit changes signature")
+
+    if os_ok {
+      ev := dir_watcher_wait(&dw, 500)
+      testing.expect(ev == WatchWaitChanged || ev == WatchWaitRescan, "OS watcher detected modification")
+    }
+
+    // Verify adaptive polling fallback when max_os_dirs limit is exceeded.
+    dw_fb := dir_watcher_init(100)
+    dw_fb.max_os_dirs = 1
+    defer dir_watcher_close(&dw_fb)
+    fb_ok := dir_watcher_sync(&dw_fb, roots[..], recipe)
+    testing.expect(!fb_ok && !dw_fb.os_active, "falls back to polling when watch limit exceeded")
+    ev_fb := dir_watcher_wait(&dw_fb, 10)
+    testing.expect(ev_fb == WatchWaitFallback, "polling fallback returns WatchWaitFallback")
+  }
+}

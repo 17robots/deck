@@ -1671,6 +1671,12 @@ pub fn install_admin_token(d: *Deck, raw: str) bool!io.IoErr {
   return true
 }
 
+/// Installs the `--dev` embedded worker token as token id "dev-worker" in the default pool.
+pub fn install_dev_worker_token(d: *Deck, raw: str) !io.IoErr {
+  rec := TokenRecord{ id: "dev-worker", subject: "dev-worker", role: RoleWorker, stacks: "", pool: "default" }
+  try upsert_token(d.store, &rec, raw)
+}
+
 /// The principal behind a raw API token (not ok for an unknown, revoked or expired one).
 pub fn authenticate_token(d: *Deck, raw: str) Principal in region {
   t := lookup_token(d.store, raw) catch { return .{} }

@@ -22,7 +22,7 @@ git push ──webhook──▶ deck server ◀──long-poll── deck worker
    reviewer ──approve──┘  runs, artifacts, logs, audit           steps after it, with the approved artifacts
 ```
 
-Status: 0.3.23. See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next, or walk through [`starter-stack`](https://github.com/17robots/starter-stack) (Stages 1–7).
+Status: 0.3.24. See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next, or walk through [`starter-stack`](https://github.com/17robots/starter-stack) (Stages 1–7).
 
 ![Deck Web Console](https://17robots.github.io/screenshots/deck.png)
 
@@ -54,7 +54,7 @@ Run `deck test` (or `deck r test` / `deck run test`). A fuller example with vari
 dependencies, artifacts, and an approval gate:
 
 ```dcf
-//@schema $deck/deck.schema.dcf
+//@schema $deck/deck
 shell = [bash, "-euo", pipefail, "-c"]
 vars { version { sh = "git describe --tags --always" } }
 
@@ -80,13 +80,14 @@ recipes {
 ```
 
 ```sh
-deck list                 # recipes, their arguments and docs (also --list)
+deck list [--json]        # recipes, their arguments and docs (also --list)
 deck test ./api ./db      # shorthand when the name isn't a built-in (same as `deck run` / `deck r`)
 deck r -n release prod    # short alias with runner flags: --dry-run (-n), --yes (-y), --set
 deck run release prod     # asks before `ship`; --yes answers, --dry-run prints the steps
-deck show release
+deck show release [--json]
+deck doctor [--json]      # check deck.dcf, $deck schemas, git/dam/dcf, active context & server
 deck init                 # a starter deck.dcf
-deck schemas              # installs deck.schema.dcf for `dcf lsp` completion
+deck schemas              # installs deck.schema.dcf for `dcf lsp` (`//@schema $deck/deck`)
 ```
 
 Exit codes propagate, Ctrl-C and SIGTERM reach the running step, output streams live.
@@ -96,22 +97,43 @@ field; [Migrating from just](docs/migrating-from-just.md) maps justfile features
 
 ## A server in a minute
 
-For local development, bring up a server, an embedded worker, and the zero-JS web portal in
-one command:
+For local development, bring up a server, an embedded worker, an auto-configured `dev` CLI
+context, and the zero-JS web portal (with automatic localhost Suite Switcher links to sibling
+`desk`/`dial`/`door` dev servers) in one command:
 
 ```sh
-deck server --dev
+deck server --dev         # pass --no-dev-worker to disable the embedded worker
 ```
 
-For production (separate server and worker tokens):
+In another terminal, `deck whoami`, `deck stack list`, and `deck runs list` work immediately
+without manually exporting `DECK_SERVER` or `DECK_TOKEN`. Manage multiple servers with saved
+contexts (`~/.config/deck/config.dcf`, mode `0600`):
+
+```sh
+deck login https://deck.example.com --name prod --token-file admin.tok   # or prompt via hidden TTY input / DECK_TOKEN
+deck context list                                                        # list saved contexts (* marks active)
+deck context use prod                                                    # switch active context
+deck context current [--json]                                            # show active context
+deck context rm prod                                                     # remove a saved context
+deck logout                                                              # remove the active context
+```
+
+For production, pass `--config deck.server.dcf` (or drop `deck.server.dcf` in the working
+directory) instead of repeating CLI flags:
+
+```dcf
+addr = "127.0.0.1:9300"
+data_dir = "./deck-data"
+admin_token_file = "admin.tok"
+```
 
 ```sh
 openssl rand -hex 24 > admin.tok
-deck server --addr 127.0.0.1:9300 --data-dir ./deck-data --admin-token-file admin.tok
-export DECK_SERVER=http://127.0.0.1:9300 DECK_TOKEN=$(cat admin.tok)
+deck server --config deck.server.dcf
+deck login http://127.0.0.1:9300 --token-file admin.tok
 
 deck token create --subject worker-1 --role worker --json      # prints the token once
-DECK_WORKER_TOKEN=deck_... deck worker --server "$DECK_SERVER" &
+DECK_WORKER_TOKEN=deck_... deck worker --server http://127.0.0.1:9300 &  # dam is optional for recipe pipelines
 
 deck pipeline create app --repo https://github.com/acme/app.git --recipe release --protect '*'
 deck runs trigger app --arg prod
@@ -172,22 +194,25 @@ repository:
 ## Building
 
 ```sh
-mise install          # the pinned Dyn SDK, dcf and dam
-just deps build       # dyn get; dyn build . --output build/deck
-just test             # unit tests, plain, --race and --check-memory
-just smoke            # live suites: smoke_local.sh (the recipe runner), smoke.sh (needs dam, git,
-                      # curl, python3) and smoke_basic.sh
-just site             # the documentation site into build/site (pure Dyn, site/)
-just site-check       # build it and check links, anchors and the deck.dcf reference against the schema
+mise install                      # the pinned Dyn SDK, dcf, deck and dam
+deck run deps && deck run build   # dyn get; dyn build . --output build/deck
+deck run check                    # type-check host and aarch64-macos
+deck run test                     # unit tests (core & cli), plain, --race and --check-memory
+deck run schemas                  # validate schemas/deck.schema.dcf
+deck run install                  # build release binary and install to ~/.local/bin/deck
+deck run smoke                    # live suites: smoke_local.sh, smoke.sh (needs dam, git, curl, python3), smoke_basic.sh
+deck run site                     # the documentation site into build/site (pure Dyn, site/)
+deck run site-check               # build it and check links, anchors and the deck.dcf reference against the schema
 ```
 
 ### Supported dam versions
 
-Workers need dam 0.29.0 through 0.33.3; the smoke suite and CI run 0.33.3, pinned in
-`mise.toml` and `.github/workflows/test.yml`. deck relies on `dam-plan/v2` plan files,
-`dam plan --out --detailed-exitcode`, `dam policy check --plan --json`, `dam apply PLAN` and
-`dam project plan|apply|destroy` with `--policy`/`--policy-json`. A newer dam is supported once
-the pin is raised and the suite passes against it.
+Workers only need `dam` when executing `dam` stacks/projects or `dam` recipe steps (recipe-only
+pipelines run without `dam`). When used, workers support dam 0.29.0 through 0.33.7; the smoke
+suite and CI run 0.33.7, pinned in `mise.toml` and `.github/workflows/test.yml`. deck relies on
+`dam-plan/v2` plan files, `dam plan --out --detailed-exitcode`, `dam policy check --plan --json`,
+`dam apply PLAN` and `dam project plan|apply|destroy` with `--policy`/`--policy-json`. A newer
+dam is supported once the pin is raised and the suite passes against it.
 
 Serving TLS (`--tls-cert`, `--tls-key`) needs a Linux build; on macOS terminate TLS in front
 of deck. See [SECURITY.md](SECURITY.md) for the security model.

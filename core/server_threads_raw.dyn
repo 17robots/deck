@@ -20,3 +20,8 @@ fn spawn_ticker_thread(ticker: *Ticker, stack_size: usize) *posix.Thread!io.IoEr
   #tie(return, ticker)
   return try posix.spawn_raw(fn(raw: rawptr) { ticker_loop(#cast(*Ticker, raw)) }, #cast(rawptr, ticker), .{ stack_size: stack_size })
 }
+
+fn spawn_dev_worker_thread(ew: *EmbeddedWorker, stack_size: usize) *posix.Thread!io.IoErr in region {
+  #tie(return, ew)
+  return try posix.spawn_raw(fn(raw: rawptr) { dev_worker_loop(#cast(*EmbeddedWorker, raw)) }, #cast(rawptr, ew), .{ stack_size: stack_size })
+}

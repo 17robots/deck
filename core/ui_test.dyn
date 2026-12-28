@@ -286,3 +286,20 @@ fn test_ui_run_auto_refresh_pause_and_log_end() {
     testing.expect(!strings.contains(legacy, "<meta http-equiv=\"refresh\""), "norefresh=1 still omits meta refresh")
   }
 }
+
+fn test_ui_dev_mode_suite_switcher_links() {
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    sid := make_admin_session(d)
+    req := strings.format("GET /ui HTTP/1.1\r\nHost: localhost\r\nCookie: deck_session={}\r\n\r\n", sid)
+
+    st_dev := ServerState{ deck: d, dev_mode: true }
+    page_dev := ui_dispatch(&st_dev, req)
+    testing.expect(strings.starts_with(page_dev, "HTTP/1.1 200 OK\r\n"), "dev ui 200")
+    testing.expect(strings.contains(page_dev, "http://127.0.0.1:7443/ui"), "dev suite links desk")
+    testing.expect(strings.contains(page_dev, "http://127.0.0.1:8200/ui"), "dev suite links dial")
+    testing.expect(strings.contains(page_dev, "http://127.0.0.1:9200/ui"), "dev suite links door")
+    testing.expect(strings.contains(page_dev, "<span class=\"suite-chip current\">"), "deck marked current in suite switcher")
+  }
+}

@@ -1,5 +1,7 @@
 build/
 dist/
+.deck-dev/
+deck-data/
 *.db
 *.db-shm
 *.db-wal

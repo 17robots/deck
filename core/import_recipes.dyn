@@ -1,0 +1,1707 @@
+// `deck import` (justfile, Makefile, package.json -> deck.dcf) and stack-aware `deck init`.
+
+use json "core/encoding/json"
+use "core/strings"
+use "std/fs"
+
+pub enum ImportKind { Unknown, Justfile, Makefile, PackageJson }
+
+pub struct ImportResult {
+  ok: bool,
+  error: str,
+  kind: ImportKind,
+  source_path: str,
+  dcf: str,
+  recipe_count: usize,
+  todo_count: usize,
+}
+
+pub struct InitScaffold {
+  stack: str,
+  has_dotenv: bool,
+  dcf: str,
+}
+
+pub fn import_kind_name(k: ImportKind) str {
+  case k {
+    .Justfile => return "justfile"
+    .Makefile => return "Makefile"
+    .PackageJson => return "package.json"
+    .Unknown => return "unknown"
+  }
+}
+
+/// Auto-detects a supported recipe source in `dir` (`justfile`, `Makefile`, or `package.json`).
+pub fn detect_import_source(dir: str) str in region {
+  cands: [7]str = ["justfile", "Justfile", ".justfile", "Makefile", "makefile", "GNUmakefile", "package.json"]
+  for name in cands {
+    p := join_dir(dir, name)
+    if fs.exists(p) { return p }
+  }
+  return ""
+}
+
+fn path_basename(p: str) str {
+  slash := strings.find_last_byte(p, '/') catch { return p }
+  return p[slash + 1..]
+}
+
+/// Determines the source format from filename and content.
+pub fn detect_import_kind(path: str, src: str) ImportKind {
+  base := path_basename(path)
+  if base == "justfile" || base == "Justfile" || base == ".justfile" || strings.ends_with(base, ".just") {
+    return .Justfile
+  }
+  if base == "Makefile" || base == "makefile" || base == "GNUmakefile" || strings.ends_with(base, ".mk") {
+    return .Makefile
+  }
+  if base == "package.json" || strings.ends_with(base, ".json") { return .PackageJson }
+  trimmed := trim_ascii(src)
+  if trimmed.len > 0 && trimmed[0] == '{' { return .PackageJson }
+  if strings.contains(src, "set dotenv-load") || strings.contains(src, "set shell :=") || strings.contains(src, "alias ") {
+    return .Justfile
+  }
+  return .Makefile
+}
+
+/// Reads and converts `path` (or auto-detects in `dir` when `path` is empty) to `deck.dcf`.
+pub fn import_recipe_file(path: str, dir: str) ImportResult in region {
+  target := path
+  if target.len == 0 {
+    target = detect_import_source(dir)
+    if target.len == 0 {
+      return .{ error: "no justfile, Makefile, or package.json found in current directory" }
+    }
+  }
+  src := fs.read_text_bounded(target, 4 * MiB) catch {
+    return .{ error: strings.format("cannot read '{}'", target) }
+  }
+  kind := detect_import_kind(target, src)
+  res := ImportResult{}
+  case kind {
+    .Justfile => { res = import_justfile(src) }
+    .Makefile => { res = import_makefile(src) }
+    .PackageJson => { res = import_package_json(src) }
+    .Unknown => { return .{ error: strings.format("unsupported file format '{}'", target) } }
+  }
+  res.source_path = target
+  res.kind = kind
+  return res
+}
+
+// --- DCF formatting helpers ---
+
+fn is_bare_dcf_key(s: str) bool {
+  if s.len == 0 { return false }
+  if s == "true" || s == "false" || s == "null" || s == "use" || s == "extend" || s == "type" { return false }
+  for i in 0..s.len {
+    c := s[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+    if !ok { return false }
+  }
+  return true
+}
+
+fn push_dcf_hex2(b: *strings.Builder, v: u8) in region {
+  hex := "0123456789abcdef"
+  strings.push_byte(b, hex[(v >> 4) & 0x0f])
+  strings.push_byte(b, hex[v & 0x0f])
+}
+
+fn push_dcf_str(b: *strings.Builder, s: str) in region {
+  strings.push_byte(b, '"')
+  for i in 0..s.len {
+    c := s[i]
+    if c == '\\' {
+      strings.push(b, "\\\\")
+    } else if c == '"' {
+      strings.push(b, "\\\"")
+    } else if c == '\n' {
+      strings.push(b, "\\n")
+    } else if c == '\r' {
+      strings.push(b, "\\r")
+    } else if c == '\t' {
+      strings.push(b, "\\t")
+    } else if c < 0x20 || c == 0x7f {
+      strings.push(b, "\\u00")
+      push_dcf_hex2(b, c)
+    } else {
+      strings.push_byte(b, c)
+    }
+  }
+  strings.push_byte(b, '"')
+}
+
+fn push_dcf_key(b: *strings.Builder, k: str) in region {
+  if is_bare_dcf_key(k) {
+    strings.push(b, k)
+  } else {
+    push_dcf_str(b, k)
+  }
+}
+
+fn push_dcf_atom(b: *strings.Builder, s: str) in region {
+  if is_bare_dcf_key(s) {
+    strings.push(b, s)
+  } else {
+    push_dcf_str(b, s)
+  }
+}
+
+fn has_unprintable_ctrl(s: str) bool {
+  for c in s {
+    if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') || c == 0x7f { return true }
+  }
+  return false
+}
+
+fn push_dcf_comment_line(b: *strings.Builder, prefix: str, text: str) in region {
+  strings.push(b, prefix)
+  for c in text {
+    if c == '\n' || c == '\r' {
+      strings.push_byte(b, ' ')
+    } else {
+      strings.push_byte(b, c)
+    }
+  }
+  strings.push_byte(b, '\n')
+}
+
+fn push_dcf_sh(b: *strings.Builder, indent: str, script: str) in region {
+  if !strings.contains(script, "\n") || strings.contains(script, "\"\"\"") || has_unprintable_ctrl(script) {
+    push_dcf_str(b, script)
+    return
+  }
+  strings.push(b, "\"\"\"\n")
+  lines := strings.splitter(script, "\n")
+  for strings.next(&lines) {
+    line := lines.item
+    if line.len > 0 && line[line.len - 1] == '\r' { line = line[..line.len - 1] }
+    if line.len > 0 {
+      strings.push(b, indent)
+      strings.push(b, "  ")
+      for c in line {
+        if c == '\\' {
+          strings.push(b, "\\\\")
+        } else {
+          strings.push_byte(b, c)
+        }
+      }
+    }
+    strings.push_byte(b, '\n')
+  }
+  strings.push(b, indent)
+  strings.push(b, "  \"\"\"")
+}
+
+fn sanitize_recipe_name(raw: str) str in region {
+  s := trim_ascii(raw)
+  if s.len == 0 { return "recipe" }
+  b := strings.make_builder(s.len + 2)
+  for i in 0..s.len {
+    c := s[i]
+    valid_first := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+    valid_rest := valid_first || (c >= '0' && c <= '9') || c == '-' || c == '.'
+    if i == 0 {
+      if valid_first {
+        strings.push_byte(&b, c)
+      } else if c >= '0' && c <= '9' {
+        strings.push_byte(&b, '_')
+        strings.push_byte(&b, c)
+      } else {
+        strings.push_byte(&b, '_')
+      }
+    } else if valid_rest {
+      strings.push_byte(&b, c)
+    } else {
+      strings.push_byte(&b, '-')
+    }
+    if strings.len(&b) >= 62 { break }
+  }
+  out := strings.text(&b)
+  if out.len == 0 || !valid_recipe_name(out) { return "recipe" }
+  return out
+}
+
+fn sanitize_var_name(raw: str) str in region {
+  s := trim_ascii(raw)
+  if s.len == 0 { return "v" }
+  b := strings.make_builder(s.len + 2)
+  for i in 0..s.len {
+    c := s[i]
+    if c >= 'A' && c <= 'Z' { c = c + 32 }
+    ok_first := (c >= 'a' && c <= 'z') || c == '_'
+    ok_rest := ok_first || (c >= '0' && c <= '9')
+    if i == 0 {
+      if ok_first {
+        strings.push_byte(&b, c)
+      } else if c >= '0' && c <= '9' {
+        strings.push_byte(&b, '_')
+        strings.push_byte(&b, c)
+      } else {
+        strings.push_byte(&b, '_')
+      }
+    } else if ok_rest {
+      strings.push_byte(&b, c)
+    } else {
+      strings.push_byte(&b, '_')
+    }
+    if strings.len(&b) >= 62 { break }
+  }
+  out := strings.text(&b)
+  if out.len == 0 || !valid_arg_name(out) { return "v" }
+  return out
+}
+
+fn unique_name(base: str, used: *map[str]bool) str in region {
+  if !(base in used.*) {
+    used.*[base] = true
+    return base
+  }
+  for n in 2..1000 {
+    cand := strings.format("{}_{}", base, n)
+    if cand.len > 63 { cand = cand[..63] }
+    if !(cand in used.*) {
+      used.*[cand] = true
+      return cand
+    }
+  }
+  return base
+}
+
+fn strip_quotes(s: str) str {
+  t := trim_ascii(s)
+  if t.len >= 2 && ((t[0] == '"' && t[t.len - 1] == '"') || (t[0] == '\'' && t[t.len - 1] == '\'')) {
+    return t[1..t.len - 1]
+  }
+  return t
+}
+
+fn count_todos(text: str) usize {
+  n: usize = 0
+  lines := strings.splitter(text, "\n")
+  for strings.next(&lines) {
+    if strings.contains(lines.item, "// TODO:") { n += 1 }
+  }
+  return n
+}
+
+// --- Shared IR for importers ---
+
+struct ImpVar {
+  name: str,
+  orig_name: str,
+  plain: bool,
+  value: str,
+  env: str,
+  has_default: bool,
+  default: str,
+  sh: str,
+  path: bool,
+  exported: bool,
+}
+
+struct ImpArg {
+  name: str,
+  variadic: u8,
+  spec: str,
+}
+
+struct ImpRecipe {
+  name: str,
+  orig_name: str,
+  doc: str,
+  group: str,
+  dir: str,
+  private: bool,
+  confirm: str,
+  shell: []str,
+  args: []ImpArg,
+  aliases: [..]str,
+  deps: [..]str,
+  todos: [..]str,
+  sh: str,
+}
+
+struct ImpFile {
+  header_comment: str,
+  shell: []str,
+  dotenv: str,
+  dotenv_required: bool,
+  default_recipe: str,
+  vars: [..]ImpVar,
+  env: [..]KV,
+  top_todos: [..]str,
+  recipes: [..]ImpRecipe,
+}
+
+fn render_imp_file(f: *const ImpFile) str in region {
+  b := strings.make_builder(1024)
+  strings.push(&b, "//@schema $deck/deck\n")
+  if f.header_comment.len > 0 {
+    push_dcf_comment_line(&b, "// ", f.header_comment)
+  }
+  for t in f.top_todos[..] {
+    push_dcf_comment_line(&b, "// TODO: ", t)
+  }
+  if f.shell.len > 0 {
+    strings.push(&b, "shell = [")
+    for i in 0..f.shell.len {
+      if i > 0 { strings.push(&b, ", ") }
+      push_dcf_atom(&b, f.shell[i])
+    }
+    strings.push(&b, "]\n")
+  }
+  if f.dotenv.len > 0 {
+    strings.push(&b, "dotenv = ")
+    push_dcf_str(&b, f.dotenv)
+    strings.push_byte(&b, '\n')
+  }
+  if f.dotenv_required {
+    strings.push(&b, "dotenv_required = true\n")
+  }
+  if f.default_recipe.len > 0 {
+    strings.push(&b, "default = ")
+    push_dcf_atom(&b, f.default_recipe)
+    strings.push_byte(&b, '\n')
+  }
+  if f.vars.len > 0 {
+    strings.push(&b, "\nvars {\n")
+    for *v in f.vars[..] {
+      strings.push(&b, "  ")
+      push_dcf_key(&b, v.name)
+      if v.plain {
+        strings.push(&b, " = ")
+        push_dcf_str(&b, v.value)
+        strings.push_byte(&b, '\n')
+      } else {
+        strings.push(&b, " { ")
+        first := true
+        if v.env.len > 0 {
+          strings.push(&b, "env = ")
+          push_dcf_atom(&b, v.env)
+          first = false
+        }
+        if v.has_default {
+          if !first { strings.push(&b, ", ") }
+          strings.push(&b, "default = ")
+          push_dcf_str(&b, v.default)
+          first = false
+        }
+        if v.sh.len > 0 {
+          if !first { strings.push(&b, ", ") }
+          strings.push(&b, "sh = ")
+          push_dcf_str(&b, v.sh)
+          first = false
+        }
+        if v.path {
+          if !first { strings.push(&b, ", ") }
+          strings.push(&b, "path = true")
+        }
+        strings.push(&b, " }\n")
+      }
+    }
+    strings.push(&b, "}\n")
+  }
+  if f.env.len > 0 {
+    strings.push(&b, "\nenv {\n")
+    for *e in f.env[..] {
+      strings.push(&b, "  ")
+      push_dcf_key(&b, e.name)
+      strings.push(&b, " = ")
+      push_dcf_str(&b, e.value)
+      strings.push_byte(&b, '\n')
+    }
+    strings.push(&b, "}\n")
+  }
+  strings.push(&b, "\nrecipes {\n")
+  for i in 0..f.recipes.len {
+    r := &f.recipes[i]
+    if i > 0 { strings.push_byte(&b, '\n') }
+    for t in r.todos[..] {
+      push_dcf_comment_line(&b, "  // TODO: ", t)
+    }
+    strings.push(&b, "  ")
+    push_dcf_key(&b, r.name)
+    strings.push(&b, " {\n")
+    if r.doc.len > 0 {
+      strings.push(&b, "    doc = ")
+      push_dcf_str(&b, r.doc)
+      strings.push_byte(&b, '\n')
+    }
+    if r.group.len > 0 {
+      strings.push(&b, "    group = ")
+      push_dcf_str(&b, r.group)
+      strings.push_byte(&b, '\n')
+    }
+    if r.private && !strings.starts_with(r.name, "_") {
+      strings.push(&b, "    private = true\n")
+    }
+    if r.dir.len > 0 {
+      strings.push(&b, "    dir = ")
+      push_dcf_str(&b, r.dir)
+      strings.push_byte(&b, '\n')
+    }
+    if r.aliases.len > 0 {
+      strings.push(&b, "    aliases = [")
+      for j in 0..r.aliases.len {
+        if j > 0 { strings.push(&b, ", ") }
+        push_dcf_atom(&b, r.aliases[j])
+      }
+      strings.push(&b, "]\n")
+    }
+    if r.args.len > 0 {
+      strings.push(&b, "    args = [")
+      for j in 0..r.args.len {
+        if j > 0 { strings.push(&b, ", ") }
+        push_dcf_atom(&b, r.args[j].spec)
+      }
+      strings.push(&b, "]\n")
+    }
+    if r.deps.len > 0 {
+      strings.push(&b, "    deps = [")
+      for j in 0..r.deps.len {
+        if j > 0 { strings.push(&b, ", ") }
+        push_dcf_atom(&b, r.deps[j])
+      }
+      strings.push(&b, "]\n")
+    }
+    if r.shell.len > 0 {
+      strings.push(&b, "    shell = [")
+      for j in 0..r.shell.len {
+        if j > 0 { strings.push(&b, ", ") }
+        push_dcf_atom(&b, r.shell[j])
+      }
+      strings.push(&b, "]\n")
+    }
+    if r.confirm.len > 0 {
+      strings.push(&b, "    steps {\n")
+      strings.push(&b, "      confirm { approve = ")
+      push_dcf_str(&b, r.confirm)
+      strings.push(&b, " }\n")
+      if r.sh.len > 0 {
+        strings.push(&b, "      run {\n        sh = ")
+        push_dcf_sh(&b, "        ", r.sh)
+        strings.push(&b, "\n      }\n")
+      }
+      strings.push(&b, "    }\n")
+    } else if r.sh.len > 0 {
+      strings.push(&b, "    sh = ")
+      push_dcf_sh(&b, "    ", r.sh)
+      strings.push_byte(&b, '\n')
+    }
+    strings.push(&b, "  }\n")
+  }
+  strings.push(&b, "}\n")
+  return strings.text(&b)
+}
+
+fn default_bash_shell() []str in region {
+  out := #alloc([]str, 4)
+  out[0] = "bash"
+  out[1] = "-euo"
+  out[2] = "pipefail"
+  out[3] = "-c"
+  return out
+}
+
+// --- package.json importer ---
+
+/// Converts a `package.json`'s `scripts` table into a `deck.dcf` file.
+pub fn import_package_json(src: str) ImportResult in region {
+  doc := json.parse_borrowed(src) catch {
+    return .{ error: "package.json is not valid JSON" }
+  }
+  if json.kind(doc) != .Object { return .{ error: "package.json root must be a JSON object" } }
+  scripts := json.object_get(doc, "scripts")
+  if scripts == nil || json.kind(scripts) != .Object || scripts.first == nil {
+    return .{ error: "package.json has no scripts to import" }
+  }
+  imp := ImpFile{
+    header_comment: "Imported from package.json by `deck import`",
+    shell: default_bash_shell(),
+  }
+  #push(&imp.vars, .{ name: "node_path", env: "PATH", has_default: true, default: "/usr/local/bin:/usr/bin:/bin" })
+  #push(&imp.env, .{ name: "PATH", value: "{{deck.dir}}/node_modules/.bin:{{node_path}}" })
+
+  used: map[str]bool
+  orig_to_name: map[str]str
+  child := scripts.first
+  for child != nil {
+    if child.kind == .String {
+      clean := unique_name(sanitize_recipe_name(child.key), &used)
+      orig_to_name[child.key] = clean
+      rec := ImpRecipe{
+        name: clean,
+        orig_name: child.key,
+        sh: child.text,
+      }
+      if clean != child.key {
+        #push(&rec.todos, strings.format("renamed from npm script '{}' to valid recipe name '{}'", child.key, clean))
+      }
+      #push(&imp.recipes, #take(&rec))
+    }
+    child = child.next
+  }
+  if imp.recipes.len == 0 { return .{ error: "package.json scripts contained no string commands" } }
+  // Note npm pre/post lifecycle hooks so users can wire them explicitly if desired.
+  for *r in imp.recipes[..] {
+    pre_name: str = ""
+    post_name: str = ""
+    region scratch(label: "deck.import.npm_hooks", limit: 64 * 1024) {
+      pre_key := strings.format("pre{}", r.orig_name)
+      post_key := strings.format("post{}", r.orig_name)
+      pre_name = orig_to_name[pre_key] catch ""
+      post_name = orig_to_name[post_key] catch ""
+    }
+    if pre_name.len > 0 && pre_name != r.name {
+      #push(&r.deps, pre_name)
+    }
+    if post_name.len > 0 {
+      #push(&r.todos, strings.format("npm lifecycle hook '{}' runs after '{}'; convert to steps if needed", post_name, r.name))
+    }
+  }
+  out := render_imp_file(&imp)
+  return .{
+    ok: true,
+    kind: .PackageJson,
+    dcf: out,
+    recipe_count: imp.recipes.len,
+    todo_count: count_todos(out),
+  }
+}
+
+// --- Makefile importer ---
+
+fn split_logical_make_lines(src: str) []str in region {
+  out: [..]str
+  lines := strings.splitter(src, "\n")
+  acc := strings.make_builder(128)
+  continuing := false
+  for strings.next(&lines) {
+    raw := lines.item
+    if raw.len > 0 && raw[raw.len - 1] == '\r' { raw = raw[..raw.len - 1] }
+    has_cont := raw.len > 0 && raw[raw.len - 1] == '\\'
+    piece := raw
+    if has_cont { piece = raw[..raw.len - 1] }
+    if continuing {
+      if strings.len(&acc) > 0 && piece.len > 0 && !strings.starts_with(piece, "\t") {
+        strings.push_byte(&acc, ' ')
+      }
+      strings.push(&acc, trim_ascii(piece))
+    } else {
+      strings.clear(&acc)
+      strings.push(&acc, piece)
+    }
+    continuing = has_cont
+    if !continuing {
+      #push(&out, #clone(strings.text(&acc)))
+    }
+  }
+  if continuing {
+    #push(&out, #clone(strings.text(&acc)))
+  }
+  return out[..]
+}
+
+fn replace_make_vars(s: str, vars: []const ImpVar, todos: *[..]str) str in region {
+  out := strings.make_builder(s.len + 16)
+  i: usize = 0
+  noted_auto := false
+  for i < s.len {
+    if s[i] == '$' && i + 1 < s.len {
+      nx := s[i + 1]
+      if nx == '$' {
+        strings.push_byte(&out, '$')
+        i += 2
+        continue
+      }
+      if nx == '@' || nx == '<' || nx == '^' || nx == '*' || nx == '?' {
+        if !noted_auto {
+          #push(todos, "Makefile automatic variable ($@/$< /$^/$*) needs manual conversion")
+          noted_auto = true
+        }
+        strings.push(&out, s[i..i + 2])
+        i += 2
+        continue
+      }
+      if nx == '(' || nx == '{' {
+        close: u8 = ')'
+        if nx == '{' { close = '}' }
+        end := i + 2
+        for end < s.len && s[end] != close { end += 1 }
+        if end < s.len {
+          vname := trim_ascii(s[i + 2..end])
+          matched: str = ""
+          for *v in vars {
+            if v.orig_name == vname {
+              matched = v.name
+              break
+            }
+          }
+          if matched.len > 0 {
+            strings.push(&out, "{{")
+            strings.push(&out, matched)
+            strings.push(&out, "}}")
+            i = end + 1
+            continue
+          }
+          if valid_env_name(vname) {
+            strings.push_byte(&out, '$')
+            strings.push(&out, vname)
+            i = end + 1
+            continue
+          }
+        }
+      }
+    }
+    strings.push_byte(&out, s[i])
+    i += 1
+  }
+  return strings.text(&out)
+}
+
+fn wrap_ignore_error_cmd(s: str) str in region {
+  if s.len == 0 { return s }
+  q: u8 = 0
+  comment_at := s.len
+  has_chain := false
+  i: usize = 0
+  for i < s.len {
+    c := s[i]
+    if q == 0 {
+      if c == '\\' && i + 1 < s.len {
+        i += 2
+        continue
+      }
+      if c == '\'' || c == '"' {
+        q = c
+      } else if c == '#' && (i == 0 || s[i - 1] == ' ' || s[i - 1] == '\t') {
+        comment_at = i
+        break
+      } else if c == ';' || (c == '&' && i + 1 < s.len && s[i + 1] == '&') || (c == '|' && i + 1 < s.len && s[i + 1] == '|') {
+        has_chain = true
+      }
+    } else if q == '\'' {
+      if c == '\'' { q = 0 }
+    } else {
+      if c == '\\' && i + 1 < s.len {
+        i += 2
+        continue
+      }
+      if c == '"' { q = 0 }
+    }
+    i += 1
+  }
+  cmd := trim_ascii(s[..comment_at])
+  tail := s[comment_at..]
+  if cmd.len == 0 { return s }
+  if has_chain {
+    if tail.len > 0 { return strings.format("({}) || true {}", cmd, tail) }
+    return strings.format("({}) || true", cmd)
+  }
+  if tail.len > 0 { return strings.format("{} || true {}", cmd, tail) }
+  return strings.format("{} || true", cmd)
+}
+
+fn strip_make_cmd_prefix(line: str) str in region {
+  s := trim_ascii(line)
+  ignore_err := false
+  for s.len > 0 && (s[0] == '@' || s[0] == '-' || s[0] == '+') {
+    if s[0] == '-' { ignore_err = true }
+    s = trim_ascii(s[1..])
+  }
+  if ignore_err && s.len > 0 { return wrap_ignore_error_cmd(s) }
+  return s
+}
+
+fn is_make_special_target(name: str) bool {
+  return name.len > 0 && name[0] == '.'
+}
+
+fn parse_make_var_assign(line: str, name_out: *str, op_out: *str, val_out: *str) bool {
+  // Match NAME := VAL, NAME ?= VAL, NAME = VAL (before any ':')
+  i: usize = 0
+  for i < line.len && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+  start := i
+  for i < line.len {
+    c := line[i]
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' {
+      i += 1
+      continue
+    }
+    break
+  }
+  if i == start { return false }
+  name := line[start..i]
+  for i < line.len && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+  if i >= line.len { return false }
+  op: str = ""
+  if i + 1 < line.len && ((line[i] == ':' && line[i + 1] == '=') || (line[i] == '?' && line[i + 1] == '=') || (line[i] == '+' && line[i + 1] == '=')) {
+    op = line[i..i + 2]
+    i += 2
+  } else if line[i] == '=' {
+    op = "="
+    i += 1
+  } else {
+    return false
+  }
+  name_out.* = name
+  op_out.* = op
+  val_out.* = trim_ascii(line[i..])
+  return true
+}
+
+/// Converts a `Makefile` into a `deck.dcf` file.
+pub fn import_makefile(src: str) ImportResult in region {
+  imp := ImpFile{
+    header_comment: "Imported from Makefile by `deck import`",
+    shell: default_bash_shell(),
+  }
+  lines := split_logical_make_lines(src)
+  used_recipes: map[str]bool
+  used_vars: map[str]bool
+  target_map: map[str]str
+  raw_deps: [..][]str
+
+  pending_doc: str = ""
+  in_recipe := false
+  cur_body := strings.make_builder(128)
+  default_goal_raw: str = ""
+
+  for idx in 0..lines.len {
+    line := lines[idx]
+    if strings.starts_with(line, "\t") {
+      if in_recipe && imp.recipes.len > 0 {
+        r := &imp.recipes[imp.recipes.len - 1]
+        cmd := strip_make_cmd_prefix(line[1..])
+        if cmd.len > 0 {
+          conv := replace_make_vars(cmd, imp.vars[..], &r.todos)
+          if strings.len(&cur_body) > 0 { strings.push_byte(&cur_body, '\n') }
+          strings.push(&cur_body, conv)
+        }
+      }
+      continue
+    }
+    if in_recipe && imp.recipes.len > 0 {
+      // Blank and `#` comment lines between tab-indented commands do not terminate a Make recipe.
+      peek_trim := trim_ascii(line)
+      if peek_trim.len == 0 || peek_trim[0] == '#' {
+        next_is_tab := false
+        for pk in (idx + 1)..lines.len {
+          if strings.starts_with(lines[pk], "\t") {
+            next_is_tab = true
+            break
+          }
+          pt := trim_ascii(lines[pk])
+          if pt.len > 0 && pt[0] != '#' { break }
+        }
+        if next_is_tab { continue }
+      }
+      imp.recipes[imp.recipes.len - 1].sh = #clone(strings.text(&cur_body))
+      strings.clear(&cur_body)
+      in_recipe = false
+    }
+    trimmed := trim_ascii(line)
+    if trimmed.len == 0 {
+      pending_doc = ""
+      continue
+    }
+    if trimmed[0] == '#' {
+      doc_txt := trim_ascii(trimmed[1..])
+      if strings.starts_with(doc_txt, "#") { doc_txt = trim_ascii(doc_txt[1..]) }
+      if doc_txt.len > 0 { pending_doc = doc_txt }
+      continue
+    }
+    if strings.starts_with(trimmed, "ifeq ") || strings.starts_with(trimmed, "ifneq ") ||
+      strings.starts_with(trimmed, "ifdef ") || strings.starts_with(trimmed, "ifndef ") ||
+      trimmed == "else" || trimmed == "endif" || strings.starts_with(trimmed, "include ") ||
+      strings.starts_with(trimmed, "-include ") || strings.starts_with(trimmed, "define ") ||
+      trimmed == "endef" {
+      #push(&imp.top_todos, strings.format("unsupported Make directive: {}", clip(trimmed, 80)))
+      pending_doc = ""
+      continue
+    }
+    // Strip leading `export ` on variable assignments.
+    is_export := false
+    assign_line := trimmed
+    if strings.starts_with(assign_line, "export ") {
+      is_export = true
+      assign_line = trim_ascii(assign_line[7..])
+    }
+    vname: str = ""
+    vop: str = ""
+    vval: str = ""
+    if parse_make_var_assign(assign_line, &vname, &vop, &vval) {
+      pending_doc = ""
+      if vname == ".DEFAULT_GOAL" {
+        default_goal_raw = trim_ascii(vval)
+        continue
+      }
+      if is_make_special_target(vname) { continue }
+      if vop == "+=" {
+        #push(&imp.top_todos, strings.format("Make '+=' append for '{}' needs manual merge", vname))
+        continue
+      }
+      clean_v := unique_name(sanitize_var_name(vname), &used_vars)
+      iv := ImpVar{ name: clean_v, orig_name: vname, exported: is_export }
+      if strings.starts_with(vval, "$(shell ") && strings.ends_with(vval, ")") {
+        iv.sh = trim_ascii(vval[8..vval.len - 1])
+      } else if vop == "?=" && valid_env_name(vname) {
+        iv.env = vname
+        iv.has_default = true
+        iv.default = strip_quotes(vval)
+      } else {
+        iv.plain = true
+        iv.value = strip_quotes(vval)
+      }
+      #push(&imp.vars, iv)
+      if is_export && valid_env_name(vname) {
+        #push(&imp.env, .{ name: vname, value: strings.format("{{{{{}}}}}", clean_v) })
+      }
+      continue
+    }
+    // Rule: `target: deps... [## inline doc]`
+    colon := find_byte(trimmed, ':')
+    if colon > 0 && colon < trimmed.len {
+      lhs := trim_ascii(trimmed[..colon])
+      rhs := trimmed[colon + 1..]
+      if rhs.len > 0 && rhs[0] == '=' {
+        pending_doc = ""
+        continue
+      }
+      inline_doc: str = ""
+      hh := strings.find(rhs, "##") catch rhs.len
+      if hh < rhs.len {
+        inline_doc = trim_ascii(rhs[hh + 2..])
+        rhs = trim_ascii(rhs[..hh])
+      } else {
+        h := find_byte(rhs, '#')
+        if h < rhs.len { rhs = trim_ascii(rhs[..h]) }
+      }
+      if strings.contains(lhs, "%") {
+        #push(&imp.top_todos, strings.format("pattern rule '{}' is not supported directly in deck.dcf", clip(lhs, 60)))
+        pending_doc = ""
+        continue
+      }
+      if is_make_special_target(lhs) {
+        if lhs == ".ONESHELL" {
+          // deck sh steps are already one shell script!
+        } else if lhs == ".RECIPEPREFIX" {
+          #push(&imp.top_todos, "custom .RECIPEPREFIX is not supported")
+        }
+        pending_doc = ""
+        continue
+      }
+      target_words := split_words(lhs)
+      if target_words.len == 0 {
+        pending_doc = ""
+        continue
+      }
+      tname := target_words[0]
+      clean_r := unique_name(sanitize_recipe_name(tname), &used_recipes)
+      target_map[tname] = clean_r
+      doc := pending_doc
+      if inline_doc.len > 0 { doc = inline_doc }
+      pending_doc = ""
+      rec := ImpRecipe{ name: clean_r, orig_name: tname, doc: doc }
+      if clean_r != tname {
+        #push(&rec.todos, strings.format("renamed from Make target '{}' to '{}'", tname, clean_r))
+      }
+      if target_words.len > 1 {
+        #push(&rec.todos, strings.format("additional Make targets on rule '{}' need separate recipes", clip(lhs, 60)))
+      }
+      #push(&imp.recipes, #take(&rec))
+      #push(&raw_deps, split_words(rhs))
+      strings.clear(&cur_body)
+      in_recipe = true
+      continue
+    }
+    pending_doc = ""
+  }
+  if in_recipe && imp.recipes.len > 0 {
+    imp.recipes[imp.recipes.len - 1].sh = #clone(strings.text(&cur_body))
+  }
+  if imp.recipes.len == 0 { return .{ error: "Makefile contained no importable targets" } }
+  // Resolve deps to known recipes; convert file prerequisites into TODO comments.
+  for i in 0..imp.recipes.len {
+    r := &imp.recipes[i]
+    for dep in raw_deps[i] {
+      if dep == "|" { continue }
+      mapped := target_map[dep] catch ""
+      if mapped.len > 0 {
+        if mapped != r.name {
+          #push(&r.deps, mapped)
+        }
+      } else {
+        #push(&r.todos, strings.format("file or external prerequisite '{}' omitted from deps", dep))
+      }
+    }
+  }
+  if default_goal_raw.len > 0 && (default_goal_raw in target_map) {
+    imp.default_recipe = target_map[default_goal_raw] catch ""
+  }
+  out := render_imp_file(&imp)
+  return .{
+    ok: true,
+    kind: .Makefile,
+    dcf: out,
+    recipe_count: imp.recipes.len,
+    todo_count: count_todos(out),
+  }
+}
+
+// --- justfile importer ---
+
+fn parse_just_string_list(raw: str) []str in region {
+  s := trim_ascii(raw)
+  if s.len < 2 || s[0] != '[' || s[s.len - 1] != ']' { return [] }
+  inner := s[1..s.len - 1]
+  out: [..]str
+  i: usize = 0
+  for i < inner.len {
+    for i < inner.len && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == ',') { i += 1 }
+    if i >= inner.len { break }
+    if inner[i] == '"' || inner[i] == '\'' {
+      q := inner[i]
+      i += 1
+      start := i
+      for i < inner.len && inner[i] != q {
+        if inner[i] == '\\' && i + 1 < inner.len { i += 2 } else { i += 1 }
+      }
+      #push(&out, inner[start..i])
+      if i < inner.len { i += 1 }
+    } else {
+      start := i
+      for i < inner.len && inner[i] != ',' && inner[i] != ' ' && inner[i] != '\t' { i += 1 }
+      #push(&out, inner[start..i])
+    }
+  }
+  return out[..]
+}
+
+fn parse_just_call_args(expr: str, fn_name: str) []str in region {
+  prefix := strings.format("{}(", fn_name)
+  if !strings.starts_with(expr, prefix) || !strings.ends_with(expr, ")") { return [] }
+  inner := expr[prefix.len..expr.len - 1]
+  out: [..]str
+  i: usize = 0
+  for i < inner.len {
+    for i < inner.len && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == ',') { i += 1 }
+    if i >= inner.len { break }
+    if inner[i] == '"' || inner[i] == '\'' {
+      q := inner[i]
+      i += 1
+      start := i
+      for i < inner.len && inner[i] != q {
+        if inner[i] == '\\' && i + 1 < inner.len { i += 2 } else { i += 1 }
+      }
+      #push(&out, inner[start..i])
+      if i < inner.len { i += 1 }
+    } else {
+      start := i
+      for i < inner.len && inner[i] != ',' { i += 1 }
+      #push(&out, trim_ascii(inner[start..i]))
+    }
+  }
+  return out[..]
+}
+
+fn parse_just_attr_arg(attr: str, prefix: str) str {
+  if !strings.starts_with(attr, prefix) { return "" }
+  rest := trim_ascii(attr[prefix.len..])
+  if rest.len >= 2 && rest[0] == '(' && rest[rest.len - 1] == ')' {
+    return strip_quotes(rest[1..rest.len - 1])
+  }
+  if rest.len >= 1 && rest[0] == ':' { return strip_quotes(rest[1..]) }
+  return ""
+}
+
+fn find_unquoted_colon(s: str) usize {
+  q: u8 = 0
+  i: usize = 0
+  for i < s.len {
+    c := s[i]
+    if q == 0 {
+      if c == '\'' || c == '"' {
+        q = c
+      } else if c == ':' { return i }
+    } else if q == '\'' {
+      if c == '\'' { q = 0 }
+    } else {
+      if c == '\\' && i + 1 < s.len {
+        i += 2
+        continue
+      }
+      if c == '"' { q = 0 }
+    }
+    i += 1
+  }
+  return s.len
+}
+
+fn is_shell_ident_char(c: u8) bool {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn replace_just_templates(script: str, args: []const ImpArg, vars: []const ImpVar) str in region {
+  out := strings.make_builder(script.len + 32)
+  i: usize = 0
+  quote: u8 = 0
+  for i < script.len {
+    if quote != '\'' && script[i] == '\\' && i + 1 < script.len {
+      strings.push_byte(&out, script[i])
+      strings.push_byte(&out, script[i + 1])
+      i += 2
+      continue
+    }
+    if script[i] == '\'' {
+      if quote == 0 {
+        quote = '\''
+      } else if quote == '\'' {
+        quote = 0
+      }
+      strings.push_byte(&out, '\'')
+      i += 1
+      continue
+    }
+    if script[i] == '"' {
+      if quote == 0 {
+        quote = '"'
+      } else if quote == '"' {
+        quote = 0
+      }
+      strings.push_byte(&out, '"')
+      i += 1
+      continue
+    }
+    if i + 1 < script.len && script[i] == '{' && script[i + 1] == '{' {
+      j := i + 2
+      found := false
+      for j + 1 < script.len {
+        if script[j] == '}' && script[j + 1] == '}' {
+          found = true
+          break
+        }
+        j += 1
+      }
+      if found {
+        expr := trim_ascii(script[i + 2..j])
+        if expr == "justfile_directory()" {
+          strings.push(&out, "{{deck.dir}}")
+          i = j + 2
+          continue
+        }
+        if expr == "invocation_directory()" {
+          strings.push(&out, "{{deck.invocation_dir}}")
+          i = j + 2
+          continue
+        }
+        if expr == "os()" {
+          strings.push(&out, "{{deck.os}}")
+          i = j + 2
+          continue
+        }
+        if expr == "arch()" {
+          strings.push(&out, "{{deck.arch}}")
+          i = j + 2
+          continue
+        }
+        matched_arg := false
+        for ai in 0..args.len {
+          a := &args[ai]
+          if a.name == expr {
+            next_is_ident := (j + 2 < script.len) && is_shell_ident_char(script[j + 2])
+            if a.variadic != 0 {
+              var_expr := "$@"
+              if ai > 0 {
+                var_expr = strings.format("${{@:{}}}", ai + 1)
+              }
+              if quote == '"' {
+                strings.push(&out, var_expr)
+              } else if quote == '\'' {
+                strings.push(&out, "'\"")
+                strings.push(&out, var_expr)
+                strings.push(&out, "\"'")
+              } else {
+                strings.push_byte(&out, '"')
+                strings.push(&out, var_expr)
+                strings.push_byte(&out, '"')
+              }
+            } else {
+              if quote == '"' {
+                if next_is_ident {
+                  strings.push(&out, "${")
+                  strings.push(&out, a.name)
+                  strings.push_byte(&out, '}')
+                } else {
+                  strings.push_byte(&out, '$')
+                  strings.push(&out, a.name)
+                }
+              } else if quote == '\'' {
+                strings.push(&out, "'\"$")
+                strings.push(&out, a.name)
+                strings.push(&out, "\"'")
+              } else {
+                strings.push(&out, "\"$")
+                strings.push(&out, a.name)
+                strings.push_byte(&out, '"')
+              }
+            }
+            matched_arg = true
+            break
+          }
+        }
+        if matched_arg {
+          i = j + 2
+          continue
+        }
+        matched_var: str = ""
+        for *v in vars {
+          if v.orig_name == expr || v.name == expr {
+            matched_var = v.name
+            break
+          }
+        }
+        if matched_var.len > 0 {
+          strings.push(&out, "{{")
+          strings.push(&out, matched_var)
+          strings.push(&out, "}}")
+          i = j + 2
+          continue
+        }
+      }
+    }
+    strings.push_byte(&out, script[i])
+    i += 1
+  }
+  return strings.text(&out)
+}
+
+fn parse_just_header_params(raw: str) []ImpArg in region {
+  out: [..]ImpArg
+  #reserve(&out, 8)
+  i: usize = 0
+  for i < raw.len {
+    for i < raw.len && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+    if i >= raw.len { break }
+    variadic: u8 = 0
+    if raw[i] == '*' || raw[i] == '+' {
+      variadic = raw[i]
+      i += 1
+    } else if raw[i] == '$' {
+      i += 1
+    }
+    start := i
+    for i < raw.len && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '=' { i += 1 }
+    pname := sanitize_var_name(raw[start..i])
+    has_def := false
+    def_val: str = ""
+    if i < raw.len && raw[i] == '=' {
+      has_def = true
+      i += 1
+      if i < raw.len && (raw[i] == '"' || raw[i] == '\'') {
+        q := raw[i]
+        i += 1
+        dstart := i
+        for i < raw.len && raw[i] != q {
+          if raw[i] == '\\' && i + 1 < raw.len { i += 2 } else { i += 1 }
+        }
+        def_val = raw[dstart..i]
+        if i < raw.len { i += 1 }
+      } else {
+        dstart := i
+        for i < raw.len && raw[i] != ' ' && raw[i] != '\t' { i += 1 }
+        def_val = raw[dstart..i]
+      }
+    }
+    spec := pname
+    if variadic == '*' {
+      spec = strings.format("*{}", pname)
+    } else if variadic == '+' {
+      spec = strings.format("+{}", pname)
+    } else if has_def {
+      spec = strings.format("{}={}", pname, def_val)
+    }
+    #push(&out, .{ name: pname, variadic: variadic, spec: spec })
+  }
+  return out[..]
+}
+
+fn parse_just_deps(raw: str) []str in region {
+  out: [..]str
+  i: usize = 0
+  for i < raw.len {
+    for i < raw.len && (raw[i] == ' ' || raw[i] == '\t') { i += 1 }
+    if i >= raw.len { break }
+    if raw[i] == '&' && i + 1 < raw.len && raw[i + 1] == '&' {
+      // Post-dependencies (`&& dep`): stop here; caller notes if needed.
+      break
+    }
+    if raw[i] == '(' {
+      i += 1
+      start := i
+      depth := 1
+      for i < raw.len && depth > 0 {
+        if raw[i] == '(' { depth += 1 } else if raw[i] == ')' { depth -= 1 }
+        if depth > 0 { i += 1 }
+      }
+      inner := trim_ascii(raw[start..i])
+      if i < raw.len && raw[i] == ')' { i += 1 }
+      // Strip quotes from parameterized dep arguments: `(build "release")` -> `build release`
+      parts := split_words(inner)
+      if parts.len > 0 {
+        b := strings.make_builder(inner.len)
+        for k in 0..parts.len {
+          if k > 0 { strings.push_byte(&b, ' ') }
+          strings.push(&b, strip_quotes(parts[k]))
+        }
+        #push(&out, strings.text(&b))
+      }
+      continue
+    }
+    start := i
+    for i < raw.len && raw[i] != ' ' && raw[i] != '\t' { i += 1 }
+    tok := raw[start..i]
+    if tok.len > 0 { #push(&out, tok) }
+  }
+  return out[..]
+}
+
+struct JustAlias {
+  alias: str,
+  target: str,
+}
+
+/// Converts a `justfile` into a `deck.dcf` file.
+pub fn import_justfile(src: str) ImportResult in region {
+  imp := ImpFile{
+    header_comment: "Imported from justfile by `deck import`",
+  }
+  lines: [..]str
+  sp := strings.splitter(src, "\n")
+  for strings.next(&sp) {
+    l := sp.item
+    if l.len > 0 && l[l.len - 1] == '\r' { l = l[..l.len - 1] }
+    #push(&lines, l)
+  }
+
+  used_recipes: map[str]bool
+  used_vars: map[str]bool
+  orig_to_recipe: map[str]str
+  just_vars: [..]ImpVar
+  aliases: [..]JustAlias
+  raw_deps: [..][]str
+
+  pending_doc: str = ""
+  pending_group: str = ""
+  pending_dir: str = ""
+  pending_confirm: str = ""
+  pending_private := false
+  pending_todos: [..]str
+
+  in_recipe := false
+  body_lines: [..]str
+
+  i: usize = 0
+  for i < lines.len {
+    line := lines[i]
+    i += 1
+    is_indented := line.len > 0 && (line[0] == ' ' || line[0] == '\t')
+    if in_recipe {
+      if is_indented || trim_ascii(line).len == 0 {
+        #push(&body_lines, line)
+        continue
+      }
+      // Finalize previous recipe body.
+      last_r := &imp.recipes[imp.recipes.len - 1]
+      finalize_just_body(last_r, body_lines[..], just_vars[..])
+      #clear(&body_lines)
+      in_recipe = false
+    }
+
+    trimmed := trim_ascii(line)
+    if trimmed.len == 0 {
+      pending_doc = ""
+      continue
+    }
+    if trimmed[0] == '#' {
+      doc_txt := trim_ascii(trimmed[1..])
+      if doc_txt.len > 0 { pending_doc = doc_txt }
+      continue
+    }
+    // Attributes: `[group('ci')]`, `[private]`, `[confirm("...")]`, etc.
+    if trimmed[0] == '[' && trimmed[trimmed.len - 1] == ']' {
+      inner := trim_ascii(trimmed[1..trimmed.len - 1])
+      if inner == "private" {
+        pending_private = true
+      } else if strings.starts_with(inner, "group") {
+        g := parse_just_attr_arg(inner, "group")
+        if g.len > 0 { pending_group = g }
+      } else if strings.starts_with(inner, "doc") {
+        d := parse_just_attr_arg(inner, "doc")
+        if d.len > 0 { pending_doc = d }
+      } else if inner == "confirm" {
+        pending_confirm = "continue?"
+      } else if strings.starts_with(inner, "confirm") {
+        c := parse_just_attr_arg(inner, "confirm")
+        if c.len > 0 { pending_confirm = c } else { pending_confirm = "continue?" }
+      } else if strings.starts_with(inner, "working-directory") {
+        wd := parse_just_attr_arg(inner, "working-directory")
+        if wd.len > 0 && valid_rel_path(wd) {
+          pending_dir = wd
+        } else {
+          #push(&pending_todos, strings.format("working-directory '{}' could not be mapped to a relative dir", wd))
+        }
+      } else {
+        #push(&pending_todos, strings.format("unsupported just attribute '[{}]'", inner))
+      }
+      continue
+    }
+    // `set ...`
+    if strings.starts_with(trimmed, "set ") {
+      rest := trim_ascii(trimmed[4..])
+      if rest == "dotenv-load" || rest == "dotenv-load := true" {
+        imp.dotenv = ".env"
+      } else if rest == "dotenv-required" || rest == "dotenv-required := true" {
+        imp.dotenv = ".env"
+        imp.dotenv_required = true
+      } else if strings.starts_with(rest, "dotenv-filename") {
+        eq := strings.find(rest, ":=") catch rest.len
+        if eq < rest.len { imp.dotenv = strip_quotes(rest[eq + 2..]) }
+      } else if strings.starts_with(rest, "shell") {
+        eq := strings.find(rest, ":=") catch rest.len
+        if eq < rest.len {
+          sh_list := parse_just_string_list(rest[eq + 2..])
+          if sh_list.len > 0 { imp.shell = sh_list }
+        }
+      } else if rest == "positional-arguments" || rest == "positional-arguments := true" {
+        // Always on in deck!
+      } else {
+        #push(&imp.top_todos, strings.format("unsupported just setting: set {}", clip(rest, 80)))
+      }
+      pending_doc = ""
+      continue
+    }
+    // `alias short := target`
+    if strings.starts_with(trimmed, "alias ") {
+      rest := trim_ascii(trimmed[6..])
+      eq := strings.find(rest, ":=") catch rest.len
+      if eq < rest.len {
+        al := trim_ascii(rest[..eq])
+        tg := trim_ascii(rest[eq + 2..])
+        if valid_recipe_name(al) && tg.len > 0 {
+          #push(&aliases, .{ alias: al, target: tg })
+        }
+      }
+      pending_doc = ""
+      continue
+    }
+    // `import ...` / `mod ...`
+    if strings.starts_with(trimmed, "import ") || strings.starts_with(trimmed, "import? ") ||
+      strings.starts_with(trimmed, "mod ") || strings.starts_with(trimmed, "mod? ") {
+      #push(&imp.top_todos, strings.format("unsupported just directive '{}' (use DCF 'use' or 'extend')", clip(trimmed, 80)))
+      pending_doc = ""
+      continue
+    }
+    // Variable assignment: `[export] name := expr`
+    eq := strings.find(trimmed, ":=") catch trimmed.len
+    colon := find_unquoted_colon(trimmed)
+    if eq < trimmed.len && eq == colon {
+      lhs := trim_ascii(trimmed[..eq])
+      rhs := trim_ascii(trimmed[eq + 2..])
+      exported := false
+      if strings.starts_with(lhs, "export ") {
+        exported = true
+        lhs = trim_ascii(lhs[7..])
+      }
+      if strings.starts_with(rhs, "if ") {
+        #push(&imp.top_todos, strings.format("conditional just variable '{}' needs manual conversion", lhs))
+        pending_doc = ""
+        continue
+      }
+      clean_v := unique_name(sanitize_var_name(lhs), &used_vars)
+      iv := ImpVar{ name: clean_v, orig_name: lhs, exported: exported }
+      expr := rhs
+      if strings.starts_with(expr, "absolute_path(") && strings.ends_with(expr, ")") {
+        iv.path = true
+        expr = trim_ascii(expr[14..expr.len - 1])
+      }
+      if expr.len >= 2 && expr[0] == '`' && expr[expr.len - 1] == '`' {
+        iv.sh = expr[1..expr.len - 1]
+      } else if strings.starts_with(expr, "env(") || strings.starts_with(expr, "env_var_or_default(") || strings.starts_with(expr, "env_var(") {
+        fn_name := "env"
+        if strings.starts_with(expr, "env_var_or_default(") {
+          fn_name = "env_var_or_default"
+        } else if strings.starts_with(expr, "env_var(") {
+          fn_name = "env_var"
+        }
+        cargs := parse_just_call_args(expr, fn_name)
+        if cargs.len >= 1 { iv.env = cargs[0] }
+        if cargs.len >= 2 {
+          iv.has_default = true
+          iv.default = cargs[1]
+        }
+      } else if expr == "justfile_directory()" {
+        iv.plain = true
+        iv.value = "{{deck.dir}}"
+      } else if expr == "invocation_directory()" {
+        iv.plain = true
+        iv.value = "{{deck.invocation_dir}}"
+      } else if expr == "os()" {
+        iv.plain = true
+        iv.value = "{{deck.os}}"
+      } else if expr == "arch()" {
+        iv.plain = true
+        iv.value = "{{deck.arch}}"
+      } else {
+        iv.plain = true
+        iv.value = strip_quotes(expr)
+      }
+      #push(&just_vars, iv)
+      if exported && valid_env_name(lhs) {
+        #push(&imp.env, .{ name: lhs, value: strings.format("{{{{{}}}}}", clean_v) })
+      }
+      pending_doc = ""
+      continue
+    }
+    // Recipe header: `[@]name [args...]: [deps...]`
+    if colon > 0 && colon < trimmed.len {
+      lhs := trim_ascii(trimmed[..colon])
+      rhs := trim_ascii(trimmed[colon + 1..])
+      if strings.starts_with(lhs, "@") { lhs = trim_ascii(lhs[1..]) }
+      sp_idx := find_byte(lhs, ' ')
+      tab_idx := find_byte(lhs, '\t')
+      cut := sp_idx
+      if tab_idx < cut { cut = tab_idx }
+      rname := lhs
+      params_raw: str = ""
+      if cut < lhs.len {
+        rname = lhs[..cut]
+        params_raw = trim_ascii(lhs[cut + 1..])
+      }
+      clean_r := unique_name(sanitize_recipe_name(rname), &used_recipes)
+      orig_to_recipe[rname] = clean_r
+      rec := ImpRecipe{
+        name: clean_r,
+        orig_name: rname,
+        doc: pending_doc,
+        group: pending_group,
+        dir: pending_dir,
+        private: pending_private || strings.starts_with(rname, "_"),
+        confirm: pending_confirm,
+        args: parse_just_header_params(params_raw),
+      }
+      for pt in pending_todos[..] { #push(&rec.todos, pt) }
+      if clean_r != rname {
+        #push(&rec.todos, strings.format("renamed from just recipe '{}' to '{}'", rname, clean_r))
+      }
+      if strings.contains(rhs, "&&") {
+        #push(&rec.todos, "just post-dependencies ('&& ...') need manual conversion to steps")
+      }
+      #push(&imp.recipes, #take(&rec))
+      #push(&raw_deps, parse_just_deps(rhs))
+      pending_doc = ""
+      pending_group = ""
+      pending_dir = ""
+      pending_confirm = ""
+      pending_private = false
+      #clear(&pending_todos)
+      #clear(&body_lines)
+      in_recipe = true
+      continue
+    }
+    pending_doc = ""
+  }
+  if in_recipe && imp.recipes.len > 0 {
+    finalize_just_body(&imp.recipes[imp.recipes.len - 1], body_lines[..], just_vars[..])
+  }
+  for *v in just_vars[..] { #push(&imp.vars, v.*) }
+  if imp.recipes.len == 0 { return .{ error: "justfile contained no importable recipes" } }
+  // Wire aliases onto matching recipes (skipping collisions).
+  used_aliases: map[str]bool
+  #reserve(&used_aliases, imp.recipes.len + aliases.len)
+  for *r in imp.recipes[..] { used_aliases[r.name] = true }
+  for *al in aliases[..] {
+    if al.alias in used_aliases { continue }
+    target_clean := orig_to_recipe[al.target] catch ""
+    if target_clean.len == 0 { continue }
+    for *r in imp.recipes[..] {
+      if r.name == target_clean {
+        #push(&r.aliases, al.alias)
+        used_aliases[al.alias] = true
+        break
+      }
+    }
+  }
+  // Wire dependencies onto matching recipes.
+  for idx in 0..imp.recipes.len {
+    r := &imp.recipes[idx]
+    for dep in raw_deps[idx] {
+      dw := first_word(dep)
+      mapped := orig_to_recipe[dw] catch ""
+      if mapped.len > 0 {
+        if mapped != r.name {
+          rest_dep := trim_ascii(dep[dw.len..])
+          if rest_dep.len > 0 {
+            #push(&r.deps, strings.format("{} {}", mapped, rest_dep))
+          } else {
+            #push(&r.deps, mapped)
+          }
+        }
+      } else {
+        #push(&r.todos, strings.format("dependency '{}' did not match an imported recipe", dep))
+      }
+    }
+  }
+  out := render_imp_file(&imp)
+  return .{
+    ok: true,
+    kind: .Justfile,
+    dcf: out,
+    recipe_count: imp.recipes.len,
+    todo_count: count_todos(out),
+  }
+}
+
+fn finalize_just_body(r: *ImpRecipe, lines: []const str, vars: []const ImpVar) in region {
+  // Trim trailing empty lines.
+  end := lines.len
+  for end > 0 && trim_ascii(lines[end - 1]).len == 0 { end -= 1 }
+  if end == 0 { return }
+  // Compute minimum indentation of non-empty lines.
+  min_ind: usize = 1024
+  for k in 0..end {
+    l := lines[k]
+    if trim_ascii(l).len == 0 { continue }
+    ind: usize = 0
+    for ind < l.len && (l[ind] == ' ' || l[ind] == '\t') { ind += 1 }
+    if ind < min_ind { min_ind = ind }
+  }
+  if min_ind == 1024 { min_ind = 0 }
+  start_idx: usize = 0
+  first := lines[0]
+  if first.len >= min_ind { first = first[min_ind..] }
+  // Check for shebang recipe (`#!/usr/bin/env python3`, `#!/usr/bin/env -S bash -euo pipefail`, `#!/bin/bash -eu`).
+  if strings.starts_with(first, "#!") {
+    sb := trim_ascii(first[2..])
+    parts := split_words(sb)
+    if parts.len >= 1 {
+      pidx: usize = 0
+      if strings.ends_with(parts[0], "/env") || parts[0] == "env" {
+        pidx = 1
+        for pidx < parts.len && strings.starts_with(parts[pidx], "-") {
+          pidx += 1
+        }
+      }
+      if pidx < parts.len {
+        prog := parts[pidx]
+        eval_flag := "-c"
+        prog_base := prog
+        slash := strings.find_last_byte(prog, '/') catch prog.len
+        if slash < prog.len {
+          prog_base = prog[slash + 1..]
+        }
+        if prog_base == "node" || prog_base == "ruby" || prog_base == "perl" {
+          eval_flag = "-e"
+        }
+        extra := parts.len - (pidx + 1)
+        sh_vec := #alloc([]str, 2 + extra)
+        sh_vec[0] = prog
+        for ei in 0..extra {
+          sh_vec[1 + ei] = parts[pidx + 1 + ei]
+        }
+        sh_vec[1 + extra] = eval_flag
+        r.shell = sh_vec
+        start_idx = 1
+      }
+    }
+  }
+  b := strings.make_builder(128)
+  prev_continued := false
+  for k in start_idx..end {
+    l := lines[k]
+    if l.len >= min_ind { l = l[min_ind..] }
+    if start_idx == 0 && !prev_continued && l.len > 0 && l[0] != ' ' && l[0] != '\t' {
+      // Non-shebang just recipe lines at column 0 may start with `@` (quiet) or `-` (ignore error).
+      if strings.starts_with(l, "@-") || strings.starts_with(l, "-@") {
+        l = wrap_ignore_error_cmd(trim_ascii(l[2..]))
+      } else if strings.starts_with(l, "@") {
+        l = l[1..]
+      } else if strings.starts_with(l, "-") {
+        l = wrap_ignore_error_cmd(trim_ascii(l[1..]))
+      }
+    }
+    trimmed_end := trim_ascii(l)
+    prev_continued = trimmed_end.len > 0 && trimmed_end[trimmed_end.len - 1] == '\\'
+    if strings.len(&b) > 0 { strings.push_byte(&b, '\n') }
+    strings.push(&b, replace_just_templates(l, r.args, vars))
+  }
+  r.sh = strings.text(&b)
+}
+
+// --- Stack-aware `deck init` ---
+
+/// Detects the project stack in `dir` and generates a tailored starter `deck.dcf`.
+pub fn scaffold_init_dcf(dir: str) InitScaffold in region {
+  has_dotenv := fs.exists(join_dir(dir, ".env"))
+  dotenv_line: str = ""
+  if has_dotenv { dotenv_line = "dotenv = \".env\"\n" }
+
+  if fs.exists(join_dir(dir, "dyn.dcf")) {
+    return .{
+      stack: "dyn",
+      has_dotenv: has_dotenv,
+      dcf: strings.format("//@schema $deck/deck\n// Recipes for `deck run` (detected Dyn project).\nshell = [bash, \"-euo\", pipefail, \"-c\"]\n{}\nrecipes {{\n  check {{\n    doc = \"Type-check and vet the project\"\n    sh = \"\"\"\n      dyn check .\n      dyn vet .\n      \"\"\"\n  }}\n  test {{\n    doc = \"Run tests\"\n    cmd = [dyn, test, \".\"]\n  }}\n  build {{\n    doc = \"Build the project\"\n    cmd = [dyn, build, \".\"]\n  }}\n  fmt {{\n    doc = \"Format Dyn sources\"\n    cmd = [dyn, fmt, \".\"]\n  }}\n}}\n", dotenv_line),
+    }
+  }
+  if fs.exists(join_dir(dir, "go.mod")) {
+    return .{
+      stack: "go",
+      has_dotenv: has_dotenv,
+      dcf: strings.format("//@schema $deck/deck\n// Recipes for `deck run` (detected Go project).\nshell = [bash, \"-euo\", pipefail, \"-c\"]\n{}\nrecipes {{\n  check {{\n    doc = \"Run go vet\"\n    cmd = [go, vet, \"./...\"]\n  }}\n  test {{\n    doc = \"Run Go tests\"\n    cmd = [go, test, \"./...\"]\n  }}\n  build {{\n    doc = \"Build Go packages\"\n    cmd = [go, build, \"./...\"]\n  }}\n  fmt {{\n    doc = \"Format Go sources\"\n    cmd = [gofmt, \"-w\", \".\"]\n  }}\n}}\n", dotenv_line),
+    }
+  }
+  if fs.exists(join_dir(dir, "Cargo.toml")) {
+    return .{
+      stack: "rust",
+      has_dotenv: has_dotenv,
+      dcf: strings.format("//@schema $deck/deck\n// Recipes for `deck run` (detected Rust project).\nshell = [bash, \"-euo\", pipefail, \"-c\"]\n{}\nrecipes {{\n  check {{\n    doc = \"Check compilation\"\n    cmd = [cargo, check]\n  }}\n  test {{\n    doc = \"Run Cargo tests\"\n    cmd = [cargo, test]\n  }}\n  build {{\n    doc = \"Build Cargo targets\"\n    cmd = [cargo, build]\n  }}\n  fmt {{\n    doc = \"Format Rust sources\"\n    cmd = [cargo, fmt]\n  }}\n}}\n", dotenv_line),
+    }
+  }
+  if fs.exists(join_dir(dir, "package.json")) {
+    pm := "npm"
+    if fs.exists(join_dir(dir, "pnpm-lock.yaml")) {
+      pm = "pnpm"
+    } else if fs.exists(join_dir(dir, "yarn.lock")) {
+      pm = "yarn"
+    } else if fs.exists(join_dir(dir, "bun.lock")) || fs.exists(join_dir(dir, "bun.lockb")) {
+      pm = "bun"
+    }
+    return .{
+      stack: "node",
+      has_dotenv: has_dotenv,
+      dcf: strings.format("//@schema $deck/deck\n// Recipes for `deck run` (detected Node project; run `deck import package.json` to convert existing scripts).\nshell = [bash, \"-euo\", pipefail, \"-c\"]\n{}\nrecipes {{\n  check {{\n    doc = \"Run lint/type checks\"\n    cmd = [{}, run, check]\n  }}\n  test {{\n    doc = \"Run tests\"\n    cmd = [{}, test]\n  }}\n  build {{\n    doc = \"Build the project\"\n    cmd = [{}, run, build]\n  }}\n  fmt {{\n    doc = \"Format sources\"\n    cmd = [{}, run, fmt]\n  }}\n}}\n", dotenv_line, pm, pm, pm, pm),
+    }
+  }
+  if fs.exists(join_dir(dir, "pyproject.toml")) {
+    use_uv := fs.exists(join_dir(dir, "uv.lock"))
+    if use_uv {
+      return .{
+        stack: "python",
+        has_dotenv: has_dotenv,
+        dcf: strings.format("//@schema $deck/deck\n// Recipes for `deck run` (detected Python/uv project).\nshell = [bash, \"-euo\", pipefail, \"-c\"]\n{}\nrecipes {{\n  check {{\n    doc = \"Lint with ruff\"\n    cmd = [uv, run, ruff, check, \".\"]\n  }}\n  test {{\n    doc = \"Run pytest\"\n    cmd = [uv, run, pytest]\n  }}\n  build {{\n    doc = \"Build distribution packages\"\n    cmd = [uv, build]\n  }}\n  fmt {{\n    doc = \"Format with ruff\"\n    cmd = [uv, run, ruff, format, \".\"]\n  }}\n}}\n", dotenv_line),
+      }
+    }
+    return .{
+      stack: "python",
+      has_dotenv: has_dotenv,
+      dcf: strings.format("//@schema $deck/deck\n// Recipes for `deck run` (detected Python project).\nshell = [bash, \"-euo\", pipefail, \"-c\"]\n{}\nrecipes {{\n  check {{\n    doc = \"Lint with ruff\"\n    cmd = [ruff, check, \".\"]\n  }}\n  test {{\n    doc = \"Run pytest\"\n    cmd = [pytest]\n  }}\n  build {{\n    doc = \"Build distribution packages\"\n    cmd = [python3, \"-m\", build]\n  }}\n  fmt {{\n    doc = \"Format with ruff\"\n    cmd = [ruff, format, \".\"]\n  }}\n}}\n", dotenv_line),
+    }
+  }
+  return .{
+    stack: "starter",
+    has_dotenv: has_dotenv,
+    dcf: strings.format("//@schema $deck/deck\n// Recipes for `deck run` (docs: https://github.com/17robots/deck/blob/main/docs/recipes.md).\nshell = [bash, \"-euo\", pipefail, \"-c\"]\n{}\nrecipes {{\n  build {{\n    doc = \"Build the project\"\n    cmd = [echo, \"building...\"]\n  }}\n  test {{\n    doc = \"Run the tests\"\n    deps = [build]\n    sh = \"\"\"\n      echo \"testing $DECK_RECIPE\"\n      \"\"\"\n  }}\n}}\n", dotenv_line),
+  }
+}

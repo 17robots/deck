@@ -4,12 +4,14 @@ use "core/strings"
 use "std/console"
 use core "../core"
 
-const TopLevelCommands: [21]str = [
-  "run", "r", "list", "show", "init", "schemas",
-  "server", "worker", "whoami", "stack", "pipeline", "runs",
+const TopLevelCommands: [28]str = [
+  "run", "r", "list", "show", "watch", "validate", "doctor", "init", "import", "schemas",
+  "server", "worker", "login", "logout", "context", "whoami", "stack", "pipeline", "runs",
   "token", "identity", "user", "users", "notify", "audit",
   "self-update", "completions", "version",
 ]
+
+const ContextSubcommands: [4]str = ["list", "current", "use", "rm"]
 
 const StackSubcommands: [5]str = ["list", "show", "create", "update", "delete"]
 const RunsSubcommands: [9]str = ["list", "show", "logs", "plan", "trigger", "approve", "reject", "cancel", "discard"]
@@ -49,20 +51,24 @@ Examples:
   deck run -f ci/deck.dcf build`
     }
     "list", "--list", "-l" => {
-      return `deck list — list public recipes in deck.dcf (aliases: --list, -l)
+      return `deck list — list recipes in deck.dcf (aliases: --list, -l)
 
 Usage:
   deck list [OPTIONS]
 
 Searches the current directory and its parents for deck.dcf and displays each
-public recipe grouped with its arguments, aliases, and documentation.
+recipe grouped with its arguments, (default) badge, aliases, and documentation.
 
 Options:
   -f, --file FILE         Use FILE instead of searching for deck.dcf
+  -a, --all               Include private recipes (leading '_' or private = true)
+      --json              Print machine-readable JSON output
   -h, --help              Show this help
 
 Examples:
   deck list
+  deck list --all
+  deck list --json
   deck list -f ci/deck.dcf`
     }
     "show" => {
@@ -73,27 +79,117 @@ Usage:
 
 Options:
   -f, --file FILE         Use FILE instead of searching for deck.dcf
+      --json              Print machine-readable JSON output
   -h, --help              Show this help
 
 Examples:
   deck show release
+  deck show release --json
   deck show -f ci/deck.dcf deploy`
     }
-    "init" => {
-      return `deck init — write a starter deck.dcf file
+    "watch" => {
+      return `deck watch — watch files and rerun a recipe on changes
 
 Usage:
-  deck init [FILE]
+  deck watch [OPTIONS] [RECIPE [--] [ARG...]]
 
-Writes a starter deck.dcf (or FILE) with sample build and test recipes.
-Fails if the target file already exists.
+Watches the recipe directory (or --path DIRs) using native OS file watching
+(inotify on Linux, FSEvents on macOS, with adaptive polling fallback),
+respecting .gitignore, .git, and .deck, and debouncing editor saves.
 
 Options:
+  -p, --path DIR          Directory or file to watch (repeatable; default: deck.dcf dir)
+      --debounce MS       Debounce window in milliseconds (default: 200)
+      --interval MS       Fallback poll / wakeup cadence in ms (default: 250)
+      --once              Run the recipe once and exit
+  -f, --file FILE         Use FILE instead of searching for deck.dcf
+  -n, --dry-run           Print steps without executing them
+  -y, --yes               Approve any approve steps without prompting
+  -q, --quiet             Suppress deck status lines
+      --set VAR=VALUE     Override a variable defined in deck.dcf (repeatable)
+      --dam PATH          Path to the dam binary for dam steps
+  -h, --help              Show this help
+
+Examples:
+  deck watch test
+  deck watch --path src --path tests test -- -k auth
+  deck watch --debounce 500 build`
+    }
+    "validate" => {
+      return `deck validate — validate deck.dcf syntax, schema, and dependency graph
+
+Usage:
+  deck validate [FILE] [OPTIONS]
+
+Checks deck.dcf against deck.schema.dcf, resolves DCF use/extend imports,
+validates step/arg/var rules, and detects dependency cycles.
+
+Options:
+  -f, --file FILE         Validate FILE instead of searching for deck.dcf
+      --json              Print machine-readable JSON result
+  -h, --help              Show this help
+
+Examples:
+  deck validate
+  deck validate ci/deck.dcf --json`
+    }
+    "doctor" => {
+      return `deck doctor — diagnose local deck setup and server connectivity
+
+Usage:
+  deck doctor [OPTIONS]
+
+Checks deck.dcf validity, $deck schema installation, dotenv configuration,
+saved server credentials (~/.config/deck/config.dcf) and reachability, and
+local tool availability (dial, git, dam).
+
+Options:
+  -f, --file FILE         Check FILE instead of searching for deck.dcf
+      --json              Print machine-readable JSON report
+  -h, --help              Show this help
+
+Examples:
+  deck doctor
+  deck doctor --json`
+    }
+    "init" => {
+      return `deck init — scaffold a stack-aware deck.dcf file
+
+Usage:
+  deck init [FILE] [-f|--force]
+
+Detects dyn.dcf, go.mod, Cargo.toml, package.json, pyproject.toml, and .env
+in the target directory to scaffold tailored check/test/build/fmt recipes
+(and dotenv = ".env" when .env is present).
+
+Options:
+  -f, --force             Overwrite an existing target file
   -h, --help              Show this help
 
 Examples:
   deck init
+  deck init --force
   deck init ci.dcf`
+    }
+    "import" => {
+      return `deck import — convert a justfile, Makefile, or package.json into deck.dcf
+
+Usage:
+  deck import [FILE] [-o OUTPUT] [-f|--force]
+
+Auto-detects justfile, Makefile, or package.json in the current directory when
+FILE is omitted, and converts targets/scripts/recipes into a valid deck.dcf
+with // TODO: comments for any unsupported constructs.
+
+Options:
+  -o, --output FILE       Output recipe file path (default: deck.dcf)
+  -f, --force             Overwrite an existing output file
+  -h, --help              Show this help
+
+Examples:
+  deck import
+  deck import justfile -o deck.dcf --force
+  deck import package.json`
     }
     "schemas" => {
       return `deck schemas — install deck.schema.dcf for dcf lsp and dcf check
@@ -103,7 +199,7 @@ Usage:
 
 Writes embedded DCF schemas under $HOME/.deck/schemas (or DIR) and registers
 the $deck prefix in $XDG_CONFIG_HOME/dcf/prefixes.dcf for dcf lsp.
-Start recipe files with: //@schema $deck/deck.schema.dcf
+Start recipe files with: //@schema $deck/deck (legacy //@schema $deck/deck.schema.dcf also works).
 
 Options:
   -h, --help              Show this help
@@ -119,9 +215,11 @@ Usage:
   deck server [OPTIONS]
 
 Development:
-  --dev                           Loopback-only SQLite mode in .deck-dev with a built-in dev token
+  --dev                           Loopback-only SQLite mode in .deck-dev with embedded worker & auto-configured 'dev' context
+  --no-dev-worker                 With --dev, disable the automatic embedded background worker (alias: --no-worker)
 
 Core & TLS:
+  --config FILE                   Load server configuration from a DCF file (env: DECK_SERVER_CONFIG; auto-loads ./deck.server.dcf)
   --addr HOST:PORT                Listen address (env: DECK_ADDR, default: 127.0.0.1:9300)
   --data-dir DIR                  SQLite & master key directory (env: DECK_DATA_DIR, default: deck-data)
   --admin-token-file FILE         Bootstrap admin token file (>= 24 chars; env: DECK_ADMIN_TOKEN)
@@ -157,6 +255,7 @@ PostgreSQL HA:
 
 Examples:
   deck server --dev
+  deck server --config deck.server.dcf
   deck server --addr 127.0.0.1:9300 --data-dir ./deck-data --admin-token-file admin.tok
   deck server --addr 0.0.0.0:9300 --pg-url-file pg.url --public-url https://deck.example.com --secure-cookies`
     }
@@ -166,12 +265,15 @@ Examples:
 Usage:
   deck worker --server URL [OPTIONS]
 
+Note: dam is optional. Without dam on PATH, recipe pipelines run normally and only
+dam stack/project runs or dam steps require dam.
+
 Options:
   --server URL            Deck server URL (env: DECK_SERVER)
   --token-file FILE       Worker API token file (env: DECK_WORKER_TOKEN; --token is refused)
   --name NAME             Worker name reported to the server (env: DECK_WORKER_NAME, default: hostname)
   --work-dir DIR          Directory for checkouts and run workspaces
-  --dam PATH              Path to dam binary (default: dam on PATH)
+  --dam PATH              Path to optional dam binary (default: dam on PATH if present)
   --git PATH              Path to git binary (default: git on PATH)
   --inherit-env A,B       Comma-separated extra host environment variables to pass to jobs
   --ca FILE               Custom CA bundle PEM for server HTTPS (env: DECK_CA)
@@ -185,6 +287,71 @@ Examples:
   DECK_WORKER_TOKEN=deck_... deck worker --server http://127.0.0.1:9300
   deck worker --server https://deck.example.com --token-file /run/secrets/worker.tok --name build-01`
     }
+    "login" => {
+      return `deck login — verify a token against a deck server and save a named CLI context (mode 0600)
+
+Usage:
+  deck login [URL] [--name NAME] [--token TOKEN | --token-file FILE | --dev] [--ca FILE] [--json]
+
+Verifies the credential with GET /v1/whoami and atomically writes mode 0600
+~/.config/deck/config.dcf. Saved tokens are strictly bound to their saved
+server URL and are never sent to a different --server.
+
+Options:
+  --server URL            Deck server URL (or positional URL)
+  --name NAME             Context name to save/activate (alias: --context; default: 'dev' with --dev, else 'default')
+  --token TOKEN           API token (falls back to DECK_TOKEN, else prompts with hidden echo on a TTY)
+  --token-file FILE       Read API token from FILE (or '-' for stdin)
+  --dev                   Log in to the local 'deck server --dev' instance with its built-in dev admin token
+  --ca FILE               Custom CA bundle PEM for server HTTPS
+  --json                  Print raw /v1/whoami JSON response
+  -h, --help              Show this help
+
+Examples:
+  deck login --dev
+  deck login https://deck.example.com --name prod --token-file admin.tok
+  deck login https://deck.example.com`
+    }
+    "logout" => {
+      return `deck logout — remove saved CLI context(s) from ~/.config/deck/config.dcf
+
+Usage:
+  deck logout [CONTEXT | --all]
+
+Options:
+  --all                   Remove all saved contexts and delete config.dcf
+  -h, --help              Show this help
+
+Examples:
+  deck logout
+  deck logout prod
+  deck logout --all`
+    }
+    "context", "context list", "context current", "context use", "context rm" => {
+      return `deck context — manage saved deck server contexts (~/.config/deck/config.dcf)
+
+Usage:
+  deck context [list] [--json]
+  deck context current [--json]
+  deck context use NAME
+  deck context rm NAME
+
+Subcommands:
+  list                    List all saved contexts (* marks the active context)
+  current                 Show the active context (or auto-discovered .deck-dev/dev.dcf)
+  use NAME                Switch the active context to NAME
+  rm NAME                 Remove a saved context (aliases: remove, delete)
+
+Options:
+  --json                  Print machine-readable JSON output (list, current)
+  -h, --help              Show this help
+
+Examples:
+  deck context list
+  deck context current --json
+  deck context use prod
+  deck context rm staging`
+    }
     "whoami" => {
       return `deck whoami — show the authenticated principal for the current token
 
@@ -192,10 +359,11 @@ Usage:
   deck whoami [CLIENT OPTIONS]
 
 Client Options:
-  --server URL            Deck server URL (env: DECK_SERVER, default: http://127.0.0.1:9300)
-  --token TOKEN           API token (env: DECK_TOKEN)
+  --server URL            Deck server URL (env: DECK_SERVER, saved config, or http://127.0.0.1:9300)
+  --token TOKEN           API token (env: DECK_TOKEN or saved config for matching server)
   --token-file FILE       Read API token from FILE
   --ca FILE               Custom CA bundle PEM (env: DECK_CA)
+  --context NAME          Use a named saved context from ~/.config/deck/config.dcf
   --json                  Print raw JSON response
   -h, --help              Show this help
 
@@ -606,9 +774,7 @@ fn print_subcommand_help(cmd_name: str) bool {
 pub fn suggest_command(cmd: str, extra_recipes: []const str) str in region {
   // Exact match for common remote run subcommands typed at top level (e.g. `deck trigger`).
   for sub in RunsSubcommands {
-    if cmd == sub {
-      return strings.format("runs {}", sub)
-    }
+    if cmd == sub { return strings.format("runs {}", sub) }
   }
   cands: [..]str
   #reserve(&cands, TopLevelCommands.len + extra_recipes.len)
@@ -618,9 +784,7 @@ pub fn suggest_command(cmd: str, extra_recipes: []const str) str in region {
   if best.len > 0 { return best }
   // Also check typos of remote run subcommands (e.g. `deck triger` -> `runs trigger`).
   sub_best := core.suggest_closest(cmd, RunsSubcommands[..])
-  if sub_best.len > 0 {
-    return strings.format("runs {}", sub_best)
-  }
+  if sub_best.len > 0 { return strings.format("runs {}", sub_best) }
   return ""
 }
 

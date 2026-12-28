@@ -1,0 +1,1172 @@
+// deck CLI: multi-context credentials (`kit/context`), `deck login`, `deck logout`,
+// `deck context list|use|rm|current`, `deck whoami`, `deck server --config`, and `deck doctor`.
+
+use "core/io"
+use json "core/encoding/json"
+use "core/strings"
+use "std/console"
+use "std/fs"
+use "std/process"
+use core "../core"
+use dcf "../deps/dcf"
+use kit "../deps/kit"
+
+pub struct UserConfig {
+  name: str,
+  server: str,
+  token: str,
+  ca: str,
+  path: str,
+  exists: bool,
+  mode: u32,
+  from_dev_dir: bool,
+}
+
+pub struct ResolvedClientConfig {
+  server: str,
+  token: str,
+  ca: str,
+  using_default_server: bool,
+}
+
+pub fn normalize_server_url(s: str) str {
+  t := strings.trim(s)
+  for t.len > 0 && t[t.len - 1] == '/' {
+    t = t[..t.len - 1]
+  }
+  return t
+}
+
+fn config_parent_dir(p: str) str {
+  i := p.len
+  for i > 0 {
+    i -= 1
+    if p[i] == '/' {
+      if i == 0 { return "/" }
+      return p[..i]
+    }
+  }
+  return ""
+}
+
+fn dcf_find_str(node: *const dcf.Value, key: str) str {
+  if node == nil { return "" }
+  child := node.first
+  for child != nil {
+    if child.key == key && child.kind == .String { return child.text }
+    child = child.next
+  }
+  return ""
+}
+
+/// Resolves the path to deck's saved client config (`$DECK_CONFIG`, `$XDG_CONFIG_HOME/deck/config.dcf`,
+/// or `$HOME/.config/deck/config.dcf`).
+pub fn user_config_path() str in region {
+  explicit := env_or("DECK_CONFIG", "")
+  if explicit.len > 0 { return explicit }
+  return kit.context_config_path("deck")
+}
+
+/// Loads saved contexts from `path` via `kit/context.dyn`, also honoring legacy flat `ca = "..."`.
+pub fn load_context_store_from(path: str) kit.ContextStore in region {
+  store := kit.context_load_file(path)
+  if store.entries.len == 1 && store.entries[0].cacert.len == 0 && path.len > 0 && fs.exists(path) {
+    raw := fs.read_text_bounded(path, 64 * 1024) catch ""
+    if raw.len > 0 {
+      tree := dcf.parse_value(raw) catch nil
+      legacy_ca := strings.trim(dcf_find_str(tree, "ca"))
+      if legacy_ca.len > 0 {
+        store.entries[0].cacert = legacy_ca
+      }
+    }
+  }
+  return store
+}
+
+/// Loads deck's CLI context store (respecting `DECK_CONFIG`, else XDG/legacy via `kit.context_load`).
+pub fn load_deck_contexts() kit.ContextStore in region {
+  explicit := env_or("DECK_CONFIG", "")
+  if explicit.len > 0 { return load_context_store_from(explicit) }
+  store := kit.context_load("deck")
+  if store.entries.len == 1 && store.entries[0].cacert.len == 0 && store.path.len > 0 && fs.exists(store.path) {
+    return load_context_store_from(store.path)
+  }
+  return store
+}
+
+/// Atomically saves `store` with mode `0600` (respecting `DECK_CONFIG`, else `kit.context_save`).
+pub fn save_deck_contexts(store: *const kit.ContextStore) !io.IoErr {
+  region scratch(label: "deck.cli.save_contexts", limit: 256 * 1024) {
+    explicit := env_or("DECK_CONFIG", "")
+    if explicit.len > 0 {
+      try kit.context_save_file(explicit, "deck", store)
+    } else {
+      try kit.context_save("deck", store)
+    }
+  }
+}
+
+/// Loads the active context entry from `path` as a `UserConfig`.
+pub fn load_user_config_from(path: str) UserConfig in region {
+  if path.len == 0 || !fs.exists(path) { return .{ path: path } }
+  meta := fs.metadata(path) catch .{}
+  store := load_context_store_from(path)
+  cur := kit.context_current(&store)
+  return .{
+    name: cur.name,
+    server: normalize_server_url(cur.server),
+    token: strings.trim(cur.token),
+    ca: strings.trim(cur.cacert),
+    path: path,
+    exists: true,
+    mode: meta.mode,
+  }
+}
+
+pub fn load_user_config() UserConfig in region {
+  store := load_deck_contexts()
+  if store.path.len == 0 || !fs.exists(store.path) { return .{ path: store.path } }
+  meta := fs.metadata(store.path) catch .{}
+  cur := kit.context_current(&store)
+  return .{
+    name: cur.name,
+    server: normalize_server_url(cur.server),
+    token: strings.trim(cur.token),
+    ca: strings.trim(cur.cacert),
+    path: store.path,
+    exists: true,
+    mode: meta.mode,
+  }
+}
+
+/// Loads active client credentials from the named context (if requested), the active saved
+/// context, or an auto-discovered `.deck-dev/dev.dcf` in `cwd` or a parent directory.
+pub fn load_active_client_config(context_name: str, cwd: str, err_out: *str) UserConfig in region {
+  err_out.* = ""
+  store := load_deck_contexts()
+  if context_name.len > 0 {
+    e := kit.context_find(&store, context_name)
+    if e.name.len == 0 {
+      names: [..]str
+      #reserve(&names, store.entries.len)
+      for item in store.entries { #push(&names, item.name) }
+      did := kit.did_you_mean(context_name, names[..])
+      if did.len > 0 {
+        err_out.* = strings.format("unknown context '{}' (did you mean '{}'?)", context_name, did)
+      } else {
+        err_out.* = strings.format("unknown context '{}' (run 'deck context list' to see saved contexts)", context_name)
+      }
+      return .{}
+    }
+    meta := fs.metadata(store.path) catch .{}
+    return .{
+      name: e.name,
+      server: normalize_server_url(e.server),
+      token: strings.trim(e.token),
+      ca: strings.trim(e.cacert),
+      path: store.path,
+      exists: true,
+      mode: meta.mode,
+    }
+  }
+  if store.entries.len > 0 {
+    meta := fs.metadata(store.path) catch .{}
+    cur := kit.context_current(&store)
+    return .{
+      name: cur.name,
+      server: normalize_server_url(cur.server),
+      token: strings.trim(cur.token),
+      ca: strings.trim(cur.cacert),
+      path: store.path,
+      exists: true,
+      mode: meta.mode,
+    }
+  }
+  dev_path := kit.find_upward(cwd, ".deck-dev/dev.dcf")
+  if dev_path.len > 0 {
+    cfg := load_user_config_from(dev_path)
+    cfg.from_dev_dir = true
+    return cfg
+  }
+  return .{ path: store.path }
+}
+
+/// Atomically writes `server`/`token`/`ca` as the `"default"` context at `path` with mode 0600.
+pub fn write_user_config_atomic(path: str, server: str, token: str, ca: str) !io.IoErr in region {
+  store := load_context_store_from(path)
+  store.path = path
+  kit.context_upsert(&store, .{
+    name: "default",
+    server: normalize_server_url(server),
+    token: token,
+    cacert: ca,
+  }, true)
+  try kit.context_save_file(path, "deck", &store)
+}
+
+/// Resolves effective client settings with strict precedence:
+/// CLI flags > DECK_SERVER/DECK_TOKEN/DECK_CA env > saved config.dcf / .deck-dev/dev.dcf > DefaultServer.
+/// Saved token and CA are strictly bound to the saved server URL and NEVER leaked to a
+/// different server URL.
+pub fn resolve_client_settings(
+  flag_server: str,
+  has_flag_server: bool,
+  flag_token: str,
+  has_flag_token: bool,
+  flag_ca: str,
+  has_flag_ca: bool,
+  env_server: str,
+  env_token: str,
+  env_ca: str,
+  saved: *const UserConfig,
+) ResolvedClientConfig {
+  server: str = ""
+  using_default := false
+  if has_flag_server && strings.trim(flag_server).len > 0 {
+    server = normalize_server_url(flag_server)
+  } else if strings.trim(env_server).len > 0 {
+    server = normalize_server_url(env_server)
+  } else if saved != nil && saved.server.len > 0 {
+    server = normalize_server_url(saved.server)
+  } else {
+    server = DefaultServer
+    using_default = true
+  }
+  if server == DefaultServer { using_default = true }
+
+  saved_server := ""
+  if saved != nil && saved.server.len > 0 { saved_server = normalize_server_url(saved.server) }
+  saved_matches := saved_server.len > 0 && server == saved_server
+
+  token: str = ""
+  if has_flag_token {
+    token = strings.trim(flag_token)
+  } else if strings.trim(env_token).len > 0 {
+    token = strings.trim(env_token)
+  } else if saved_matches && saved != nil {
+    token = saved.token
+  }
+
+  ca: str = ""
+  if has_flag_ca {
+    ca = strings.trim(flag_ca)
+  } else if strings.trim(env_ca).len > 0 {
+    ca = strings.trim(env_ca)
+  } else if saved_matches && saved != nil {
+    ca = saved.ca
+  }
+
+  return .{
+    server: server,
+    token: token,
+    ca: ca,
+    using_default_server: using_default,
+  }
+}
+
+fn read_stdin_token() str in region {
+  stdin_file := fs.adopt_handle(0)
+  raw := fs.read_contents(&stdin_file, 64 * 1024) catch { return "" }
+  return strings.trim(#cast(str, raw))
+}
+
+// --- login / logout / context / whoami ---
+
+const LoginBoolFlags: [2]str = ["--dev", "--json"]
+const LoginValFlags: [6]str = ["--server", "--token", "--token-file", "--ca", "--name", "--context"]
+
+fn cmd_login(args: []const str) i32 in region {
+  chk := check_cmd_flags("deck login", args, LoginBoolFlags[..], LoginValFlags[..])
+  if chk >= 0 { return chk }
+
+  dev := flag_present(args, "--dev", LoginValFlags[..])
+  as_json := flag_present(args, "--json", LoginValFlags[..])
+  pos := positional_args(args, LoginValFlags[..])
+  if pos.len > 1 {
+    console.eprintln("usage: deck login [URL] [--name NAME] [--token T | --token-file F | --dev] [--ca FILE] [--json]")
+    return 2
+  }
+
+  ctx_name := flag_value(args, "--name", LoginValFlags[..], flag_value(args, "--context", LoginValFlags[..], ""))
+  if ctx_name.len == 0 {
+    if dev {
+      ctx_name = "dev"
+    } else {
+      ctx_name = "default"
+    }
+  }
+
+  store := load_deck_contexts()
+  existing := kit.context_find(&store, ctx_name)
+  if existing.name.len == 0 { existing = kit.context_current(&store) }
+
+  has_srv_flag := flag_present(args, "--server", LoginValFlags[..])
+  if has_srv_flag && pos.len > 0 {
+    console.eprintln("deck login: pass either positional URL or --server URL, not both")
+    return 2
+  }
+  srv := ""
+  if has_srv_flag {
+    srv = flag_value(args, "--server", LoginValFlags[..], "")
+  } else if pos.len == 1 {
+    srv = pos[0]
+  } else if dev {
+    srv = env_or("DECK_SERVER", DefaultServer)
+  } else {
+    srv = env_or("DECK_SERVER", "")
+    if srv.len == 0 && existing.server.len > 0 { srv = existing.server }
+    if srv.len == 0 { srv = DefaultServer }
+  }
+  srv = normalize_server_url(srv)
+
+  ca := ""
+  if flag_present(args, "--ca", LoginValFlags[..]) {
+    ca = flag_value(args, "--ca", LoginValFlags[..], "")
+  } else {
+    ca = env_or("DECK_CA", "")
+    if ca.len == 0 && existing.server.len > 0 && srv == normalize_server_url(existing.server) {
+      ca = existing.cacert
+    }
+  }
+
+  has_tok_flag := flag_present(args, "--token", LoginValFlags[..])
+  has_tok_file := flag_present(args, "--token-file", LoginValFlags[..])
+  auth_sources: i32 = 0
+  if has_tok_flag { auth_sources += 1 }
+  if has_tok_file { auth_sources += 1 }
+  if dev { auth_sources += 1 }
+  if auth_sources > 1 {
+    console.eprintln("deck login: pass at most one of --token, --token-file, or --dev")
+    return 2
+  }
+
+  tok := ""
+  if has_tok_flag {
+    tok = strings.trim(flag_value(args, "--token", LoginValFlags[..], ""))
+  } else if has_tok_file {
+    tf := flag_value(args, "--token-file", LoginValFlags[..], "")
+    if tf.len == 0 {
+      console.eprintln("deck login: --token-file requires a path (or '-' for stdin)")
+      return 2
+    }
+    if tf == "-" {
+      tok = read_stdin_token()
+      if tok.len == 0 {
+        console.eprintln("deck login: stdin token is empty")
+        return 2
+      }
+    } else {
+      data := fs.read_text_bounded(tf, 64 * 1024) catch {
+        console.eprintln("deck login: cannot read --token-file '{}'", tf)
+        return 2
+      }
+      tok = strings.trim(data)
+      if tok.len == 0 {
+        console.eprintln("deck login: --token-file '{}' is empty", tf)
+        return 2
+      }
+    }
+  } else if dev {
+    tok = DevAdminToken
+  } else {
+    env_tok := env_or("DECK_TOKEN", "")
+    if env_tok.len > 0 {
+      tok = env_tok
+    } else {
+      pr := kit.read_secret(strings.format("Token for {}: ", srv))
+      if pr.cancelled {
+        console.eprintln("deck login: cancelled")
+        return 130
+      }
+      if !pr.ok {
+        console.eprintln("deck login: {}", pr.error)
+        return 2
+      }
+      if strings.trim(pr.value).len == 0 {
+        console.eprintln("deck login: token cannot be empty")
+        return 2
+      }
+      tok = strings.trim(pr.value)
+    }
+  }
+
+  if tok.len == 0 {
+    console.eprintln("deck login: token cannot be empty")
+    return 2
+  }
+
+  c := core.new_client(srv, tok, ca, 30) catch {
+    console.eprintln("deck login: server '{}' must be an http:// or https:// URL, and --ca a readable PEM bundle", srv)
+    return 2
+  }
+  defer core.close_client(c)
+
+  r := request(c, "GET", "/v1/whoami", "")
+  if !ok_reply(&r) { return exit_for(&r) }
+
+  cfg_path := user_config_path()
+  if cfg_path.len == 0 {
+    console.eprintln("deck login: cannot determine config path (set HOME, XDG_CONFIG_HOME, or DECK_CONFIG)")
+    return 1
+  }
+  store.path = cfg_path
+  kit.context_upsert(&store, .{
+    name: ctx_name,
+    server: srv,
+    token: tok,
+    cacert: ca,
+  }, true)
+  save_deck_contexts(&store) catch {
+    console.eprintln("deck login: cannot write credentials to '{}'", cfg_path)
+    return 1
+  }
+
+  if as_json {
+    console.println("{}", #cast(str, r.body))
+    return 0
+  }
+  w := json.unmarshal_bytes<WhoamiView>(r.body) catch .{}
+  if w.subject.len > 0 {
+    console.println("Logged in as {} ({}) @ {} [context: {}]", w.subject, w.role, srv, ctx_name)
+  } else {
+    console.println("Logged in to {} [context: {}]", srv, ctx_name)
+  }
+  console.println("Saved credentials to {} (mode 0600)", cfg_path)
+  return 0
+}
+
+const LogoutBoolFlags: [1]str = ["--all"]
+
+fn cmd_logout(args: []const str) i32 in region {
+  chk := check_cmd_flags("deck logout", args, LogoutBoolFlags[..], [])
+  if chk >= 0 { return chk }
+  all := flag_present(args, "--all", [])
+  pos := positional_args(args, [])
+  if pos.len > 1 || (all && pos.len > 0) {
+    console.eprintln("usage: deck logout [CONTEXT | --all]")
+    return 2
+  }
+  store := load_deck_contexts()
+  cfg_path := store.path
+  if cfg_path.len == 0 { cfg_path = user_config_path() }
+  if cfg_path.len == 0 || !fs.exists(cfg_path) {
+    console.println("Not logged in (no saved credentials found).")
+    return 0
+  }
+  if all {
+    fs.remove(cfg_path) catch {
+      console.eprintln("deck logout: cannot remove '{}'", cfg_path)
+      return 1
+    }
+    console.println("Logged out of all contexts (removed {}).", cfg_path)
+    return 0
+  }
+  if store.entries.len == 0 {
+    console.eprintln("deck logout: no saved contexts found in '{}' (pass --all to remove the file)", cfg_path)
+    return 1
+  }
+  target := store.current
+  if pos.len == 1 { target = pos[0] }
+  if target.len == 0 && store.entries.len > 0 { target = store.entries[0].name }
+  if !kit.context_remove(&store, target) {
+    console.eprintln("deck logout: context '{}' not found", target)
+    return 1
+  }
+  if store.entries.len == 0 {
+    fs.remove(cfg_path) catch {
+      console.eprintln("deck logout: cannot remove '{}'", cfg_path)
+      return 1
+    }
+    console.println("Logged out of '{}' (removed {}).", target, cfg_path)
+    return 0
+  }
+  save_deck_contexts(&store) catch {
+    console.eprintln("deck logout: cannot update '{}'", cfg_path)
+    return 1
+  }
+  console.println("Logged out of '{}' (active context is now '{}').", target, store.current)
+  return 0
+}
+
+const ContextBoolFlags: [1]str = ["--json"]
+
+fn format_contexts_json(store: *const kit.ContextStore) str in region {
+  b := strings.make_builder(256 + store.entries.len * 96)
+  strings.push(&b, "{\"current\":")
+  core.push_json_str(&b, store.current)
+  strings.push(&b, ",\"path\":")
+  core.push_json_str(&b, store.path)
+  strings.push(&b, ",\"contexts\":[")
+  for i in 0..store.entries.len {
+    if i > 0 { strings.push_byte(&b, ',') }
+    e := store.entries[i]
+    strings.push(&b, "{\"name\":")
+    core.push_json_str(&b, e.name)
+    strings.push(&b, ",\"server\":")
+    core.push_json_str(&b, e.server)
+    if e.cacert.len > 0 {
+      strings.push(&b, ",\"cacert\":")
+      core.push_json_str(&b, e.cacert)
+    }
+    strings.push(&b, ",\"current\":")
+    strings.push(&b, core.bool_text(e.name == store.current))
+    strings.push_byte(&b, '}')
+  }
+  strings.push(&b, "]}")
+  return strings.text(&b)
+}
+
+fn cmd_context(args: []const str) i32 in region {
+  if args.len == 0 { return cmd_context_list([]) }
+  sub := args[0]
+  if sub == "-h" || sub == "--help" {
+    _ = print_subcommand_help("context")
+    return 0
+  }
+  if strings.starts_with(sub, "-") {
+    // Allow `deck context --json` as shorthand for `deck context list --json`.
+    return cmd_context_list(args)
+  }
+  rest := args[1..]
+  case sub {
+    "list", "ls" => { return cmd_context_list(rest) }
+    "current" => { return cmd_context_current(rest) }
+    "use" => { return cmd_context_use(rest) }
+    "rm", "remove", "delete" => { return cmd_context_rm(rest) }
+    _ => {
+      suggest_subcommand("context", sub, ContextSubcommands[..])
+      return 2
+    }
+  }
+}
+
+fn cmd_context_list(args: []const str) i32 in region {
+  chk := check_cmd_flags("deck context list", args, ContextBoolFlags[..], [])
+  if chk >= 0 { return chk }
+  pos := positional_args(args, [])
+  if pos.len > 0 {
+    console.eprintln("usage: deck context list [--json]")
+    return 2
+  }
+  as_json := flag_present(args, "--json", [])
+  store := load_deck_contexts()
+  if as_json {
+    console.println("{}", format_contexts_json(&store))
+    return 0
+  }
+  if store.entries.len == 0 {
+    console.println("No saved contexts (run 'deck login' or 'deck server --dev').")
+    return 0
+  }
+  headers: [4]str = ["", "NAME", "SERVER", "CA"]
+  rows: [..][]const str
+  #reserve(&rows, store.entries.len)
+  for e in store.entries {
+    row := #alloc([]str, 4)
+    if e.name == store.current {
+      row[0] = "*"
+    } else {
+      row[0] = " "
+    }
+    row[1] = e.name
+    row[2] = e.server
+    if e.cacert.len > 0 {
+      row[3] = e.cacert
+    } else {
+      row[3] = "-"
+    }
+    #push(&rows, row[..])
+  }
+  color := kit.use_color(1)
+  console.println("{}", kit.format_table_styled(headers[..], rows[..], color))
+  return 0
+}
+
+fn cmd_context_current(args: []const str) i32 in region {
+  chk := check_cmd_flags("deck context current", args, ContextBoolFlags[..], [])
+  if chk >= 0 { return chk }
+  pos := positional_args(args, [])
+  if pos.len > 0 {
+    console.eprintln("usage: deck context current [--json]")
+    return 2
+  }
+  as_json := flag_present(args, "--json", [])
+  cwd := core.working_dir()
+  ctx_err := ""
+  active := load_active_client_config("", cwd, &ctx_err)
+  if active.server.len == 0 {
+    if as_json {
+      console.println("{}", "{\"name\":\"\",\"server\":\"\",\"path\":\"\"}")
+    } else {
+      console.eprintln("no active deck context (run 'deck login' or 'deck server --dev')")
+    }
+    return 1
+  }
+  if as_json {
+    b := strings.make_builder(192)
+    strings.push(&b, "{\"name\":")
+    core.push_json_str(&b, active.name)
+    strings.push(&b, ",\"server\":")
+    core.push_json_str(&b, active.server)
+    strings.push(&b, ",\"path\":")
+    core.push_json_str(&b, active.path)
+    if active.ca.len > 0 {
+      strings.push(&b, ",\"cacert\":")
+      core.push_json_str(&b, active.ca)
+    }
+    strings.push(&b, ",\"auto_dev\":")
+    strings.push(&b, core.bool_text(active.from_dev_dir))
+    strings.push_byte(&b, '}')
+    console.println("{}", strings.text(&b))
+    return 0
+  }
+  if active.from_dev_dir {
+    console.println("{}  {} (auto-discovered from {})", active.name, active.server, active.path)
+  } else {
+    console.println("{}  {}", active.name, active.server)
+  }
+  return 0
+}
+
+fn cmd_context_use(args: []const str) i32 in region {
+  chk := check_cmd_flags("deck context use", args, [], [])
+  if chk >= 0 { return chk }
+  pos := positional_args(args, [])
+  if pos.len != 1 {
+    console.eprintln("usage: deck context use NAME")
+    return 2
+  }
+  name := pos[0]
+  store := load_deck_contexts()
+  if !kit.context_use(&store, name) {
+    names: [..]str
+    #reserve(&names, store.entries.len)
+    for e in store.entries { #push(&names, e.name) }
+    did := kit.did_you_mean(name, names[..])
+    if did.len > 0 {
+      console.eprintln("deck context use: unknown context '{}' (did you mean '{}'?)", name, did)
+    } else {
+      console.eprintln("deck context use: unknown context '{}'", name)
+    }
+    return 1
+  }
+  save_deck_contexts(&store) catch {
+    console.eprintln("deck context use: cannot write config '{}'", store.path)
+    return 1
+  }
+  cur := kit.context_current(&store)
+  console.println("Switched active context to '{}' ({}).", cur.name, cur.server)
+  return 0
+}
+
+fn cmd_context_rm(args: []const str) i32 in region {
+  chk := check_cmd_flags("deck context rm", args, [], [])
+  if chk >= 0 { return chk }
+  pos := positional_args(args, [])
+  if pos.len != 1 {
+    console.eprintln("usage: deck context rm NAME")
+    return 2
+  }
+  name := pos[0]
+  store := load_deck_contexts()
+  if !kit.context_remove(&store, name) {
+    names: [..]str
+    #reserve(&names, store.entries.len)
+    for e in store.entries { #push(&names, e.name) }
+    did := kit.did_you_mean(name, names[..])
+    if did.len > 0 {
+      console.eprintln("deck context rm: unknown context '{}' (did you mean '{}'?)", name, did)
+    } else {
+      console.eprintln("deck context rm: unknown context '{}'", name)
+    }
+    return 1
+  }
+  cfg_path := store.path
+  if cfg_path.len == 0 { cfg_path = user_config_path() }
+  if store.entries.len == 0 {
+    if cfg_path.len > 0 && fs.exists(cfg_path) {
+      fs.remove(cfg_path) catch {
+        console.eprintln("deck context rm: cannot remove '{}'", cfg_path)
+        return 1
+      }
+    }
+    console.println("Removed context '{}' (no saved contexts remain).", name)
+    return 0
+  }
+  save_deck_contexts(&store) catch {
+    console.eprintln("deck context rm: cannot update '{}'", cfg_path)
+    return 1
+  }
+  console.println("Removed context '{}' (active context: '{}').", name, store.current)
+  return 0
+}
+
+fn cmd_whoami(args: []const str) i32 in region {
+  chk := check_cmd_flags("deck whoami", args, ClientBoolFlags[..], ClientValFlags[..])
+  if chk >= 0 { return chk }
+  pos := positional_args(args, ClientValFlags[..])
+  if pos.len > 0 {
+    console.eprintln("deck whoami: unexpected argument '{}'", pos[0])
+    console.eprintln("usage: deck whoami [CLIENT OPTIONS]")
+    return 2
+  }
+  c := client_for(args, ClientValFlags[..])
+  if c == nil { return 2 }
+  defer core.close_client(c)
+  r := request(c, "GET", "/v1/whoami", "")
+  if json_or_print(args, ClientValFlags[..], &r) || !ok_reply(&r) { return exit_for(&r) }
+  w := json.unmarshal_bytes<WhoamiView>(r.body) catch .{}
+  console.println("server:   {}", c.base)
+  console.println("subject:  {}", w.subject)
+  console.println("role:     {}", w.role)
+  if w.stacks.len > 0 { console.println("stacks:   {}", w.stacks) }
+  if w.pool.len > 0 { console.println("pool:     {}", w.pool) }
+  if w.token_id.len > 0 { console.println("token_id: {}", w.token_id) }
+  return 0
+}
+
+// --- deck server --config (deck.server.dcf) ---
+
+pub struct ServerFileConfig {
+  ok: bool,
+  error: str,
+  addr: str,
+  data_dir: str,
+  db: str,
+  admin_token_file: str,
+  tls_cert: str,
+  tls_key: str,
+  github_secret_file: str,
+  webhook_secret_file: str,
+  lease_secs: str,
+  poll_wait_secs: str,
+  secure_cookies: bool,
+  has_secure_cookies: bool,
+  port_file: str,
+  audit_anchor: str,
+  public_url: str,
+  outbound_ca: str,
+  github_token_file: str,
+  github_api: str,
+  github_status_details: bool,
+  has_github_status_details: bool,
+  oidc_issuer: str,
+  oidc_client_id: str,
+  oidc_client_secret_file: str,
+  oidc_scopes: str,
+  oidc_label: str,
+  oidc_api_tokens: bool,
+  has_oidc_api_tokens: bool,
+  pg_url_file: str,
+  pg_ca: str,
+  server_name: str,
+}
+
+const ServerConfigTopKeys: [33]str = [
+  "addr", "data_dir", "db", "admin_token_file", "tls_cert", "tls_key",
+  "github_secret_file", "webhook_secret_file", "lease_secs", "poll_wait_secs",
+  "secure_cookies", "port_file", "audit_anchor", "public_url", "outbound_ca",
+  "github_token_file", "github_api", "github_status_details",
+  "oidc_issuer", "oidc_client_id", "oidc_client_secret_file", "oidc_scopes",
+  "oidc_label", "oidc_api_tokens", "pg_url_file", "pg_ca", "server_name",
+  "tls", "webhook", "github", "oidc", "postgres", "pg",
+]
+
+fn dcf_expect_str(node: *const dcf.Value, name: str, out: *str) str in region {
+  if node.kind != .String { return strings.format("server config key '{}' must be a string", name) }
+  out.* = node.text
+  return ""
+}
+
+fn dcf_expect_bool(node: *const dcf.Value, name: str, out: *bool, has_out: *bool) str in region {
+  if node.kind != .Bool {
+    return strings.format("server config key '{}' must be a boolean (true or false)", name)
+  }
+  out.* = node.boolean
+  has_out.* = true
+  return ""
+}
+
+fn dcf_expect_int_str(node: *const dcf.Value, name: str, out: *str) str in region {
+  if node.kind == .Integer {
+    if node.negative {
+      out.* = strings.format("-{}", node.magnitude)
+    } else {
+      out.* = strings.format("{}", node.magnitude)
+    }
+    return ""
+  }
+  if node.kind == .String {
+    out.* = node.text
+    return ""
+  }
+  return strings.format("server config key '{}' must be an integer", name)
+}
+
+fn parse_server_config_section(section: str, obj: *const dcf.Value, cfg: *ServerFileConfig) str in region {
+  if obj.kind != .Table {
+    return strings.format("server config section '{}' must be a block", section)
+  }
+  c := obj.first
+  for c != nil {
+    k := c.key
+    err := ""
+    if section == "tls" {
+      case k {
+        "cert" => { err = dcf_expect_str(c, "tls.cert", &cfg.tls_cert) }
+        "key" => { err = dcf_expect_str(c, "tls.key", &cfg.tls_key) }
+        "secure_cookies" => { err = dcf_expect_bool(c, "tls.secure_cookies", &cfg.secure_cookies, &cfg.has_secure_cookies) }
+        _ => { return strings.format("unknown key '{}' in server config section 'tls'", k) }
+      }
+    } else if section == "webhook" {
+      case k {
+        "secret_file" => { err = dcf_expect_str(c, "webhook.secret_file", &cfg.webhook_secret_file) }
+        "github_secret_file" => { err = dcf_expect_str(c, "webhook.github_secret_file", &cfg.github_secret_file) }
+        "secret", "github_secret" => {
+          return strings.format("server config refuses inline 'webhook.{}'; use 'webhook.{}_file' instead", k, k)
+        }
+        _ => { return strings.format("unknown key '{}' in server config section 'webhook'", k) }
+      }
+    } else if section == "github" {
+      case k {
+        "secret_file" => { err = dcf_expect_str(c, "github.secret_file", &cfg.github_secret_file) }
+        "token_file" => { err = dcf_expect_str(c, "github.token_file", &cfg.github_token_file) }
+        "api" => { err = dcf_expect_str(c, "github.api", &cfg.github_api) }
+        "status_details" => { err = dcf_expect_bool(c, "github.status_details", &cfg.github_status_details, &cfg.has_github_status_details) }
+        "secret", "token" => {
+          return strings.format("server config refuses inline 'github.{}'; use 'github.{}_file' instead", k, k)
+        }
+        _ => { return strings.format("unknown key '{}' in server config section 'github'", k) }
+      }
+    } else if section == "oidc" {
+      case k {
+        "issuer" => { err = dcf_expect_str(c, "oidc.issuer", &cfg.oidc_issuer) }
+        "client_id" => { err = dcf_expect_str(c, "oidc.client_id", &cfg.oidc_client_id) }
+        "client_secret_file" => { err = dcf_expect_str(c, "oidc.client_secret_file", &cfg.oidc_client_secret_file) }
+        "scopes" => { err = dcf_expect_str(c, "oidc.scopes", &cfg.oidc_scopes) }
+        "label" => { err = dcf_expect_str(c, "oidc.label", &cfg.oidc_label) }
+        "api_tokens" => { err = dcf_expect_bool(c, "oidc.api_tokens", &cfg.oidc_api_tokens, &cfg.has_oidc_api_tokens) }
+        "client_secret" => {
+          return "server config refuses inline 'oidc.client_secret'; use 'oidc.client_secret_file' instead"
+        }
+        _ => { return strings.format("unknown key '{}' in server config section 'oidc'", k) }
+      }
+    } else if section == "postgres" || section == "pg" {
+      case k {
+        "url_file" => { err = dcf_expect_str(c, "postgres.url_file", &cfg.pg_url_file) }
+        "ca" => { err = dcf_expect_str(c, "postgres.ca", &cfg.pg_ca) }
+        "server_name" => { err = dcf_expect_str(c, "postgres.server_name", &cfg.server_name) }
+        "url" => {
+          return "server config refuses inline 'postgres.url'; use 'postgres.url_file' instead"
+        }
+        _ => { return strings.format("unknown key '{}' in server config section '{}'", k, section) }
+      }
+    }
+    if err.len > 0 { return err }
+    c = c.next
+  }
+  return ""
+}
+
+/// Parses a `deck.server.dcf` configuration file (supports both flat keys and structured
+/// `tls`, `webhook`, `github`, `oidc`, and `postgres` blocks). Refuses inline secret keys.
+pub fn parse_server_config_dcf(raw: str) ServerFileConfig in region {
+  cfg := ServerFileConfig{}
+  tree := dcf.parse_value(raw) catch {
+    return .{ error: "invalid DCF syntax in server config file" }
+  }
+  if tree == nil || tree.kind != .Table { return .{ error: "server config must be a DCF table" } }
+  c := tree.first
+  for c != nil {
+    k := c.key
+    err := ""
+    case k {
+      "addr" => { err = dcf_expect_str(c, k, &cfg.addr) }
+      "data_dir" => { err = dcf_expect_str(c, k, &cfg.data_dir) }
+      "db" => { err = dcf_expect_str(c, k, &cfg.db) }
+      "admin_token_file" => { err = dcf_expect_str(c, k, &cfg.admin_token_file) }
+      "tls_cert" => { err = dcf_expect_str(c, k, &cfg.tls_cert) }
+      "tls_key" => { err = dcf_expect_str(c, k, &cfg.tls_key) }
+      "github_secret_file" => { err = dcf_expect_str(c, k, &cfg.github_secret_file) }
+      "webhook_secret_file" => { err = dcf_expect_str(c, k, &cfg.webhook_secret_file) }
+      "lease_secs" => { err = dcf_expect_int_str(c, k, &cfg.lease_secs) }
+      "poll_wait_secs" => { err = dcf_expect_int_str(c, k, &cfg.poll_wait_secs) }
+      "secure_cookies" => { err = dcf_expect_bool(c, k, &cfg.secure_cookies, &cfg.has_secure_cookies) }
+      "port_file" => { err = dcf_expect_str(c, k, &cfg.port_file) }
+      "audit_anchor" => { err = dcf_expect_str(c, k, &cfg.audit_anchor) }
+      "public_url" => { err = dcf_expect_str(c, k, &cfg.public_url) }
+      "outbound_ca" => { err = dcf_expect_str(c, k, &cfg.outbound_ca) }
+      "github_token_file" => { err = dcf_expect_str(c, k, &cfg.github_token_file) }
+      "github_api" => { err = dcf_expect_str(c, k, &cfg.github_api) }
+      "github_status_details" => { err = dcf_expect_bool(c, k, &cfg.github_status_details, &cfg.has_github_status_details) }
+      "oidc_issuer" => { err = dcf_expect_str(c, k, &cfg.oidc_issuer) }
+      "oidc_client_id" => { err = dcf_expect_str(c, k, &cfg.oidc_client_id) }
+      "oidc_client_secret_file" => { err = dcf_expect_str(c, k, &cfg.oidc_client_secret_file) }
+      "oidc_scopes" => { err = dcf_expect_str(c, k, &cfg.oidc_scopes) }
+      "oidc_label" => { err = dcf_expect_str(c, k, &cfg.oidc_label) }
+      "oidc_api_tokens" => { err = dcf_expect_bool(c, k, &cfg.oidc_api_tokens, &cfg.has_oidc_api_tokens) }
+      "pg_url_file" => { err = dcf_expect_str(c, k, &cfg.pg_url_file) }
+      "pg_ca" => { err = dcf_expect_str(c, k, &cfg.pg_ca) }
+      "server_name" => { err = dcf_expect_str(c, k, &cfg.server_name) }
+      "tls", "webhook", "github", "oidc", "postgres", "pg" => {
+        err = parse_server_config_section(k, c, &cfg)
+      }
+      "admin_token", "github_secret", "webhook_secret", "github_token", "oidc_client_secret", "pg_url" => {
+        return .{ error: strings.format("server config refuses inline '{}'; use '{}_file' instead", k, k) }
+      }
+      _ => {
+        did := kit.did_you_mean(k, ServerConfigTopKeys[..])
+        if did.len > 0 {
+          return .{ error: strings.format("unknown server config key '{}' (did you mean '{}'?)", k, did) }
+        }
+        return .{ error: strings.format("unknown server config key '{}'", k) }
+      }
+    }
+    if err.len > 0 { return .{ error: err } }
+    c = c.next
+  }
+  cfg.ok = true
+  return cfg
+}
+
+pub fn load_server_config_file(path: str) ServerFileConfig in region {
+  raw := fs.read_text_bounded(path, 256 * 1024) catch {
+    return .{ error: strings.format("cannot read server config '{}'", path) }
+  }
+  res := parse_server_config_dcf(raw)
+  if !res.ok {
+    res.error = strings.format("{}: {}", path, res.error)
+  }
+  return res
+}
+
+// --- doctor (powered by kit/doctor.dyn) ---
+
+const DoctorBoolFlags: [1]str = ["--json"]
+const DoctorValFlags: [2]str = ["-f", "--file"]
+
+fn cmd_doctor(args: []const str) i32 in region {
+  chk := check_cmd_flags("deck doctor", args, DoctorBoolFlags[..], DoctorValFlags[..])
+  if chk >= 0 { return chk }
+  pos := positional_args(args, DoctorValFlags[..])
+  if pos.len > 0 {
+    console.eprintln("deck doctor: unexpected argument '{}'", pos[0])
+    console.eprintln("usage: deck doctor [--json] [-f FILE]")
+    return 2
+  }
+  as_json := flag_present(args, "--json", DoctorValFlags[..])
+  explicit_file := flag_value(args, "--file", DoctorValFlags[..], flag_value(args, "-f", DoctorValFlags[..], ""))
+
+  checks: [..]kit.DoctorCheck
+  #reserve(&checks, 12)
+
+  // 1. deck version
+  #push(&checks, .{
+    name: "deck",
+    status: .Ok,
+    detail: strings.format("v{}", core.deck_version()),
+  })
+
+  // 2. deck.dcf validity
+  cwd := core.working_dir()
+  recipe_path := core.find_recipe_path(cwd, explicit_file)
+  recipe_loaded := false
+  recipe_dir := cwd
+  dotenv_name := ""
+  dotenv_req := false
+  if recipe_path.len == 0 {
+    if explicit_file.len > 0 {
+      #push(&checks, .{
+        name: "deck.dcf",
+        status: .Fail,
+        detail: strings.format("file '{}' not found", explicit_file),
+        hint: "pass a valid path with -f/--file or run 'deck init'",
+      })
+    } else {
+      #push(&checks, .{
+        name: "deck.dcf",
+        status: .Ok,
+        detail: "none in current or parent directories (optional)",
+        hint: "run 'deck init' to scaffold a deck.dcf in this directory",
+      })
+    }
+  } else {
+    l := core.load_recipe_path(recipe_path, cwd)
+    if !l.ok {
+      #push(&checks, .{
+        name: "deck.dcf",
+        status: .Fail,
+        detail: l.error,
+        hint: "run 'deck validate' to inspect errors",
+      })
+    } else {
+      cyc := core.check_recipe_dep_cycles(&l.file)
+      if cyc.len > 0 {
+        #push(&checks, .{
+          name: "deck.dcf",
+          status: .Fail,
+          detail: strings.format("{}: {}", recipe_path, cyc),
+        })
+      } else {
+        recipe_loaded = true
+        recipe_dir = l.file.dir
+        dotenv_name = l.file.dotenv
+        dotenv_req = l.file.dotenv_required
+        def := core.default_recipe(&l.file)
+        if def != nil {
+          #push(&checks, .{
+            name: "deck.dcf",
+            status: .Ok,
+            detail: strings.format("{} ({} recipes, default: {})", recipe_path, l.file.recipes.len, def.name),
+          })
+        } else {
+          #push(&checks, .{
+            name: "deck.dcf",
+            status: .Ok,
+            detail: strings.format("{} ({} recipes)", recipe_path, l.file.recipes.len),
+          })
+        }
+      }
+    }
+  }
+
+  // 3. dcf binary & $deck schema prefix
+  #push(&checks, kit.check_binary_on_path("dcf", false, "install dcf for schema validation and editor LSP support"))
+  prefix_chk := kit.check_dcf_prefix("deck")
+  sdir := kit.default_schemas_dir("deck")
+  sfile := strings.format("{}/deck.schema.dcf", sdir)
+  if prefix_chk.status == .Ok {
+    if !fs.exists(sfile) {
+      prefix_chk.status = .Warn
+      prefix_chk.detail = strings.format("{} (deck.schema.dcf missing)", prefix_chk.detail)
+      prefix_chk.hint = "run 'deck schemas' to install deck.schema.dcf"
+    } else {
+      sver_path := strings.format("{}/.version", sdir)
+      installed_ver := strings.trim(fs.read_text_bounded(sver_path, 256) catch "")
+      if installed_ver.len > 0 && installed_ver != core.deck_version() {
+        prefix_chk.status = .Warn
+        prefix_chk.detail = strings.format("{} (schema v{}, deck v{})", prefix_chk.detail, installed_ver, core.deck_version())
+        prefix_chk.hint = "run 'deck schemas' to refresh installed schemas"
+      }
+    }
+  }
+  #push(&checks, prefix_chk)
+
+  // 4. dotenv (when configured in deck.dcf)
+  if recipe_loaded && dotenv_name.len > 0 {
+    dp := core.join_dir(recipe_dir, dotenv_name)
+    if fs.exists(dp) {
+      #push(&checks, .{ name: "dotenv", status: .Ok, detail: strings.format("{} found", dp) })
+    } else if dotenv_req {
+      #push(&checks, .{
+        name: "dotenv",
+        status: .Fail,
+        detail: strings.format("required dotenv '{}' is missing", dp),
+      })
+    } else {
+      #push(&checks, .{
+        name: "dotenv",
+        status: .Warn,
+        detail: strings.format("optional dotenv '{}' does not exist", dp),
+      })
+    }
+  }
+
+  // 5. Tool availability (git, optional dam, optional dial)
+  #push(&checks, kit.check_binary_on_path("git", false, "install git for 'deck server --dev' and 'deck worker'"))
+  #push(&checks, kit.check_binary_on_path("dam", false, "optional: install dam only for dam stacks and dam recipe steps"))
+  #push(&checks, kit.check_binary_on_path("dial", false, "optional: install dial for 'dial run -- deck run ...' secret injection"))
+
+  // 6. Active context / config & server reachability
+  ctx_err := ""
+  ucfg := load_active_client_config("", cwd, &ctx_err)
+  env_srv := env_or("DECK_SERVER", "")
+  env_tok := env_or("DECK_TOKEN", "")
+  env_ca := env_or("DECK_CA", "")
+  if ucfg.exists && (ucfg.mode & 0o077) != 0 {
+    #push(&checks, .{
+      name: "context",
+      status: .Warn,
+      detail: strings.format("{} is readable by group/others (expected mode 0600)", ucfg.path),
+      hint: strings.format("run 'chmod 600 {}'", ucfg.path),
+    })
+  } else if ucfg.exists && ucfg.server.len > 0 {
+    if ucfg.from_dev_dir {
+      #push(&checks, .{
+        name: "context",
+        status: .Ok,
+        detail: strings.format("{} -> {} (auto-discovered from {})", ucfg.name, ucfg.server, ucfg.path),
+      })
+    } else {
+      #push(&checks, .{
+        name: "context",
+        status: .Ok,
+        detail: strings.format("{} -> {} ({})", ucfg.name, ucfg.server, ucfg.path),
+      })
+    }
+  } else {
+    #push(&checks, .{
+      name: "context",
+      status: .Ok,
+      detail: "none configured (local recipe mode works without a server)",
+      hint: "run 'deck server --dev' or 'deck login' to connect to a server",
+    })
+  }
+
+  has_server_target := ucfg.server.len > 0 || env_srv.len > 0
+  if has_server_target {
+    rcfg := resolve_client_settings("", false, "", false, "", false, env_srv, env_tok, env_ca, &ucfg)
+    sc := core.new_client(rcfg.server, rcfg.token, rcfg.ca, 3) catch nil
+    if sc == nil {
+      #push(&checks, .{
+        name: "server",
+        status: .Fail,
+        detail: strings.format("invalid server URL '{}' or CA '{}'", rcfg.server, rcfg.ca),
+      })
+    } else {
+      defer core.close_client(sc)
+      hr := core.call(sc, "GET", "/v1/health", "") catch .{}
+      if hr.status == 0 {
+        #push(&checks, .{
+          name: "server",
+          status: .Warn,
+          detail: strings.format("{} is unreachable", rcfg.server),
+          hint: "start the server ('deck server --dev') or switch contexts ('deck context list')",
+        })
+      } else if hr.status >= 200 && hr.status < 300 {
+        if rcfg.token.len > 0 {
+          wr := core.call(sc, "GET", "/v1/whoami", "") catch .{}
+          if wr.status == 200 {
+            w := json.unmarshal_bytes<WhoamiView>(wr.body) catch .{}
+            #push(&checks, .{
+              name: "server",
+              status: .Ok,
+              detail: strings.format("{} reachable (authenticated as {} / {})", rcfg.server, w.subject, w.role),
+            })
+          } else {
+            #push(&checks, .{
+              name: "server",
+              status: .Warn,
+              detail: strings.format("{} reachable, but token rejected ({})", rcfg.server, wr.status),
+              hint: "run 'deck login' to refresh credentials",
+            })
+          }
+        } else {
+          #push(&checks, .{
+            name: "server",
+            status: .Ok,
+            detail: strings.format("{} reachable (no token configured)", rcfg.server),
+          })
+        }
+      } else {
+        #push(&checks, .{
+          name: "server",
+          status: .Warn,
+          detail: strings.format("{} returned health status {}", rcfg.server, hr.status),
+        })
+      }
+    }
+  }
+
+  return kit.run_doctor_report("deck", core.deck_version(), checks[..], as_json)
+}

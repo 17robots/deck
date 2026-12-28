@@ -1,12 +1,15 @@
-// Unit tests for CLI per-subcommand --help and Levenshtein "did you mean" suggestions.
+// Unit tests for CLI ergonomics, config precedence, security invariants, completions, and help.
 
 use "core/strings"
+use "std/fs"
 use "std/testing"
+use core "../core"
+use kit "../deps/kit"
 
 fn test_subcommand_help_is_rich_and_focused() {
-  subs: [29]str = [
-    "run", "r", "list", "show", "init", "schemas",
-    "server", "worker", "whoami",
+  subs: [36]str = [
+    "run", "r", "list", "show", "watch", "validate", "doctor", "init", "import", "schemas",
+    "server", "worker", "login", "logout", "context", "whoami",
     "stack", "pipeline", "stack list", "stack show", "stack create", "stack update", "stack delete",
     "runs", "runs list", "runs show", "runs logs", "runs plan",
     "runs trigger", "trigger", "runs approve", "approve",
@@ -43,5 +46,281 @@ fn test_suggest_command_builtins_and_recipes() {
     testing.expect(suggest_command("triger", recipes[..]) == "runs trigger", "trigger typo hint")
     testing.expect(suggest_command("nope", recipes[..]).len == 0, "no noisy suggestion for nope")
     testing.expect(suggest_command("zzzxyz", recipes[..]).len == 0, "no suggestion for unrelated input")
+  }
+}
+
+fn test_strip_recipe_arg_sep_and_leading_flags() {
+  a1: [3]str = ["--", "-k", "foo"]
+  r1 := strip_recipe_arg_sep(a1[..])
+  testing.expect(r1.len == 2 && r1[0] == "-k" && r1[1] == "foo", "strips single --")
+
+  a2: [3]str = ["--", "--", "-k"]
+  r2 := strip_recipe_arg_sep(a2[..])
+  testing.expect(r2.len == 2 && r2[0] == "--" && r2[1] == "-k", "preserves second --")
+
+  a3: [2]str = ["-k", "foo"]
+  r3 := strip_recipe_arg_sep(a3[..])
+  testing.expect(r3.len == 2 && r3[0] == "-k", "leaves non-sep args untouched")
+
+  testing.expect(is_local_runner_flag("-n"), "-n")
+  testing.expect(is_local_runner_flag("--dry-run"), "--dry-run")
+  testing.expect(is_local_runner_flag("-y"), "-y")
+  testing.expect(is_local_runner_flag("--yes"), "--yes")
+  testing.expect(is_local_runner_flag("-q"), "-q")
+  testing.expect(is_local_runner_flag("--quiet"), "--quiet")
+  testing.expect(is_local_runner_flag("-f"), "-f")
+  testing.expect(is_local_runner_flag("--file=ci.dcf"), "--file=ci.dcf")
+  testing.expect(is_local_runner_flag("--set=a=b"), "--set=a=b")
+  testing.expect(is_local_runner_flag("--dam"), "--dam")
+  testing.expect(!is_local_runner_flag("-h"), "-h is not local runner flag")
+  testing.expect(!is_local_runner_flag("-l"), "-l is not local runner flag")
+  testing.expect(!is_local_runner_flag("--unknown"), "unknown flag rejected")
+  testing.expect(!is_local_runner_flag("test"), "positional rejected")
+}
+
+fn test_client_config_precedence_and_url_binding() {
+  region {
+    saved := UserConfig{
+      server: "http://127.0.0.1:9300",
+      token: "tok-saved-local",
+      ca: "/etc/ssl/local.pem",
+      exists: true,
+    }
+
+    // 1. Saved config used when no CLI flags or env set.
+    r1 := resolve_client_settings("", false, "", false, "", false, "", "", "", &saved)
+    testing.expect(r1.server == "http://127.0.0.1:9300", "saved server")
+    testing.expect(r1.token == "tok-saved-local", "saved token used for matching server")
+    testing.expect(r1.ca == "/etc/ssl/local.pem", "saved ca used for matching server")
+
+    // 2. SECURITY: different --server MUST NOT receive saved token or saved CA!
+    r2 := resolve_client_settings("https://prod.example.com", true, "", false, "", false, "", "", "", &saved)
+    testing.expect(r2.server == "https://prod.example.com", "flag server wins")
+    testing.expect(r2.token.len == 0, "saved token NEVER leaked to different --server")
+    testing.expect(r2.ca.len == 0, "saved ca NEVER leaked to different --server")
+
+    // 3. SECURITY: different DECK_SERVER env MUST NOT receive saved token!
+    r3 := resolve_client_settings("", false, "", false, "", false, "https://staging.example.com", "", "", &saved)
+    testing.expect(r3.server == "https://staging.example.com", "env server wins over saved")
+    testing.expect(r3.token.len == 0, "saved token NEVER leaked to different DECK_SERVER")
+
+    // 4. Matching --server (ignoring trailing slash) still binds saved token.
+    r4 := resolve_client_settings("http://127.0.0.1:9300/", true, "", false, "", false, "", "", "", &saved)
+    testing.expect(r4.server == "http://127.0.0.1:9300", "normalized server")
+    testing.expect(r4.token == "tok-saved-local", "matching URL uses saved token")
+
+    // 5. CLI flag overrides env which overrides saved.
+    r5 := resolve_client_settings("", false, "tok-flag", true, "", false, "", "tok-env", "", &saved)
+    testing.expect(r5.token == "tok-flag", "CLI token beats env and saved")
+    r6 := resolve_client_settings("", false, "", false, "", false, "", "tok-env", "", &saved)
+    testing.expect(r6.token == "tok-env", "env token beats saved")
+
+    // 6. Fallback to DefaultServer when nothing configured.
+    empty := UserConfig{}
+    r7 := resolve_client_settings("", false, "", false, "", false, "", "", "", &empty)
+    testing.expect(r7.server == DefaultServer && r7.using_default_server, "default server fallback")
+  }
+}
+
+fn test_user_config_atomic_0600_roundtrip() {
+  region {
+    dir := strings.format("/tmp/deck-cfg-test-{}", core.random_hex(6))
+    path := strings.format("{}/deck/config.dcf", dir)
+    defer fs.remove_tree_in(dir) catch {}
+
+    write_user_config_atomic(path, "https://deck.example.com/", "deck_secret_123", "/tmp/ca.pem") catch {
+      testing.expect(false, "write_user_config_atomic failed")
+    }
+    meta := fs.metadata(path) catch {
+      testing.expect(false, "stat config failed")
+      return
+    }
+    testing.expect((meta.mode & 0o077) == 0, "config file has mode 0600 (no group/other bits)")
+
+    loaded := load_user_config_from(path)
+    testing.expect(loaded.exists, "loaded exists")
+    testing.expect(loaded.server == "https://deck.example.com", "server roundtrip normalized")
+    testing.expect(loaded.token == "deck_secret_123", "token roundtrip")
+    testing.expect(loaded.ca == "/tmp/ca.pem", "ca roundtrip")
+  }
+}
+
+fn test_local_recipe_hint_and_check_not_hijacked() {
+  region {
+    dir := strings.format("/tmp/deck-hint-test-{}", core.random_hex(6))
+    fs.make_directory_all(dir) catch { testing.expect(false, "mkdir") }
+    defer fs.remove_tree_in(dir) catch {}
+
+    p := strings.format("{}/deck.dcf", dir)
+    fs.write_text(p, "recipes {\n  audit { cmd = [echo, ok] }\n  check { cmd = [echo, checked] }\n}\n") catch {
+      testing.expect(false, "write deck.dcf")
+    }
+    hint := local_recipe_hint_for("audit", p, dir)
+    testing.expect(hint == "hint: deck.dcf has a local recipe 'audit'; run 'deck r audit' to execute it locally", hint)
+    testing.expect(local_recipe_hint_for("stack", p, dir).len == 0, "no hint when recipe absent")
+
+    // Verify `check` is NOT a built-in command so `deck check` always runs a repo's `check` recipe.
+    testing.expect(!is_server_cmd("check"), "check is not a server command")
+    for c in TopLevelCommands {
+      testing.expect(c != "check", "check must not be a top-level built-in")
+    }
+  }
+}
+
+fn test_nested_completions_bash_zsh_fish() {
+  region {
+    bash := render_deck_completions("bash")
+    testing.expect(strings.contains(bash, "'stack'"), "bash nested stack case")
+    testing.expect(strings.contains(bash, "'runs'"), "bash nested runs case")
+    testing.expect(strings.contains(bash, "approve"), "bash runs subcommands")
+    testing.expect(strings.contains(bash, "--no-worker"), "bash server --no-worker flag")
+    testing.expect(strings.contains(bash, "--no-dev-worker"), "bash server --no-dev-worker flag")
+    testing.expect(strings.contains(bash, "--config"), "bash server --config flag")
+    testing.expect(strings.contains(bash, "context"), "bash context command")
+    testing.expect(strings.contains(bash, "validate"), "bash validate command")
+    testing.expect(strings.contains(bash, "doctor"), "bash doctor command")
+    testing.expect(strings.contains(bash, "watch"), "bash watch command")
+    testing.expect(strings.contains(bash, "import"), "bash import command")
+    testing.expect(strings.contains(bash, "login"), "bash login command")
+
+    zsh := render_deck_completions("zsh")
+    testing.expect(strings.contains(zsh, "'stack'"), "zsh nested stack")
+    testing.expect(strings.contains(zsh, "'token'"), "zsh nested token")
+    testing.expect(strings.contains(zsh, "'context'"), "zsh nested context")
+    testing.expect(strings.contains(zsh, "watch"), "zsh dynamic watch")
+
+    fish := render_deck_completions("fish")
+    testing.expect(strings.contains(fish, "__fish_seen_subcommand_from stack"), "fish nested stack")
+    testing.expect(strings.contains(fish, "__fish_seen_subcommand_from runs"), "fish nested runs")
+    testing.expect(strings.contains(fish, "__fish_seen_subcommand_from context"), "fish nested context")
+    testing.expect(strings.contains(fish, "doctor"), "fish doctor command")
+  }
+}
+
+fn test_unknown_flags_reject_and_suggest_did_you_mean() {
+  region {
+    // Typo on list flag suggests --json.
+    s1 := scan_flags(["--jsno"], ListBoolFlags[..], ListValFlags[..])
+    testing.expect(!s1.ok, "typo rejected")
+    testing.expect(strings.contains(s1.error, "did you mean '--json'?"), s1.error)
+
+    // Runner-only flags (--dry-run, --yes, --dam) must be rejected on list and show.
+    for bad in ["--dry-run", "--yes", "--dam"] {
+      region scratch(label: "deck.test.flag_reject", limit: 64 * 1024) {
+        sl := scan_flags([bad], ListBoolFlags[..], ListValFlags[..])
+        testing.expect(!sl.ok, strings.format("list rejects {}", bad))
+        ss := scan_flags([bad], ShowBoolFlags[..], ShowValFlags[..])
+        testing.expect(!ss.ok, strings.format("show rejects {}", bad))
+      }
+    }
+
+    // Typo on server flag suggests --config.
+    s2 := scan_flags(["--confg", "deck.server.dcf"], ServerBoolFlags[..], ServerValFlags[..])
+    testing.expect(!s2.ok && strings.contains(s2.error, "did you mean '--config'?"), s2.error)
+  }
+}
+
+fn test_multi_context_store_legacy_ca_and_dev_autodiscovery() {
+  region {
+    dir := strings.format("/tmp/deck-ctx-test-{}", core.random_hex(6))
+    fs.make_directory_all(dir) catch { testing.expect(false, "mkdir") }
+    defer fs.remove_tree_in(dir) catch {}
+
+    cfg_path := strings.format("{}/config.dcf", dir)
+    store := kit.ContextStore{ path: cfg_path }
+    kit.context_upsert(&store, .{ name: "dev", server: "http://127.0.0.1:9300", token: "tok-dev-secret" }, true)
+    kit.context_upsert(&store, .{ name: "prod", server: "https://deck.example.com/", token: "tok-prod-secret", cacert: "/etc/ssl/prod.pem" }, false)
+    kit.context_save_file(cfg_path, "deck", &store) catch { testing.expect(false, "save multi-context") }
+
+    loaded := load_context_store_from(cfg_path)
+    testing.expect(loaded.current == "dev", "dev is current")
+    testing.expect(loaded.entries.len == 2, "two contexts persisted")
+    testing.expect(kit.context_use(&loaded, "prod"), "switch to prod")
+    cur := kit.context_current(&loaded)
+    testing.expect(cur.name == "prod" && cur.server == "https://deck.example.com" && cur.cacert == "/etc/ssl/prod.pem", "prod fields intact")
+
+    // JSON output MUST NEVER include raw bearer tokens.
+    js := format_contexts_json(&loaded)
+    testing.expect(strings.contains(js, "\"current\":\"prod\""), js)
+    testing.expect(!strings.contains(js, "tok-dev-secret") && !strings.contains(js, "tok-prod-secret"), "tokens redacted from context list JSON")
+
+    // Legacy flat config with `ca = "..."` still loads cleanly.
+    legacy_path := strings.format("{}/legacy.dcf", dir)
+    fs.write_text(legacy_path, "server = \"https://old.example.com\"\ntoken = \"tok-old\"\nca = \"/tmp/old-ca.pem\"\n") catch {
+      testing.expect(false, "write legacy")
+    }
+    legacy_uc := load_user_config_from(legacy_path)
+    testing.expect(legacy_uc.server == "https://old.example.com" && legacy_uc.token == "tok-old" && legacy_uc.ca == "/tmp/old-ca.pem", "legacy ca preserved")
+
+    // Auto-discovery of `.deck-dev/dev.dcf` from a nested subdirectory.
+    dev_dir := strings.format("{}/.deck-dev", dir)
+    sub_dir := strings.format("{}/services/api", dir)
+    fs.make_directory_all(dev_dir) catch { testing.expect(false, "mkdir dev_dir") }
+    fs.make_directory_all(sub_dir) catch { testing.expect(false, "mkdir sub_dir") }
+    dev_file := strings.format("{}/dev.dcf", dev_dir)
+    dev_entries: [1]kit.ContextEntry = [.{ name: "dev", server: "http://127.0.0.1:9399", token: "dev-tok-auto" }]
+    dev_store := kit.ContextStore{ current: "dev", entries: dev_entries[..], path: dev_file }
+    kit.context_save_file(dev_file, "deck", &dev_store) catch { testing.expect(false, "save dev.dcf") }
+    found := kit.find_upward(sub_dir, ".deck-dev/dev.dcf")
+    testing.expect(found == dev_file, "upward finds .deck-dev/dev.dcf")
+    dev_uc := load_user_config_from(found)
+    testing.expect(dev_uc.server == "http://127.0.0.1:9399" && dev_uc.token == "dev-tok-auto", "dev.dcf roundtrips")
+  }
+}
+
+fn test_server_config_dcf_parsing_and_security() {
+  region {
+    raw := `addr = "0.0.0.0:9300"
+db = "/var/lib/deck/deck.db"
+admin_token_file = "/run/secrets/admin.tok"
+lease_secs = 90
+poll_wait_secs = 20
+public_url = "https://deck.example.com"
+
+tls {
+  cert = "/etc/deck/cert.pem"
+  key = "/etc/deck/key.pem"
+  secure_cookies = true
+}
+
+webhook {
+  secret_file = "/run/secrets/wh.tok"
+  github_secret_file = "/run/secrets/gh-wh.tok"
+}
+
+oidc {
+  issuer = "https://idp.example.com"
+  client_id = "deck-web"
+  client_secret_file = "/run/secrets/oidc.tok"
+  api_tokens = true
+}
+
+postgres {
+  url_file = "/run/secrets/pg.url"
+  ca = "/etc/ssl/pg-ca.pem"
+  server_name = "deck-eu-1"
+}
+`
+    cfg := parse_server_config_dcf(raw)
+    testing.expect(cfg.ok, cfg.error)
+    testing.expect(cfg.addr == "0.0.0.0:9300", "addr")
+    testing.expect(cfg.db == "/var/lib/deck/deck.db", "db")
+    testing.expect(cfg.admin_token_file == "/run/secrets/admin.tok", "admin_token_file")
+    testing.expect(cfg.lease_secs == "90" && cfg.poll_wait_secs == "20", "ints")
+    testing.expect(cfg.tls_cert == "/etc/deck/cert.pem" && cfg.tls_key == "/etc/deck/key.pem" && cfg.secure_cookies, "tls")
+    testing.expect(cfg.webhook_secret_file == "/run/secrets/wh.tok" && cfg.github_secret_file == "/run/secrets/gh-wh.tok", "webhook")
+    testing.expect(cfg.oidc_issuer == "https://idp.example.com" && cfg.oidc_client_id == "deck-web" && cfg.oidc_api_tokens, "oidc")
+    testing.expect(cfg.pg_url_file == "/run/secrets/pg.url" && cfg.server_name == "deck-eu-1", "postgres")
+
+    // Inline secrets are refused.
+    bad_sec := parse_server_config_dcf("admin_token = \"plaintext-secret\"\n")
+    testing.expect(!bad_sec.ok && strings.contains(bad_sec.error, "admin_token_file"), bad_sec.error)
+
+    bad_oidc := parse_server_config_dcf("oidc {\n  client_secret = \"inline\"\n}\n")
+    testing.expect(!bad_oidc.ok && strings.contains(bad_oidc.error, "client_secret_file"), bad_oidc.error)
+
+    // Unknown keys suggest closest match.
+    bad_key := parse_server_config_dcf("publc_url = \"https://x.test\"\n")
+    testing.expect(!bad_key.ok && strings.contains(bad_key.error, "did you mean 'public_url'?"), bad_key.error)
   }
 }

@@ -1,4 +1,5 @@
-//@schema $deck/deck.schema.dcf
+//@schema $deck/deck
+default = verify
 shell = [bash, "-euo", pipefail, "-c"]
 
 vars {
@@ -26,11 +27,14 @@ recipes {
   }
 
   test {
-    doc = "Run core unit tests (plain, race, and memory sanitizer)"
+    doc = "Run core and CLI unit tests (plain, race, and memory sanitizer)"
     sh = """
       {{dyn}} test core
+      {{dyn}} test cli
       {{dyn}} test core --race
+      {{dyn}} test cli --race
       {{dyn}} test core --check-memory
+      {{dyn}} test cli --check-memory
       """
   }
 
@@ -60,9 +64,20 @@ recipes {
     sh = "{{dyn}} fmt ."
   }
 
-  schema {
+  schemas {
     doc = "Validate schemas/deck.schema.dcf"
+    aliases = [schema]
     sh = "{{dcf}} schema schemas/deck.schema.dcf"
+  }
+
+  install {
+    doc = "Build release binary and install to ${PREFIX:-$HOME/.local}/bin/deck"
+    deps = [release]
+    sh = """
+      dest="${PREFIX:-$HOME/.local}/bin"
+      mkdir -p "$dest"
+      install -m 755 build/deck "$dest/deck"
+      """
   }
 
   smoke {
@@ -114,7 +129,7 @@ recipes {
   }
 
   verify {
-    doc = "Run check, vet, test, schema, smoke, lint and site-check"
-    deps = [check, vet, test, schema, smoke, lint, "site-check"]
+    doc = "Run check, vet, test, schemas, smoke, lint and site-check"
+    deps = [check, vet, test, schemas, smoke, lint, "site-check"]
   }
 }

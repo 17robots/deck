@@ -72,7 +72,7 @@ fn ui_stack(res: *http.Response, req: *const http.Request, st: *ServerState) !io
     full_mode := ui_is_full(req, st)
     theme := ui_theme(req, st)
     pg := new_page()
-    shell_head(pg, s.name, strings.format("Stack {}", s.name), "stacks", pending, &p, 0, full_mode, strings.format("/ui/stacks/{}", s.name), theme)
+    shell_head(pg, s.name, strings.format("Stack {}", s.name), "stacks", pending, &p, 0, full_mode, strings.format("/ui/stacks/{}", s.name), theme, st.dev_mode)
     pg_print(pg, "<span class=\"badge\">{}</span>", s.target_kind)
     if s.drifted {
       pg_print(pg, "<span class=\"badge drifted\">drifted</span>")
@@ -374,7 +374,7 @@ fn ui_run(res: *http.Response, req: *const http.Request, st: *ServerState) !io.I
     } else {
       run_path = strings.format("/ui/runs/{}", r.id)
     }
-    shell_head(pg, r.id, strings.format("Run {}", r.id), "stacks", pending, &p, refresh, full_mode, run_path, theme)
+    shell_head(pg, r.id, strings.format("Run {}", r.id), "stacks", pending, &p, refresh, full_mode, run_path, theme, st.dev_mode)
     pg_print(pg, "<span class=\"{}\">{}</span><span class=\"badge\">{}</span>", state_badge_class(r.state), r.state, r.run_type)
     topbar_actions(pg)
     if active_run {

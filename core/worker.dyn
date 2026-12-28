@@ -17,6 +17,7 @@ use base64 "core/encoding/base64"
 use json "core/encoding/json"
 use "core/slice"
 use "core/strings"
+use atomic "core/sync/atomic"
 use "std/console"
 use "std/fs"
 use "std/process"
@@ -46,6 +47,10 @@ struct Worker {
   /// Short-timeout client for heartbeats so a slow server cannot stall pipe draining or deadlines.
   beat_client: *Client,
   signals: *signal.Watch,
+  /// Optional external stop flag for the embedded `--dev` worker thread (skips process-wide
+  /// signal watching, env scrubbing, subreaper/cgroup setup, and SIGPIPE toggling).
+  stop_flag: *atomic.AtomicU32,
+  embedded: bool,
   stopping: bool,
   ps: str,
   /// The worker's own cgroup, under which each job gets one ("" without cgroup delegation).
@@ -53,19 +58,27 @@ struct Worker {
 }
 
 fn lift_worker_watch(w: *Worker) {
-  if !WatchIgnoresSignals { return }
+  if w.embedded || !WatchIgnoresSignals { return }
   _ = stop_requested(w)
   signal.close(w.signals)
 }
 
 fn restore_worker_watch(w: *Worker) {
-  if !WatchIgnoresSignals { return }
+  if w.embedded || !WatchIgnoresSignals { return }
   nw := signal.watch(.{ interrupt: true, terminate: true }) catch { return }
   w.signals.* = #take(&nw)
 }
 
 fn stop_requested(w: *Worker) bool {
   if w.stopping { return true }
+  if w.stop_flag != nil {
+    if atomic.load_u32(w.stop_flag, atomic.Acquire) != 0 {
+      w.stopping = true
+      return true
+    }
+    return false
+  }
+  if w.signals == nil { return false }
   for {
     k := signal.poll(w.signals) catch { return w.stopping }
     case k {
@@ -74,6 +87,79 @@ fn stop_requested(w: *Worker) bool {
       .None => { return w.stopping }
       _ => {}
     }
+  }
+}
+
+fn worker_poll_loop(w: *Worker) i32 {
+  cfg := w.cfg
+  client := w.client
+  backoff: i64 = 1
+  for !stop_requested(w) {
+    region poll(label: "deck.worker.job", limit: 128 * 1024 * 1024) {
+      body := strings.format("{{\"name\":{},\"wait_secs\":{}}}", json_str(cfg.name), cfg.poll_wait_secs)
+      poll_err: str = ""
+      rep := Reply{}
+      for _ in 0..1 {
+        rep = call(client, "POST", "/v1/worker/poll", body) catch err {
+          poll_err = strings.format("{}", err)
+          break
+        }
+      }
+      if stop_requested(w) { break }
+      if rep.status == 0 || rep.status >= 500 {
+        if rep.status == 0 {
+          console.eprintln("deck worker: cannot reach {} ({}); retrying in {}s", client.base, poll_err, backoff)
+        } else {
+          console.eprintln("deck worker: server returned {} ({}); retrying in {}s", rep.status, clip(#cast(str, rep.body), 120), backoff)
+        }
+        sleep_unless_stopped(w, backoff)
+        if backoff < 30 { backoff *= 2 }
+        continue
+      }
+      backoff = 1
+      if rep.status == 401 || rep.status == 403 {
+        console.eprintln("deck worker: the server refused this worker token ({}): {}", rep.status, #cast(str, rep.body))
+        return 2
+      }
+      if rep.status == 204 { continue }
+      if rep.status != 200 {
+        console.eprintln("deck worker: poll answered {}: {}", rep.status, #cast(str, rep.body))
+        sleep_unless_stopped(w, 2)
+        continue
+      }
+      spec := json.unmarshal_bytes<JobSpec>(rep.body) catch {
+        console.eprintln("deck worker: cannot read the job the server sent")
+        continue
+      }
+      console.println("deck worker: run {} ({} {}, stack {})", spec.run_id, spec.run_type, spec.phase, spec.stack)
+      result := run_job(w, &spec)
+      console.println("deck worker: run {} {}", spec.run_id, result)
+    }
+    if cfg.once { break }
+  }
+  return 0
+}
+
+/// Runs an embedded background worker loop inside `deck server --dev` until `stop_flag` is set.
+pub fn run_embedded_worker(cfg: *const WorkerConfig, stop_flag: *atomic.AtomicU32) i32 {
+  region app(label: "deck.dev_worker.root") {
+    client := new_client(cfg.server, cfg.token, cfg.ca_file, cfg.poll_wait_secs + 30) catch err {
+      console.eprintln("deck dev-worker: invalid server '{}': {}", cfg.server, err)
+      return 2
+    }
+    defer close_client(client)
+    beat_client := new_client(cfg.server, cfg.token, cfg.ca_file, 15) catch err {
+      console.eprintln("deck dev-worker: cannot initialize heartbeat client: {}", err)
+      return 2
+    }
+    defer close_client(beat_client)
+    fs.make_directory_all(cfg.work_dir) catch {
+      console.eprintln("deck dev-worker: cannot create work-dir '{}'", cfg.work_dir)
+      return 1
+    }
+    ps := process.find_executable("ps") catch ""
+    w := Worker{ cfg: cfg, client: client, beat_client: beat_client, stop_flag: stop_flag, embedded: true, ps: ps }
+    return worker_poll_loop(&w)
   }
 }
 
@@ -129,50 +215,13 @@ pub fn run_worker(cfg: *const WorkerConfig) i32 {
     } else {
       console.eprintln("deck worker: note: this platform cannot contain jobs: a process a job starts with setsid can outlive it (SECURITY.md)")
     }
-    console.println("deck worker {} polling {} as '{}' (dam: {}, git: {})", deck_version(), client.base, cfg.name, cfg.dam, cfg.git)
-    backoff: i64 = 1
-    for !stop_requested(&w) {
-      region poll(label: "deck.worker.job", limit: 128 * 1024 * 1024) {
-        body := strings.format("{{\"name\":{},\"wait_secs\":{}}}", json_str(cfg.name), cfg.poll_wait_secs)
-        poll_err: str = ""
-        rep := Reply{}
-        for _ in 0..1 {
-          rep = call(client, "POST", "/v1/worker/poll", body) catch err {
-            poll_err = strings.format("{}", err)
-            break
-          }
-        }
-        if rep.status == 0 || rep.status >= 500 {
-          if rep.status == 0 {
-            console.eprintln("deck worker: cannot reach {} ({}); retrying in {}s", client.base, poll_err, backoff)
-          } else {
-            console.eprintln("deck worker: server returned {} ({}); retrying in {}s", rep.status, clip(#cast(str, rep.body), 120), backoff)
-          }
-          sleep_unless_stopped(&w, backoff)
-          if backoff < 30 { backoff *= 2 }
-          continue
-        }
-        backoff = 1
-        if rep.status == 401 || rep.status == 403 {
-          console.eprintln("deck worker: the server refused this worker token ({}): {}", rep.status, #cast(str, rep.body))
-          return 2
-        }
-        if rep.status == 204 { continue }
-        if rep.status != 200 {
-          console.eprintln("deck worker: poll answered {}: {}", rep.status, #cast(str, rep.body))
-          sleep_unless_stopped(&w, 2)
-          continue
-        }
-        spec := json.unmarshal_bytes<JobSpec>(rep.body) catch {
-          console.eprintln("deck worker: cannot read the job the server sent")
-          continue
-        }
-        console.println("deck worker: run {} ({} {}, stack {})", spec.run_id, spec.run_type, spec.phase, spec.stack)
-        result := run_job(&w, &spec)
-        console.println("deck worker: run {} {}", spec.run_id, result)
-      }
-      if cfg.once { break }
-    }
+    dam_label := cfg.dam
+    if dam_label.len == 0 { dam_label = "none (recipe pipelines only)" }
+    git_label := cfg.git
+    if git_label.len == 0 { git_label = "none" }
+    console.println("deck worker {} polling {} as '{}' (dam: {}, git: {})", deck_version(), client.base, cfg.name, dam_label, git_label)
+    code := worker_poll_loop(&w)
+    if code != 0 { return code }
     console.println("deck worker stopping")
     return 0
   }
@@ -351,7 +400,7 @@ fn run_step_internal(job: *Job, argv: []const str, dir: str, env: []const str, m
 /// worker (orphans included), so nothing a step starts lives on into the next step or job.
 fn step_cleanup(job: *Job) in region {
   n := job_cgroup_kill(&job.cg)
-  n += sweep_descendants(job.w.ps)
+  if !job.w.embedded { n += sweep_descendants(job.w.ps) }
   if n > 0 { log_line(job, strings.format("deck: killed {} process(es) the step left running", n)) }
 }
 
@@ -389,16 +438,16 @@ fn run_step_raw(job: *Job, argv: []const str, dir: str, env: []const str, mode: 
     group: true,
   }
   lift_worker_watch(job.w)
-  default_sigpipe()
+  if !job.w.embedded { default_sigpipe() }
   child := process.spawn(argv[0], argv, opts) catch {
-    ignore_sigpipe()
+    if !job.w.embedded { ignore_sigpipe() }
     restore_worker_watch(job.w)
     process.close_pipe(outp.output)
     process.close_pipe(errp.output)
     log_line(job, strings.format("deck: cannot start {}", argv[0]))
     return .{}
   }
-  ignore_sigpipe()
+  if !job.w.embedded { ignore_sigpipe() }
   restore_worker_watch(job.w)
   if contain { _ = job_cgroup_add(&job.cg, child.handle) }
   process.close_pipe(outp.output)
@@ -687,7 +736,7 @@ fn run_job(w: *Worker, spec: *const JobSpec) str in region {
     out = .{ outcome: "failed", error: strings.format("cannot create the workspace {}", ws) }
   }
   job_cgroup_close(&job.cg)
-  _ = sweep_descendants(w.ps)
+  if !w.embedded { _ = sweep_descendants(w.ps) }
   if !w.cfg.keep_workspaces {
     fs.remove_tree_in(ws) catch {}
   }
@@ -1019,6 +1068,9 @@ fn policy_paths(job: *Job, ws: str, src: str, out: *[..]str) str in region {
 
 fn job_steps(job: *Job, ws: str) JobOutcome in region {
   spec := job.spec
+  if job.w.cfg.git.len == 0 {
+    return job_failed(job, "git is not installed on this worker (pass --git or install git)")
+  }
   src := strings.format("{}/src", ws)
   plan_phase := spec.phase == "plan"
   why := checkout(job, ws, src)
@@ -1033,6 +1085,9 @@ fn job_steps(job: *Job, ws: str) JobOutcome in region {
   dir := join_path(src, spec.path)
   if !fs.exists(dir) { return job_failed(job, strings.format("the stack path '{}' does not exist at {}", spec.path, job.commit_sha)) }
   if spec.target_kind == TargetRecipe { return recipe_job(job, ws, src, dir, policies[..]) }
+  if job.w.cfg.dam.len == 0 {
+    return job_failed(job, "dam is not installed on this worker; dam stack/project runs require dam (pass --dam or install dam)")
+  }
   project := spec.target_kind == TargetProject
   if plan_phase {
     if spec.run_type == TypeDestroy { return destroy_check(job, dir, project) }
