@@ -5,6 +5,7 @@ use "core/io"
 use json "core/encoding/json"
 use "core/strings"
 use "std/time"
+use "core/mem"
 use atomic "core/sync/atomic"
 use kit "../deps/kit"
 
@@ -354,8 +355,8 @@ pub fn normalize_repo_url(url: str) str in region {
   for u.len > 0 && u[u.len - 1] == '/' { u = u[..u.len - 1] }
   u = strings.strip_suffix(u, ".git")
   for u.len > 0 && u[u.len - 1] == '/' { u = u[..u.len - 1] }
-  if is_local { return #clone(u) }
-  out := #alloc([]u8, u.len)
+  if is_local { return mem.clone(u) }
+  out := #alloc_many(u8, u.len)
   in_host := true
   for c, i in u {
     out[i] = c

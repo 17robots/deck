@@ -14,6 +14,7 @@
 use "core/bytes"
 use "std/process"
 use "std/time"
+use "core/mem"
 use unix "std/os/unix"
 
 struct Two {
@@ -51,26 +52,26 @@ fn collect_descendants(pids: []const isize, parents: []const isize, root: isize)
   region scratch(from: &out) {
     heads: map[isize]usize
     #reserve(&heads, pids.len)
-    next := #alloc([]isize, pids.len)
-    seen := #alloc([]bool, pids.len)
+    next := #alloc_many(isize, pids.len)
+    seen := #alloc_many(bool, pids.len)
     i := pids.len
     for i > 0 {
       i -= 1
       ppid := parents[i]
-      prev := heads[ppid] catch pids.len
-      if prev < pids.len {
-        next[i] = #cast(isize, prev)
+      pp := #get(&heads, ppid) catch nil
+      if pp != nil {
+        next[i] = #cast(isize, pp.*)
       } else {
         next[i] = -1
       }
-      heads[ppid] = i
+      #set(&heads, ppid, i)
     }
     k: usize = 0
     for k < tree.len {
       parent := tree[k]
-      idx := heads[parent] catch pids.len
+      hp := #get(&heads, parent) catch nil
       cur: isize = -1
-      if idx < pids.len { cur = #cast(isize, idx) }
+      if hp != nil { cur = #cast(isize, hp.*) }
       for cur >= 0 {
         u := #cast(usize, cur)
         if !seen[u] && pids[u] != root {
@@ -173,11 +174,11 @@ pub struct JobCgroup {
 }
 
 pub fn cgroup_base() str in region {
-  return #clone("")
+  return mem.clone("")
 }
 
 pub fn job_cgroup_open(base: str, name: str) JobCgroup in region {
-  return .{ path: #clone("") }
+  return .{ path: mem.clone("") }
 }
 
 pub fn job_cgroup_add(cg: *const JobCgroup, pid: isize) bool {

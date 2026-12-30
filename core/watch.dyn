@@ -8,6 +8,7 @@ use "std/fs"
 use watch "std/fs/watch"
 use "std/process/signal"
 use "std/time"
+use "core/mem"
 
 pub const WatchWaitTimeout: u8 = 0
 pub const WatchWaitChanged: u8 = 1
@@ -71,7 +72,7 @@ pub fn parse_gitignore(content: str) []IgnoreRule in region {
     }
     has_slash := find_byte(line, '/') < line.len
     #push(&out, .{
-      pattern: #clone(line),
+      pattern: mem.clone(line),
       negated: negated,
       dir_only: dir_only,
       anchored: anchored,
@@ -145,8 +146,8 @@ fn collect_watch_dirs_rec(
 ) in region {
   if depth > MaxWatchWalkDepth || out.len > limit { return }
   if !(cur_dir in seen.*) {
-    seen.*[cur_dir] = true
-    #push(out, #clone(cur_dir))
+    #set(seen, cur_dir, true)
+    #push(out, mem.clone(cur_dir))
     if out.len > limit { return }
   }
   entries := fs.list(cur_dir) catch { return }
@@ -174,7 +175,7 @@ fn hash_tree_rec(
   if depth > MaxWatchWalkDepth { return }
   entries := fs.list(cur_dir) catch { return }
   if entries.len == 0 { return }
-  names := #alloc([]str, entries.len)
+  names := #alloc_many(str, entries.len)
   n: usize = 0
   for *e in entries {
     if e.name == "." || e.name == ".." { continue }
@@ -314,7 +315,7 @@ pub fn dir_watcher_sync(dw: *DirWatcher, roots: []const str, recipe_path: str) b
     if recipe_path.len > 0 {
       rdir := watch_parent_of(recipe_path)
       if rdir.len > 0 && fs.exists(rdir) && !(rdir in seen) {
-        seen[rdir] = true
+        #set(&seen, rdir, true)
         #push(&dirs, rdir)
       }
     }
@@ -324,7 +325,7 @@ pub fn dir_watcher_sync(dw: *DirWatcher, roots: []const str, recipe_path: str) b
       if fs.is_file(m) {
         pdir := watch_parent_of(root)
         if pdir.len > 0 && fs.exists(pdir) && !(pdir in seen) {
-          seen[pdir] = true
+          #set(&seen, pdir, true)
           #push(&dirs, pdir)
         }
         continue
@@ -345,7 +346,7 @@ pub fn dir_watcher_sync(dw: *DirWatcher, roots: []const str, recipe_path: str) b
       return false
     }
     in dw.mem {
-      dw.storage = #alloc([]u8, 16 * 1024)
+      dw.storage = #alloc_many(u8, 16 * 1024)
       w := watch.open(dw.storage) catch {
         dw.os_active = false
         return false

@@ -6,7 +6,6 @@ use json "core/encoding/json"
 use "core/strings"
 use "std/console"
 use "std/fs"
-use "std/process"
 use core "../core"
 use dcf "../deps/dcf"
 use kit "../deps/kit"
@@ -562,7 +561,7 @@ fn cmd_context_list(args: []const str) i32 in region {
   rows: [..][]const str
   #reserve(&rows, store.entries.len)
   for e in store.entries {
-    row := #alloc([]str, 4)
+    row := #alloc_many(str, 4)
     if e.name == store.current {
       row[0] = "*"
     } else {

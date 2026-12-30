@@ -25,13 +25,13 @@ fn oidc_test_cfg() OidcConfig {
 }
 
 fn ec_private() []u8 in region {
-  k := #alloc([]u8, 32)
+  k := #alloc_many(u8, 32)
   _ = sha256.sum(k, "deck oidc test key")
   return k
 }
 
 fn ec_jwk(kid: str) Jwk in region {
-  pubkey := #alloc([]u8, 65)
+  pubkey := #alloc_many(u8, 65)
   p256.public_key(pubkey, ec_private()) catch { testing.expect(false, "public key") }
   return .{ kid: kid, kty: "EC", alg: "ES256", usage: "sig", x: pubkey[1..33], y: pubkey[33..65] }
 }
@@ -41,7 +41,7 @@ fn unhex(h: str) []u8 in region {
 }
 
 fn rsa_jwk(kid: str, n: str) Jwk in region {
-  e := #alloc([]u8, 3)
+  e := #alloc_many(u8, 3)
   e[0] = 1
   e[1] = 0
   e[2] = 1
@@ -56,7 +56,7 @@ fn rsa_sign(msg: []const u8, nh: str, dh: str) []u8 in region {
   prefix := unhex("3031300d060960864801650304020105000420")
   digest: [32]u8
   _ = sha256.sum(digest[..], msg)
-  em := #alloc([]u8, k)
+  em := #alloc_many(u8, k)
   em[0] = 0
   em[1] = 1
   ps := k - 3 - prefix.len - 32
@@ -64,7 +64,7 @@ fn rsa_sign(msg: []const u8, nh: str, dh: str) []u8 in region {
   em[2 + ps] = 0
   for i in 0..prefix.len { em[3 + ps + i] = prefix[i] }
   for i in 0..32 { em[3 + ps + prefix.len + i] = digest[i] }
-  out := #alloc([]u8, k)
+  out := #alloc_many(u8, k)
   rsa.modexp(out, em, d, n) catch { testing.expect(false, "modexp") }
   return out
 }
@@ -73,10 +73,10 @@ fn rsa_sign(msg: []const u8, nh: str, dh: str) []u8 in region {
 /// RS256 with the 2048-bit key, RS1024 with the short one; anything else unsigned).
 fn jws(header: str, claims: str, alg: str) str in region {
   input := strings.format("{}.{}", b64url_encode(header), b64url_encode(claims))
-  sig: []u8 = #alloc([]u8, 0)
+  sig: []u8 = #alloc_many(u8, 0)
   case alg {
     "ES256" => {
-      sig = #alloc([]u8, 64)
+      sig = #alloc_many(u8, 64)
       p256.sign(sig, input, ec_private()) catch { testing.expect(false, "sign") }
     }
     "RS256" => {
@@ -99,7 +99,7 @@ fn claims_with(body: str) str in region {
 }
 
 fn oidc_test_keys() []Jwk in region {
-  k := #alloc([]Jwk, 3)
+  k := #alloc_many(Jwk, 3)
   k[0] = ec_jwk("ec")
   k[1] = rsa_jwk("rsa", TestN2048)
   k[2] = rsa_jwk("short", TestN1024)
@@ -187,7 +187,7 @@ fn test_id_tokens_are_refused_when_anything_is_off() {
     expect_refused(strings.format("{}.x.y", t), "n1", "encrypted", "five parts (JWE)")
     expect_refused("abc", "n1", "not a JWS", "one part")
     expect_refused("", "n1", "missing", "empty")
-    big := #alloc([]u8, 17000)
+    big := #alloc_many(u8, 17000)
     for i in 0..big.len { big[i] = 'a' }
     expect_refused(#cast(str, big), "n1", "too large", "too large")
     expect_refused(strings.format("{}.{}.", b64url_encode("[1]"), b64url_encode(good)), "n1", "JSON object", "header not an object")
@@ -204,7 +204,7 @@ fn test_encodings_are_strict() {
     raw: []const u8 = "\xfb\xff\x00deck?>"
     enc := b64url_encode(raw)
     testing.expect(!strings.contains(enc, "+") && !strings.contains(enc, "/") && !strings.contains(enc, "="), "url alphabet, no padding")
-    back := b64url_decode(enc) catch #alloc([]u8, 0)
+    back := b64url_decode(enc) catch #alloc_many(u8, 0)
     testing.expect(bytes.equal(back, raw), "round trip")
     testing.expect(!decodes("YQ=="), "padding refused")
     testing.expect(!decodes("a+b/"), "standard alphabet refused")
@@ -371,7 +371,7 @@ fn test_sign_ins_under_way_are_sealed_single_use_and_expire() {
     // Every byte changed in turn: none opens.
     for i in 0..sealed.len {
       region scratch {
-        t := #alloc([]u8, sealed.len)
+        t := #alloc_many(u8, sealed.len)
         for j in 0..sealed.len { t[j] = sealed[j] }
         if t[i] == '0' {
           t[i] = '1'
@@ -401,7 +401,7 @@ fn test_sign_ins_under_way_are_sealed_single_use_and_expire() {
     testing.expect(use_oidc_state(d.store, "s1", now + 60) catch false, "first use")
     testing.expect(!(use_oidc_state(d.store, "s1", now + 60) catch true), "not twice")
     testing.expect(use_oidc_state(d.store, "s3", now + 60) catch false, "another state")
-    _ = use_oidc_state(d.store, "old", now - 1) catch false
+    _ = use_oidc_state(d.store, "old", now - 1) catch {}
     testing.expect(use_oidc_state(d.store, "s4", now + 60) catch false, "another")
     stale: i64 = -1
     q := db.prepare(d.store.db, "SELECT COUNT(*) FROM oidc_used WHERE expires_at < ?") catch { return }

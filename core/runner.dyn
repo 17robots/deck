@@ -12,6 +12,7 @@ use "std/process"
 use "std/process/signal"
 use "std/terminal"
 use "std/time"
+use "core/mem"
 use kit "../deps/kit"
 
 pub struct LocalOptions {
@@ -376,7 +377,7 @@ pub fn check_recipe_dep_cycles(f: *const RecipeFile) str in region {
   n := f.recipes.len
   if n == 0 { return "" }
   // 0 = unvisited, 1 = visiting (on stack), 2 = done
-  state := #alloc([]u8, n)
+  state := #alloc_many(u8, n)
   for i in 0..n { state[i] = 0 }
   for i in 0..n {
     if state[i] != 0 { continue }
@@ -587,7 +588,7 @@ pub fn show_recipe(opts: *const LocalOptions) i32 {
     if r.shell.len > 0 { console.println("  shell: {}", strings.join(r.shell, " ")) }
     if r.interpolate_args { console.println("  interpolate_args: true (warning: arguments interpolated into sh code)") }
     if r.env.len > 0 {
-      names := #alloc([]str, r.env.len)
+      names := #alloc_many(str, r.env.len)
       for i in 0..r.env.len { names[i] = r.env[i].name }
       console.println("  env: {}", strings.join(names, ", "))
     }
@@ -681,20 +682,20 @@ fn env_entries(base: []const KV, extra: []const KV) []str in region out_mem {
     idx_map: map[str]usize
     #reserve(&idx_map, base.len + extra.len)
     for *kv in base {
-      idx := idx_map[kv.name] catch merged.len
-      if idx < merged.len {
-        merged[idx].value = kv.value
+      ip := #get(&idx_map, kv.name) catch nil
+      if ip != nil {
+        merged[ip.*].value = kv.value
       } else {
-        idx_map[kv.name] = merged.len
+        #set(&idx_map, kv.name, merged.len)
         #push(&merged, kv.*)
       }
     }
     for *kv in extra {
-      idx := idx_map[kv.name] catch merged.len
-      if idx < merged.len {
-        merged[idx].value = kv.value
+      ip := #get(&idx_map, kv.name) catch nil
+      if ip != nil {
+        merged[ip.*].value = kv.value
       } else {
-        idx_map[kv.name] = merged.len
+        #set(&idx_map, kv.name, merged.len)
         #push(&merged, kv.*)
       }
     }
@@ -732,8 +733,8 @@ fn parse_dotenv_value(raw: str) str in region {
   v := trim_ascii(raw)
   if v.len == 0 { return "" }
   if v[0] == '\'' {
-    close := strings.find_byte(v[1..], '\'') catch { return #clone(v) }
-    return #clone(v[1..1 + close])
+    close := strings.find_byte(v[1..], '\'') catch { return mem.clone(v) }
+    return mem.clone(v[1..1 + close])
   }
   if v[0] == '"' {
     b := strings.make_builder(v.len)
@@ -761,15 +762,15 @@ fn parse_dotenv_value(raw: str) str in region {
       strings.push_byte(&b, c)
       i += 1
     }
-    return #clone(v)
+    return mem.clone(v)
   }
   // Unquoted: strip trailing ` # ...` comment.
   for i in 0..v.len {
     if v[i] == '#' && i > 0 && (v[i - 1] == ' ' || v[i - 1] == '\t') {
-      return #clone(trim_ascii(v[..i]))
+      return mem.clone(trim_ascii(v[..i]))
     }
   }
-  return #clone(v)
+  return mem.clone(v)
 }
 
 /// KEY=value lines of a dotenv file ('#' comments, optional quotes, optional `export `).
@@ -794,7 +795,7 @@ pub fn parse_dotenv(data: str) []KV in region {
     name := trim_ascii(line[..eq])
     if !valid_env_name(name) { continue }
     val := parse_dotenv_value(line[eq + 1..])
-    #push(&out, .{ name: #clone(name), value: val })
+    #push(&out, .{ name: mem.clone(name), value: val })
   }
   return out[..]
 }

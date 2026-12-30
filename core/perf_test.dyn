@@ -6,15 +6,11 @@
 // - Expanded SQLite prepared-statement cache (>128) and PostgreSQL SQL translation cache
 // - Compact evented server sizing defaults and config overrides
 
-use "core/io"
 use "core/strings"
 use atomic "core/sync/atomic"
-use "std/fs"
 use "std/net"
-use "std/net/http"
 use "std/net/http/evented"
 use "std/net/socket"
-use "std/sync"
 use "std/testing"
 use "std/thread/posix"
 use "std/time"

@@ -4,7 +4,7 @@
 // fixed libSystem surface without _NSGetEnviron, so it is looked up through the loader.
 
 use "core/bytes"
-use "core/strings"
+use "core/mem"
 use unix "std/os/unix"
 use heap_c "core/c"
 
@@ -33,7 +33,7 @@ pub fn process_env() []KV in region {
     entry := heap_c.bytes_from_string(p, 1024 * 1024) catch { continue }
     eq := bytes.find_byte(entry, '=') catch { continue }
     if eq == 0 { continue }
-    #push(&out, .{ name: #clone(#cast(str, entry[..eq])), value: #clone(#cast(str, entry[eq + 1..])) })
+    #push(&out, .{ name: mem.clone(#cast(str, entry[..eq])), value: mem.clone(#cast(str, entry[eq + 1..])) })
   }
   return out[..]
 }

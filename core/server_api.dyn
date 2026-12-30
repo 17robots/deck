@@ -8,7 +8,6 @@ use "core/slice"
 use "core/strings"
 use "std/net/http"
 use "std/net/http/evented"
-use "std/sync"
 use "std/time"
 
 fn send_reader_denied(res: *http.Response, st: *const ServerState, p: *const Principal) !io.IoErr in region {
@@ -74,14 +73,14 @@ fn h_stacks_list(res: *http.Response, req: *const http.Request, st: *ServerState
       try send_reader_denied(res, st, &p)
       return
     }
-    views := #alloc([]StackView, stacks.len)
+    views := #alloc_many(StackView, stacks.len)
     vi: usize = 0
     for i in 0..stacks.len {
       sname := stacks[i].name
       for vi < all_vars.len && strings.compare(all_vars[vi].stack, sname) < 0 { vi += 1 }
       vstart := vi
       for vi < all_vars.len && all_vars[vi].stack == sname { vi += 1 }
-      svars := #alloc([]StackVar, vi - vstart)
+      svars := #alloc_many(StackVar, vi - vstart)
       for j in vstart..vi { svars[j - vstart] = all_vars[j].v }
       views[i] = stack_view(&stacks[i], svars)
     }
@@ -145,7 +144,7 @@ fn h_stack_create(res: *http.Response, req: *const http.Request, st: *ServerStat
       return
     }
     if !parsed.ok {
-      try send_err(res, st, 400, parsed.error)
+      try send_err(res, st, parsed.status, parsed.error)
       return
     }
     if c.error.len > 0 {
@@ -179,7 +178,7 @@ fn h_stack_update(res: *http.Response, req: *const http.Request, st: *ServerStat
       return
     }
     if !parsed.ok {
-      try send_err(res, st, 400, parsed.error)
+      try send_err(res, st, parsed.status, parsed.error)
       return
     }
     if has_rename {
@@ -230,7 +229,7 @@ fn h_run_trigger(res: *http.Response, req: *const http.Request, st: *ServerState
       return
     }
     if !parsed.ok {
-      try send_err(res, st, 400, parsed.error)
+      try send_err(res, st, parsed.status, parsed.error)
       return
     }
     try send_outcome(res, st, &o, "id")
@@ -264,7 +263,7 @@ fn h_runs_list(res: *http.Response, req: *const http.Request, st: *ServerState) 
       try send_reader_denied(res, st, &p)
       return
     }
-    views := #alloc([]RunView, runs.len)
+    views := #alloc_many(RunView, runs.len)
     for i in 0..runs.len { views[i] = run_view(&runs[i]) }
     try send_json(res, st, 200, strings.format("{{\"runs\":{}}}", marshal_or<[]RunView>(views)))
   }
@@ -407,7 +406,7 @@ fn run_action(res: *http.Response, req: *const http.Request, st: *ServerState, a
       return
     }
     if !parsed.ok {
-      try send_err(res, st, 400, parsed.error)
+      try send_err(res, st, parsed.status, parsed.error)
       return
     }
     if c.error.len > 0 {
@@ -456,7 +455,7 @@ fn h_tokens_list(res: *http.Response, req: *const http.Request, st: *ServerState
       try send_admin_denied(res, st, &p)
       return
     }
-    views := #alloc([]TokenView, toks.len)
+    views := #alloc_many(TokenView, toks.len)
     for i in 0..toks.len {
       t := &toks[i]
       views[i] = .{ id: t.id, subject: t.subject, role: t.role, stacks: t.stacks, pool: t.pool, expires_at: t.expires_at, revoked: t.revoked, created_at: t.created_at }
@@ -499,7 +498,7 @@ fn h_token_create(res: *http.Response, req: *const http.Request, st: *ServerStat
       return
     }
     if !parsed.ok {
-      try send_err(res, st, 400, parsed.error)
+      try send_err(res, st, parsed.status, parsed.error)
       return
     }
     if c.error.len > 0 {
@@ -584,7 +583,7 @@ fn h_identity_map(res: *http.Response, req: *const http.Request, st: *ServerStat
       return
     }
     if !parsed.ok {
-      try send_err(res, st, 400, parsed.error)
+      try send_err(res, st, parsed.status, parsed.error)
       return
     }
     if c.error.len > 0 {
@@ -643,7 +642,7 @@ fn h_user_grant(res: *http.Response, req: *const http.Request, st: *ServerState)
       return
     }
     if !parsed.ok {
-      try send_err(res, st, 400, parsed.error)
+      try send_err(res, st, parsed.status, parsed.error)
       return
     }
     if c.error.len > 0 {
@@ -676,7 +675,7 @@ fn h_user_revoke(res: *http.Response, req: *const http.Request, st: *ServerState
       return
     }
     if !parsed.ok {
-      try send_err(res, st, 400, parsed.error)
+      try send_err(res, st, parsed.status, parsed.error)
       return
     }
     if c.error.len > 0 {
@@ -709,7 +708,7 @@ fn h_identity_unmap(res: *http.Response, req: *const http.Request, st: *ServerSt
       return
     }
     if !parsed.ok {
-      try send_err(res, st, 400, parsed.error)
+      try send_err(res, st, parsed.status, parsed.error)
       return
     }
     if c.error.len > 0 {
@@ -764,7 +763,7 @@ fn h_channels_list(res: *http.Response, req: *const http.Request, st: *ServerSta
       try send_admin_denied(res, st, &p)
       return
     }
-    views := #alloc([]ChannelView, rows.len)
+    views := #alloc_many(ChannelView, rows.len)
     for i in 0..rows.len { views[i] = channel_view(&rows[i]) }
     try send_json(res, st, 200, strings.format("{{\"channels\":{}}}", marshal_or<[]ChannelView>(views)))
   }
@@ -788,7 +787,7 @@ fn h_channel_save(res: *http.Response, req: *const http.Request, st: *ServerStat
       return
     }
     if !parsed.ok {
-      try send_err(res, st, 400, parsed.error)
+      try send_err(res, st, parsed.status, parsed.error)
       return
     }
     try send_outcome(res, st, &o, "channel")
@@ -862,7 +861,7 @@ fn h_deliveries_list(res: *http.Response, req: *const http.Request, st: *ServerS
       try send_admin_denied(res, st, &p)
       return
     }
-    views := #alloc([]DeliveryView, rows.len)
+    views := #alloc_many(DeliveryView, rows.len)
     for i in 0..rows.len { views[i] = delivery_view(&rows[i]) }
     try send_json(res, st, 200, strings.format("{{\"deliveries\":{}}}", marshal_or<[]DeliveryView>(views)))
   }
@@ -1050,7 +1049,7 @@ fn h_worker_poll(res: *http.Response, req: *const http.Request, st: *ServerState
     }
     parsed := try_parse_object(req)
     if !parsed.ok {
-      try send_err(res, st, 400, parsed.error)
+      try send_err(res, st, parsed.status, parsed.error)
       return
     }
     c := BodyCheck{}
@@ -1155,7 +1154,9 @@ fn poll_finish(res: *http.Response, _req: *const http.Request, job: *PollJob) !i
     }
     if failed {
       r := get_run(st.deck.store, run_id) catch .{}
-      if r.id.len > 0 { _ = move_run(st.deck, &r, StateFailed, "cannot prepare the job (a secret could not be opened with this server's master key?)") catch false }
+      if r.id.len > 0 {
+        _ = move_run(st.deck, &r, StateFailed, "cannot prepare the job (a secret could not be opened with this server's master key?)") catch {}
+      }
     } else {
       // From here the worker may be running the job: a lost lease is then a lost worker.
       // The job is sent only once handed_at is recorded, or a run the reaper takes for
@@ -1195,10 +1196,19 @@ fn h_worker_progress(res: *http.Response, req: *const http.Request, st: *ServerS
       return
     }
     body_ok := true
+    body_status: u16 = 400
+    body_err := "bad progress body"
     inp := ProgressIn{}
     for _ in 0..1 {
-      inp = json.unmarshal_bytes<ProgressIn>(req.body) catch {
+      inp = json.unmarshal_bytes<ProgressIn>(req.body) catch err {
         body_ok = false
+        case err {
+          .TooLarge(_) => {
+            body_status = 413
+            body_err = "request body is too large"
+          }
+          _ => {}
+        }
         break
       }
     }
@@ -1215,7 +1225,7 @@ fn h_worker_progress(res: *http.Response, req: *const http.Request, st: *ServerS
       return
     }
     if !body_ok {
-      try send_err(res, st, 400, "bad progress body")
+      try send_err(res, st, body_status, body_err)
       return
     }
     if !out.ok {
@@ -1234,10 +1244,19 @@ fn h_worker_complete(res: *http.Response, req: *const http.Request, st: *ServerS
       return
     }
     body_ok := true
+    body_status: u16 = 400
+    body_err := "bad completion body"
     inp := CompleteIn{}
     for _ in 0..1 {
-      inp = json.unmarshal_bytes<CompleteIn>(req.body) catch {
+      inp = json.unmarshal_bytes<CompleteIn>(req.body) catch err {
         body_ok = false
+        case err {
+          .TooLarge(_) => {
+            body_status = 413
+            body_err = "request body is too large"
+          }
+          _ => {}
+        }
         break
       }
     }
@@ -1254,7 +1273,7 @@ fn h_worker_complete(res: *http.Response, req: *const http.Request, st: *ServerS
       return
     }
     if !body_ok {
-      try send_err(res, st, 400, "bad completion body")
+      try send_err(res, st, body_status, body_err)
       return
     }
     try send_outcome(res, st, &o, "id")

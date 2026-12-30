@@ -46,7 +46,7 @@ fn test_sql_is_translated_for_postgres() {
 }
 
 fn stack_named(name: str) StackRecord {
-  return .{ name: name, repo_url: "https://git.example/x.git", branch: "main", target_kind: TargetRecipe, target: "ok", worker_pool: "default", proposed_pool: "proposed", timeout_secs: 60 }
+  return .{ name: name, repo_url: "https://git.example/x.git", target_kind: TargetRecipe, target: "ok", timeout_secs: 60 }
 }
 
 fn has_stack(d: *Deck, name: str) bool in region {

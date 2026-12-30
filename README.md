@@ -22,7 +22,7 @@ git push ──webhook──▶ deck server ◀──long-poll── deck worker
    reviewer ──approve──┘  runs, artifacts, logs, audit           steps after it, with the approved artifacts
 ```
 
-Status: 0.3.24. See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next, or walk through [`starter-stack`](https://github.com/17robots/starter-stack) (Stages 1–7).
+Status: 0.3.25. See [docs/ROADMAP.md](docs/ROADMAP.md) for what comes next, or walk through [`starter-stack`](https://github.com/17robots/starter-stack) (Stages 1–7).
 
 ![Deck Web Console](https://17robots.github.io/screenshots/deck.png)
 

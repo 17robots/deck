@@ -403,7 +403,7 @@ fn audit_outcome_badge_class(outcome: str) str {
 
 fn when(ts: i64) str in region {
   if ts == 0 { return "-" }
-  buf := #alloc([]u8, 40)
+  buf := #alloc_many(u8, 40)
   return http.format_date(buf, ts)
 }
 
@@ -509,7 +509,7 @@ fn form_check_status(fc: *const FormCheck) u16 {
 }
 
 fn read_form_value(fc: *FormCheck, req: *const http.Request, name: str, max: usize) str in region {
-  buf := #try_alloc([]u8, max) catch {
+  buf := #try_alloc_many(u8, max) catch {
     if fc.error.len == 0 {
       fc.too_large = true
       fc.error = strings.format("form field '{}' exceeds maximum allowed size", name)
@@ -533,7 +533,7 @@ fn read_form_value(fc: *FormCheck, req: *const http.Request, name: str, max: usi
 }
 
 fn form_value(req: *const http.Request, name: str, max: usize) str in region {
-  buf := #try_alloc([]u8, max) catch { return "" }
+  buf := #try_alloc_many(u8, max) catch { return "" }
   return http.form_or(req, name, buf, "") catch ""
 }
 
@@ -813,7 +813,7 @@ fn ui_oidc_start(res: *http.Response, req: *const http.Request, st: *ServerState
       try login_form(res, req, st, 404, "Single sign-on is not set up on this server.")
       return
     }
-    hint := clean_login_hint(http.query_or(req, "login_hint", #alloc([]u8, 256), "") catch "")
+    hint := clean_login_hint(http.query_or(req, "login_hint", #alloc_many(u8, 256), "") catch "")
     next := safe_ui_next(query_param(req, "next"))
     job := evented.job<OidcStartJob>(res)
     if job != nil {
@@ -1015,13 +1015,13 @@ fn ui_oidc_callback(res: *http.Response, req: *const http.Request, st: *ServerSt
       try login_form(res, req, st, 404, "Single sign-on is not set up on this server.")
       return
     }
-    perr := http.query_or(req, "error", #alloc([]u8, 256), "") catch ""
+    perr := http.query_or(req, "error", #alloc_many(u8, 256), "") catch ""
     if perr.len > 0 {
       try oidc_refused(res, req, st, 401, strings.format("the provider answered error={}", perr), "The identity provider did not sign you in.")
       return
     }
-    state := http.query_or(req, "state", #alloc([]u8, 256), "") catch ""
-    code := http.query_or(req, "code", #alloc([]u8, 4096), "") catch ""
+    state := http.query_or(req, "state", #alloc_many(u8, 256), "") catch ""
+    code := http.query_or(req, "code", #alloc_many(u8, 4096), "") catch ""
     sealed := http.cookie(req, cookie_name(st, OidcCookie)) catch ""
     l := open_oidc_login(&st.deck.store.master_key, &o.cfg, sealed, now_unix_secs())
     if state.len == 0 || code.len == 0 || l.verifier.len == 0 || !ct_equal(state, l.state) {
@@ -1279,7 +1279,7 @@ fn ui_stacks(res: *http.Response, req: *const http.Request, st: *ServerState) !i
     pg_print(pg, "</div>")
 
     if is_admin(&p) {
-      def := default_stack("")
+      def := StackRecord{}
       if stacks.len == 0 {
         pg_print(pg, "<details class=\"panel\" id=\"create-stack\" open><summary><span>+ Create stack / pipeline</span><span class=\"faint\">Admin</span></summary><div class=\"card-bd\"><form class=\"stack\" method=\"post\" action=\"/ui/stacks/create\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">", p.csrf)
       } else {

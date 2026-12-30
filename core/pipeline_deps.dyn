@@ -5,6 +5,7 @@
 use "core/bytes"
 use json "core/encoding/json"
 use "core/strings"
+use "core/mem"
 
 pub const MaxUpstreams: usize = 16
 /// Outputs a run may report, and their sizes.
@@ -93,7 +94,7 @@ pub fn parse_outputs(data: []const u8) ParsedOutputs in region {
         why = strings.format("'{}' is not a name (letters, digits and _, at most {})", clip(name, 40), MaxOutputNameBytes)
       } else if !valid_output_value(value) {
         why = strings.format("the value of {} is longer than {} bytes or holds a NUL", name, MaxOutputValueBytes)
-      } else if !put_output(&vars, #clone(name), #clone(value)) {
+      } else if !put_output(&vars, mem.clone(name), mem.clone(value)) {
         why = strings.format("more than {} outputs", MaxOutputs)
       }
     }
@@ -141,7 +142,7 @@ fn add_dam_output(raw_name: str, val_node: *const json.Value, vars: *[..]JobVar,
     why = strings.format("'{}' is not a valid output name", clip(raw_name, 40))
   } else if !valid_output_value(val) {
     why = strings.format("the value of {} is longer than {} bytes or holds a newline/NUL", name, MaxOutputValueBytes)
-  } else if !put_output(vars, name, #clone(val)) {
+  } else if !put_output(vars, name, mem.clone(val)) {
     why = strings.format("more than {} outputs", MaxOutputs)
   }
   if why.len > 0 && warns.len < 5 { #push(warns, strings.format("dam output {}: {}; skipped", clip(raw_name, 40), why)) }
@@ -329,18 +330,19 @@ pub fn upstream_list(csv: str) []str in region {
 /// `target`.
 fn reaches(nodes: *const map[str][]const str, max_depth: usize, at: str, target: str, path: *[..]str, seen: *map[str]bool, depth: usize) bool in region {
   if depth > max_depth { return false }
-  empty_ups: []const str
-  ups := nodes.*[at] catch empty_ups
+  ups_ptr := #get(nodes, at) catch nil
+  if ups_ptr == nil { return false }
+  ups := ups_ptr.*
   for u in ups {
     if u == target {
       #push(path, u)
       return true
     }
-    if seen.*[u] catch false { continue }
-    seen.*[u] = true
+    if u in seen.* { continue }
+    #set(seen, u, true)
     #push(path, u)
     if reaches(nodes, max_depth, u, target, path, seen, depth + 1) { return true }
-    _ = #pop(path) catch ""
+    _ = #pop(path) catch {}
   }
   return false
 }
@@ -355,19 +357,19 @@ pub fn check_upstreams(d: *Deck, name: str, ups: []const str) str in region {
   all_set: map[str]bool
   #reserve(&all_set, all.len)
   for *s in all {
-    all_set[s.name] = true
+    #set(&all_set, s.name, true)
     if s.name == name { continue }
-    nodes[s.name] = upstream_list(s.upstreams)
+    #set(&nodes, s.name, upstream_list(s.upstreams))
   }
   ups_seen: map[str]bool
   #reserve(&ups_seen, ups.len)
   for u in ups {
     if u == name { return "after: a pipeline cannot run after itself" }
-    if ups_seen[u] catch false { return strings.format("after: '{}' is listed twice", clip(u, 80)) }
-    ups_seen[u] = true
-    if !(all_set[u] catch false) { return strings.format("after: no pipeline '{}'", clip(u, 80)) }
+    if u in ups_seen { return strings.format("after: '{}' is listed twice", clip(u, 80)) }
+    #set(&ups_seen, u, true)
+    if !(u in all_set) { return strings.format("after: no pipeline '{}'", clip(u, 80)) }
   }
-  nodes[name] = ups
+  #set(&nodes, name, ups)
   path: [..]str
   seen: map[str]bool
   #reserve(&seen, all.len + 1)
@@ -443,8 +445,10 @@ pub fn trigger_downstream(d: *Deck, run_id: str) {
     inputs := json.marshal<RunInputs>(inp) catch { return }
     sha := r.commit_sha
     if sha.len > 12 { sha = sha[..12] }
+    iter := region(from: &scratch)
     for name in downs {
-      region iter(from: &scratch) {
+      #clear(&iter)
+      in iter {
         req := RunRequest{
           stack: name,
           run_type: TypeTracked,

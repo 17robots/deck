@@ -341,7 +341,7 @@ fn test_cancel_and_lease_expiry() {
     lost := trigger(d, "app", TypeTracked, ShaA)
     c := claim_next(d, "default", "w1", 1000)
     testing.expect(c.ok && c.run_id == lost, "claimed at t=1000")
-    _ = mark_run_handed(d.store, lost, sha256_str(c.lease)) catch false
+    _ = mark_run_handed(d.store, lost, sha256_str(c.lease)) catch {}
     testing.expect(reap_expired_leases(d, 1000 + d.lease_secs - 1) == 0, "the lease is still alive")
     testing.expect(reap_expired_leases(d, 1000 + d.lease_secs + 1) == 1, "an expired lease is reaped")
     r := run_of(d, lost)

@@ -9,6 +9,7 @@ use json "core/encoding/json"
 use "core/strings"
 use "std/fs"
 use "std/process"
+use "core/mem"
 
 fn env_kvs(env: []const str) []KV in region {
   out: [..]KV
@@ -37,13 +38,13 @@ fn env_kvs_without_secrets(env: []const str, secrets: []const JobVar) []KV in re
   region scratch(from: &out_mem) {
     sec_set: map[str]bool
     #reserve(&sec_set, secrets.len)
-    for *s in secrets { sec_set[s.name] = true }
+    for *s in secrets { #set(&sec_set, s.name, true) }
     in out_mem {
       for e in env {
         eq := find_byte(e, '=')
         if eq == 0 || eq >= e.len { continue }
         name := e[..eq]
-        if sec_set[name] catch false { continue }
+        if name in sec_set { continue }
         #push(&out, .{ name: name, value: e[eq + 1..] })
       }
     }
@@ -134,7 +135,7 @@ fn trusted_recipe(job: *Job, ws: str, src: str, rev: str, label: str, dir: str, 
 fn rev_of(job: *Job, ws: str, src: str, ref: str) str in region {
   r := git_ok(job, src, ws, ["rev-parse", ref], .Capture)
   if !exited_ok(&r) { return "" }
-  return #clone(trim_ascii(r.stdout))
+  return mem.clone(trim_ascii(r.stdout))
 }
 
 /// Saved dam plans of this run: by target.
@@ -494,11 +495,11 @@ fn recipe_apply(job: *Job, ws: str, src: str, dir: str, safe_env: []KV, env: []K
   new_paths: map[str]bool
   if files.len > 0 {
     #reserve(&new_paths, files.len)
-    for *nf in files { new_paths[nf.path] = true }
+    for *nf in files { #set(&new_paths, nf.path, true) }
   }
   total_size := size
   for *old in br.bundle.files {
-    if new_paths[old.path] catch false { continue }
+    if old.path in new_paths { continue }
     region scratch(label: "deck.worker.merge_artifact", limit: 16 * 1024 * 1024) {
       raw_old := base64.decode_str(old.data_b64) catch { return job_failed(job, "the reviewed artifact is damaged") }
       if total_size + raw_old.len > MaxArtifactBytes { return job_failed(job, "the run's artifacts exceed the 8 MiB encoded bundle limit (~6 MiB raw)") }

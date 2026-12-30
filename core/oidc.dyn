@@ -13,8 +13,8 @@ use json "core/encoding/json"
 use "core/slice"
 use "core/strings"
 use "core/io"
-use "std/net/http"
 use "std/sync"
+use "core/mem"
 
 pub struct OidcConfig {
   /// The issuer exactly as the provider names itself in tokens (https; http only to a
@@ -130,18 +130,19 @@ pub fn open_oidc_login(master: *const [32]u8, cfg: *const OidcConfig, sealed: st
   if sealed.len == 0 || sealed.len > 2048 { return .{} }
   key := purpose_key(master, "deck-oidc-login-key-v1")
   defer crypto_core.zeroize_value(&key)
-  region scratch(label: "deck.oidc.open_login", limit: 16 * 1024, zero_on_exit: true) {
+  buf: [8192]u8
+  region scratch(buf[..], label: "deck.oidc.open_login", zero_on_exit: true) {
     plain := open_with(&key, oidc_login_aad(cfg), sealed) catch ""
     if plain.len == 0 { return .{} }
     l := json.unmarshal<OidcLogin>(plain) catch .{}
     if l.state.len == 0 || l.nonce.len == 0 || l.verifier.len == 0 || now >= l.expires_at || l.expires_at > now + OidcLoginTtlSecs + OidcSkewSecs { return .{} }
     in out {
       return .{
-        state: #clone(l.state),
-        nonce: #clone(l.nonce),
-        verifier: #clone(l.verifier),
+        state: mem.clone(l.state),
+        nonce: mem.clone(l.nonce),
+        verifier: mem.clone(l.verifier),
         expires_at: l.expires_at,
-        next: #clone(l.next),
+        next: mem.clone(l.next),
       }
     }
   }
@@ -369,8 +370,8 @@ struct OidcView {
 }
 
 fn copy_jwk(k: *const Jwk) Jwk in region {
-  return .{ kid: #clone(k.kid), kty: #clone(k.kty), alg: #clone(k.alg), usage: #clone(k.usage),
-    n: #clone(k.n), e: #clone(k.e), x: #clone(k.x), y: #clone(k.y) }
+  return .{ kid: mem.clone(k.kid), kty: mem.clone(k.kty), alg: mem.clone(k.alg), usage: mem.clone(k.usage),
+    n: mem.clone(k.n), e: mem.clone(k.e), x: mem.clone(k.x), y: mem.clone(k.y) }
 }
 
 /// Copies the cached endpoints (and keys, with `want_keys`; filtered to `kid_hint` when
@@ -379,14 +380,14 @@ fn copy_jwk(k: *const Jwk) Jwk in region {
 fn copy_oidc_view(o: *Oidc, want_keys: bool, kid_hint: str) OidcView in region {
   disc := &o.disc
   kc := &o.keys_cache
-  v := OidcView{ ok: true, authorization: #clone(disc.authorization_endpoint), token: #clone(disc.token_endpoint) }
+  v := OidcView{ ok: true, authorization: mem.clone(disc.authorization_endpoint), token: mem.clone(disc.token_endpoint) }
   if want_keys {
     if kid_hint.len > 0 {
       n: usize = 0
       for *k in kc.keys {
         if k.kid == kid_hint { n += 1 }
       }
-      keys := #alloc([]Jwk, n)
+      keys := #alloc_many(Jwk, n)
       idx: usize = 0
       for *k in kc.keys {
         if k.kid == kid_hint {
@@ -396,7 +397,7 @@ fn copy_oidc_view(o: *Oidc, want_keys: bool, kid_hint: str) OidcView in region {
       }
       v.keys = keys
     } else {
-      keys := #alloc([]Jwk, kc.keys.len)
+      keys := #alloc_many(Jwk, kc.keys.len)
       for i in 0..kc.keys.len { keys[i] = copy_jwk(&kc.keys[i]) }
       v.keys = keys
     }
@@ -429,7 +430,7 @@ fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool, kid_hi
       why_buf: [240]u8
       why_len := slice.copy(why_buf[..], o.failed_why[..o.failed_len])
       sync.unlock(&o.lock)
-      return .{ error: #clone(#cast(str, why_buf[..why_len])) }
+      return .{ error: mem.clone(#cast(str, why_buf[..why_len])) }
     }
     if o.fetching {
       // Another request is fetching: wait for it, then look again.
@@ -457,7 +458,7 @@ fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool, kid_hi
       why_len: usize = 0
       region scratch(label: "deck.oidc.fetch", limit: 2 * 1024 * 1024) {
         disc := &o.disc
-        jwks_uri := #clone(disc.jwks_uri)
+        jwks_uri := mem.clone(disc.jwks_uri)
         sync.lock(&o.lock)
         o.readers -= 1
         if o.readers == 0 && o.updating { sync.condition_broadcast(&o.fetched) }
@@ -469,12 +470,12 @@ fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool, kid_hi
           in new_disc.mem {
             d := fetch_discovery(ob, o.cfg.issuer)
             if !d.ok {
-              in scratch { why = #clone(d.error) }
+              in scratch { why = mem.clone(d.error) }
             } else {
               new_disc.authorization_endpoint = d.authorization
               new_disc.token_endpoint = d.token
               new_disc.jwks_uri = d.jwks_uri
-              in scratch { disc_jwks_uri = #clone(d.jwks_uri) }
+              in scratch { disc_jwks_uri = mem.clone(d.jwks_uri) }
             }
           }
         }
@@ -512,7 +513,7 @@ fn oidc_view(o: *Oidc, ob: *const Outbound, want_keys: bool, force: bool, kid_hi
         o.fetching = false
         sync.condition_broadcast(&o.fetched)
         sync.unlock(&o.lock)
-        return .{ error: #clone(#cast(str, why_buf[..why_len])) }
+        return .{ error: mem.clone(#cast(str, why_buf[..why_len])) }
       }
       o.failed_at = 0
       if need_disc {
@@ -559,7 +560,7 @@ pub struct IdToken {
 }
 
 fn bad(why: str) IdToken in region {
-  return .{ error: #clone(why) }
+  return .{ error: mem.clone(why) }
 }
 
 /// A NumericDate claim (an integer, or a number with a fraction); `ok` false when missing.
@@ -727,7 +728,7 @@ pub fn verify_id_token(cfg: *const OidcConfig, keys: []const Jwk, token: str, no
     }
     verified := json.get<bool>(pay, "email_verified") catch false
     in out {
-      return .{ ok: true, sub: #clone(sub), email: #clone(clip(json_text(pay, "email"), 200)), email_verified: verified, name: #clone(clip(json_text(pay, "name"), 200)), exp: exp }
+      return .{ ok: true, sub: mem.clone(sub), email: mem.clone(clip(json_text(pay, "email"), 200)), email_verified: verified, name: mem.clone(clip(json_text(pay, "name"), 200)), exp: exp }
     }
   }
 }
@@ -737,13 +738,15 @@ pub fn verify_id_token(cfg: *const OidcConfig, keys: []const Jwk, token: str, no
 fn jwt_kid_hint(token: str) str in region out {
   if token.len == 0 || token.len > MaxTokenBytes { return "" }
   d1 := strings.find(token, ".") catch { return "" }
-  region scratch(label: "deck.oidc.kid_hint", limit: 64 * 1024) {
+  if d1 == 0 || d1 > 1024 { return "" }
+  buf: [4096]u8
+  region scratch(buf[..], label: "deck.oidc.kid_hint") {
     raw := b64url_decode(token[..d1]) catch { return "" }
     hdr := json.parse_borrowed_bytes(raw) catch { return "" }
     if json.kind(hdr) != .Object { return "" }
     kid := json_text(hdr, "kid")
     if kid.len == 0 || kid.len > 256 { return "" }
-    in out { return #clone(kid) }
+    in out { return mem.clone(kid) }
   }
 }
 
@@ -782,7 +785,7 @@ pub fn exchange_code(o: *const Oidc, ob: *const Outbound, endpoint: str, code: s
       .{ name: "User-Agent", value: strings.format("deck/{}", deck_version()) },
     ], body)
     if !r.ok {
-      in out { return .{ error: #clone(r.error) } }
+      in out { return .{ error: mem.clone(r.error) } }
     }
     doc := json.parse_borrowed_bytes(r.body) catch {
       in out { return .{ error: strings.format("the token endpoint answered {} without JSON", r.status) } }
@@ -792,6 +795,6 @@ pub fn exchange_code(o: *const Oidc, ob: *const Outbound, endpoint: str, code: s
     }
     idt := json_text(doc, "id_token")
     if idt.len == 0 { return .{ error: "the token endpoint sent no ID token (is 'openid' among the scopes?)" } }
-    in out { return .{ ok: true, id_token: #clone(idt) } }
+    in out { return .{ ok: true, id_token: mem.clone(idt) } }
   }
 }

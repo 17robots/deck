@@ -7,6 +7,7 @@
 
 use "core/strings"
 use "std/fs"
+use "core/mem"
 use dcf "../deps/dcf"
 use schemas "../schemas"
 
@@ -62,7 +63,7 @@ fn normalize_import_path(raw: str) str in region {
     if part == "." { continue }
     if part == ".." {
       if segs.len > 0 && segs[segs.len - 1] != ".." {
-        _ = #pop(&segs) catch ""
+        _ = #pop(&segs) catch {}
         continue
       }
       if is_abs { continue }
@@ -214,7 +215,7 @@ pub struct RecipeParam {
 pub fn recipe_params(f: *const RecipeFile, name: str) []RecipeParam in region {
   r := find_recipe(f, name)
   if r == nil || r.args.len == 0 { return [] }
-  out := #alloc([]RecipeParam, r.args.len)
+  out := #alloc_many(RecipeParam, r.args.len)
   for i in 0..r.args.len {
     a := &r.args[i]
     k := a.kind
@@ -335,7 +336,7 @@ fn load_err(msg: str) RecipeLoad {
 
 /// The default shell of `sh` steps.
 pub fn default_shell() []str in region {
-  out := #alloc([]str, 3)
+  out := #alloc_many(str, 3)
   out[0] = "sh"
   out[1] = "-eu"
   out[2] = "-c"
@@ -377,10 +378,10 @@ pub fn parse_arg_spec(spec: str) ArgDef in region {
   eq := find_byte(s, '=')
   if eq < s.len {
     a.has_default = true
-    a.default = #clone(s[eq + 1..])
+    a.default = mem.clone(s[eq + 1..])
     s = s[..eq]
   }
-  a.name = #clone(s)
+  a.name = mem.clone(s)
   return a
 }
 
@@ -393,7 +394,7 @@ fn str_list(v: *const dcf.Value) []str in region {
     c = c.next
   }
   if n == 0 { return [] }
-  out := #alloc([]str, n)
+  out := #alloc_many(str, n)
   i: usize = 0
   c = v.first
   for c != nil {
@@ -413,7 +414,7 @@ fn kv_list(v: *const dcf.Value) []KV in region {
     c = c.next
   }
   if n == 0 { return [] }
-  out := #alloc([]KV, n)
+  out := #alloc_many(KV, n)
   i: usize = 0
   c = v.first
   for c != nil {
@@ -760,18 +761,30 @@ pub fn parse_recipe_file_opts(src: str, dir: str, root_limit: str, allow_fs: boo
     counts: map[str]usize
     #reserve(&counts, total_names)
     for *r in f.recipes {
-      counts[r.name] = (counts[r.name] catch 0) + 1
+      cp := #get(&counts, r.name) catch nil
+      if cp != nil {
+        cp.* += 1
+      } else {
+        #set(&counts, r.name, 1)
+      }
       for al in r.aliases {
-        counts[al] = (counts[al] catch 0) + 1
+        ap := #get(&counts, al) catch nil
+        if ap != nil {
+          ap.* += 1
+        } else {
+          #set(&counts, al, 1)
+        }
       }
     }
     for *r in f.recipes {
       for al in r.aliases {
-        if (counts[al] catch 0) > 1 {
+        ap := #get(&counts, al) catch nil
+        if ap != nil && ap.* > 1 {
           in out { return load_err(strings.format("alias '{}' of recipe '{}' is already a recipe or an alias", al, r.name)) }
         }
       }
-      if (counts[r.name] catch 0) > 1 {
+      cp := #get(&counts, r.name) catch nil
+      if cp != nil && cp.* > 1 {
         in out { return load_err(strings.format("recipe '{}' is defined twice", r.name)) }
       }
     }
@@ -781,12 +794,12 @@ pub fn parse_recipe_file_opts(src: str, dir: str, root_limit: str, allow_fs: boo
         if w.len == 0 {
           in out { return load_err(strings.format("recipe '{}': an empty dep", r.name)) }
         }
-        if (counts[w] catch 0) == 0 {
+        if !(w in counts) {
           in out { return load_err(strings.format("recipe '{}': dep '{}' is not a recipe", r.name, w)) }
         }
       }
     }
-    if f.default_recipe.len > 0 && (counts[f.default_recipe] catch 0) == 0 {
+    if f.default_recipe.len > 0 && !(f.default_recipe in counts) {
       in out { return load_err(strings.format("default '{}' is not a recipe", f.default_recipe)) }
     }
   }

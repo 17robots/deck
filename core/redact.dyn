@@ -17,6 +17,7 @@ use crypto_core "core/crypto/core"
 use base64 "core/encoding/base64"
 use "core/slice"
 use "core/strings"
+use "core/mem"
 
 pub const Redacted: str = "[redacted]"
 /// Values shorter than this are not redacted: they would hide ordinary text.
@@ -61,8 +62,8 @@ pub fn redaction_patterns(secrets: []const str) []str in region out {
 
 fn add_pattern(list: *[..]str, seen: *map[str]bool, p: str, min: usize) in region {
   if p.len < min { return }
-  if seen.*[p] catch false { return }
-  seen.*[p] = true
+  if p in seen.* { return }
+  #set(seen, p, true)
   #push(list, p)
 }
 
@@ -217,7 +218,7 @@ fn build_index(patterns: []const str) PatternIndex in region {
   idx := PatternIndex{}
   for b in 0..256 { idx.heads[b] = -1 }
   if patterns.len == 0 { return idx }
-  idx.next = #alloc([]i32, patterns.len)
+  idx.next = #alloc_many(i32, patterns.len)
   i := patterns.len
   for i > 0 {
     i -= 1
@@ -365,7 +366,7 @@ pub fn redact_feed(r: *Redactor, chunk: []const u8, out: *strings.Builder) in re
     // Compact remaining tail in-place using a temporary copy only when half the buffer is consumed.
     rem := all.len - r.carry_off
     region scratch(from: &out_mem) {
-      tail := #clone(all[r.carry_off..])
+      tail := mem.clone(all[r.carry_off..])
       strings.clear(&r.carry)
       r.carry_off = 0
       in out_mem {

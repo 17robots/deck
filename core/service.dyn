@@ -9,6 +9,7 @@ use json "core/encoding/json"
 use "core/strings"
 use atomic "core/sync/atomic"
 use "std/sync"
+use "core/mem"
 use db "../db"
 
 /// A Sync condition-variable wake signal for background threads and long-poll waiters.
@@ -50,7 +51,7 @@ pub fn wake_wait(w: *const WakeSignal, gen: u64, wait_ns: i64) bool {
   defer sync.unlock(&w.lock)
   if atomic.load_u32(&w.stop, atomic.Acquire) != 0 { return false }
   if atomic.load_u64(&w.gen, atomic.Acquire) == gen {
-    _ = sync.condition_wait_timeout(&w.cond, &w.lock, wait_ns) catch .TimedOut
+    _ = sync.condition_wait_timeout(&w.cond, &w.lock, wait_ns) catch {}
   }
   return atomic.load_u32(&w.stop, atomic.Acquire) == 0
 }
@@ -131,17 +132,7 @@ pub const GitUserVar: str = "git_username"
 
 /// A new stack's settings before the JSON body is applied.
 pub fn default_stack(name: str) StackRecord {
-  return .{
-    name: name,
-    branch: "main",
-    target_kind: TargetStack,
-    target: "stack.dcf",
-    required_approvals: 1,
-    worker_pool: "default",
-    proposed_pool: "proposed",
-    timeout_secs: 3600,
-    github_comments: true,
-  }
+  return .{ name: name }
 }
 
 /// Why a stack's settings are unacceptable, or "".
@@ -191,7 +182,7 @@ pub fn protected_list(csv: str) []str in region {
     empty: []str
     return empty
   }
-  out := #alloc([]str, count)
+  out := #alloc_many(str, count)
   idx: usize = 0
   start = 0
   for i in 0..csv.len + 1 {
@@ -439,13 +430,13 @@ pub fn save_stack(d: *Deck, p: *const Principal, name: str, obj: *const json.Val
     unset_set: map[str]bool
     if ch.unset.len > 0 {
       #reserve(&unset_set, ch.unset.len)
-      for u in ch.unset { unset_set[u] = true }
+      for u in ch.unset { #set(&unset_set, u, true) }
     }
     for *ev in existing {
-      if !(unset_set[ev.name] catch false) { final_names[ev.name] = true }
+      if !(ev.name in unset_set) { #set(&final_names, ev.name, true) }
     }
   }
-  for *v in ch.set { final_names[v.name] = true }
+  for *v in ch.set { #set(&final_names, v.name, true) }
   if final_names.len > MaxVarsPerStack {
     return outcome_err(400, strings.format("a stack holds at most {} variables", MaxVarsPerStack))
   }
@@ -554,7 +545,7 @@ pub fn bc_args(c: *BodyCheck, obj: *const json.Value) []str in region {
     return empty
   }
   if n == 0 { return empty }
-  out := #alloc([]str, n)
+  out := #alloc_many(str, n)
   e := v.first
   i: usize = 0
   for e != nil && i < n {
@@ -682,22 +673,23 @@ pub fn claim_next(d: *Deck, pool: str, worker: str, now: i64) Claim in region ou
   if needs_held {
     hs := list_held_stacks(d.store) catch { return .{} }
     #reserve(&held, hs.len + candidates.len)
-    for sname in hs { held[sname] = true }
+    for sname in hs { #set(&held, sname, true) }
   }
+  sbuf: [2048]u8
   for *c in candidates {
     r := RunRecord{ id: c.id, stack: c.stack, run_type: c.run_type, state: c.state, commit_sha: c.commit_sha }
     to := StatePreparing
     if c.state == StateConfirmed {
       if c.config_version != c.stack_config_version {
-        _ = move_run(d, &r, StateFailed, "the stack's settings changed after this run was planned; trigger a new run") catch false
+        _ = move_run(d, &r, StateFailed, "the stack's settings changed after this run was planned; trigger a new run") catch {}
         continue
       }
       to = StateApplying
     } else if type_applies(c.run_type) {
-      if held[c.stack] catch false { continue }
-      held[c.stack] = true
+      if c.stack in held { continue }
+      #set(&held, c.stack, true)
     }
-    region scratch(label: "deck.service.claim", limit: 64 * 1024) {
+    region scratch(sbuf[..], label: "deck.service.claim") {
       lease := random_hex(24)
       hbuf: [64]u8
       won := claim_run(d.store, &r, to, clip(worker, 100), pool, sha256_hex_buf(hbuf[..], lease), now + d.lease_secs) catch false
@@ -708,7 +700,7 @@ pub fn claim_next(d: *Deck, pool: str, worker: str, now: i64) Claim in region ou
         record_audit(d.store, strings.format("worker:{}", clip(worker, 100)), "run_apply_start", c.stack, "ok", strings.format("run={} sha={}", c.id, c.commit_sha)) catch {}
       }
       in out {
-        return .{ ok: true, run_id: c.id, lease: #clone(lease), applying: applying }
+        return .{ ok: true, run_id: c.id, lease: mem.clone(lease), applying: applying }
       }
     }
   }
@@ -911,7 +903,7 @@ pub fn worker_progress(d: *Deck, run_id: str, pool: str, inp: *const ProgressIn,
   append_run_log(d, &r, inp.log)
   if inp.state == StatePlanning && r.state == StatePreparing {
     if r.commit_sha.len == 0 { return .{ status: 400, error: "report the checked-out commit before planning" } }
-    _ = move_run(d, &r, StatePlanning, "") catch false
+    _ = move_run(d, &r, StatePlanning, "") catch {}
   }
   extend_lease(d.store, r.id, now + d.lease_secs) catch {}
   return .{ ok: true, status: 200, cancel: r.cancel_requested }
@@ -974,7 +966,7 @@ pub fn worker_complete(d: *Deck, run_id: str, pool: str, inp: *const CompleteIn)
   worker_actor := strings.format("worker:{}", r.worker)
   applying := r.state == StateApplying
   if inp.outcome == "canceled" {
-    _ = move_run(d, &r, StateCanceled, "canceled") catch false
+    _ = move_run(d, &r, StateCanceled, "canceled") catch {}
     if applying {
       record_audit(d.store, worker_actor, "run_apply", r.stack, "canceled", strings.format("run={}", r.id)) catch {}
     }
@@ -986,7 +978,7 @@ pub fn worker_complete(d: *Deck, run_id: str, pool: str, inp: *const CompleteIn)
     persist_worker_meta(d, &r, inp, false)
     msg := clip(inp.error, 2000)
     if msg.len == 0 { msg = "the worker reported a failure" }
-    _ = move_run(d, &r, StateFailed, msg) catch false
+    _ = move_run(d, &r, StateFailed, msg) catch {}
     if applying {
       record_audit(d.store, worker_actor, "run_apply", r.stack, "failed", strings.format("run={} error={}", r.id, clip(msg, 300))) catch {}
     }
@@ -1025,7 +1017,7 @@ fn plan_complete(d: *Deck, run: *const RunRecord, inp: *const CompleteIn) Outcom
     // Who wrote the commits this run would apply, for the self-approval rule.
     if inp.commits.len == 0 { return outcome_err(400, "the worker did not report the run's commit range") }
     if inp.commits.len > MaxRangeCommits { return outcome_err(400, "too many commits in the range report") }
-    clean := #alloc([]RunCommit, inp.commits.len)
+    clean := #alloc_many(RunCommit, inp.commits.len)
     head_seen := false
     for i in 0..inp.commits.len {
       c := &inp.commits[i]
@@ -1248,7 +1240,7 @@ pub fn decide_run(d: *Deck, p: *const Principal, run_id: str, action: str, note:
     if r.state != StateUnconfirmed { return outcome_err(409, strings.format("run is {}, not unconfirmed", r.state)) }
     s := get_stack(d.store, r.stack) catch { return outcome_err(404, "stack not found") }
     if action == "approve" && r.config_version != s.config_version {
-      _ = move_run(d, &r, StateFailed, "the stack's settings changed after this run was planned; trigger a new run") catch false
+      _ = move_run(d, &r, StateFailed, "the stack's settings changed after this run was planned; trigger a new run") catch {}
       return outcome_err(409, "the stack's settings changed after this run was planned; it was failed, trigger a new run")
     }
     if action == "approve" && !s.allow_self_approval {
@@ -1389,14 +1381,14 @@ pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, a
     id_map := list_identities(d.store) catch { return "cannot read the identity map" }
     id_lookup: map[str]str
     #reserve(&id_lookup, id_map.len)
-    for *rec in id_map { id_lookup[rec.external] = rec.subject }
+    for *rec in id_map { #set(&id_lookup, rec.external, rec.subject) }
     for x in externals[..] {
-      who := id_lookup[x] catch ""
-      if who.len == 0 {
+      wp := #get(&id_lookup, x) catch nil
+      if wp == nil || wp.*.len == 0 {
         add_unique_set(&unmapped, &unmapped_seen, x)
         continue
       }
-      if who == approver {
+      if wp.* == approver {
         return strings.format("you are {} in this run (its author, or a pusher or author of its commits); another person must approve it", x)
       }
     }
@@ -1408,8 +1400,8 @@ pub fn approval_conflict(d: *Deck, r: *const RunRecord, s: *const StackRecord, a
 }
 
 fn add_unique_set(list: *[..]str, seen: *map[str]bool, x: str) in region {
-  if seen.*[x] catch false { return }
-  seen.*[x] = true
+  if x in seen.* { return }
+  #set(seen, x, true)
   #push(list, x)
 }
 
@@ -1439,7 +1431,7 @@ pub fn normalize_identity(raw: str) str in region {
     id := split_oidc_identity(t)
     if !valid_oidc_sub(id.sub) { return "" }
     if id.scoped && (!oidc_url_ok(id.issuer) || !valid_oidc_sub(id.issuer)) { return "" }
-    return #clone(t)
+    return mem.clone(t)
   }
   return ""
 }
@@ -1477,7 +1469,7 @@ pub fn shared_pool_warnings(d: *Deck) []str in region {
   stacks := list_stacks(d.store) catch []
   out: [..]str
   if stacks.len == 0 { return out[..] }
-  norm_repos := #alloc([]str, stacks.len)
+  norm_repos := #alloc_many(str, stacks.len)
   pools: [..]str
   seen_pools: map[str]bool
   #reserve(&seen_pools, stacks.len * 2)
@@ -1492,8 +1484,8 @@ pub fn shared_pool_warnings(d: *Deck) []str in region {
     for *s, i in stacks {
       if s.worker_pool != pool && s.proposed_pool != pool { continue }
       n := norm_repos[i]
-      if !(seen_repos[n] catch false) {
-        seen_repos[n] = true
+      if !(n in seen_repos) {
+        #set(&seen_repos, n, true)
         #push(&names, s.name)
       }
     }

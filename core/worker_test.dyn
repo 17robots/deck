@@ -44,7 +44,7 @@ fn test_redact_encoded_forms() {
         testing.expect(!strings.contains(redacted(s, enc), core), strings.format("alignment {}", k))
       }
     }
-    urlsafe_buf := #alloc([]u8, std.len)
+    urlsafe_buf := #alloc_many(u8, std.len)
     for i in 0..std.len {
       c := std[i]
       if c == '+' {
@@ -295,7 +295,7 @@ fn test_artifacts_never_follow_symbolic_links() {
 fn test_credentials_are_cleared_from_an_environment_block() {
   region {
     text := "PATH=/bin\u{0}DECK_WORKER_TOKEN=deck_secret\u{0}DECK_WORKER_TOKENX=keep\u{0}DECK_TOKEN=deck_other\u{0}HOME=/h"
-    block := #alloc([]u8, text.len)
+    block := #alloc_many(u8, text.len)
     for i in 0..text.len { block[i] = text[i] }
     testing.expect(env_block_holds(block, CredentialEnvNames[..]), "the block holds credentials")
     testing.expect(scrub_env_block(block, CredentialEnvNames[..]) == 2, "two entries cleared")

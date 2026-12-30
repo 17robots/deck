@@ -16,6 +16,7 @@ use "std/net/socket"
 use "std/net/tls"
 use "std/sync"
 use "std/time"
+use "core/mem"
 use db "../db"
 
 const OutboundPoolSlots: usize = 4
@@ -145,7 +146,7 @@ pub fn out_request(ob: *const Outbound, method: str, url: str, headers: []const 
     if slot >= 0 {
       idx := #cast(usize, slot)
       defer release_outbound_slot(ob.pool, idx)
-      r := http.client_fetch(&ob.pool.slots[idx].pool, url, #clone(method), headers, body, 0) catch err {
+      r := http.client_fetch(&ob.pool.slots[idx].pool, url, mem.clone(method), headers, body, 0) catch err {
         return .{ error: strings.format("{} {}: {}", method, url_display(url), err) }
       }
       return .{ ok: true, status: r.status, body: r.body }
@@ -154,7 +155,7 @@ pub fn out_request(ob: *const Outbound, method: str, url: str, headers: []const 
   pool := http.ClientPool{ timeout_ns: ob.timeout_secs * time.Second }
   if ob.anchors.len > 0 { pool.tls_anchors = ob.anchors }
   defer http.pool_close(&pool)
-  r := http.client_fetch(&pool, url, #clone(method), headers, body, 0) catch err {
+  r := http.client_fetch(&pool, url, mem.clone(method), headers, body, 0) catch err {
     return .{ error: strings.format("{} {}: {}", method, url_display(url), err) }
   }
   return .{ ok: true, status: r.status, body: r.body }
@@ -195,7 +196,7 @@ pub fn parse_smtp_url(url: str) SmtpUrl in region {
   if rest.len > 0 && rest[rest.len - 1] == '/' { rest = rest[..rest.len - 1] }
   at := strings.find_last_byte(rest, '@') catch rest.len
   if at < rest.len {
-    out.user = #clone(rest[..at])
+    out.user = mem.clone(rest[..at])
     rest = rest[at + 1..]
   }
   host := rest
@@ -251,7 +252,7 @@ pub fn parse_smtp_url(url: str) SmtpUrl in region {
       return out
     }
   }
-  out.host = #clone(host)
+  out.host = mem.clone(host)
   if out.insecure && !is_loopback_host(out.host) {
     out.error = "smtp+insecure:// sends mail (and any password) in clear text, so only to a loopback address; use smtps:// or smtp://"
     return out
@@ -366,7 +367,7 @@ fn smtp_reply(s: *Smtp, text: *str) u16!io.IoErr in region {
       is_final := (line.len >= 4 && line[3] == ' ') || line.len == 3 || (line.len == 4 && line[3] == '\r')
       if is_final {
         code := parse.value_bytes<u16>(line[..3]) catch { fail .InvalidInput }
-        text.* = #clone(trim_ascii(#cast(str, line)))
+        text.* = mem.clone(trim_ascii(#cast(str, line)))
         rest := s.have - (i + 1)
         _ = slice.move(s.buf[..rest], s.buf[i + 1..i + 1 + rest])
         s.have = rest
@@ -492,7 +493,7 @@ pub fn smtp_send_result(ob: *const Outbound, url: str, password: str, from: str,
   region scratch(label: "deck.outbound.smtp", limit: 2 * 1024 * 1024) {
     u := parse_smtp_url(url)
     if !u.ok {
-      in out { return .{ error: #clone(u.error), permanent: true } }
+      in out { return .{ error: mem.clone(u.error), permanent: true } }
     }
     if !valid_mail_address(from) { return .{ error: "the sender address is not valid", permanent: true } }
     if to.len == 0 { return .{ error: "no recipients", permanent: true } }
@@ -516,16 +517,16 @@ pub fn smtp_send_result(ob: *const Outbound, url: str, password: str, from: str,
     err: str = ""
     perm := false
     if !smtp_cmd(s, "", 220, 0, "the greeting", &err, nil) {
-      in out { return .{ error: #clone(err) } }
+      in out { return .{ error: mem.clone(err) } }
     }
     if !smtp_cmd(s, "EHLO deck\r\n", 250, 0, "EHLO", &err, nil) {
-      in out { return .{ error: #clone(err) } }
+      in out { return .{ error: mem.clone(err) } }
     }
     if !u.implicit_tls && !u.insecure {
       // STARTTLS is required: a server that does not offer it (or a man in the middle that
       // strips it) gets no mail and no password.
       if !smtp_cmd(s, "STARTTLS\r\n", 220, 0, "STARTTLS (the server must offer it; use smtps:// for TLS from the start)", &err, nil) {
-        in out { return .{ error: #clone(err) } }
+        in out { return .{ error: mem.clone(err) } }
       }
       // Anything already read past the STARTTLS reply was sent in clear text, by whoever sits
       // in the middle: it must not be taken for answers from inside TLS.
@@ -534,31 +535,31 @@ pub fn smtp_send_result(ob: *const Outbound, url: str, password: str, from: str,
         in out { return .{ error: strings.format("TLS with {}: {}", u.host, e) } }
       }
       if !smtp_cmd(s, "EHLO deck\r\n", 250, 0, "EHLO after STARTTLS", &err, nil) {
-        in out { return .{ error: #clone(err) } }
+        in out { return .{ error: mem.clone(err) } }
       }
     }
     if u.user.len > 0 {
       region auth_sec(label: "deck.outbound.smtp_auth", limit: 16 * 1024, zero_on_exit: true) {
         plain := strings.format("\x00{}\x00{}", u.user, password)
         if !smtp_cmd(s, strings.format("AUTH PLAIN {}\r\n", base64.encode_str(plain)), 235, 0, "AUTH", &err, nil) {
-          in out { return .{ error: #clone(err) } }
+          in out { return .{ error: mem.clone(err) } }
         }
       }
     }
     if !smtp_cmd(s, strings.format("MAIL FROM:<{}>\r\n", from), 250, 0, "MAIL FROM", &err, &perm) {
-      in out { return .{ error: #clone(err), permanent: perm } }
+      in out { return .{ error: mem.clone(err), permanent: perm } }
     }
     for a in to {
       if !smtp_cmd(s, strings.format("RCPT TO:<{}>\r\n", a), 250, 251, "RCPT TO", &err, &perm) {
-        in out { return .{ error: #clone(err), permanent: perm } }
+        in out { return .{ error: mem.clone(err), permanent: perm } }
       }
     }
     if !smtp_cmd(s, "DATA\r\n", 354, 0, "DATA", &err, &perm) {
-      in out { return .{ error: #clone(err), permanent: perm } }
+      in out { return .{ error: mem.clone(err), permanent: perm } }
     }
     msg := mail_text(from, to, subject, body)
     if !smtp_cmd(s, strings.format("{}.\r\n", msg), 250, 0, "the message", &err, &perm) {
-      in out { return .{ error: #clone(err), permanent: perm } }
+      in out { return .{ error: mem.clone(err), permanent: perm } }
     }
     _ = smtp_cmd(s, "QUIT\r\n", 221, 0, "QUIT", &err, &perm)
     if s.tls != nil {

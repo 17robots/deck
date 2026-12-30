@@ -3,9 +3,9 @@
 // `deck run` starts.
 
 use "core/bytes"
-use "core/strings"
 use unix "std/os/unix"
 use "std/fs"
+use "core/mem"
 
 /// Whether a signal watch leaves the watched signals ignored, which children inherit.
 pub const WatchIgnoresSignals: bool = false
@@ -32,7 +32,7 @@ pub fn process_env() []KV in region {
     start = i + 1
     eq := bytes.find_byte(entry, '=') catch { continue }
     if eq == 0 { continue }
-    #push(&out, .{ name: #clone(#cast(str, entry[..eq])), value: #clone(#cast(str, entry[eq + 1..])) })
+    #push(&out, .{ name: mem.clone(#cast(str, entry[..eq])), value: mem.clone(#cast(str, entry[eq + 1..])) })
   }
   return out[..]
 }

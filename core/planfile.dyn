@@ -7,6 +7,8 @@ use base64 "core/encoding/base64"
 use json "core/encoding/json"
 use "core/strings"
 use "std/sync"
+use "core/mem"
+use "core/math"
 
 /// The plan format dam applies (`dam plan --out`). dam's unrefreshed and snapshot plans are
 /// refused: apply would refuse them too.
@@ -116,7 +118,7 @@ fn add_plan_node(node: *const json.Value, f: *PlanFacts, actions: *[..]PlanActio
     if ak != .Array { return .{ error: "a plan file is not JSON" } }
     act_count := json.count(acts)
     if act_count > 0 {
-      stack_name := #clone(plan_str_field(node, "stack_name"))
+      stack_name := mem.clone(plan_str_field(node, "stack_name"))
       #reserve(actions, actions.len + act_count)
       it := acts.first
       for it != nil {
@@ -124,10 +126,10 @@ fn add_plan_node(node: *const json.Value, f: *PlanFacts, actions: *[..]PlanActio
         act := plan_str_field(it, "action")
         #push(actions, .{
           stack: stack_name,
-          address: #clone(plan_str_field(it, "address")),
-          action: #clone(act),
-          kind: #clone(plan_str_field(it, "kind")),
-          summary: #clone(plan_str_field(it, "summary")),
+          address: mem.clone(plan_str_field(it, "address")),
+          action: mem.clone(act),
+          kind: mem.clone(plan_str_field(it, "kind")),
+          summary: mem.clone(plan_str_field(it, "summary")),
         })
         if act != "noop" && act != "unchanged" { f.has_changes = true }
         it = it.next
@@ -152,10 +154,12 @@ pub fn plan_facts(data: []const u8) PlanFacts in region out {
       if fk != .Missing && fk != .Null {
         if fk != .Array { return .{ error: "the plan bundle is malformed" } }
         it := files.first
+        file_scratch := region(from: &scratch)
         for it != nil {
           if json.kind(it) != .Object { return .{ error: "the plan bundle is malformed" } }
           data_b64 := plan_str_field(it, "data_b64")
-          region file_scratch(from: &scratch) {
+          #clear(&file_scratch)
+          in file_scratch {
             raw := base64.decode_str(data_b64) catch { return .{ error: "a bundled plan is not base64" } }
             sub := json.parse_borrowed_bytes(raw) catch &json.Nil
             if json.kind(sub) != .Object { return .{ error: "a plan file is not JSON" } }
@@ -271,15 +275,15 @@ fn clone_plan_actions(src: []const PlanAction) []PlanAction in region {
     empty: []PlanAction
     return empty
   }
-  out := #alloc([]PlanAction, src.len)
+  out := #alloc_many(PlanAction, src.len)
   for i in 0..src.len {
     a := &src[i]
     out[i] = .{
-      stack: #clone(a.stack),
-      address: #clone(a.address),
-      action: #clone(a.action),
-      kind: #clone(a.kind),
-      summary: #clone(a.summary),
+      stack: mem.clone(a.stack),
+      address: mem.clone(a.address),
+      action: mem.clone(a.action),
+      kind: mem.clone(a.kind),
+      summary: mem.clone(a.summary),
     }
   }
   return out
@@ -325,7 +329,7 @@ fn pack_plan_actions(src: []const PlanAction) []u8 in region {
   for *a in src {
     total += 20 + a.stack.len + a.address.len + a.action.len + a.kind.len + a.summary.len
   }
-  buf := #try_alloc([]u8, total) catch {
+  buf := #try_alloc_many(u8, total) catch {
     empty: []u8
     return empty
   }
@@ -348,7 +352,7 @@ fn unpack_plan_actions(encoded: []const u8) []PlanAction in region {
   }
   pos: usize = 0
   count := #cast(usize, get_u32_le(encoded, &pos))
-  out := #alloc([]PlanAction, count)
+  out := #alloc_many(PlanAction, count)
   for i in 0..count {
     out[i] = .{
       stack: get_lp_str(encoded, &pos),
@@ -392,7 +396,7 @@ pub fn plan_cache_get(c: *PlanCache, digest: str) PlanCacheHit in region {
     empty: []PlanAction
     return .{ found: true, actions: empty }
   }
-  copy := #try_alloc([]u8, need) catch { return .{} }
+  copy := #try_alloc_many(u8, need) catch { return .{} }
   copied := false
   sync.lock(&c.lock)
   e := &c.entries[slot]
@@ -427,7 +431,7 @@ pub fn plan_cache_put(c: *PlanCache, digest: str, actions: []const PlanAction) {
   sync.lock(&c.lock)
   slot: usize = 0
   found_free := false
-  oldest_clock: u64 = #max(u64)
+  oldest_clock: u64 = math.max_value<u64>()
   for i in 0..PlanCacheSlots {
     e := &c.entries[i]
     if entry_matches_sha(e, digest) {

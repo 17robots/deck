@@ -107,7 +107,7 @@ fn test_secret_sealing() {
     k2[0] ^= 1
     wrong_ok := opens(&k2, "app", "TOKEN", sealed)
     testing.expect(!wrong_ok, "the wrong master key fails")
-    flipped := #alloc([]u8, sealed.len)
+    flipped := #alloc_many(u8, sealed.len)
     for i in 0..sealed.len { flipped[i] = sealed[i] }
     last := flipped.len - 1
     if flipped[last] == '0' { flipped[last] = '1' } else { flipped[last] = '0' }
@@ -133,7 +133,7 @@ fn test_hmac_signatures() {
     body: []const u8 = "{\"ref\":\"refs/heads/main\"}"
     sig := strings.format("sha256={}", hmac_sha256_hex("hook-secret", body))
     testing.expect(verify_hmac_signature("hook-secret", body, sig), "valid signature")
-    upper := #alloc([]u8, sig.len)
+    upper := #alloc_many(u8, sig.len)
     for c, i in sig { upper[i] = c }
     for i in 7..upper.len { upper[i] = bytes.ascii_upper(upper[i]) }
     testing.expect(verify_hmac_signature("hook-secret", body, #cast(str, upper)), "hex case does not matter")
@@ -291,7 +291,7 @@ fn test_tokens_in_store() {
     testing.expect(got.subject == "alice" && got.role == RoleWriter, "lookup by value")
     rows := list_tokens(st) catch []
     testing.expect(rows.len == 1 && !strings.contains(rows[0].token_hash, "deck_raw1"), "only the hash is stored")
-    _ = revoke_token(st, "t1") catch false
+    _ = revoke_token(st, "t1") catch {}
     gone := token_found(st, "deck_raw1")
     testing.expect(!gone, "revoked token is refused")
     upsert_token(st, &rec, "deck_raw1") catch {}

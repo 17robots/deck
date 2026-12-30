@@ -3,6 +3,7 @@
 use json "core/encoding/json"
 use "core/strings"
 use "std/fs"
+use "core/mem"
 
 pub enum ImportKind { Unknown, Justfile, Makefile, PackageJson }
 
@@ -255,14 +256,14 @@ fn sanitize_var_name(raw: str) str in region {
 
 fn unique_name(base: str, used: *map[str]bool) str in region {
   if !(base in used.*) {
-    used.*[base] = true
+    #set(used, base, true)
     return base
   }
   for n in 2..1000 {
     cand := strings.format("{}_{}", base, n)
     if cand.len > 63 { cand = cand[..63] }
     if !(cand in used.*) {
-      used.*[cand] = true
+      #set(used, cand, true)
       return cand
     }
   }
@@ -497,7 +498,7 @@ fn render_imp_file(f: *const ImpFile) str in region {
 }
 
 fn default_bash_shell() []str in region {
-  out := #alloc([]str, 4)
+  out := #alloc_many(str, 4)
   out[0] = "bash"
   out[1] = "-euo"
   out[2] = "pipefail"
@@ -530,7 +531,7 @@ pub fn import_package_json(src: str) ImportResult in region {
   for child != nil {
     if child.kind == .String {
       clean := unique_name(sanitize_recipe_name(child.key), &used)
-      orig_to_name[child.key] = clean
+      #set(&orig_to_name, child.key, clean)
       rec := ImpRecipe{
         name: clean,
         orig_name: child.key,
@@ -551,8 +552,10 @@ pub fn import_package_json(src: str) ImportResult in region {
     region scratch(label: "deck.import.npm_hooks", limit: 64 * 1024) {
       pre_key := strings.format("pre{}", r.orig_name)
       post_key := strings.format("post{}", r.orig_name)
-      pre_name = orig_to_name[pre_key] catch ""
-      post_name = orig_to_name[post_key] catch ""
+      pre_ptr := #get(&orig_to_name, pre_key) catch nil
+      if pre_ptr != nil { pre_name = pre_ptr.* }
+      post_ptr := #get(&orig_to_name, post_key) catch nil
+      if post_ptr != nil { post_name = post_ptr.* }
     }
     if pre_name.len > 0 && pre_name != r.name {
       #push(&r.deps, pre_name)
@@ -595,11 +598,11 @@ fn split_logical_make_lines(src: str) []str in region {
     }
     continuing = has_cont
     if !continuing {
-      #push(&out, #clone(strings.text(&acc)))
+      #push(&out, mem.clone(strings.text(&acc)))
     }
   }
   if continuing {
-    #push(&out, #clone(strings.text(&acc)))
+    #push(&out, mem.clone(strings.text(&acc)))
   }
   return out[..]
 }
@@ -798,7 +801,7 @@ pub fn import_makefile(src: str) ImportResult in region {
         }
         if next_is_tab { continue }
       }
-      imp.recipes[imp.recipes.len - 1].sh = #clone(strings.text(&cur_body))
+      imp.recipes[imp.recipes.len - 1].sh = mem.clone(strings.text(&cur_body))
       strings.clear(&cur_body)
       in_recipe = false
     }
@@ -900,7 +903,7 @@ pub fn import_makefile(src: str) ImportResult in region {
       }
       tname := target_words[0]
       clean_r := unique_name(sanitize_recipe_name(tname), &used_recipes)
-      target_map[tname] = clean_r
+      #set(&target_map, tname, clean_r)
       doc := pending_doc
       if inline_doc.len > 0 { doc = inline_doc }
       pending_doc = ""
@@ -920,7 +923,7 @@ pub fn import_makefile(src: str) ImportResult in region {
     pending_doc = ""
   }
   if in_recipe && imp.recipes.len > 0 {
-    imp.recipes[imp.recipes.len - 1].sh = #clone(strings.text(&cur_body))
+    imp.recipes[imp.recipes.len - 1].sh = mem.clone(strings.text(&cur_body))
   }
   if imp.recipes.len == 0 { return .{ error: "Makefile contained no importable targets" } }
   // Resolve deps to known recipes; convert file prerequisites into TODO comments.
@@ -928,8 +931,9 @@ pub fn import_makefile(src: str) ImportResult in region {
     r := &imp.recipes[i]
     for dep in raw_deps[i] {
       if dep == "|" { continue }
-      mapped := target_map[dep] catch ""
-      if mapped.len > 0 {
+      mp := #get(&target_map, dep) catch nil
+      if mp != nil && mp.*.len > 0 {
+        mapped := mp.*
         if mapped != r.name {
           #push(&r.deps, mapped)
         }
@@ -938,8 +942,9 @@ pub fn import_makefile(src: str) ImportResult in region {
       }
     }
   }
-  if default_goal_raw.len > 0 && (default_goal_raw in target_map) {
-    imp.default_recipe = target_map[default_goal_raw] catch ""
+  if default_goal_raw.len > 0 {
+    dp := #get(&target_map, default_goal_raw) catch nil
+    if dp != nil { imp.default_recipe = dp.* }
   }
   out := render_imp_file(&imp)
   return .{
@@ -1481,7 +1486,7 @@ pub fn import_justfile(src: str) ImportResult in region {
         params_raw = trim_ascii(lhs[cut + 1..])
       }
       clean_r := unique_name(sanitize_recipe_name(rname), &used_recipes)
-      orig_to_recipe[rname] = clean_r
+      #set(&orig_to_recipe, rname, clean_r)
       rec := ImpRecipe{
         name: clean_r,
         orig_name: rname,
@@ -1521,15 +1526,16 @@ pub fn import_justfile(src: str) ImportResult in region {
   // Wire aliases onto matching recipes (skipping collisions).
   used_aliases: map[str]bool
   #reserve(&used_aliases, imp.recipes.len + aliases.len)
-  for *r in imp.recipes[..] { used_aliases[r.name] = true }
+  for *r in imp.recipes[..] { #set(&used_aliases, r.name, true) }
   for *al in aliases[..] {
     if al.alias in used_aliases { continue }
-    target_clean := orig_to_recipe[al.target] catch ""
-    if target_clean.len == 0 { continue }
+    tp := #get(&orig_to_recipe, al.target) catch nil
+    if tp == nil || tp.*.len == 0 { continue }
+    target_clean := tp.*
     for *r in imp.recipes[..] {
       if r.name == target_clean {
         #push(&r.aliases, al.alias)
-        used_aliases[al.alias] = true
+        #set(&used_aliases, al.alias, true)
         break
       }
     }
@@ -1539,8 +1545,9 @@ pub fn import_justfile(src: str) ImportResult in region {
     r := &imp.recipes[idx]
     for dep in raw_deps[idx] {
       dw := first_word(dep)
-      mapped := orig_to_recipe[dw] catch ""
-      if mapped.len > 0 {
+      mp := #get(&orig_to_recipe, dw) catch nil
+      if mp != nil && mp.*.len > 0 {
+        mapped := mp.*
         if mapped != r.name {
           rest_dep := trim_ascii(dep[dw.len..])
           if rest_dep.len > 0 {
@@ -1606,7 +1613,7 @@ fn finalize_just_body(r: *ImpRecipe, lines: []const str, vars: []const ImpVar) i
           eval_flag = "-e"
         }
         extra := parts.len - (pidx + 1)
-        sh_vec := #alloc([]str, 2 + extra)
+        sh_vec := #alloc_many(str, 2 + extra)
         sh_vec[0] = prog
         for ei in 0..extra {
           sh_vec[1 + ei] = parts[pidx + 1 + ei]

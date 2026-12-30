@@ -25,6 +25,7 @@ use "core/strings"
 use "std/fs"
 use "std/process"
 use "std/time"
+use "core/mem"
 use unix "std/os/unix"
 use sys "std/os/linux/sys"
 
@@ -163,28 +164,28 @@ pub fn descendants(procs: []const ProcStat, root: isize) []ProcStat in region ou
   region scratch(from: &out) {
     heads: map[isize]usize
     #reserve(&heads, procs.len)
-    next := #alloc([]isize, procs.len)
-    seen := #alloc([]bool, procs.len)
+    next := #alloc_many(isize, procs.len)
+    seen := #alloc_many(bool, procs.len)
     i := procs.len
     for i > 0 {
       i -= 1
       ppid := procs[i].ppid
-      prev := heads[ppid] catch procs.len
-      if prev < procs.len {
-        next[i] = #cast(isize, prev)
+      pp := #get(&heads, ppid) catch nil
+      if pp != nil {
+        next[i] = #cast(isize, pp.*)
       } else {
         next[i] = -1
       }
-      heads[ppid] = i
+      #set(&heads, ppid, i)
     }
     parents: [..]isize
     #push(&parents, root)
     k: usize = 0
     for k < parents.len {
       parent := parents[k]
-      idx := heads[parent] catch procs.len
+      hp := #get(&heads, parent) catch nil
       cur: isize = -1
-      if idx < procs.len { cur = #cast(isize, idx) }
+      if hp != nil { cur = #cast(isize, hp.*) }
       for cur >= 0 {
         u := #cast(usize, cur)
         if !seen[u] && procs[u].pid != root {
@@ -304,7 +305,7 @@ pub fn cgroup_base() str in region out {
         probe := strings.format("{}/deck-probe-{}", base, process.process_id())
         fs.make_directory(probe) catch { return "" }
         fs.remove_directory(probe) catch {}
-        in out { return #clone(base) }
+        in out { return mem.clone(base) }
       }
     }
     return ""
@@ -334,8 +335,8 @@ pub fn job_cgroup_add(cg: *const JobCgroup, pid: isize) bool {
   region tree_mem(label: "deck.proc.cgroup_tree", limit: 4 * 1024 * 1024) {
     procs := strings.format("{}/cgroup.procs", cg.path)
     tree := descendants(snapshot(), pid)
+    pbuf: [64]u8
     for *d in tree {
-      pbuf: [64]u8
       region one(pbuf[..], label: "deck.proc.cgroup_pid") {
         fs.write_text(procs, strings.format("{}\n", d.pid)) catch {}
       }
@@ -386,13 +387,24 @@ fn kill_cgroup_procs_recursive(dir: str) {
       }
     }
     entries := fs.list(dir) catch { return }
+    pbuf: [1024]u8
     for *e in entries {
       if e.name == "." || e.name == ".." { continue }
-      region one(from: &scratch) {
-        sub := strings.format("{}/{}", dir, e.name)
-        info := fs.link_metadata(sub) catch { continue }
-        if fs.is_directory(info) && !fs.is_symbolic_link(info) {
-          kill_cgroup_procs_recursive(sub)
+      if dir.len + e.name.len + 16 < pbuf.len {
+        region one(pbuf[..], label: "deck.proc.cgroup_walk_entry") {
+          sub := strings.format("{}/{}", dir, e.name)
+          info := fs.link_metadata(sub) catch { continue }
+          if fs.is_directory(info) && !fs.is_symbolic_link(info) {
+            kill_cgroup_procs_recursive(sub)
+          }
+        }
+      } else {
+        region one(from: &scratch) {
+          sub := strings.format("{}/{}", dir, e.name)
+          info := fs.link_metadata(sub) catch { continue }
+          if fs.is_directory(info) && !fs.is_symbolic_link(info) {
+            kill_cgroup_procs_recursive(sub)
+          }
         }
       }
     }
@@ -402,13 +414,24 @@ fn kill_cgroup_procs_recursive(dir: str) {
 fn remove_cgroup_tree(dir: str) bool {
   region scratch(label: "deck.proc.cgroup_rm", limit: 256 * 1024) {
     entries := fs.list(dir) catch { return false }
+    pbuf: [1024]u8
     for *e in entries {
       if e.name == "." || e.name == ".." { continue }
-      region one(from: &scratch) {
-        sub := strings.format("{}/{}", dir, e.name)
-        info := fs.link_metadata(sub) catch { continue }
-        if fs.is_directory(info) && !fs.is_symbolic_link(info) {
-          _ = remove_cgroup_tree(sub)
+      if dir.len + e.name.len + 16 < pbuf.len {
+        region one(pbuf[..], label: "deck.proc.cgroup_rm_entry") {
+          sub := strings.format("{}/{}", dir, e.name)
+          info := fs.link_metadata(sub) catch { continue }
+          if fs.is_directory(info) && !fs.is_symbolic_link(info) {
+            _ = remove_cgroup_tree(sub)
+          }
+        }
+      } else {
+        region one(from: &scratch) {
+          sub := strings.format("{}/{}", dir, e.name)
+          info := fs.link_metadata(sub) catch { continue }
+          if fs.is_directory(info) && !fs.is_symbolic_link(info) {
+            _ = remove_cgroup_tree(sub)
+          }
         }
       }
     }

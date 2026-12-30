@@ -13,7 +13,6 @@ use "std/net"
 use "std/net/http"
 use "std/net/http/evented"
 use "std/process/signal"
-use "std/sync"
 use tasks "std/thread/pool"
 use "std/thread/posix"
 use "std/time"
@@ -53,53 +52,38 @@ pub struct ServerConfig {
 const MaxHttpWorkers: usize = 4
 
 pub struct ServerSizing {
-  poll_threads: usize,
-  poll_queue: usize,
-  http_workers: usize,
-  connections_per_worker: usize,
-  receive_size: usize,
-  send_size: usize,
-  overflow_send_size: usize,
-  overflow_send_count: usize,
-  upload_size: usize,
-  upload_count: usize,
-  request_arena_size: usize,
-  job_size: usize,
+  poll_threads: usize = 16,
+  poll_queue: usize = 128,
+  http_workers: usize = 2,
+  connections_per_worker: usize = 32,
+  receive_size: usize = 32 * KiB,
+  send_size: usize = 16 * KiB,
+  overflow_send_size: usize = 2 * MiB,
+  overflow_send_count: usize = 1,
+  upload_size: usize = 12 * MiB,
+  upload_count: usize = 2,
+  request_arena_size: usize = 256 * KiB,
+  job_size: usize = 8192,
 }
 
 /// Resolves evented HTTP worker and thread-pool sizing from `cfg`, applying compact defaults
 /// while honoring explicit overrides.
 pub fn server_sizing(cfg: *const ServerConfig) ServerSizing {
-  poll_threads: usize = 16
-  if cfg != nil && cfg.poll_threads > 0 { poll_threads = cfg.poll_threads }
-  if poll_threads > 256 { poll_threads = 256 }
-  poll_queue := poll_threads * 8
-  if poll_queue < 128 { poll_queue = 128 }
-  http_workers: usize = 2
-  if cfg != nil && cfg.http_workers > 0 { http_workers = cfg.http_workers }
-  if http_workers > MaxHttpWorkers { http_workers = MaxHttpWorkers }
-  conns: usize = 32
-  if cfg != nil && cfg.connections_per_worker > 0 { conns = cfg.connections_per_worker }
-  if conns < 4 { conns = 4 }
-  if conns > 256 { conns = 256 }
-  overflow_count: usize = 1
-  if cfg != nil && cfg.overflow_send_count > 0 { overflow_count = cfg.overflow_send_count }
-  upload_count: usize = 2
-  if cfg != nil && cfg.upload_count > 0 { upload_count = cfg.upload_count }
-  return .{
-    poll_threads: poll_threads,
-    poll_queue: poll_queue,
-    http_workers: http_workers,
-    connections_per_worker: conns,
-    receive_size: 32 * KiB,
-    send_size: 16 * KiB,
-    overflow_send_size: 2 * MiB,
-    overflow_send_count: overflow_count,
-    upload_size: 12 * MiB,
-    upload_count: upload_count,
-    request_arena_size: 256 * KiB,
-    job_size: 8192,
+  sz := ServerSizing{}
+  if cfg != nil {
+    if cfg.poll_threads > 0 { sz.poll_threads = cfg.poll_threads }
+    if cfg.http_workers > 0 { sz.http_workers = cfg.http_workers }
+    if cfg.connections_per_worker > 0 { sz.connections_per_worker = cfg.connections_per_worker }
+    if cfg.overflow_send_count > 0 { sz.overflow_send_count = cfg.overflow_send_count }
+    if cfg.upload_count > 0 { sz.upload_count = cfg.upload_count }
   }
+  if sz.poll_threads > 256 { sz.poll_threads = 256 }
+  sz.poll_queue = sz.poll_threads * 8
+  if sz.poll_queue < 128 { sz.poll_queue = 128 }
+  if sz.http_workers > MaxHttpWorkers { sz.http_workers = MaxHttpWorkers }
+  if sz.connections_per_worker < 4 { sz.connections_per_worker = 4 }
+  if sz.connections_per_worker > 256 { sz.connections_per_worker = 256 }
+  return sz
 }
 
 pub struct ServerState {
@@ -202,7 +186,7 @@ fn make_server_router(st: *ServerState) http.Router<ServerState> in region {
     http.post("/ui/notifications/:name/delete", ui_channel_delete),
     http.get("/ui/audit", ui_audit),
   ]
-  out := #alloc([]http.Route<ServerState>, routes.len)
+  out := #alloc_many(http.Route<ServerState>, routes.len)
   for i in 0..routes.len { out[i] = routes[i] }
   router := http.router(out, st)
   router.fallback = h_fallback
@@ -234,6 +218,10 @@ fn send_json(res: *http.Response, st: *const ServerState, status: u16, body: str
 }
 
 fn send_err(res: *http.Response, st: *const ServerState, status: u16, msg: str) !io.IoErr in region {
+  if status == 413 {
+    try send_json(res, st, 413, "{\"error\":\"request body is too large\"}")
+    return
+  }
   try send_json(res, st, status, json_err(msg))
 }
 
@@ -296,6 +284,7 @@ fn bearer_principal_locked(st: *ServerState, pre: *const BearerPreAuth) Principa
 /// precedence while JSON parsing stays outside `deck.lock`.
 struct ParsedObject {
   ok: bool,
+  status: u16 = 400,
   value: *const json.Value,
   error: str,
 }
@@ -303,15 +292,18 @@ struct ParsedObject {
 fn try_parse_object(req: *const http.Request) ParsedObject in region {
   text: []const u8 = "{}"
   if req.body.len > 0 { text = req.body }
-  v := json.parse_borrowed_bytes(text) catch {
-    return .{ error: "the body is not JSON" }
+  v := json.parse_borrowed_bytes(text) catch err {
+    case err {
+      .TooLarge(_) => { return .{ status: 413, error: "request body is too large" } }
+      _ => { return .{ error: "the body is not JSON" } }
+    }
   }
   if json.kind(v) != .Object { return .{ error: "the body must be a JSON object" } }
   return .{ ok: true, value: v }
 }
 
 fn query_param(req: *const http.Request, name: str) str in region {
-  buf := #alloc([]u8, 256)
+  buf := #alloc_many(u8, 256)
   return http.query_or(req, name, buf, "") catch ""
 }
 
@@ -380,9 +372,9 @@ pub fn stack_view(s: *const StackRecord, vars: []const StackVar) StackView in re
       env_n += 1
     }
   }
-  env := #alloc([]VarView, env_n)
-  secrets := #alloc([]str, sec_n)
-  safe := #alloc([]str, safe_n)
+  env := #alloc_many(VarView, env_n)
+  secrets := #alloc_many(str, sec_n)
+  safe := #alloc_many(str, safe_n)
   ei: usize = 0
   si: usize = 0
   fi: usize = 0
@@ -835,7 +827,7 @@ fn dispatcher_loop(t: *Dispatcher) {
             rows = claim_outbox(d.store, now, OutboxBatch, OutboxHoldSecs) catch empty_rows
           }
           if rows.len > 0 {
-            preps = #alloc([]Prepared, rows.len)
+            preps = #alloc_many(Prepared, rows.len)
             for i in 0..rows.len { preps[i] = prepare_delivery(d, &rows[i]) }
           } else {
             next_at = next_pending_outbox_at(d.store) catch 0
@@ -851,9 +843,11 @@ fn dispatcher_loop(t: *Dispatcher) {
         if !unlock_deck(d) { preps = empty_preps }
         empty = rows.len == 0
         handled: usize = 0
+        item := region(label: "deck.bg.outbox_item", limit: 4 * 1024 * 1024)
         for *p in preps {
           if dispatcher_stopping(t) || now_unix_secs() - now >= OutboxStartWithinSecs { break }
-          region item(label: "deck.bg.outbox_item", limit: 4 * 1024 * 1024) {
+          #clear(&item)
+          in item {
             lock_deck(d)
             chk := check_deliverable(d, p)
             if !unlock_deck(d) { chk = .StopBatch }

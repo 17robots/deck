@@ -52,7 +52,7 @@ fn test_subreaper_sweep_kills_escaped_daemons() {
       testing.expect(false, "spawn")
       return
     }
-    _ = process.wait(child, false) catch .{}
+    _ = process.wait(child, false) catch {}
     process.close(child)
     found: isize = 0
     for i in 0..100 {

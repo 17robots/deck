@@ -7,6 +7,7 @@
 use base64 "core/encoding/base64"
 use json "core/encoding/json"
 use "core/strings"
+use "core/mem"
 
 /// v2: the manifest's `wait` is required, so a bundle that does not say whether the run
 /// waits for approval is refused rather than read as "no".
@@ -169,41 +170,41 @@ pub fn read_artifact_bundle(data: []const u8) BundleRead in region out {
         if !safe_artifact_path(fp) {
           in out { return .{ error: strings.format("artifact path '{}' is not a relative path inside the recipe's directory", clip(fp, 80)) } }
         }
-        if seen_paths[fp] catch false {
+        if fp in seen_paths {
           in out { return .{ error: strings.format("artifact path '{}' appears more than once in the bundle", clip(fp, 80)) } }
         }
-        seen_paths[fp] = true
+        #set(&seen_paths, fp, true)
         fi = fi.next
       }
     }
     in out {
       args: []str
       if args_n > 0 {
-        args = #alloc([]str, args_n)
+        args = #alloc_many(str, args_n)
         ai := args_v.first
         idx: usize = 0
         for ai != nil {
           if json.kind(ai) != .String { return .{ error: "not a deck artifact bundle" } }
-          args[idx] = #clone(ai.text)
+          args[idx] = mem.clone(ai.text)
           idx += 1
           ai = ai.next
         }
       }
       steps: []ManifestStep
       if steps_n > 0 {
-        steps = #alloc([]ManifestStep, steps_n)
+        steps = #alloc_many(ManifestStep, steps_n)
         si := steps_v.first
         idx: usize = 0
         for si != nil {
           if json.kind(si) != .Object { return .{ error: "not a deck artifact bundle" } }
           steps[idx] = .{
-            key: #clone(bundle_str_field(si, "key")),
-            kind: #clone(bundle_str_field(si, "kind")),
-            canon_sha256: #clone(bundle_str_field(si, "canon_sha256")),
+            key: mem.clone(bundle_str_field(si, "key")),
+            kind: mem.clone(bundle_str_field(si, "kind")),
+            canon_sha256: mem.clone(bundle_str_field(si, "canon_sha256")),
             ran: bundle_bool_field(si, "ran"),
             changes: bundle_bool_field(si, "changes"),
-            dam_target: #clone(bundle_str_field(si, "dam_target")),
-            dam_plan_rel: #clone(bundle_str_field(si, "dam_plan_rel")),
+            dam_target: mem.clone(bundle_str_field(si, "dam_target")),
+            dam_plan_rel: mem.clone(bundle_str_field(si, "dam_plan_rel")),
           }
           idx += 1
           si = si.next
@@ -211,13 +212,13 @@ pub fn read_artifact_bundle(data: []const u8) BundleRead in region out {
       }
       files: []ArtifactFile
       if files_n > 0 {
-        files = #alloc([]ArtifactFile, files_n)
+        files = #alloc_many(ArtifactFile, files_n)
         fi := files_v.first
         idx: usize = 0
         for fi != nil {
           files[idx] = .{
-            path: #clone(bundle_str_field(fi, "path")),
-            data_b64: #clone(bundle_str_field(fi, "data_b64")),
+            path: mem.clone(bundle_str_field(fi, "path")),
+            data_b64: mem.clone(bundle_str_field(fi, "data_b64")),
           }
           idx += 1
           fi = fi.next
@@ -226,15 +227,15 @@ pub fn read_artifact_bundle(data: []const u8) BundleRead in region out {
       b := ArtifactBundle{
         format: ArtifactFormat,
         manifest: .{
-          recipe: #clone(bundle_str_field(mn, "recipe")),
+          recipe: mem.clone(bundle_str_field(mn, "recipe")),
           args: args,
           gate: gate,
           gate_index: gate_index,
-          gate_question: #clone(bundle_str_field(mn, "gate_question")),
+          gate_question: mem.clone(bundle_str_field(mn, "gate_question")),
           total: total,
           wait: wait_v.boolean,
           approvals: approvals,
-          reason: #clone(bundle_str_field(mn, "reason")),
+          reason: mem.clone(bundle_str_field(mn, "reason")),
           changes: bundle_bool_field(mn, "changes"),
           steps: steps,
         },

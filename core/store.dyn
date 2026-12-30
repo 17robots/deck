@@ -12,6 +12,7 @@ use "core/io"
 use "core/slice"
 use "core/strings"
 use "std/fs"
+use "core/mem"
 use db "../db"
 
 const Migrations: [_]str = [
@@ -159,19 +160,19 @@ pub struct Store {
 pub struct StackRecord {
   name: str,
   repo_url: str,
-  branch: str,
+  branch: str = "main",
   path: str,
-  target_kind: str,
-  target: str,
+  target_kind: str = TargetStack,
+  target: str = "stack.dcf",
   policy_file: str,
   autodeploy: bool,
-  required_approvals: i64,
+  required_approvals: i64 = 1,
   drift_schedule: str,
   drift_remediate: bool,
   /// The pool that runs tracked, drift and destroy jobs (trusted workers).
-  worker_pool: str,
+  worker_pool: str = "default",
   /// The pool that plans proposed runs (untrusted workers: pull request code).
-  proposed_pool: str,
+  proposed_pool: str = "proposed",
   /// Whether a run's author may count toward its approvals.
   allow_self_approval: bool,
   /// Whether approval may go ahead when a pusher or commit author of the run has no deck
@@ -191,8 +192,8 @@ pub struct StackRecord {
   /// GitHub: "owner/name" to report to ("" : the repo URL's, when it is on github.com), and
   /// whether proposed runs comment on their pull request.
   github_repo: str,
-  github_comments: bool,
-  timeout_secs: i64,
+  github_comments: bool = true,
+  timeout_secs: i64 = 3600,
   drifted: bool,
   drift_checked_at: i64,
   last_applied_sha: str,
@@ -981,7 +982,7 @@ pub fn get_artifact(store: *const Store, run_id: str) ArtifactRecord!io.IoErr in
     // On PostgreSQL db.blob already allocated into the active region.
     return .{ sha256: db.text(&q.statement, 0), data: raw }
   }
-  copy := #try_alloc([]u8, raw.len) catch { fail .Capacity }
+  copy := #try_alloc_many(u8, raw.len) catch { fail .Capacity }
   _ = slice.copy(copy, raw)
   return .{ sha256: db.text(&q.statement, 0), data: copy }
 }
@@ -1062,7 +1063,7 @@ pub fn list_log_tail(store: *const Store, run_id: str, max_bytes: usize) LogTail
         if tmp.len == 0 && max_bytes > 0 {
           start := entry.data.len - max_bytes
           for start < entry.data.len && (entry.data[start] & 0xc0) == 0x80 { start += 1 }
-          entry.data = #clone(entry.data[start..])
+          entry.data = mem.clone(entry.data[start..])
           total = entry.data.len
           #push(&tmp, entry)
         }

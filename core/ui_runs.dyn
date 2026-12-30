@@ -219,7 +219,7 @@ fn posted_args(fc: *FormCheck, req: *const http.Request, s: *const StackRecord) 
     }
     return .{ ok: true, args: out[..] }
   }
-  values := #alloc([]str, params.len)
+  values := #alloc_many(str, params.len)
   for i in 0..params.len {
     max := MaxRunArgBytes
     if params[i].variadic.len > 0 { max = MaxRunArgs * (MaxRunArgBytes + 2) }

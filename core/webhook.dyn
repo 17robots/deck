@@ -119,7 +119,12 @@ pub fn github_webhook_verified(d: *Deck, event: str, delivery: str, payload: []c
   }
   if !fresh { return hook(409, "this delivery was received before (replay)") }
   if event == "ping" { return hook(200, "ping") }
-  v := json.parse_borrowed_bytes(payload) catch { return hook(400, "the body is not JSON") }
+  v := json.parse_borrowed_bytes(payload) catch err {
+    case err {
+      .TooLarge(_) => { return .{ status: 413, body: "{\"error\":\"request body is too large\"}" } }
+      _ => { return hook(400, "the body is not JSON") }
+    }
+  }
   if json.kind(v) != .Object { return hook(400, "the body is not a JSON object") }
   repo := json.object_get(v, "repository")
   if json.kind(repo) != .Object { return hook(400, "the payload has no repository") }
@@ -259,7 +264,12 @@ pub fn generic_webhook_verified(d: *Deck, stack: str, signed: str, payload: []co
     return hook(503, "the database did not answer; try again")
   }
   if !fresh { return hook(409, "this signature was used before (replay)") }
-  v := json.parse_borrowed_bytes(payload) catch { return hook(400, "the body is not JSON") }
+  v := json.parse_borrowed_bytes(payload) catch err {
+    case err {
+      .TooLarge(_) => { return .{ status: 413, body: "{\"error\":\"request body is too large\"}" } }
+      _ => { return hook(400, "the body is not JSON") }
+    }
+  }
   if json.kind(v) != .Object { return hook(400, "the body is not a JSON object") }
   c := BodyCheck{}
   t := bc_str(&c, v, "type", TypeTracked)

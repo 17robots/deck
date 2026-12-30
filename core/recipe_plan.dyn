@@ -7,6 +7,7 @@
 // computed by a shell command, say) runs before a gate in front of it is passed.
 
 use "core/strings"
+use "core/mem"
 
 /// Runs a var's `sh` command: argv is the file's shell and the command; returns its output.
 pub enum VarShell {
@@ -21,7 +22,7 @@ fn run_var_shell(shell: *const VarShell, argv: []const str, dir: str) ShellOut i
     .Worker(job) => { return worker_var_shell(job, argv, dir) }
     .Counter(count) => {
       count.* += 1
-      return .{ ok: true, output: #clone("ran") }
+      return .{ ok: true, output: mem.clone("ran") }
     }
   }
 }
@@ -152,7 +153,7 @@ pub fn var_value(ctx: *RecipeCtx, name: str, depth: usize) Text in region {
     }
     if !got && v.sh.len > 0 {
       if ctx.shell == nil { return text_err(strings.format("var '{}' is computed by a shell command, which is not allowed here (on a server, deps and argument defaults are resolved before the approval gate is placed, when no command of the commit's may run)", name)) }
-      argv := #alloc([]str, ctx.file.shell.len + 1)
+      argv := #alloc_many(str, ctx.file.shell.len + 1)
       for k in 0..ctx.file.shell.len { argv[k] = ctx.file.shell[k] }
       argv[ctx.file.shell.len] = v.sh
       out := run_var_shell(ctx.shell, argv, ctx.file.dir)
@@ -258,14 +259,14 @@ fn bind_err(e: str) Binding {
 
 /// Binds `args` to the recipe's parameters.
 pub fn bind_args(ctx: *RecipeCtx, r: *const RecipeDef, args: []const str) Binding in region {
-  out := #alloc([]Bound, r.args.len)
+  out := #alloc_many(Bound, r.args.len)
   out_n: usize = 0
   i: usize = 0
   for *p in r.args {
     if p.variadic != 0 {
       rem := args.len - i
       if p.variadic == '+' && rem == 0 { return bind_err(arity_error(r, args.len)) }
-      rest := #alloc([]str, rem)
+      rest := #alloc_many(str, rem)
       for k in 0..rem {
         rest[k] = args[i]
         i += 1
@@ -276,7 +277,7 @@ pub fn bind_args(ctx: *RecipeCtx, r: *const RecipeDef, args: []const str) Bindin
       out_n += 1
       continue
     }
-    one := #alloc([]str, 1)
+    one := #alloc_many(str, 1)
     if i < args.len {
       one[0] = args[i]
       i += 1
@@ -312,7 +313,7 @@ pub fn variadic_mark(v: u8) str {
 /// The recipe's parameters as `deck list` shows them.
 pub fn usage_of(r: *const RecipeDef) str in region {
   if r.args.len == 0 { return "no arguments" }
-  parts := #alloc([]str, r.args.len)
+  parts := #alloc_many(str, r.args.len)
   for i in 0..r.args.len {
     p := &r.args[i]
     t := arg_type_text(p)
@@ -363,7 +364,7 @@ fn visit(ctx: *RecipeCtx, w: *Walk, r: *const RecipeDef, args: []const str) Text
     }
   }
   key := strings.text(&key_b)
-  if w.done[key] catch false { return text_ok("") }
+  if key in w.done { return text_ok("") }
   #push(&w.path, r.name)
   for dep in r.deps {
     raw_words := split_words(dep)
@@ -390,8 +391,8 @@ fn visit(ctx: *RecipeCtx, w: *Walk, r: *const RecipeDef, args: []const str) Text
     t2 := visit(ctx, w, target, dep_args[..])
     if !t2.ok { return t2 }
   }
-  _ = #pop(&w.path) catch r.name
-  w.done[key] = true
+  _ = #pop(&w.path) catch {}
+  #set(&w.done, key, true)
   for s in r.secrets { add_unique_name(&w.secrets, s) }
   values: [..]str
   val_count: usize = 0
@@ -493,14 +494,14 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep in region
     dir = join_dir(dir, t.value)
   }
   out.dir = dir
-  arts := #alloc([]str, s.artifacts.len)
+  arts := #alloc_many(str, s.artifacts.len)
   for i in 0..s.artifacts.len {
     t := interpolate_in(ctx, s.artifacts[i], st.bound, r, true, 0)
     if !t.ok { return resolved_err(t.error) }
     arts[i] = t.value
   }
   out.artifacts = arts
-  env := #alloc([]KV, ctx.file.env.len + r.env.len + st.bound.len + s.env.len)
+  env := #alloc_many(KV, ctx.file.env.len + r.env.len + st.bound.len + s.env.len)
   ei: usize = 0
   for *kv in ctx.file.env {
     t := interpolate(ctx, kv.value, r, false, 0)
@@ -583,7 +584,7 @@ pub fn resolve_step(ctx: *RecipeCtx, st: *const FlatStep) ResolvedStep in region
         }
         d.project = t.value
       }
-      pol := #alloc([]str, s.dam.policy.len)
+      pol := #alloc_many(str, s.dam.policy.len)
       for i in 0..s.dam.policy.len {
         t := interpolate_in(ctx, s.dam.policy[i], st.bound, r, true, 0)
         if !t.ok { return resolved_err(t.error) }
@@ -652,9 +653,9 @@ pub struct GateSource {
 }
 
 pub fn gate_source(label: str, plan: *const FlatPlan) GateSource in region {
-  canons := #alloc([]str, plan.steps.len)
-  keys := #alloc([]str, plan.steps.len)
-  aliases := #alloc([][]str, plan.steps.len)
+  canons := #alloc_many(str, plan.steps.len)
+  keys := #alloc_many(str, plan.steps.len)
+  aliases := #alloc_many([]str, plan.steps.len)
   gates: [..]GateStop
   g := plan.steps.len
   approvals: i64 = 0

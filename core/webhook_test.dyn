@@ -1,6 +1,7 @@
 // Webhook triggers: signatures, replays, push and pull request routing, forks, generic hooks.
 
 use "core/strings"
+use "std/net/http"
 use "std/testing"
 
 const HookSecret: str = "gh-secret"
@@ -143,5 +144,37 @@ fn test_generic_webhook() {
     testing.expect(destroy.status == 400, "no destroy by webhook")
     missing := generic_webhook(d, "generic", "nope", ts, generic_sig(now, "nope", payload), payload, now)
     testing.expect(missing.status == 409 || missing.status == 404, "unknown stack")
+  }
+}
+
+fn test_json_body_too_large_maps_to_413() {
+  region {
+    d := new_deck()
+    defer close_store(d.store)
+    make_stack(d, "app", "")
+    b := strings.make_builder(1024)
+    strings.push(&b, "{\"a\":[")
+    for i in 0..64 {
+      if i > 0 { strings.push_byte(&b, ',') }
+      strings.push_format(&b, "\"item-{}\"", i)
+    }
+    strings.push(&b, "]}")
+    big := strings.bytes(&b)
+    req := http.Request{ body: big }
+    status_api: u16 = 0
+    buf: [256]u8
+    region tight(buf[..], label: "deck.test.413_api") {
+      parsed := try_parse_object(&req)
+      testing.expect(!parsed.ok, "oversized JSON object fails")
+      status_api = parsed.status
+    }
+    testing.expect(status_api == 413, "API JSON ParseErr.TooLarge maps to 413")
+    status_hook: u16 = 0
+    buf2: [512]u8
+    region tight_hook(buf2[..], label: "deck.test.413_hook") {
+      res := generic_webhook_verified(d, "app", "sig-413", big)
+      status_hook = res.status
+    }
+    testing.expect(status_hook == 413, "webhook JSON ParseErr.TooLarge maps to 413")
   }
 }

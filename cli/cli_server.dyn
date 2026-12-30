@@ -12,6 +12,7 @@ use "std/net/http"
 use "std/process"
 use "std/sync"
 use "std/time"
+use "core/mem"
 use core "../core"
 use kit "../deps/kit"
 use db "../db"
@@ -183,15 +184,15 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
       in app {
         app_url := db.PgUrl{
           ok: true,
-          user: #clone(url.user),
-          password: #clone(url.password),
-          host: #clone(url.host),
+          user: mem.clone(url.user),
+          password: mem.clone(url.password),
+          host: mem.clone(url.host),
           port: url.port,
-          database: #clone(url.database),
+          database: mem.clone(url.database),
           tls: url.tls,
         }
-        app_pg_ca := #clone(pg_ca)
-        app_name := #clone(name)
+        app_pg_ca := mem.clone(pg_ca)
+        app_name := mem.clone(name)
         store.* = core.open_pg_store(app_url, app_pg_ca, key, strings.format("deck {}", app_name), "") catch err {
           in boot {
             console.eprintln("deck: cannot use the PostgreSQL database at {}:{}/{}: {}", url.host, url.port, url.database, core.pg_open_error(url, pg_ca, err))
@@ -221,7 +222,7 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
           return 1
         }
       }
-      in app { store.audit_anchor = #clone(anchor) }
+      in app { store.audit_anchor = mem.clone(anchor) }
     }
     lease := parse.value<i64>(server_opt(args, "--lease-secs", "", fcfg.lease_secs, "60")) catch 0
     wait := parse.value<i64>(server_opt(args, "--poll-wait-secs", "", fcfg.poll_wait_secs, "25")) catch -1
@@ -264,9 +265,9 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
     gh := core.GitHub{}
     in app {
       gh = .{
-        api: #clone(gh_api),
-        token_file: #clone(gh_token_file),
-        token: #clone(gh_token),
+        api: mem.clone(gh_api),
+        token_file: mem.clone(gh_token_file),
+        token: mem.clone(gh_token),
         status_details: gh_status_details,
       }
     }
@@ -300,11 +301,11 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
       }
       in app {
         ocfg := core.OidcConfig{
-          issuer: #clone(issuer),
-          client_id: #clone(client_id),
-          client_secret: #clone(oidc_sec.value),
-          scopes: #clone(scopes),
-          label: #clone(label),
+          issuer: mem.clone(issuer),
+          client_id: mem.clone(client_id),
+          client_secret: mem.clone(oidc_sec.value),
+          scopes: mem.clone(scopes),
+          label: mem.clone(label),
           api_tokens: api_tokens,
         }
         oidc = core.new_oidc(ocfg)
@@ -312,7 +313,7 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
       oidc_out.* = oidc
     }
     in app {
-      d.* = .{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: #clone(public_url), outbound: outbound.*, github: gh, oidc: oidc, ha: ha }
+      d.* = .{ store: store, lock: sync.mutex(), lease_secs: lease, public_url: mem.clone(public_url), outbound: outbound.*, github: gh, oidc: oidc, ha: ha }
     }
     if oidc != nil {
       // Old oidc:<sub> mappings move to the issuer before anyone can sign in; a server that
@@ -350,7 +351,7 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
         installed := core.install_admin_token(d, admin) catch false
         if !installed { console.eprintln("deck: the bootstrap admin token was revoked; it stays revoked (pass a new value to rotate it)") }
         if dev {
-          in app { dev_admin_token = #clone(admin) }
+          in app { dev_admin_token = mem.clone(admin) }
         }
       }
     }
@@ -396,25 +397,25 @@ fn boot_server(args: []const str, store: *core.Store, outbound: *core.Outbound, 
             wdir = core.join_dir(core.working_dir(), wdir)
           }
           in app {
-            dev_worker_token = #clone(wtok)
-            dev_worker_dam = #clone(dam_bin)
-            dev_worker_git = #clone(git_bin)
-            dev_worker_dir = #clone(wdir)
+            dev_worker_token = mem.clone(wtok)
+            dev_worker_dam = mem.clone(dam_bin)
+            dev_worker_git = mem.clone(git_bin)
+            dev_worker_dir = mem.clone(wdir)
           }
         }
       }
     }
     in app {
       cfg.* = .{
-        addr: #clone(addr),
-        data_dir: #clone(data_dir),
-        tls_cert: #clone(tls_cert),
-        tls_key: #clone(tls_key),
-        github_secret: #clone(gh_sec.value),
-        webhook_secret: #clone(wh_sec.value),
+        addr: mem.clone(addr),
+        data_dir: mem.clone(data_dir),
+        tls_cert: mem.clone(tls_cert),
+        tls_key: mem.clone(tls_key),
+        github_secret: mem.clone(gh_sec.value),
+        webhook_secret: mem.clone(wh_sec.value),
         poll_wait_secs: wait,
         secure_cookies: secure_cookies,
-        port_file: #clone(port_file),
+        port_file: mem.clone(port_file),
         dev_mode: dev,
         dev_admin_token: dev_admin_token,
         dev_worker: dev_worker,
@@ -504,14 +505,14 @@ fn cmd_worker(args: []const str) i32 {
       no_cgroup := flag_present(args, "--no-cgroup", WorkerValFlags[..])
       in app {
         cfg = .{
-          server: #clone(server),
-          token: #clone(token),
-          name: #clone(name),
-          work_dir: #clone(work_dir),
-          dam: #clone(dam),
-          git: #clone(git),
-          ca_file: #clone(ca_file),
-          inherit_env: #clone(inherit_env),
+          server: mem.clone(server),
+          token: mem.clone(token),
+          name: mem.clone(name),
+          work_dir: mem.clone(work_dir),
+          dam: mem.clone(dam),
+          git: mem.clone(git),
+          ca_file: mem.clone(ca_file),
+          inherit_env: mem.clone(inherit_env),
           once: once,
           poll_wait_secs: wait,
           keep_workspaces: keep_workspaces,
@@ -1454,7 +1455,7 @@ const AuditValFlags: [9]str = ["--server", "--token", "--token-file", "--ca", "-
 
 fn format_ts(ts: i64) str in region {
   if ts == 0 { return "-" }
-  buf := #alloc([]u8, 40)
+  buf := #alloc_many(u8, 40)
   return http.format_date(buf, ts)
 }
 

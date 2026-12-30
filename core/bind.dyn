@@ -7,6 +7,7 @@ use "core/strings"
 use "std/net"
 use dns "std/net/dns"
 use "std/net/socket"
+use "core/mem"
 
 /// A parsed listen address: an IPv4 or an IPv6 literal and a port.
 pub struct BindAddr {
@@ -73,7 +74,7 @@ pub fn bind_url_host(b: *const BindAddr) str in region {
   buf: [64]u8
   t := socket.ip_text(buf[..], b.ip)
   if b.ipv6 { return strings.format("[{}]", t) }
-  return #clone(t)
+  return mem.clone(t)
 }
 
 /// Listens on `b` (port 0: a free port).

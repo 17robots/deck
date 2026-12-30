@@ -114,8 +114,10 @@ pub const AuditUnavailable: str = "the database did not answer; try again"
 /// Runs `w` to completion, taking the deck lock only to read each chunk (the MACs are checked
 /// outside it), using one chunk region per step.
 fn run_audit_walk(d: *Deck, w: *AuditWalk) AuditVerifyResult in region {
+  chunk := region(label: "deck.audit.walk_chunk", limit: 8 * 1024 * 1024)
   for !w.done {
-    region chunk(label: "deck.audit.walk_chunk", limit: 8 * 1024 * 1024) {
+    #clear(&chunk)
+    in chunk {
       lock_deck(d)
       rows := audit_walk_rows(d.store, w)
       if !unlock_deck(d) {
@@ -228,7 +230,7 @@ pub fn ha_stop(h: *Ha) {
 fn ha_sleep(h: *Ha, ns: i64) {
   sync.lock(&h.lock)
   if !h.stop {
-    _ = sync.condition_wait_timeout(&h.wake, &h.lock, ns) catch .TimedOut
+    _ = sync.condition_wait_timeout(&h.wake, &h.lock, ns) catch {}
   }
   sync.unlock(&h.lock)
 }

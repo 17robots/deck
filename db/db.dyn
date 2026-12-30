@@ -20,6 +20,7 @@ use "std/net"
 use dns "std/net/dns"
 use "std/net/socket"
 use "std/time"
+use "core/mem"
 use sq "vendor/sqlite"
 use kitpg "../deps/kit/pg"
 
@@ -43,7 +44,7 @@ nocopy struct PgSession {
   connected: bool,
   conn: net.Connection,
   tls: *kitpg.TlsSession,
-  tls_mem: region = region(label: "deck.db.pg_tls", limit: 2 * 1024 * 1024),
+  tls_mem: region,
   tls_in: io.Reader,
   tls_out: io.Writer,
   client: pgdb.Client,
@@ -74,7 +75,7 @@ pub nocopy struct PgSqlCache {
 }
 
 nocopy struct ErrBuf {
-  mem: region = region(label: "deck.db.err", limit: 64 * 1024),
+  mem: region,
   msg: str,
 }
 
@@ -118,8 +119,8 @@ pub struct Blob {
 }
 
 nocopy struct PgStmtMem {
-  mem: region = region(label: "deck.db.pg_stmt", limit: 256 * 1024),
-  rows_mem: region = region(label: "deck.db.pg_rows", limit: 64 * 1024 * 1024),
+  mem: region,
+  rows_mem: region,
   sql: str,
   rows: []pgdb.Row,
 }
@@ -161,6 +162,8 @@ pub fn open_sqlite(path: str) Database!io.IoErr in region {
 pub fn open_postgres(url: PgUrl, ca_file: str, app_name: str, schema: str) Database!io.IoErr in region {
   c := #alloc(Conn)
   c.kind = .Postgres
+  c.pg.tls_mem = region(label: "deck.db.pg_tls", limit: 2 * 1024 * 1024)
+  c.err.mem = region(label: "deck.db.err", limit: 64 * 1024)
   c.pg_cache = #alloc(PgSqlCache)
   c.url = url
   c.ca_file = ca_file
@@ -175,11 +178,18 @@ pub fn open_postgres(url: PgUrl, ca_file: str, app_name: str, schema: str) Datab
 
 /// Why a PostgreSQL connection cannot be made ("" when it can), in the active region.
 pub fn dial_error(url: PgUrl, ca_file: str) str in region out {
-  c: Conn = .{ kind: .Postgres, url: url, ca_file: ca_file, app_name: "deck" }
+  c: Conn = .{
+    kind: .Postgres,
+    url: url,
+    ca_file: ca_file,
+    app_name: "deck",
+    pg: .{ tls_mem: region(label: "deck.db.pg_tls", limit: 2 * 1024 * 1024) },
+    err: .{ mem: region(label: "deck.db.err", limit: 64 * 1024) },
+  }
   defer close(&c)
   why: str = ""
   if !pg_dial(&c) {
-    in out { why = #clone(c.err.msg) }
+    in out { why = mem.clone(c.err.msg) }
   }
   return why
 }
@@ -202,9 +212,9 @@ pub fn close(d: Database) {
       close_pg_sql_cache(d.pg_cache)
       d.pg_cache = nil
     }
+    #clear(&d.err.mem)
+    #clear(&d.pg.tls_mem)
   }
-  #clear(&d.err.mem)
-  #clear(&d.pg.tls_mem)
 }
 
 pub fn sqlite_cache_capacity() usize {
@@ -238,7 +248,7 @@ pub fn is_postgres(d: Database) bool {
 /// The last PostgreSQL error ("" when none).
 pub fn last_error(d: Database) str in region {
   if d == nil { return "" }
-  return #clone(d.err.msg)
+  return mem.clone(d.err.msg)
 }
 
 // --- PostgreSQL URLs ---
@@ -372,7 +382,7 @@ fn set_error(c: *Conn, msg: str) {
   c.err.msg = ""
   #clear(&c.err.mem)
   in c.err.mem {
-    c.err.msg = #clone(msg)
+    c.err.msg = mem.clone(msg)
   }
 }
 
@@ -692,7 +702,7 @@ pub fn clean_text(s: str) str in region {
 const HexDigits: str = "0123456789abcdef"
 
 fn bytea_text(b: []const u8) str!io.IoErr in region {
-  out := #try_alloc([]u8, 2 + b.len * 2) catch { fail .Capacity }
+  out := #try_alloc_many(u8, 2 + b.len * 2) catch { fail .Capacity }
   out[0] = '\\'
   out[1] = 'x'
   for i in 0..b.len {
@@ -717,7 +727,7 @@ const ByteaHexTable := make_bytea_hex_table()
 
 fn bytea_value(v: []const u8) []const u8 in region {
   if v.len < 2 || v[0] != '\\' || v[1] != 'x' || v.len % 2 != 0 { return v }
-  out := #alloc([]u8, (v.len - 2) / 2)
+  out := #alloc_many(u8, (v.len - 2) / 2)
   for i in 0..out.len {
     hi := #cast(i32, ByteaHexTable[v[2 + i * 2]])
     lo := #cast(i32, ByteaHexTable[v[3 + i * 2]])
@@ -728,7 +738,7 @@ fn bytea_value(v: []const u8) []const u8 in region {
 }
 
 fn pg_values(values: []const any) []str!io.IoErr in region {
-  out := #try_alloc([]str, values.len) catch { fail .Capacity }
+  out := #try_alloc_many(str, values.len) catch { fail .Capacity }
   for i in 0..values.len {
     case values[i] {
       i64(v) => { out[i] = strings.format("{}", v) }
@@ -830,7 +840,7 @@ fn lite_prepare_cached(d: *Conn, sql: str) Prepared!io.IoErr {
       if single_stmt {
         slot := c.count
         in c.mem {
-          c.keys[slot] = #clone(sql)
+          c.keys[slot] = mem.clone(sql)
         }
         c.stmts[slot] = p.statement
         c.in_use[slot] = true
@@ -866,7 +876,7 @@ fn pg_params_cache_slot(c: *PgSqlCache, sql: str) isize {
   if c.count >= StmtCacheMax { return -1 }
   slot := c.count
   in c.mem {
-    c.keys[slot] = #clone(sql)
+    c.keys[slot] = mem.clone(sql)
     c.vals[slot] = pg_params(sql)
   }
   c.buckets[idx] = #cast(u16, slot + 1)
@@ -878,7 +888,7 @@ fn pg_params_cache_slot(c: *PgSqlCache, sql: str) isize {
 /// Translates `sql` via `c`, cloning the cached result into the caller's region (for tests).
 pub fn pg_params_cached(c: *PgSqlCache, sql: str) str in region {
   slot := pg_params_cache_slot(c, sql)
-  if slot >= 0 { return #clone(c.vals[#cast(usize, slot)]) }
+  if slot >= 0 { return mem.clone(c.vals[#cast(usize, slot)]) }
   return pg_params(sql)
 }
 
@@ -890,7 +900,15 @@ pub fn prepare_uncached(d: Database, sql: str) Prepared!io.IoErr {
     p := try sq.prepare_str(d.lite, sql)
     return .{ statement: .{ conn: d, lite: p.statement, cache_slot: -1 } }
   }
-  st: Statement = .{ conn: d, at: -1, cache_slot: -1 }
+  st: Statement = .{
+    conn: d,
+    at: -1,
+    cache_slot: -1,
+    pg: .{
+      mem: region(label: "deck.db.pg_stmt", limit: 256 * 1024),
+      rows_mem: region(label: "deck.db.pg_rows", limit: 64 * 1024 * 1024),
+    },
+  }
   in st.pg.mem {
     st.pg.sql = pg_params(sql)
   }
@@ -900,7 +918,15 @@ pub fn prepare_uncached(d: Database, sql: str) Prepared!io.IoErr {
 pub fn prepare(d: Database, sql: str) Prepared!io.IoErr {
   if d == nil { fail .InvalidInput }
   if d.kind == .Sqlite { return try lite_prepare_cached(d, sql) }
-  st: Statement = .{ conn: d, at: -1, cache_slot: -1 }
+  st: Statement = .{
+    conn: d,
+    at: -1,
+    cache_slot: -1,
+    pg: .{
+      mem: region(label: "deck.db.pg_stmt", limit: 256 * 1024),
+      rows_mem: region(label: "deck.db.pg_rows", limit: 64 * 1024 * 1024),
+    },
+  }
   slot := pg_params_cache_slot(d.pg_cache, sql)
   if slot >= 0 {
     st.cache_slot = slot
@@ -964,9 +990,9 @@ fn pg_exec(s: *Statement, values: []const any, guarded: bool, keep_rows: bool) !
     cmd_tag: str = ""
     sql_text: str = ""
     if s.cache_slot >= 0 && c.pg_cache != nil {
-      sql_text = #clone(c.pg_cache.vals[#cast(usize, s.cache_slot)])
+      sql_text = mem.clone(c.pg_cache.vals[#cast(usize, s.cache_slot)])
     } else {
-      sql_text = #clone(s.pg.sql)
+      sql_text = mem.clone(s.pg.sql)
     }
     if keep_rows {
       in s.pg.rows_mem {
@@ -978,10 +1004,10 @@ fn pg_exec(s: *Statement, values: []const any, guarded: bool, keep_rows: bool) !
         }
         has_error = r.has_error
         if r.has_error {
-          in scratch { err_msg = #clone(r.error_message) }
+          in scratch { err_msg = mem.clone(r.error_message) }
         } else {
           s.pg.rows = r.rows
-          in scratch { cmd_tag = #clone(r.command_tag) }
+          in scratch { cmd_tag = mem.clone(r.command_tag) }
         }
       }
     } else {
@@ -1093,7 +1119,7 @@ pub fn text(s: *const Statement, index: usize) str in region {
   if s.at < 0 || s.at >= #cast(isize, s.pg.rows.len) { return "" }
   r := #cast(usize, s.at)
   if index >= s.pg.rows[r].fields.len || s.pg.rows[r].fields[index].is_null { return "" }
-  return #clone(s.pg.rows[r].fields[index].value)
+  return mem.clone(s.pg.rows[r].fields[index].value)
 }
 
 pub fn integer(s: *const Statement, index: usize) i64 {

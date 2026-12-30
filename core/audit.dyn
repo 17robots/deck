@@ -17,6 +17,7 @@ use "core/slice"
 use "core/strings"
 use "std/console"
 use "std/fs"
+use "core/mem"
 use db "../db"
 
 pub struct AuditRecord {
@@ -512,37 +513,55 @@ pub fn audit_walk_rows(store: *const Store, w: *AuditWalk) []AuditRecord in regi
   return rows[..]
 }
 
+fn audit_walk_check_rows(key: *const [32]u8, w: *AuditWalk, rows: []const AuditRecord) in region {
+  want_buf: [64]u8
+  pre := strings.make_builder(512)
+  for *r in rows {
+    if w.done { return }
+    if r.prev_hash != #cast(str, w.expected_prev[..w.prev_len]) {
+      audit_walk_fail(w, .Broken, .{ ok: false, checked: w.checked, broken_id: r.id, last_id: w.last_id })
+      return
+    }
+    strings.clear(&pre)
+    audit_preimage_into(&pre, r.id, r.prev_hash, r.created_at, r.subject, r.action, r.target, r.outcome, r.detail)
+    want := hmac_sha256_hex_buf(want_buf[..], key.*[..], strings.bytes(&pre))
+    if !ct_equal(want, r.entry_hash) || r.entry_hash.len > w.expected_prev.len {
+      audit_walk_fail(w, .Tampered, .{ ok: false, checked: w.checked, broken_id: r.id, last_id: w.last_id })
+      return
+    }
+    w.prev_len = slice.copy(w.expected_prev[..], #cast([]const u8, r.entry_hash))
+    w.checked += 1
+    w.last_id = r.id
+    if w.ck.present && r.id == w.ck.last_id {
+      w.ck_seen = true
+      w.ck_matched = r.entry_hash == w.ck.head_hash && w.checked == w.ck.count
+    }
+  }
+}
+
 /// Checks rows read by audit_walk_rows (no lock needed: only the master key is used).
 pub fn audit_walk_check(store: *const Store, w: *AuditWalk, rows: []const AuditRecord) {
   if rows.len == 0 || w.done { return }
   key := audit_key(store)
   defer crypto_core.zeroize_value(&key)
-  want_buf: [64]u8
-  region scratch(label: "deck.audit.walk_check", limit: 1024 * 1024) {
-    pre := strings.make_builder(512)
-    for *r in rows {
-      if w.done { return }
-      if r.prev_hash != #cast(str, w.expected_prev[..w.prev_len]) {
-        audit_walk_fail(w, .Broken, .{ ok: false, checked: w.checked, broken_id: r.id, last_id: w.last_id })
-        return
-      }
-      strings.clear(&pre)
-      audit_preimage_into(&pre, r.id, r.prev_hash, r.created_at, r.subject, r.action, r.target, r.outcome, r.detail)
-      want := hmac_sha256_hex_buf(want_buf[..], key[..], strings.bytes(&pre))
-      if !ct_equal(want, r.entry_hash) || r.entry_hash.len > w.expected_prev.len {
-        audit_walk_fail(w, .Tampered, .{ ok: false, checked: w.checked, broken_id: r.id, last_id: w.last_id })
-        return
-      }
-      w.prev_len = slice.copy(w.expected_prev[..], #cast([]const u8, r.entry_hash))
-      w.checked += 1
-      w.last_id = r.id
-      if w.ck.present && r.id == w.ck.last_id {
-        w.ck_seen = true
-        w.ck_matched = r.entry_hash == w.ck.head_hash && w.checked == w.ck.count
-      }
+  fits_stack := true
+  for *r in rows {
+    if r.prev_hash.len + r.subject.len + r.action.len + r.target.len + r.outcome.len + r.detail.len > 1536 {
+      fits_stack = false
+      break
     }
   }
-  if w.last_id >= w.upto { w.done = true }
+  if fits_stack {
+    buf: [4096]u8
+    region scratch(buf[..], label: "deck.audit.walk_check") {
+      audit_walk_check_rows(&key, w, rows)
+    }
+  } else {
+    region scratch(label: "deck.audit.walk_check", limit: 1024 * 1024) {
+      audit_walk_check_rows(&key, w, rows)
+    }
+  }
+  if !w.done && w.last_id >= w.upto { w.done = true }
 }
 
 /// The walk's verdict, comparing the chain's head with the checkpoint.
@@ -562,7 +581,7 @@ pub fn audit_walk_result(w: *const AuditWalk) AuditVerifyResult in region {
   checked := w.checked
   last_id := w.last_id
   head: str = ""
-  if checked > 0 { head = #clone(#cast(str, w.expected_prev[..w.prev_len])) }
+  if checked > 0 { head = mem.clone(#cast(str, w.expected_prev[..w.prev_len])) }
   ck := &w.ck
   if ck.forged {
     return .{ ok: false, checked: checked, broken_id: last_id, last_id: last_id, head_hash: head, error: "audit checkpoint forged: its MAC does not verify under this server's master key" }
@@ -590,8 +609,10 @@ pub fn audit_walk_result(w: *const AuditWalk) AuditVerifyResult in region {
 pub fn verify_audit_chain(store: *const Store) AuditVerifyResult in region {
   w := AuditWalk{}
   _ = audit_walk_start(store, &w)
+  chunk := region(label: "deck.audit.verify_chunk", limit: 8 * 1024 * 1024)
   for !w.done {
-    region chunk(label: "deck.audit.verify_chunk", limit: 8 * 1024 * 1024) {
+    #clear(&chunk)
+    in chunk {
       rows := audit_walk_rows(store, &w)
       audit_walk_check(store, &w, rows)
     }

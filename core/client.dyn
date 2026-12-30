@@ -6,6 +6,7 @@ use "std/fs"
 use "std/net/http"
 use "std/net/tls"
 use "std/time"
+use "core/mem"
 
 pub nocopy struct Client {
   pool: http.ClientPool,
@@ -25,7 +26,7 @@ pub fn new_client(base: str, token: str, ca_file: str, timeout_secs: i64) *Clien
   for b.len > 0 && b[b.len - 1] == '/' { b = b[..b.len - 1] }
   if !strings.starts_with(b, "http://") && !strings.starts_with(b, "https://") { fail .InvalidInput }
   c := #alloc(Client)
-  c.base = #clone(b)
+  c.base = mem.clone(b)
   c.auth = strings.format("Bearer {}", token)
   c.pool.timeout_ns = timeout_secs * time.Second
   if ca_file.len > 0 {
@@ -55,6 +56,6 @@ pub fn call(c: *Client, method: str, path: str, body: []const u8) Reply!io.IoErr
     n = 3
   }
   url := strings.format("{}{}", c.base, path)
-  r := try http.client_fetch(&c.pool, url, #clone(method), hdrs[..n], body, 0)
+  r := try http.client_fetch(&c.pool, url, mem.clone(method), hdrs[..n], body, 0)
   return .{ status: r.status, body: r.body }
 }
